@@ -1,0 +1,149 @@
+#include "core/motion.h"
+
+#include "test.h"
+
+#define E_ACUTE "e\xCC\x81"
+#define CJK "\xE6\x97\xA5"
+#define FLAG "\xF0\x9F\x87\xAB\xF0\x9F\x87\xB7"
+
+typedef isize (*WordMotion)(Rope r, isize pos, bool big);
+
+// Applies a word motion repeatedly from `start` and checks each position it
+// reaches against `want`, a list ended by -1.
+static bool visits(Rope r, WordMotion motion, bool big, isize start, const isize *want) {
+    isize pos = start, i;
+    for (i = 0; want[i] >= 0; i++) {
+        pos = motion(r, pos, big);
+        if (pos != want[i]) return false;
+    }
+    return true;
+}
+
+#define VISITS(r, motion, big, start, ...)                                     \
+    visits(r, motion, big, start, (const isize[]){__VA_ARGS__, -1})
+
+void test_motion(void) {
+    Arena nodes;
+    RopePool pool;
+    Rope r;
+    isize goal;
+
+    CHECK(arena_init(&nodes, MB(16)) == CX_OK);
+    rope_pool_init(&pool, &nodes);
+
+    // --- Characters: by grapheme cluster, clamped at both ends ---
+    CHECK(rope_from_str(&pool, S("a" E_ACUTE FLAG "z"), &r) == CX_OK); // 1 + 3 + 8 + 1
+    CHECK(motion_right(r, 0, 1) == 1);
+    CHECK(motion_right(r, 1, 1) == 4);
+    CHECK(motion_right(r, 4, 1) == 12);
+    CHECK(motion_right(r, 0, 3) == 12);
+    CHECK(motion_right(r, 0, 99) == 13);
+    CHECK(motion_right(r, 13, 1) == 13);
+    CHECK(motion_right(r, 4, 0) == 4 && motion_right(r, 4, -2) == 4);
+    CHECK(motion_left(r, 13, 1) == 12);
+    CHECK(motion_left(r, 12, 1) == 4);
+    CHECK(motion_left(r, 4, 1) == 1);
+    CHECK(motion_left(r, 13, 99) == 0);
+    CHECK(motion_left(r, 0, 1) == 0);
+    rope_release(&r);
+
+    // --- Within the line ---
+    //                            0         1         2
+    //                            0123456789012345 6789012345
+    CHECK(rope_from_str(&pool, S("  \tindented line\n\nplain\n   "), &r) == CX_OK);
+    CHECK(motion_line_start(r, 7) == 0);
+    CHECK(motion_line_end(r, 7) == 16);
+    CHECK(motion_first_nonblank(r, 12) == 3);
+    CHECK(motion_first_nonblank(r, 0) == 3);
+    CHECK(motion_first_nonblank(r, 17) == 17); // empty line
+    CHECK(motion_first_nonblank(r, 20) == 18);
+    CHECK(motion_first_nonblank(r, 24) == 27); // only blanks: the end of the line
+    CHECK(motion_line_start(r, 27) == 24 && motion_line_end(r, 24) == 27);
+    rope_release(&r);
+
+    // --- Between lines: the goal column survives short lines ---
+    //   line 0: "a long first line"   (17 columns)
+    //   line 1: "ab"
+    //   line 2: ""
+    //   line 3: "a" + wide + "cdefghijkl"
+    CHECK(rope_from_str(&pool, S("a long first line\nab\n\na" CJK "cdefghijkl"), &r) == CX_OK);
+    goal = -1;
+    CHECK(motion_down(r, 10, 1, 4, &goal) == 20); // line 1 is short: its end
+    CHECK(goal == 10);
+    CHECK(motion_down(r, 20, 1, 4, &goal) == 21); // the empty line
+    CHECK(motion_down(r, 21, 1, 4, &goal) == 33); // column 10 again, past the wide character
+    CHECK(motion_down(r, 33, 1, 4, &goal) == 33); // already on the last line
+    CHECK(motion_up(r, 33, 3, 4, &goal) == 10);   // and back to where it began
+    CHECK(motion_up(r, 10, 1, 4, &goal) == 10);   // already on the first line
+    CHECK(motion_down(r, 10, 99, 4, &goal) == 33); // clamped to the last line
+
+    // A goal that falls inside a wide character lands before it.
+    goal = -1;
+    CHECK(motion_down(r, 2, 3, 4, &goal) == 23);
+    CHECK(goal == 2);
+    // A fresh run takes its goal from where it starts.
+    goal = -1;
+    CHECK(motion_up(r, 22, 1, 4, &goal) == 21 && goal == 0);
+    CHECK(motion_down(r, 5, 0, 4, &goal) == 5);
+    rope_release(&r);
+
+    // --- Words ---
+    //                            0         1         2
+    //                            01234567890123456789012345
+    CHECK(rope_from_str(&pool, S("foo.bar(baz_1,  qux)\n  end"), &r) == CX_OK);
+    // Small words: runs of word characters and runs of punctuation.
+    CHECK(VISITS(r, motion_next_word_start, false, 0, 3, 4, 7, 8, 13, 16, 19, 20, 23, 26, 26));
+    CHECK(VISITS(r, motion_prev_word_start, false, 26, 23, 21, 19, 16, 13, 8, 7, 4, 3, 0, 0));
+    CHECK(VISITS(r, motion_next_word_end, false, 0, 3, 4, 7, 8, 13, 14, 19, 20, 26, 26));
+    // Big words: runs of anything that is not blank.
+    CHECK(VISITS(r, motion_next_word_start, true, 0, 16, 20, 23, 26, 26));
+    CHECK(VISITS(r, motion_prev_word_start, true, 26, 23, 21, 16, 0, 0));
+    CHECK(VISITS(r, motion_next_word_end, true, 0, 14, 20, 26, 26));
+    // From the middle of a word, and from blank space.
+    CHECK(motion_next_word_start(r, 1, false) == 3);
+    CHECK(motion_prev_word_start(r, 2, false) == 0);
+    CHECK(motion_prev_word_start(r, 10, false) == 8);
+    CHECK(motion_next_word_end(r, 9, false) == 13);
+    CHECK(motion_next_word_start(r, 15, false) == 16);
+    CHECK(motion_prev_word_start(r, 15, false) == 13);
+    CHECK(motion_next_word_end(r, 14, false) == 19);
+    // Words do not reach across lines: a motion stops at the end of a line,
+    // or the start of one, and the next one steps over the line break.
+    CHECK(motion_prev_word_start(r, 22, false) == 21);
+    CHECK(motion_prev_word_start(r, 21, false) == 19);
+    CHECK(motion_next_word_start(r, 19, false) == 20);
+    CHECK(motion_next_word_start(r, 20, false) == 23);
+    CHECK(motion_next_word_end(r, 20, false) == 26);
+    CHECK(motion_skip_line_breaks(r, 20, true) == 21 && motion_skip_line_breaks(r, 21, false) == 20);
+    CHECK(motion_skip_line_breaks(r, 5, true) == 5 && motion_skip_line_breaks(r, 5, false) == 5);
+    rope_release(&r);
+
+    // Words in other scripts: letters with marks and ideographs are word
+    // characters; an emoji flag is punctuation.
+    CHECK(rope_from_str(&pool, S("caf" E_ACUTE " " CJK CJK FLAG "x"), &r) == CX_OK); // 6 1 6 8 1
+    CHECK(VISITS(r, motion_next_word_start, false, 0, 7, 13, 21, 22));
+    CHECK(VISITS(r, motion_prev_word_start, false, 22, 21, 13, 7, 0));
+    CHECK(VISITS(r, motion_next_word_end, false, 0, 6, 13, 21, 22));
+    rope_release(&r);
+
+    // An empty text and a text of only blanks.
+    r = rope_empty(&pool);
+    goal = -1;
+    CHECK(motion_right(r, 0, 1) == 0 && motion_left(r, 0, 1) == 0);
+    CHECK(motion_down(r, 0, 1, 4, &goal) == 0 && motion_up(r, 0, 1, 4, &goal) == 0);
+    CHECK(motion_next_word_start(r, 0, false) == 0);
+    CHECK(motion_prev_word_start(r, 0, false) == 0);
+    CHECK(motion_next_word_end(r, 0, false) == 0);
+    CHECK(motion_line_start(r, 0) == 0 && motion_line_end(r, 0) == 0);
+    CHECK(rope_from_str(&pool, S("  \n  "), &r) == CX_OK);
+    CHECK(motion_next_word_start(r, 0, false) == 2);
+    CHECK(motion_next_word_end(r, 0, false) == 2);
+    CHECK(motion_next_word_start(r, 2, false) == 5);
+    CHECK(motion_prev_word_start(r, 5, false) == 3);
+    CHECK(motion_prev_word_start(r, 3, false) == 0);
+    rope_release(&r);
+
+    CHECK(rope_pool_live_nodes(&pool) == 0);
+    rope_pool_destroy(&pool);
+    arena_destroy(&nodes);
+}

@@ -1,0 +1,2 @@
+# An empty configuration, so that tests do not depend on the one in the
+# home directory of whoever runs them.

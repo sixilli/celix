@@ -1,0 +1,117 @@
+# The languages celix knows: what to call each, which files are in it, and
+# where its grammar comes from.
+#
+# A language listed here is recognised by file name. It is highlighted
+# once its grammar is installed, which `celix --grammar fetch` and
+# `celix --grammar build` (or `:grammar-install <name>` in the editor) do
+# from the repository and commit given here. The commit is exact on
+# purpose: a grammar is code that the editor runs.
+#
+#   [name]
+#   file-types = ["ext", ...]     file name extensions, without the dot
+#   source = "https://..."        a git repository holding the grammar
+#   rev = "<commit>"              the commit of it to build
+#   path = "dir"                  where in the repository the grammar is,
+#                                 if not at its top
+#   inherits = "other"            its queries are added to that language's
+#                                 (C++'s to C's)
+#   language-server = ["prog", "arg", ...]
+#                                 the language server to start for its files,
+#                                 if it is installed: a program on PATH, or
+#                                 a full path, and its arguments
+#
+# A file of the same name in your own runtime directory is read after this
+# one: it can add languages, and change these by naming them again.
+
+[bash]
+file-types = ["sh", "bash"]
+language-server = ["bash-language-server", "start"]
+source = "https://github.com/tree-sitter/tree-sitter-bash"
+rev = "a06c2e4415e9bc0346c6b86d401879ffb44058f7" # v0.25.1
+
+[c]
+file-types = ["c", "h"]
+language-server = ["clangd"]
+source = "https://github.com/tree-sitter/tree-sitter-c"
+rev = "b780e47fc780ddc8da13afa35a3f4ed5c157823d" # v0.24.2
+
+[cpp]
+file-types = ["cc", "cpp", "cxx", "hh", "hpp", "hxx"]
+language-server = ["clangd"]
+source = "https://github.com/tree-sitter/tree-sitter-cpp"
+rev = "f41e1a044c8a84ea9fa8577fdd2eab92ec96de02" # v0.23.4
+inherits = "c"
+
+[css]
+file-types = ["css"]
+language-server = ["vscode-css-language-server", "--stdio"]
+source = "https://github.com/tree-sitter/tree-sitter-css"
+rev = "dda5cfc5722c429eaba1c910ca32c2c0c5bb1a3f" # v0.25.0
+
+[go]
+file-types = ["go"]
+language-server = ["gopls"]
+source = "https://github.com/tree-sitter/tree-sitter-go"
+rev = "1547678a9da59885853f5f5cc8a99cc203fa2e2c" # v0.25.0
+
+[html]
+file-types = ["html", "htm"]
+language-server = ["vscode-html-language-server", "--stdio"]
+source = "https://github.com/tree-sitter/tree-sitter-html"
+rev = "5a5ca8551a179998360b4a4ca2c0f366a35acc03" # v0.23.2
+
+[java]
+file-types = ["java"]
+language-server = ["jdtls"]
+source = "https://github.com/tree-sitter/tree-sitter-java"
+rev = "94703d5a6bed02b98e438d7cad1136c01a60ba2c" # v0.23.5
+
+[javascript]
+file-types = ["js", "mjs", "cjs", "jsx"]
+language-server = ["typescript-language-server", "--stdio"]
+source = "https://github.com/tree-sitter/tree-sitter-javascript"
+rev = "44c892e0be055ac465d5eeddae6d3e194424e7de" # v0.25.0
+
+[json]
+file-types = ["json"]
+language-server = ["vscode-json-language-server", "--stdio"]
+source = "https://github.com/tree-sitter/tree-sitter-json"
+rev = "ee35a6ebefcef0c5c416c0d1ccec7370cfca5a24" # v0.24.8
+
+[lua]
+file-types = ["lua"]
+language-server = ["lua-language-server"]
+source = "https://github.com/tree-sitter-grammars/tree-sitter-lua"
+rev = "10fe0054734eec83049514ea2e718b2a56acd0c9" # v0.5.0
+
+[python]
+file-types = ["py", "pyi"]
+language-server = ["pyright-langserver", "--stdio"]
+source = "https://github.com/tree-sitter/tree-sitter-python"
+rev = "293fdc02038ee2bf0e2e206711b69c90ac0d413f" # v0.25.0
+
+[rust]
+file-types = ["rs"]
+language-server = ["rust-analyzer"]
+source = "https://github.com/tree-sitter/tree-sitter-rust"
+rev = "77a3747266f4d621d0757825e6b11edcbf991ca5" # v0.24.2
+
+[toml]
+file-types = ["toml"]
+language-server = ["taplo", "lsp", "stdio"]
+source = "https://github.com/tree-sitter-grammars/tree-sitter-toml"
+rev = "64b56832c2cffe41758f28e05c756a3a98d16f41" # v0.7.0
+
+[typescript]
+file-types = ["ts", "mts", "cts"]
+language-server = ["typescript-language-server", "--stdio"]
+source = "https://github.com/tree-sitter/tree-sitter-typescript"
+rev = "f975a621f4e7f532fe322e13c4f79495e0a7b2e7" # v0.23.2
+path = "typescript"
+inherits = "javascript"
+
+[zig]
+file-types = ["zig"]
+language-server = ["zls"]
+source = "https://github.com/tree-sitter-grammars/tree-sitter-zig"
+rev = "b670c8df85a1568f498aa5c8cae42f51a90473c0" # v1.1.2

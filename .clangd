@@ -1,0 +1,7 @@
+# For clangd, the language server celix (and other editors) use for C:
+# where the build's list of compile commands is, so that it knows the
+# include paths (-Isrc, the vendored libraries) and definitions. The
+# debug preset writes it; build that once (cmake --preset debug) before
+# expecting clangd to understand the code.
+CompileFlags:
+  CompilationDatabase: build/debug

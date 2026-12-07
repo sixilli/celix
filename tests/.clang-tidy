@@ -1,0 +1,16 @@
+# The tests' own additions to the configuration at the repository root.
+InheritParentConfig: true
+# command-processor (cert-env33-c): the process tests need a program
+# started through the system's shell (tests/child.c, "tree"), to have a
+# tree of processes whose ending can be checked. Nothing in src/ does this,
+# and there the check still applies.
+# function-cognitive-complexity, function-size: a test is a list of
+# checks read from top to bottom, and the stand-ins the tests run against
+# (a terminal emulator, a language server) are long by nature; splitting
+# them would hide what is checked in what order. src/ is still held to
+# both.
+Checks: >
+  -bugprone-command-processor,
+  -cert-env33-c,
+  -readability-function-cognitive-complexity,
+  -readability-function-size

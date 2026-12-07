@@ -1,0 +1,125 @@
+# Used by the "tidy" preset (CELIX_CLANG_TIDY=ON). Every finding is an error.
+# A check is disabled here only with a reason.
+Checks: >
+  bugprone-*,
+  cert-*,
+  clang-analyzer-*,
+  misc-*,
+  performance-*,
+  portability-*,
+  readability-*,
+  -bugprone-easily-swappable-parameters,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
+  -misc-include-cleaner,
+  -readability-braces-around-statements,
+  -readability-identifier-length,
+  -readability-isolate-declaration,
+  -readability-magic-numbers,
+  -readability-math-missing-parentheses,
+  -readability-trailing-comma,
+  -misc-no-recursion,
+  -bugprone-multi-level-implicit-pointer-conversion,
+  -bugprone-signed-bitwise,
+  -hicpp-signed-bitwise,
+  -readability-implicit-bool-conversion,
+  -performance-no-int-to-ptr,
+  -cert-msc54-cpp,
+  -cert-sig30-c,
+  -bugprone-signal-handler,
+  -clang-analyzer-optin.core.EnumCastOutOfRange,
+  -clang-analyzer-optin.performance.Padding
+
+# Reasons for the exclusions above, in order:
+#   easily-swappable-parameters: fires on any (ptr, len, len) signature.
+#   DeprecatedOrUnsafeBufferHandling: demands the non-portable *_s functions.
+#   include-cleaner: base/base.h deliberately re-exports <string.h> and friends.
+#   braces-around-statements: single-line `if (x) return y;` is house style.
+#   identifier-length: i, j, n, a, p are fine in short scopes.
+#   isolate-declaration: `u64 start, end;` is house style.
+#   magic-numbers: too noisy for byte-level code; name constants by judgement.
+#   math-missing-parentheses: that * and / bind tighter than + and - is
+#     known to every reader; `a + b * c` is clearer without more brackets.
+#   trailing-comma: our enums end with a _COUNT entry that must stay last;
+#     a trailing comma invites adding after it.
+#   no-recursion: recursion is used on purpose, on trees of bounded depth
+#     (rope nodes, directories, nested configuration tables, glob
+#     backtracking), where it is clearer than an explicit stack.
+#   multi-level-implicit-pointer-conversion: the growable array and the
+#     arena take the address of a typed pointer as void *, by design.
+#   signed-bitwise: C promotes u8 operands and enum constants to int, so
+#     every byte mask (`byte & 0xC0`) and every flag enum (`1 << 0`) is
+#     reported. The values are non-negative by construction, and GCC's
+#     -Wconversion and -Wsign-conversion catch the real hazards.
+#   implicit-bool-conversion: in C, ==, <, ! and the rest yield int, so
+#     every `bool b = x == y;` is reported. Pointers in conditions are
+#     house style besides.
+#   no-int-to-ptr: OS handles are kept as integers in portable structs
+#     (File, Thread) and turned back into HANDLEs at the Windows calls.
+#   optin.core.EnumCastOutOfRange: libuv's flag fields are enum-typed and
+#     take flags OR-ed together, by its design (UV_CREATE_PIPE |
+#     UV_READABLE_PIPE is no single enumerator).
+#   optin.performance.Padding: fields are grouped by subject, for reading.
+#     The structs it reports are few and large and there is one of each
+#     (the editor), where a few bytes of padding do not matter.
+#   msc54-cpp, sig30-c (bugprone-signal-handler): rules about what a
+#     signal handler may call. The one function of ours our handlers call,
+#     tty_emergency_restore, is written to be safe there
+#     (platform/tty_internal.h says so), which the checks cannot see.
+#
+# Options below, where they differ from clang-tidy's defaults:
+#   identifier-naming: constants are UPPER_CASE wherever they are, also
+#     `static const` tables inside a function; functions ending in `_` are
+#     the private halves of macros (ERR, ASSERT); feature-test macros
+#     (_POSIX_C_SOURCE) are spelled as the C library defines them, which
+#     is also why reserved-identifier allows that one name.
+#   function-cognitive-complexity: macros are not counted. TRY(...) is an
+#     `if` and a return, and counting it made every function that checks
+#     its errors look complicated.
+#   cert-err33-c: the return values of printing to a stream (fprintf,
+#     fputs, fflush, ...) and of snprintf into fixed buffers, where cutting
+#     short is what is wanted, may be left unused. Everything else in the
+#     default list is still checked.
+
+WarningsAsErrors: '*'
+HeaderFilterRegex: '(src|tests|bench)/.*'
+FormatStyle: file
+
+CheckOptions:
+  - key: readability-identifier-naming.FunctionCase
+    value: lower_case
+  - key: readability-identifier-naming.VariableCase
+    value: lower_case
+  - key: readability-identifier-naming.ParameterCase
+    value: lower_case
+  - key: readability-identifier-naming.StructCase
+    value: CamelCase
+  - key: readability-identifier-naming.EnumCase
+    value: CamelCase
+  - key: readability-identifier-naming.TypedefCase
+    value: CamelCase
+  - key: readability-identifier-naming.TypedefIgnoredRegexp
+    value: '^[ui](8|16|32|64|size)$'
+  - key: readability-identifier-naming.EnumConstantCase
+    value: UPPER_CASE
+  - key: readability-identifier-naming.MacroDefinitionCase
+    value: UPPER_CASE
+  - key: readability-identifier-naming.GlobalConstantCase
+    value: UPPER_CASE
+  - key: readability-function-cognitive-complexity.Threshold
+    value: '40'
+  - key: readability-identifier-naming.StaticConstantCase
+    value: UPPER_CASE
+  - key: readability-identifier-naming.FunctionIgnoredRegexp
+    value: '^[a-z0-9_]+_$'
+  - key: readability-identifier-naming.MacroDefinitionIgnoredRegexp
+    value: '^_(POSIX_C_SOURCE|GNU_SOURCE|DEFAULT_SOURCE|XOPEN_SOURCE|DARWIN_C_SOURCE|CRT_SECURE_NO_WARNINGS|WIN32_LEAN_AND_MEAN)$'
+  - key: readability-function-cognitive-complexity.IgnoreMacros
+    value: 'true'
+  - key: cert-err33-c.CheckedFunctions
+    value: '^::aligned_alloc$;^::asctime_s$;^::at_quick_exit$;^::atexit$;^::bsearch$;^::bsearch_s$;^::btowc$;^::c16rtomb$;^::c32rtomb$;^::calloc$;^::clock$;^::cnd_broadcast$;^::cnd_init$;^::cnd_signal$;^::cnd_timedwait$;^::cnd_wait$;^::ctime_s$;^::fclose$;^::fgetc$;^::fgetpos$;^::fgets$;^::fgetwc$;^::fopen$;^::fopen_s$;^::fprintf_s$;^::fputwc$;^::fputws$;^::fread$;^::freopen$;^::freopen_s$;^::fscanf$;^::fscanf_s$;^::fseek$;^::fsetpos$;^::ftell$;^::fwprintf$;^::fwprintf_s$;^::fwrite$;^::fwscanf$;^::fwscanf_s$;^::getc$;^::getchar$;^::getenv$;^::getenv_s$;^::gets_s$;^::getwc$;^::getwchar$;^::gmtime$;^::gmtime_s$;^::localtime$;^::localtime_s$;^::malloc$;^::mbrtoc16$;^::mbrtoc32$;^::mbsrtowcs$;^::mbsrtowcs_s$;^::mbstowcs$;^::mbstowcs_s$;^::memchr$;^::mktime$;^::mtx_init$;^::mtx_lock$;^::mtx_timedlock$;^::mtx_trylock$;^::mtx_unlock$;^::printf_s$;^::putwc$;^::raise$;^::realloc$;^::remove$;^::rename$;^::scanf$;^::scanf_s$;^::setlocale$;^::setvbuf$;^::signal$;^::snprintf_s$;^::sprintf$;^::sprintf_s$;^::sscanf$;^::sscanf_s$;^::strchr$;^::strerror_s$;^::strftime$;^::strpbrk$;^::strrchr$;^::strstr$;^::strtod$;^::strtof$;^::strtoimax$;^::strtok$;^::strtok_s$;^::strtol$;^::strtold$;^::strtoll$;^::strtoul$;^::strtoull$;^::strtoumax$;^::strxfrm$;^::swprintf$;^::swprintf_s$;^::swscanf$;^::swscanf_s$;^::thrd_create$;^::thrd_detach$;^::thrd_join$;^::thrd_sleep$;^::time$;^::timespec_get$;^::tmpfile$;^::tmpfile_s$;^::tmpnam$;^::tmpnam_s$;^::tss_create$;^::tss_get$;^::tss_set$;^::ungetc$;^::ungetwc$;^::vfprintf_s$;^::vfscanf$;^::vfscanf_s$;^::vfwprintf$;^::vfwprintf_s$;^::vfwscanf$;^::vfwscanf_s$;^::vprintf_s$;^::vscanf$;^::vscanf_s$;^::vsnprintf_s$;^::vsprintf$;^::vsprintf_s$;^::vsscanf$;^::vsscanf_s$;^::vswprintf$;^::vswprintf_s$;^::vswscanf$;^::vswscanf_s$;^::vwprintf_s$;^::vwscanf$;^::vwscanf_s$;^::wcrtomb$;^::wcschr$;^::wcsftime$;^::wcspbrk$;^::wcsrchr$;^::wcsrtombs$;^::wcsrtombs_s$;^::wcsstr$;^::wcstod$;^::wcstof$;^::wcstoimax$;^::wcstok$;^::wcstok_s$;^::wcstol$;^::wcstold$;^::wcstoll$;^::wcstombs$;^::wcstombs_s$;^::wcstoul$;^::wcstoull$;^::wcstoumax$;^::wcsxfrm$;^::wctob$;^::wctrans$;^::wctype$;^::wmemchr$;^::wprintf_s$;^::wscanf$;^::wscanf_s$'
+  - key: bugprone-reserved-identifier.AllowedIdentifiers
+    value: '^_POSIX_C_SOURCE$'
+  - key: cert-dcl37-c.AllowedIdentifiers
+    value: '^_POSIX_C_SOURCE$'
+  - key: cert-dcl51-cpp.AllowedIdentifiers
+    value: '^_POSIX_C_SOURCE$'

@@ -1,0 +1,141 @@
+// Foundation types shared by every module: integer aliases, Status, Err, Str.
+#ifndef CELIX_BASE_BASE_H
+#define CELIX_BASE_BASE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int8_t i8;
+typedef int16_t i16;
+typedef int32_t i32;
+typedef int64_t i64;
+typedef ptrdiff_t isize;
+typedef size_t usize;
+
+#if defined(__GNUC__) || defined(__clang__)
+#define MUST_CHECK __attribute__((warn_unused_result))
+#define PRINTF_LIKE(fmt_idx, arg_idx) __attribute__((format(printf, fmt_idx, arg_idx)))
+#elif defined(_MSC_VER)
+#include <sal.h>
+#define MUST_CHECK _Check_return_
+#define PRINTF_LIKE(fmt_idx, arg_idx)
+#else
+#define MUST_CHECK
+#define PRINTF_LIKE(fmt_idx, arg_idx)
+#endif
+
+#define KB(n) ((usize)(n) << 10)
+#define MB(n) ((usize)(n) << 20)
+#define GB(n) ((usize)(n) << 30)
+#define ARRAY_COUNT(a) (sizeof(a) / sizeof((a)[0]))
+// The strictest alignment any ordinary type needs on our targets.
+#define CX_MAX_ALIGN 16
+
+// Compile-time facts about the target. These are constants, not I/O, so pure
+// code may use them.
+#ifdef _WIN32
+#define CX_DIR_SEP '\\'
+#define CX_BACKSLASH_IS_SEP 1 // '/' separates directories everywhere; a backslash only here
+#define CX_PATH_LIST_SEP ';'
+#define CX_EXE_SUFFIX ".exe"
+#define CX_DYLIB_SUFFIX ".dll" // a shared library loaded at run time
+#else
+#define CX_DIR_SEP '/'
+#define CX_BACKSLASH_IS_SEP 0
+#define CX_PATH_LIST_SEP ':'
+#define CX_EXE_SUFFIX ""
+#define CX_DYLIB_SUFFIX ".so" // on macOS too, for what is loaded and not linked
+#endif
+
+// ---------------------------------------------------------------------------
+// Assertions: programmer errors only. Runtime failures use Status.
+// ---------------------------------------------------------------------------
+
+// Reports the failed assertion and ends the process; never returns, which
+// tells the compilers and analyzers that what an ASSERT checks holds after it.
+_Noreturn void assert_fail_(const char *expr, const char *file, int line);
+
+// A function to call before a failed assertion reports itself and aborts:
+// the terminal layer uses it to put the screen back so the report can be
+// seen. One hook for the process; NULL removes it.
+void panic_set_hook(void (*hook)(void));
+
+#ifdef CELIX_DEBUG
+#define ASSERT(c) ((c) ? (void)0 : assert_fail_(#c, __FILE__, __LINE__))
+#else
+#define ASSERT(c) ((void)sizeof(c))
+#endif
+
+// ---------------------------------------------------------------------------
+// Status: the return type of every function that can fail at runtime.
+// ---------------------------------------------------------------------------
+
+typedef enum Status {
+    CX_OK = 0,
+    CX_ERR_OOM,
+    CX_ERR_INVALID_ARG,
+    CX_ERR_NOT_FOUND,
+    CX_ERR_IO,
+    CX_ERR_OVERFLOW,
+    CX_ERR_UNSUPPORTED,
+    CX_ERR_ACCESS,    // permission denied
+    CX_ERR_EXISTS,    // already exists
+    CX_ERR_CANCELLED, // stopped on request before finishing
+    CX_ERR_BUSY,      // in use, or not possible right now
+    CX_STATUS_COUNT
+} Status;
+
+const char *status_name(Status st);
+
+// Propagate a failure to the caller.
+#define TRY(expr)                                                              \
+    do {                                                                       \
+        Status try_st_ = (expr);                                               \
+        if (try_st_ != CX_OK) return try_st_;                                  \
+    } while (0)
+
+// ---------------------------------------------------------------------------
+// Err: human-readable context for a failure. Filled once, where the failure
+// happens; layers in between only propagate the Status.
+// ---------------------------------------------------------------------------
+
+typedef struct Err {
+    Status code;
+    i32 line;
+    const char *file;
+    char msg[200];
+} Err;
+
+// Records the failure in `err` (which may be NULL) and returns `code`, so the
+// failing site reads: return ERR(err, CX_ERR_IO, "cannot open %s", path);
+Status err_set_(Err *err, Status code, const char *file, int line, const char *fmt, ...)
+    PRINTF_LIKE(5, 6);
+#define ERR(err, code, ...) err_set_((err), (code), __FILE__, __LINE__, __VA_ARGS__)
+
+// ---------------------------------------------------------------------------
+// Str: non-owning UTF-8 slice. Not NUL-terminated.
+// ---------------------------------------------------------------------------
+
+typedef struct Str {
+    const u8 *ptr;
+    isize len;
+} Str;
+
+// A string literal as a Str. Only a literal: the "" joined to it makes
+// anything else (a pointer, which sizeof would measure wrongly) fail to
+// compile. Other strings: str_from_cstr in core/str.h.
+#define S(lit) ((Str){(const u8 *)("" lit), (isize)sizeof("" lit) - 1})
+// For static initializers, where a compound literal is not a constant.
+#define S_INIT(lit) {(const u8 *)("" lit), (isize)sizeof("" lit) - 1}
+
+static inline bool str_eq(Str a, Str b) {
+    return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, (usize)a.len) == 0);
+}
+
+#endif

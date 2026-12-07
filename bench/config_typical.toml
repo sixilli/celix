@@ -1,0 +1,89 @@
+# A configuration of ordinary size, for the startup benchmark: a few
+# settings, a few dozen bindings of every kind, and a theme.
+
+[editor]
+tab-width = 4
+
+[keys.normal]
+C-s = ":write"
+C-q = ":quit"
+X = "extend_line_below"
+D = ["extend_to_line_bounds", "delete_selection"]
+H = "goto_line_start"
+L = "goto_line_end"
+A-j = ["extend_line_below", "yank", "paste_after"]
+A-k = ["extend_line_below", "yank", "paste_before"]
+"A-h" = "prev_word_start"
+"A-l" = "next_word_start"
+minus = "collapse_selection"
+"\\" = "keep_primary_selection"
+g = { a = "select_all", q = ":quit", w = ":write", x = ":write-quit" }
+space = { w = ":write", q = ":quit", x = ":write-quit", r = ":config-reload", u = "undo", U = "redo" }
+z = { h = "goto_line_start", l = "goto_line_end" }
+"[" = { b = "page_up", l = "scroll_up" }
+"]" = { b = "page_down", l = "scroll_down" }
+
+[keys.select]
+H = "goto_line_start"
+L = "goto_line_end"
+minus = "collapse_selection"
+A-j = ["extend_line_below", "yank"]
+
+[keys.insert]
+j = { k = "normal_mode" }
+C-s = ":write"
+C-a = "goto_line_start"
+C-e = "goto_line_end"
+C-b = "move_left"
+C-f = "move_right"
+C-p = "move_up"
+C-n = "move_down"
+
+[keys.prompt]
+C-g = "prompt_cancel"
+
+[theme]
+"ui.background" = { bg = "bg" }
+"ui.text" = "fg"
+"ui.selection" = { bg = "selection" }
+"ui.cursor" = { modifiers = ["reversed"] }
+"ui.cursor.primary" = { fg = "bg", bg = "accent" }
+"ui.linenr" = "faint"
+"ui.linenr.selected" = { fg = "fg", modifiers = ["bold"] }
+"ui.statusline" = { fg = "fg", bg = "selection" }
+"ui.statusline.mode" = { fg = "bg", bg = "accent", modifiers = ["bold"] }
+"ui.message.error" = { fg = "red", modifiers = ["bold"] }
+"ui.picker.border" = "faint"
+"ui.picker.selected" = { bg = "selection" }
+"ui.picker.match" = { fg = "accent", modifiers = ["bold"] }
+comment = { fg = "faint", modifiers = ["italic"] }
+keyword = "purple"
+string = "green"
+"string.special" = "cyan"
+number = "orange"
+constant = "orange"
+"constant.builtin" = "orange"
+type = "yellow"
+"type.builtin" = "yellow"
+function = "blue"
+"function.builtin" = "blue"
+"function.special" = { fg = "blue", modifiers = ["bold"] }
+property = "cyan"
+label = "purple"
+operator = "fg"
+punctuation = "faint"
+"keyword.control" = "purple"
+
+[theme.palette]
+bg = "#1f2430"
+fg = "#cbccc6"
+faint = "#5c6773"
+selection = "#33415e"
+accent = "#ffcc66"
+red = "#f28779"
+green = "#bae67e"
+yellow = "#ffd580"
+blue = "#73d0ff"
+purple = "#d4bfff"
+cyan = "#95e6cb"
+orange = "#ffa759"

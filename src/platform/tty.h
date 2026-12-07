@@ -1,0 +1,86 @@
+// The controlling terminal: its mode, its size, writing to it and reading
+// from it.
+//
+// Two halves, because of the startup sequence (see README, Performance):
+//
+//   - Mode, size and writing are direct operating-system calls. They work
+//     before the event loop exists, so the first frame can be drawn without
+//     waiting for it.
+//   - Reading goes through the event loop and so becomes available a few
+//     milliseconds later.
+//
+// Nothing here interprets what is read or written: bytes in, bytes out.
+#ifndef CELIX_PLATFORM_TTY_H
+#define CELIX_PLATFORM_TTY_H
+
+#include "base/base.h"
+#include "mem/arena.h"
+#include "platform/loop.h"
+
+// --- Direct ------------------------------------------------------------------
+
+// True if both standard input and standard output are a terminal.
+bool tty_is_terminal(void);
+
+// The terminal's settings as they were found, for putting back.
+typedef struct TtyState {
+    u64 storage[16];
+    bool saved;
+} TtyState;
+
+// Switches the terminal to raw mode: keys are delivered as they are
+// pressed, unechoed and uninterpreted (Ctrl-C included), escape sequences
+// are honoured on output, and text is UTF-8 in both directions.
+// CX_ERR_UNSUPPORTED if there is no terminal.
+MUST_CHECK Status tty_raw_enter(TtyState *state, Err *err);
+// Puts the settings back. Does nothing if `state` was never entered.
+void tty_raw_leave(TtyState *state);
+
+// --- If the program dies -------------------------------------------------------
+//
+// From tty_raw_enter until tty_raw_leave the terminal is guarded: if the
+// program ends abnormally (a crash, a failed assertion, a kill signal, the
+// terminal window being closed) the terminal's settings are put back first,
+// so the user is not left with a shell that does not echo.
+
+#define TTY_EXIT_SEQUENCE_MAX 256
+
+// Bytes to send to the terminal before its settings are put back in that
+// case: whatever undoes what the program switched on (the alternate
+// screen, mouse reporting). Copied. An empty string clears it.
+// CX_ERR_OVERFLOW if longer than TTY_EXIT_SEQUENCE_MAX.
+MUST_CHECK Status tty_set_exit_sequence(Str bytes);
+
+// Does now what the guard would do, once: for code about to end the
+// process on purpose. Does nothing if the terminal is not in raw mode.
+void tty_emergency_restore(void);
+
+typedef struct TtySize {
+    i32 columns;
+    i32 rows;
+} TtySize;
+
+MUST_CHECK Status tty_size(TtySize *out);
+
+// Writes all of `bytes` to the terminal, waiting if it cannot take them at
+// once. A frame is written with one call so that it arrives in one piece.
+MUST_CHECK Status tty_write(Str bytes);
+
+// --- Through the event loop ------------------------------------------------------
+
+typedef struct TtyInput TtyInput;
+
+// Called on the main thread with bytes as they arrive. `bytes` is valid
+// only during the call.
+typedef void (*TtyInputFn)(void *user, Str bytes);
+// Called when the terminal has been resized; ask tty_size for the new size.
+typedef void (*TtyResizeFn)(void *user);
+
+// Starts delivering input and resize notices. The terminal must already be
+// in raw mode. `on_resize` may be NULL.
+MUST_CHECK Status tty_input_start(Loop *l, Arena *perm, TtyInputFn on_input,
+                                  TtyResizeFn on_resize, void *user, TtyInput **out, Err *err);
+// Stops them. The loop must still be alive.
+void tty_input_stop(TtyInput *t);
+
+#endif

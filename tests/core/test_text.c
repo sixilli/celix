@@ -1,0 +1,179 @@
+#include "core/text.h"
+
+#include "core/grapheme.h"
+
+#include "test.h"
+
+#define E_ACUTE "e\xCC\x81"                                  // e + combining acute, 3 bytes
+#define CJK "\xE6\x97\xA5"                                   // wide, 3 bytes
+#define FLAG "\xF0\x9F\x87\xAB\xF0\x9F\x87\xB7"              // 8 bytes, one cluster
+#define MAN "\xF0\x9F\x91\xA8"
+#define ZWJ "\xE2\x80\x8D"
+#define FAMILY MAN ZWJ MAN ZWJ MAN                           // 18 bytes, one cluster
+
+// Walking a rope by grapheme, forwards and backwards, must visit exactly
+// the boundaries that segmenting the same text as one flat string gives.
+static bool graphemes_match_flat(Arena *scratch, Rope r) {
+    ArenaMark mark = arena_mark(scratch);
+    Str flat;
+    isize at = 0;
+    bool ok = rope_to_str(scratch, r, &flat) == CX_OK;
+    while (ok && at < flat.len) {
+        isize next = grapheme_next(flat, at);
+        if (text_next_grapheme(r, at) != next) ok = false;
+        if (text_prev_grapheme(r, next) != at) ok = false;
+        if (ok && text_grapheme_width(r, at, next) != grapheme_width((Str){flat.ptr + at, next - at})) {
+            ok = false;
+        }
+        at = next;
+    }
+    if (ok && (text_next_grapheme(r, r.len) != r.len || text_prev_grapheme(r, 0) != 0)) ok = false;
+    arena_rewind(mark);
+    return ok;
+}
+
+// A rope whose text is `unit` repeated until it is at least `min_len` long.
+// Units of awkward lengths put chunk boundaries inside every kind of cluster.
+static Status repeated(Arena *scratch, RopePool *pool, Str unit, isize min_len, Rope *out) {
+    RopeBuilder b;
+    Status st = CX_OK;
+    isize len = 0;
+    (void)scratch;
+    rope_builder_init(&b, pool);
+    while (len < min_len && st == CX_OK) {
+        st = rope_builder_append(&b, unit);
+        len += unit.len;
+    }
+    if (st != CX_OK) {
+        Status cleanup = rope_builder_finish(&b, out);
+        (void)cleanup;
+        rope_release(out);
+        return st;
+    }
+    return rope_builder_finish(&b, out);
+}
+
+static void test_text_graphemes(Arena *scratch, RopePool *pool) {
+    // Each unit has a length that does not divide the leaf size, so over
+    // 20,000 bytes the chunk boundaries fall at every offset within it.
+    static const char *const UNITS[] = {
+        "a" E_ACUTE "b",          // combining marks
+        "x" FLAG,                 // flags: pairing depends on what precedes
+        FLAG,                     // nothing but flags, so no certain boundary nearby
+        FAMILY "!",               // long joined emoji
+        CJK "a\r\n",              // wide characters and CR LF
+        "plain ascii text\n",
+        "a\xFF" CJK "\xE2\x82",   // ill-formed bytes
+    };
+    usize i;
+    for (i = 0; i < ARRAY_COUNT(UNITS); i++) {
+        Str unit = {(const u8 *)UNITS[i], (isize)strlen(UNITS[i])};
+        Rope r;
+        CHECK(repeated(scratch, pool, unit, 20000, &r) == CX_OK);
+        CHECK(graphemes_match_flat(scratch, r));
+        rope_release(&r);
+    }
+}
+
+static void test_text_lines_and_columns(Arena *scratch, RopePool *pool) {
+    Rope r;
+    (void)scratch;
+
+    //                           0         1          2
+    //                           012345 6789012 3 4 5678
+    CHECK(rope_from_str(pool, S("first\nsecond\r\n\nlast"), &r) == CX_OK);
+    CHECK(text_line_start(r, 0) == 0 && text_line_start(r, 5) == 0);
+    CHECK(text_line_start(r, 6) == 6 && text_line_start(r, 12) == 6);
+    CHECK(text_line_start(r, 14) == 14);
+    CHECK(text_line_start(r, 15) == 15 && text_line_start(r, 19) == 15);
+    CHECK(text_line_end(r, 0) == 5 && text_line_end(r, 5) == 5);
+    CHECK(text_line_end(r, 6) == 12); // before the "\r\n"
+    CHECK(text_line_end(r, 14) == 14); // an empty line
+    CHECK(text_line_end(r, 15) == 19 && text_line_end(r, 19) == 19);
+    CHECK(text_next_line_start(r, 0) == 6);
+    CHECK(text_next_line_start(r, 6) == 14);
+    CHECK(text_next_line_start(r, 16) == 19); // last line: the end of the text
+    rope_release(&r);
+
+    // Columns: a tab stops at multiples of the tab width, wide characters
+    // take two, combining marks none.
+    CHECK(rope_from_str(pool, S("a\tb" CJK "c" E_ACUTE "d\n\tx"), &r) == CX_OK);
+    CHECK(text_column_at(r, 0, 4) == 0);
+    CHECK(text_column_at(r, 1, 4) == 1);
+    CHECK(text_column_at(r, 2, 4) == 4);   // after the tab
+    CHECK(text_column_at(r, 3, 4) == 5);   // after 'b'
+    CHECK(text_column_at(r, 6, 4) == 7);   // after the wide character
+    CHECK(text_column_at(r, 7, 4) == 8);   // after 'c'
+    CHECK(text_column_at(r, 10, 4) == 9);  // after e + combining mark
+    CHECK(text_column_at(r, 2, 8) == 8);
+    CHECK(text_column_at(r, 13, 4) == 4);  // second line, after its tab
+    CHECK(text_column_at(r, 14, 4) == 5);
+
+    CHECK(text_at_column(r, 0, 0, 4) == 0);
+    CHECK(text_at_column(r, 0, 1, 4) == 1);
+    CHECK(text_at_column(r, 0, 2, 4) == 1);   // inside the tab: stay before it
+    CHECK(text_at_column(r, 0, 4, 4) == 2);
+    CHECK(text_at_column(r, 0, 5, 4) == 3);
+    CHECK(text_at_column(r, 0, 6, 4) == 3);   // inside the wide character
+    CHECK(text_at_column(r, 0, 7, 4) == 6);
+    CHECK(text_at_column(r, 0, 100, 4) == 11); // past the end: end of line
+    CHECK(text_at_column(r, 12, 4, 4) == 13);
+    CHECK(text_at_column(r, 12, 99, 4) == 14);
+    rope_release(&r);
+
+    // An empty text.
+    r = rope_empty(pool);
+    CHECK(text_line_start(r, 0) == 0 && text_line_end(r, 0) == 0);
+    CHECK(text_column_at(r, 0, 4) == 0 && text_at_column(r, 0, 5, 4) == 0);
+}
+
+static void test_text_codepoints(RopePool *pool) {
+    Rope r;
+    Utf8Decoded d;
+
+    CHECK(rope_from_str(pool, S("a" CJK "\xFF" "z"), &r) == CX_OK);
+    d = text_codepoint_at(r, 1);
+    CHECK(d.valid && d.codepoint == 0x65E5 && d.len == 3);
+    d = text_codepoint_at(r, 4);
+    CHECK(!d.valid && d.len == 1);
+    CHECK(text_prev_codepoint(r, 1) == 0);
+    CHECK(text_prev_codepoint(r, 4) == 1); // back over the three-byte character
+    CHECK(text_prev_codepoint(r, 5) == 4); // back over the stray byte
+    CHECK(text_prev_codepoint(r, 6) == 5);
+    rope_release(&r);
+
+    CHECK(text_char_class('a') == CHAR_WORD);
+    CHECK(text_char_class('Z') == CHAR_WORD);
+    CHECK(text_char_class('7') == CHAR_WORD);
+    CHECK(text_char_class('_') == CHAR_WORD);
+    CHECK(text_char_class('-') == CHAR_PUNCT);
+    CHECK(text_char_class('(') == CHAR_PUNCT);
+    CHECK(text_char_class(' ') == CHAR_SPACE);
+    CHECK(text_char_class('\t') == CHAR_SPACE);
+    CHECK(text_char_class('\n') == CHAR_EOL);
+    CHECK(text_char_class('\r') == CHAR_EOL);
+    CHECK(text_char_class(0xE9) == CHAR_WORD);    // e acute
+    CHECK(text_char_class(0x65E5) == CHAR_WORD);  // CJK ideograph
+    CHECK(text_char_class(0x0301) == CHAR_WORD);  // combining mark
+    CHECK(text_char_class(0x00A0) == CHAR_SPACE); // no-break space
+    CHECK(text_char_class(0x2014) == CHAR_PUNCT); // em dash
+    CHECK(text_char_class(0x1F600) == CHAR_PUNCT); // emoji
+}
+
+void test_text(void) {
+    Arena scratch, nodes;
+    RopePool pool;
+
+    CHECK(arena_init(&scratch, MB(16)) == CX_OK);
+    CHECK(arena_init(&nodes, MB(16)) == CX_OK);
+    rope_pool_init(&pool, &nodes);
+
+    test_text_codepoints(&pool);
+    test_text_graphemes(&scratch, &pool);
+    test_text_lines_and_columns(&scratch, &pool);
+
+    CHECK(rope_pool_live_nodes(&pool) == 0);
+    rope_pool_destroy(&pool);
+    arena_destroy(&nodes);
+    arena_destroy(&scratch);
+}

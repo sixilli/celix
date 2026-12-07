@@ -1,0 +1,191 @@
+// Keys kept and pressed again: macros, and repeating the last insertion.
+#include "editor/registers.h"
+
+#include "editor_fixture.h"
+
+static bool register_is(Fixture *f, u32 name, const char *want) {
+    Str got = registers_first(&f->ed.registers, name);
+    bool ok = str_eq(got, (Str){(const u8 *)want, (isize)strlen(want)});
+    if (!ok) fprintf(stderr, "  register holds \"%.*s\"\n", (int)got.len, (const char *)got.ptr);
+    return ok;
+}
+
+static bool set_register(Fixture *f, u32 name, const char *text) {
+    Str value = {(const u8 *)text, (isize)strlen(text)};
+    return registers_set(&f->ed.registers, name, &value, 1) == CX_OK;
+}
+
+static void test_macro_record_and_replay(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    CHECK(start_with(&f, "a\nb\nc\nd\n"));
+    if (!f.ready) return;
+
+    press(&f, "q");
+    CHECK(f.ed.message_is_error && message_text(&f, "Nothing in register @"));
+
+    // Record: everything pressed between the two presses of Q, and not Q.
+    press(&f, "Q");
+    CHECK(f.ed.macro_recording && message_text(&f, "Recording to register @"));
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 6, "REC @"));
+    press(&f, "A ! esc j");
+    press(&f, "Q");
+    CHECK(!f.ed.macro_recording && message_text(&f, "Recorded 4 keys to register @"));
+    {
+        char row[512];
+        CHECK(draw(&f, &g, &cursor) && row_text(&g, 6, row) && strstr(row, "REC") == NULL);
+    }
+    f.ed.message[0] = 0;
+    CHECK(text_is(&f, "a!\nb\nc\nd\n"));
+    // It is kept as text, in key notation.
+    CHECK(register_is(&f, '@', "A ! esc j"));
+
+    // Replay, once and with a count.
+    press(&f, "q");
+    CHECK(text_is(&f, "a!\nb!\nc\nd\n") && f.ed.mode == MODE_NORMAL);
+    press(&f, "2 q");
+    CHECK(text_is(&f, "a!\nb!\nc!\nd!\n"));
+    // Each replayed command is its own undo step, as if typed.
+    press(&f, "u");
+    CHECK(text_is(&f, "a!\nb!\nc!\nd\n"));
+
+    // A named register, chosen as for any other command.
+    press(&f, "g g \" m Q");
+    CHECK(message_text(&f, "Recording to register m"));
+    press(&f, "x d");
+    press(&f, "Q");
+    CHECK(message_text(&f, "Recorded 2 keys to register m") && register_is(&f, 'm', "x d"));
+    CHECK(text_is(&f, "b!\nc!\nd\n"));
+    press(&f, "\" m q");
+    CHECK(text_is(&f, "c!\nd\n"));
+    CHECK(register_is(&f, '@', "A ! esc j")); // the default one is as it was
+
+    // Replaying the register that is being recorded into is refused.
+    press(&f, "Q q");
+    CHECK(f.ed.message_is_error && message_text(&f, "Still recording to register @"));
+    press(&f, "Q");
+    CHECK(register_is(&f, '@', "q")); // the refused key was still a key pressed
+    fixture_end(&f);
+}
+
+static void test_macro_as_text(void) {
+    static Fixture f; // too big for the stack
+    CHECK(start_with(&f, "foo bar foo\n"));
+    if (!f.ready) return;
+
+    // A macro can be written by hand: it is only text. Modifiers, named
+    // keys, the command line and searches all go through.
+    CHECK(set_register(&f, 'k', "/ b a r enter c B A R esc : n e w enter i n e w space b u f esc"));
+    press(&f, "\" k q");
+    CHECK(f.ed.buffer_count == 2 && text_is(&f, "new buf"));
+    press(&f, "g a");
+    CHECK(text_is(&f, "foo BAR foo\n"));
+    // Line breaks between keys are as good as spaces.
+    CHECK(set_register(&f, 'k', "g g\nx\n d"));
+    press(&f, "\" k q");
+    CHECK(text_is(&f, ""));
+    press(&f, "u");
+
+    // Text that is not keys says which part is not.
+    CHECK(set_register(&f, 'k', "x C- d"));
+    press(&f, "\" k q");
+    CHECK(f.ed.message_is_error && message_text(&f, "register k does not hold keys: 'C-'"));
+    CHECK(text_is(&f, "foo BAR foo\n")); // none of it ran
+
+    // A macro cannot replay a macro: it would never end.
+    CHECK(set_register(&f, 'k', "x \" k q d"));
+    press(&f, "\" k q");
+    CHECK(text_is(&f, "")); // the rest of it carried on
+    press(&f, "u");
+    // But "." inside a macro is fine, and has its count.
+    press(&f, "A ! esc");
+    CHECK(set_register(&f, 'k', "2 . g h"));
+    press(&f, "\" k q");
+    CHECK(text_is(&f, "foo BAR foo!!!\n") && sel_is(&f, "0-1"));
+
+    // A macro that quits stops there.
+    CHECK(set_register(&f, 'k', ": q ! enter x d"));
+    press(&f, "\" k q");
+    CHECK(f.ed.quit && text_is(&f, "foo BAR foo!!!\n"));
+    f.ed.quit = false;
+
+    // Stopping drops exactly the keys that ran the command, however many
+    // the user has bound it to.
+    CHECK(editor_load_config_text(&f.ed, S("t"),
+                                  S("[keys.normal]\nspace = { m = \"record_macro\" }\n"),
+                                  &(Err){0}) == CX_OK);
+    press(&f, "space m l l space m");
+    CHECK(message_text(&f, "Recorded 2 keys") && register_is(&f, '@', "l l"));
+    fixture_end(&f);
+}
+
+static void test_repeat_insert(void) {
+    static Fixture f; // too big for the stack
+    CHECK(start_with(&f, "aa bb cc\n"));
+    if (!f.ready) return;
+    // The text was typed in, which is itself an insertion; forget it.
+    f.ed.insert.len = 0;
+
+    press(&f, "."); // nothing to repeat yet
+    CHECK(text_is(&f, "aa bb cc\n") && f.ed.message[0] == 0);
+
+    // Change one word; "." changes the next selection the same way.
+    press(&f, "e c X esc");
+    CHECK(text_is(&f, "X bb cc\n"));
+    press(&f, "/");
+    type(&f, "bb");
+    press(&f, "enter .");
+    CHECK(text_is(&f, "X X cc\n") && f.ed.mode == MODE_NORMAL);
+    // Repeating does not replace what is repeated.
+    press(&f, "/");
+    type(&f, "cc");
+    press(&f, "enter .");
+    CHECK(text_is(&f, "X X X\n"));
+    press(&f, "u");
+    CHECK(text_is(&f, "X X cc\n")); // one undo step, like the original
+
+    // Appending, with a count.
+    press(&f, "A ! esc");
+    CHECK(text_is(&f, "X X cc!\n"));
+    press(&f, "3 .");
+    CHECK(text_is(&f, "X X cc!!!!\n"));
+
+    // A new line, with keys handled by insert mode itself along the way.
+    press(&f, "o n e w x backspace esc .");
+    CHECK(text_is(&f, "X X cc!!!!\nnew\nnew\n"));
+
+    // An insertion begun with a register and a count: the command that
+    // began it is repeated, the register and count are not.
+    press(&f, "g g \" a c Y esc g g l l .");
+    CHECK(text_is(&f, "Y Y cc!!!!\nnew\nnew\n"));
+
+    // In the middle of an insertion there is nothing finished to repeat
+    // (only a binding of the user's could ask).
+    CHECK(editor_load_config_text(&f.ed, S("t"),
+                                  S("[keys.insert]\nC-y = \"repeat_last_insert\"\n"),
+                                  &(Err){0}) == CX_OK);
+    press(&f, "g g i Z C-y esc");
+    CHECK(text_is(&f, "ZY Y cc!!!!\nnew\nnew\n"));
+    fixture_end(&f);
+}
+
+// A macro may use ".", and recording goes on across buffers.
+static void test_macro_with_repeat(void) {
+    static Fixture f; // too big for the stack
+    CHECK(start_with(&f, "a\nb\nc\n"));
+    if (!f.ready) return;
+    press(&f, "A ; esc");
+    press(&f, "Q j . Q");
+    CHECK(text_is(&f, "a;\nb;\nc\n") && register_is(&f, '@', "j ."));
+    press(&f, "q");
+    CHECK(text_is(&f, "a;\nb;\nc;\n"));
+    fixture_end(&f);
+}
+
+void test_macros(void) {
+    test_macro_record_and_replay();
+    test_macro_as_text();
+    test_repeat_insert();
+    test_macro_with_repeat();
+}

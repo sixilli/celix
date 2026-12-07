@@ -1,0 +1,162 @@
+// A program for the process tests to run. What it does is its first
+// argument:
+//
+//   lines N        prints N numbered lines to standard output
+//   both TEXT      prints TEXT to standard output and to standard error
+//   exit N         ends with exit code N
+//   args ...       prints each further argument on a line of its own
+//   cat FILE       prints the content of FILE (found from where it runs)
+//   stdin          prints "closed" if there is nothing to read, "open" if there is
+//   copy           prints what it reads, as it reads it, then "<end>"
+//   hang           prints "started", then does nothing for a long time
+//   beat FILE      for a long time, writes a growing number to FILE
+//   tree EXE FILE  starts "EXE beat FILE" as a program of its own, through
+//                  the system's shell, and waits for it
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+
+// The number `text` is, or `fallback` if it is not one.
+static int number(const char *text, int fallback) {
+    char *end = NULL;
+    long value;
+    errno = 0;
+    value = strtol(text, &end, 10);
+    if (errno != 0 || end == text || *end != 0 || value < -1000000 || value > 1000000)
+        return fallback;
+    return (int)value;
+}
+
+static int run_lines(int argc, char **argv) {
+    int i, n = argc > 2 ? number(argv[2], 0) : 0;
+    for (i = 1; i <= n; i++) printf("line %d of %d\n", i, n);
+    return 0;
+}
+
+static int run_both(int argc, char **argv) {
+    if (argc < 3) return 2;
+    fprintf(stdout, "%s", argv[2]);
+    fflush(stdout);
+    fprintf(stderr, "%s", argv[2]);
+    return 0;
+}
+
+static int run_exit(int argc, char **argv) {
+    return argc > 2 ? number(argv[2], 2) : 2;
+}
+
+static int run_args(int argc, char **argv) {
+    int i;
+    for (i = 2; i < argc; i++) printf("[%s]\n", argv[i]);
+    return 0;
+}
+
+static int run_cat(int argc, char **argv) {
+    FILE *f;
+    int c;
+    if (argc < 3) return 2;
+    f = fopen(argv[2], "rb");
+    if (!f) return 3;
+    while ((c = fgetc(f)) != EOF) putchar(c);
+    return fclose(f) == 0 ? 0 : 3;
+}
+
+// Standard input to standard output, a byte at a time and unchanged
+// (binary: no line-ending translation on Windows), then "<end>" once the
+// input is closed.
+static int run_copy(int argc, char **argv) {
+    int c;
+    (void)argc;
+    (void)argv;
+#ifdef _WIN32
+    _setmode(0, _O_BINARY);
+    _setmode(1, _O_BINARY);
+#endif
+    while ((c = fgetc(stdin)) != EOF) {
+        putchar(c);
+        if (c == '\n') fflush(stdout);
+    }
+    printf("<end>");
+    return 0;
+}
+
+static int run_stdin(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    printf("%s\n", fgetc(stdin) == EOF ? "closed" : "open");
+    return 0;
+}
+
+static int run_beat(int argc, char **argv) {
+    time_t start = time(NULL);
+    clock_t last = clock();
+    int n = 0;
+    if (argc < 3) return 2;
+    // Thirty seconds at most, for the reason given under "hang".
+    while (time(NULL) - start < 30) {
+        FILE *f;
+        // About twenty times a second.
+        if ((double)(clock() - last) / CLOCKS_PER_SEC < 0.05) continue;
+        last = clock();
+        f = fopen(argv[2], "wb");
+        if (!f) continue;
+        fprintf(f, "%d", ++n);
+        if (fclose(f) != 0) return 3;
+    }
+    return 0;
+}
+
+static int run_tree(int argc, char **argv) {
+    char command[2048];
+    if (argc < 4) return 2;
+    // The whole command is quoted once more for cmd.exe, which takes off
+    // the outermost pair.
+#ifdef _WIN32
+    snprintf(command, sizeof command, "\"\"%s\" beat \"%s\"\"", argv[2], argv[3]);
+#else
+    snprintf(command, sizeof command, "\"%s\" beat \"%s\"", argv[2], argv[3]);
+#endif
+    printf("started\n");
+    fflush(stdout);
+    return system(command);
+}
+
+static int run_hang(int argc, char **argv) {
+    time_t start = time(NULL);
+    (void)argc;
+    (void)argv;
+    printf("started\n");
+    fflush(stdout);
+    // Sixty seconds at most, so that a test that fails to kill it does not
+    // leave it behind for ever.
+    while (time(NULL) - start < 60) {
+    }
+    return 0;
+}
+
+typedef struct Mode {
+    const char *name;
+    int (*run)(int argc, char **argv);
+} Mode;
+
+static const Mode MODES[] = {
+    {"lines", run_lines}, {"both", run_both}, {"exit", run_exit},   {"args", run_args},
+    {"cat", run_cat},     {"copy", run_copy}, {"stdin", run_stdin}, {"beat", run_beat},
+    {"tree", run_tree},   {"hang", run_hang},
+};
+
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "";
+    size_t i;
+    for (i = 0; i < sizeof MODES / sizeof MODES[0]; i++) {
+        if (strcmp(mode, MODES[i].name) == 0) return MODES[i].run(argc, argv);
+    }
+    fprintf(stderr, "child: unknown mode '%s'\n", mode);
+    return 2;
+}

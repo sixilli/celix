@@ -1,0 +1,560 @@
+# Benchmark results
+
+Appended after each milestone. Newest first. Produced by
+`cmake --build --preset <release preset> --target bench`.
+
+Startup rows are wall-clock milliseconds from process creation to exit, over
+200 runs. "Added" is the celix median minus the floor median.
+
+## 2026-12-06: language servers (diagnostics, go to definition)
+
+Windows 11 Pro, development desktop, MSVC 19.44, release.
+
+| Run (median of 200) | ms | Over the floor |
+|---|---|---|
+| Empty program (floor) | 3.56 | |
+| First frame, no file | 3.68 | 0.13 |
+| First frame, typical config, README.md | 4.41 | 0.86 |
+| `--health` | 62.91 | 59.35 |
+
+| Micro-benchmark | ns/op |
+|---|---|
+| lsp frame: a 1 KB message out of a stream fed 4 KB at a time | 51 |
+| lsp position: offset to UTF-16 line and column and back, end of a 200-column line | 5,088 |
+| editor_init | 157,000 |
+| health_probe (PATH walk) | 972,790 |
+
+Startup is where it was: no server starts before a file is shown, and
+none at all for a file of no language with one.
+
+`editor_init` went from about 130 to 157 microseconds. The editor struct
+now holds room for 16 language servers, about 50 KB that is zeroed and
+first touched there. It does not show at startup (4.41 ms against 4.43).
+
+`--health` went from 12.4 to 62.9 ms: it now looks for the language
+server of each of fifteen languages, each a walk of PATH trying the
+endings a program may have on Windows. The first version took 177 ms; it
+looked through PATH once per ending in PATHEXT, which also found a later
+directory's `.exe` before an earlier one's `.cmd`, unlike a shell. It now
+goes a directory at a time, and only tries the endings that can be
+started. The same look-up, about 3.5 ms here, is made on the main thread
+when a server is first started, once per server.
+
+Converting a place to UTF-16 units walks the line a character at a time
+through the rope: 5 microseconds at the end of a 200-column line, so a
+list of a thousand diagnostics on long lines costs a few milliseconds.
+Servers that count in bytes (UTF-8) cost nothing for this.
+
+## 2026-12-06: languages.toml and grammar installing
+
+Windows 11 Pro, development desktop, MSVC 19.44, release.
+
+| Run (median of 200) | ms | Over the floor |
+|---|---|---|
+| Empty program (floor) | 3.45 | |
+| First frame, no file | 3.65 | 0.20 |
+| First frame, typical config, README.md | 4.43 | 0.98 |
+| `--health` | 12.44 | 8.99 |
+
+Startup is unchanged. The list of languages used to be a table in the
+program; it is now a file, but it is read after the first frame, with
+the rest of what syntax needs.
+
+`--health` went from 8.6 to 12.4 ms: it now looks for a grammar for each
+of fifteen languages, where there were fewer to look for and only one to
+find. It is not on a startup path.
+
+Installing all fifteen grammars (`celix --grammar install`, fetching
+from GitHub and compiling with GCC at -O2, one after another) took 26
+seconds here. The libraries come to 11 MB, of which C++ is 3.5.
+
+## 2026-12-06: themes from the configuration file
+
+Windows 11 Pro, development desktop, MSVC 19.44, release.
+
+| Run (median of 200) | ms | Over the floor |
+|---|---|---|
+| Empty program (floor) | 3.30 | |
+| First frame, no file | 3.59 | 0.28 |
+| First frame, typical config, README.md | 4.33 | 1.03 |
+
+The typical configuration (`bench/config_typical.toml`) now has a whole
+theme in it: 31 styles and a palette of 12 colours, on top of its
+bindings. Loading it takes 118 microseconds, and startup with it is where
+it was (1.00 last time). A theme costs nothing that can be measured here.
+
+## 2026-12-06: picker matching in pieces
+
+Windows 11 Pro, development desktop, MSVC 19.44, release.
+
+| Run (median of 200) | ms | Over the floor |
+|---|---|---|
+| Empty program (floor) | 3.38 | |
+| First frame, no file | 3.64 | 0.26 |
+| First frame, typical config, README.md | 4.38 | 1.00 |
+
+No change at startup.
+
+| Micro-benchmark | MSVC | GCC |
+|---|---|---|
+| picker filter, 50,000 paths, whole query from scratch | 5.0 ms | 4.6 ms |
+| picker typing, 50,000 paths, "edit 42" a letter at a time | 2.6 ms a key | 2.2 ms a key |
+| picker, 200,000 paths, one letter that all of them have | 25 ms | 20 ms |
+
+- The last row is new, and is the worst case at the file picker's limit.
+  Measured before this change it was 41 ms (GCC), not the "about 20 ms"
+  the entry below guessed by scaling the 50,000 figure: with every item
+  matching, half of the time was sorting. Sorting only the best 2,000 of
+  a list over 20,000 long halved it.
+- In the editor that time is no longer one blocked frame. A frame
+  matches for about 4 ms and draws; the rest is done in further pieces
+  with keys read between them. Tests drive this with 400,000 items.
+- Typing got cheaper as well (3.4 to 2.6 ms a key, MSVC): the first
+  letters, which match nearly everything, were paying for a full sort.
+
+## 2026-12-06: process trees, workspace root, file list in the background
+
+Windows 11 Pro, development desktop, MSVC 19.44, release. Startup only;
+nothing measured by the micro-benchmarks changed.
+
+| Run (median of 200) | ms | Over the floor |
+|---|---|---|
+| Empty program (floor) | 3.35 | |
+| First frame, no file | 3.59 | 0.24 |
+| First frame, typical config, README.md | 4.39 | 1.03 |
+| `--health` | 8.60 | 5.25 |
+
+No change. The second row, flagged in the entry below at 1.28, is back
+at 1.03: that was noise.
+
+Not measured: the file picker's walk now runs on a worker thread, so
+its cost no longer lands on a key press at all; the picker's matching
+does, and at the new limit of 200,000 files a pass over all of them is
+about 20 ms (four times the 5 ms measured for 50,000). *(That estimate
+was wrong: see the entry above, which measured it.)*
+
+## 2026-12-06: jobs, child processes, global search, background parsing
+
+Windows 11 Pro, development desktop, MSVC 19.44, release.
+
+| Run (median of 200) | ms | Over the floor |
+|---|---|---|
+| Empty program (floor) | 3.44 | |
+| First frame, no file | 3.73 | 0.29 |
+| First frame, typical config, README.md | 4.72 | 1.28 |
+| `--health` | 8.69 | 5.25 |
+
+Startup is within noise of the last entry (0.27). The second row was
+4.33 last time against a floor of 3.25, so 1.08 over then and 1.28 now;
+the run was noisier than usual (p95 of 6.8 ms) and nothing was added to
+that path, but it is the row to look at first next time.
+
+libuv's process code brought ADVAPI32.dll into the executable's
+load-time imports. It is now delay-loaded with USER32 and WS2_32; the
+load-time list is back to KERNEL32 and the synchronisation API set.
+
+The micro-benchmarks are unchanged (parse 109 ns a byte, re-parse after a
+character 172 us, highlight of 50 lines 163 us, picker filter 5.0 ms).
+
+Not measured, because they need a loop and a terminal to mean anything:
+
+- How long a large file takes to get its colour. From the parse rate it
+  is about 0.43 s for 3.9 MB of C, during which the editor now responds
+  where before it did not.
+- Time from `space /` to the first result. It is ripgrep's start-up and
+  search time plus one turn of the loop.
+
+## 2026-12-06: syntax highlighting (tree-sitter)
+
+Windows 11 Pro, development desktop, MSVC 19.44, release.
+
+| Run (median of 200) | ms | Over the floor |
+|---|---|---|
+| Empty program (floor) | 3.25 | |
+| First frame, no file | 3.52 | 0.27 |
+| First frame, typical config, README.md | 4.33 | 1.08 |
+| `--health` | 8.46 | 5.21 |
+
+Startup to the first frame is unchanged (0.27 last time): nothing of
+syntax runs before it. Colour arrives with the second frame.
+
+`--health` went from 4.85 to 8.46 ms. It now loads every installed
+grammar to report on it, and tears the editor down afterwards so that the
+grammars are unloaded. It is not on any startup path.
+
+The executable is 1.48 MB with tree-sitter in it; the C grammar is a
+separate 0.72 MB library.
+
+| Micro-benchmark | MSVC | GCC |
+|---|---|---|
+| language load, C: find, load the library, compile the query | 2.9 ms | 2.6 ms |
+| parse C from nothing, per byte | 109 ns | 88 ns |
+| ... `src/editor/command.c`, 94 KB | 10.2 ms | 8.3 ms |
+| ... a generated parser, 3.9 MB | 432 ms | 349 ms |
+| re-parse after one typed character, 94 KB file | 178 us | 120 us |
+| highlight 50 lines (1.8 KB) | 172 us | 94 us |
+
+What these mean:
+
+- **Time to colour** after the first frame is the language load plus the
+  parse: about 13 ms for this repository's largest source file, about 3 ms
+  for a small one.
+- **A key press in a C file now costs about 0.35 ms more** (MSVC): the
+  re-parse and the highlight of the screen. That is a third of the 1 ms
+  reference for a key press, and the largest single cost in a frame. The
+  highlight is redone every frame even when nothing it depends on has
+  changed (cursor movement); keeping it is the first thing to do if
+  frames need to get cheaper.
+- **Parsing runs at about 9 to 11 MB a second**, on the main thread. The
+  editor gives it 500 ms, so the 3.9 MB file fits on this machine with
+  little to spare and anything much larger is left plain. This is the
+  figure that says parsing must move to a background job.
+- MSVC's build of tree-sitter is a fifth slower than GCC's at parsing and
+  nearly half as fast at querying. Not investigated.
+- The file walk row now finds 480 files (413 before): tree-sitter's
+  sources are in the repository.
+
+## 2026-12-06: picker matching made lazy and narrowing
+
+Windows 11 Pro, development desktop, MSVC 19.44, release.
+
+| Run (median of 200) | ms | Over the floor |
+|---|---|---|
+| Empty program (floor) | 3.26 | |
+| First frame, no file | 3.54 | 0.27 |
+
+Startup is within noise of the last entry (0.24).
+
+| Micro-benchmark, 50,000 paths | |
+|---|---|
+| picker filter, whole query from scratch | 5.1 ms a pass |
+| picker typing, "edit 42" a letter at a time, matched after each | 3.3 ms a key, averaged |
+
+- The from-scratch figure is unchanged (5.0 last time). It is what a
+  backspace or the first letter costs.
+- Typing averages 3.3 ms a key, not the 5 ms each it was: the first two
+  letters match nearly every path and cost a full pass, the rest look only
+  at what is left. The gain grows with how selective the query is.
+- Not measured, because it needs a terminal: keys that arrive together are
+  now matched once, at the next draw, where each used to cost a pass.
+
+## 2026-12-05: pickers
+
+Windows 11 Pro, development desktop, MSVC 19.44, release.
+
+| Run (median of 300) | ms | Over the floor |
+|---|---|---|
+| Empty program (floor) | 3.14 | |
+| First frame, no file | 3.38 | 0.24 |
+
+No change at startup: the picker's memory is reserved when one is first
+opened. editor_init is 127 microseconds.
+
+| Micro-benchmark | |
+|---|---|
+| fuzzy score, one 55-byte path, 5-letter pattern | 0.5 microseconds |
+| picker filter, 50,000 paths, two words, a tenth matching | 5.0 ms a key press |
+| file walk, this repository (413 files listed) | 1.3 ms |
+
+The filter figure is the one to watch. It is on the main thread, so at the
+picker's limit of 50,000 items every key costs 5 ms: well inside a frame,
+but the first thing to move to a background job when the limit is raised.
+
+## 2026-12-05: jump list, macros and repeat
+
+Windows 11 Pro, development desktop, MSVC 19.44, release.
+
+| Run (median of 300) | ms | Over the floor |
+|---|---|---|
+| Empty program (floor) | 3.13 | |
+| First frame, no file | 3.39 | 0.26 |
+
+No change. editor_init measured 125 microseconds (136 last time; the
+difference is noise, since this round added one arena for the jump list).
+The arenas that hold recorded keys are reserved on first use, not at
+startup.
+
+## 2026-12-05: multiple buffers
+
+Windows 11 Pro, development desktop, MSVC 19.44, release.
+
+| Run (median of 300) | ms | Over the floor |
+|---|---|---|
+| Empty program (floor) | 3.21 | |
+| First frame, no file | 3.44 | 0.23 |
+| First frame, three files (15, 34 and 18 KB) | 4.28 | 1.07 |
+
+Unchanged with no file (editor_init 136 microseconds, as before). Each file
+named on the command line adds about 0.3 ms before the first frame: it is
+opened, read and given its own document, though only the first is shown.
+Loading the others after the first frame would take that back; it is on the
+roadmap, and not done, because one file is the common case.
+
+## 2026-12-05: registers and clipboard; first Linux numbers
+
+Windows 11 Pro, development desktop, MSVC 19.44, release:
+
+| Run (median of 200) | ms | Over the floor |
+|---|---|---|
+| Empty program (floor) | 3.27 | |
+| First frame, empty config | 3.53 | 0.27 |
+
+editor_init is 136 microseconds (130 before): the register store reserves
+two more arenas. Nothing of the clipboard runs before it is used.
+
+The same machine, Ubuntu 22.04 under WSL 2, GCC 11.4, release, run from the
+Linux file system. The first time the Linux build has been measured:
+
+| Run (median of 400) | ms | Over the floor |
+|---|---|---|
+| Empty program (floor) | 0.49 | |
+| First frame, empty config | 0.85 | 0.35 |
+
+| Inside `main`, Linux | ms |
+|---|---|
+| terminal in raw mode | 0.05 |
+| editor: arenas, document, default keymaps | 0.18 |
+| read, parse and apply the configuration | 0.01 |
+| first frame drawn | 0.08 |
+| whole of `main` to first frame | 0.33 |
+
+Creating the editor costs half as much again on Linux as on Windows (0.18
+against 0.12 ms). It reserves ten or so arenas; that is the first place to
+look if this needs to come down.
+
+Clipboard through a helper program (`xsel` under WSLg): the test suite
+makes nine helper calls when the clipboard test is switched on, and takes
+0.80 to 0.83 s either way, so a call costs no more than a few milliseconds.
+It has not been measured more finely than that.
+
+## 2026-12-05: search (PCRE2)
+
+Machine: Windows 11 Pro, development desktop. MSVC 19.44, release. PCRE2
+10.49 with its JIT is now linked in; the executable grew from 750 KB to
+1.28 MB.
+
+| Run (median of 400) | ms | Over the floor |
+|---|---|---|
+| Empty program (floor) | 3.14 | |
+| First frame, empty config | 3.36 | 0.22 |
+
+| Inside `main`, typical config, no document | ms |
+|---|---|
+| editor: arenas, document, default keymaps | 0.12 |
+| whole of `main` to first frame | 0.37 |
+
+Startup is unchanged: nothing of PCRE2 runs before the first search, and the
+larger executable did not show up in the wall-clock figure. (The floor
+itself measured 0.2 ms lower than in the previous entry, earlier the same
+day; compare the "over the floor" column, not the absolute one.)
+
+| Micro-benchmark | |
+|---|---|
+| regex compile, with JIT | 10.4 microseconds |
+| regex scan for a literal that is absent | 0.26 ns per byte (1.1 ms for 4 MiB) |
+| regex scan for a pattern that is absent | 1.67 ns per byte (7 ms for 4 MiB) |
+| rope flatten (the copy every search starts with) | 0.05 ns per byte (0.2 ms for 4 MiB) |
+| editor_init | 130 microseconds |
+| config load, typical file | 84 microseconds |
+
+A search of a 4 MiB document therefore costs between one and seven
+milliseconds a keystroke while the pattern is being typed, of which the
+copy is 0.2 ms.
+
+## 2026-12-05: Helix keymap and configuration
+
+Machine: Windows 11 Pro, development desktop. MSVC 19.44, release. The
+default keymap grew from about 45 bindings to about 330, and a configuration
+file is now read before the first frame.
+
+| Run (median of 400) | ms | Over the floor |
+|---|---|---|
+| Empty program (floor) | 3.36 | |
+| First frame, empty config | 3.63 | 0.27 |
+| First frame, typical config (40 bindings) | 3.46 | 0.10 |
+| First frame, empty config, 15 KB file | 3.81 | 0.45 |
+| First frame, typical config, 15 KB file | 4.26 | 0.90 |
+
+These rows disagree with each other by more than the things they measure:
+the run with the larger configuration came out faster than the run with the
+empty one. Run-to-run variation on this machine was about 0.2 to 0.4 ms
+during this session, most of it in opening files. Read the table as "first
+frame is a few tenths of a millisecond over the floor", not as a ranking.
+The in-process figures below are steadier.
+
+| Inside `main`, typical config, no document | ms |
+|---|---|
+| editor: arenas, document, default keymaps | 0.13 |
+| read, parse and apply the configuration | 0.15 |
+| whole of `main` to first frame | 0.37 |
+
+| Micro-benchmark | microseconds |
+|---|---|
+| editor_init (arenas, document, 330 default bindings) | 116 |
+| config load, typical file, including a return to defaults | 80 |
+
+Two things found and fixed while measuring:
+
+- Reading the configuration cost 0.36 ms even for an empty file, because the
+  whole-file reader offered the OS a 4 MB buffer. It now reads in 16 KB
+  steps: 0.06 ms.
+- The default keymaps were built twice (once creating the editor, once more
+  before applying the configuration), and each of several hundred command
+  lookups compared against every command name in full. Both fixed;
+  editor_init went from 192 to 116 microseconds.
+
+Building the default keymaps is now the largest single item on the way to
+the first frame. If it needs to be cheaper, the table can be resolved to
+command indices at compile time.
+
+## 2026-12-05: first working editor
+
+Machine: Windows 11 Pro, development desktop. The first entry in which
+"first frame" is real work: terminal setup, building the keymaps, loading a
+file, rendering it and encoding the frame. Run without a terminal attached,
+so the frame is built and encoded but not written.
+
+| Build | Floor median | First frame, no file | Added | First frame, 15 KB file | Added | `--health` |
+|---|---|---|---|---|---|---|
+| MSVC 19.44, release | 3.250 | 3.456 | 0.206 | 3.496 | 0.246 | 4.383 |
+| MinGW GCC 13.2, release | 3.376 | 7.242 | 3.866 | 7.347 | 3.971 | 7.834 |
+
+Inside `main`, MSVC, opening this repository's README (0.374 ms in all):
+
+| Phase | ms |
+|---|---|
+| arenas | 0.006 |
+| start the loop warm-up thread | 0.025 |
+| terminal setup | 0.002 |
+| editor: keymaps, document, theme | 0.056 |
+| load the file into a rope | 0.112 |
+| render and encode the first frame | 0.173 |
+
+The executable is 657 KB and still loads only KERNEL32 at start; USER32 and
+WS2_32 remain delay-loaded.
+
+| Micro-benchmark (MSVC) | ns/op |
+|---|---|
+| arena_push 64 B (warm) | 0.92 |
+| pool alloc + free 64 B | 0.36 |
+| array push u64 | 1.05 |
+| utf8_count ASCII / mixed, per byte | 0.44 / 0.62 |
+| grapheme width ASCII / mixed, per byte | 2.16 / 13.06 |
+| rope build 4 MiB, per byte | 0.22 |
+| rope insert one char, random position / typing | 3,599 / 793 |
+| rope line to byte lookup | 291 |
+| health_probe (PATH walk) | 977,050 |
+
+Notes:
+
+- Time to first frame is about 0.2 ms over an empty program, against a
+  reference of 2 ms. The micro-benchmarks are unchanged from the previous
+  full run.
+- The MinGW figures carry the 3.7 ms of DLL loading that MSVC delay-loads.
+- Not yet measured: frame time while editing, and anything on a large file.
+  Both need the headless harness wired to the benchmark runner.
+
+## 2026-12-05: libuv added
+
+Machine: Windows 11 Pro, development desktop. Startup only; the
+micro-benchmarks were not rerun.
+
+Linking libuv and creating its loop at startup, with nothing done about it:
+
+| Build | Floor median | celix median | Added |
+|---|---|---|---|
+| MSVC 19.44, release | 3.372 | 8.579 | 5.2 |
+| MinGW GCC 13.2, release | 3.459 | 10.033 | 6.6 |
+
+Where it went (measured separately): about 3 ms is libuv's one-time process
+setup, paid inside the first `uv_loop_init`; a second loop costs 0.001 ms.
+About 2 ms is Windows loading USER32 and WS2_32 before `main`.
+
+After moving the setup to a helper thread and delay-loading those two DLLs
+(MSVC only):
+
+| Build | Floor median | To first frame | Added | To running loop | `--health` |
+|---|---|---|---|---|---|
+| MSVC 19.44, release | 3.303 | 3.421 | 0.118 | 8.727 | 4.497 |
+| MinGW GCC 13.2, release | 3.429 | 7.092 | 3.663 | 10.197 | 7.950 |
+
+Notes:
+
+- "To first frame" is `celix --exit-when-ready`: process creation to the
+  point where the first frame would be on screen. This is the startup
+  figure that matters, and it is back within noise of the floor.
+- "To running loop" is when input can first be processed, about 5 ms later.
+- MinGW cannot delay-load, so every MinGW run pays the DLL cost. Startup
+  numbers should be read from the MSVC rows.
+- There is no editor yet, so "first frame" is still an empty step. The
+  figure will grow as real work (config, file load, render) lands there.
+
+## 2026-12-05: foundation complete, rope added
+
+Machine: Windows 11 Pro, development desktop. Same day as the entry below,
+after adding pool, array, string builder, UTF-8, graphemes (utf8proc),
+threads and the rope.
+
+| Build | Floor median | celix median | Added | celix p95 | `--health` median |
+|---|---|---|---|---|---|
+| MSVC 19.44, release | 3.271 | 3.277 | 0.006 | 3.564 | 4.499 |
+| MinGW GCC 13.2, release | 3.437 | 3.470 | 0.033 | 3.760 | 4.336 |
+
+Time inside `main` before "ready": 0.005 ms on both. Startup is unchanged,
+as expected: nothing in `main` uses the new code yet, so the linker leaves it
+out of the executable. The effect of the Unicode tables on startup will only
+show once the editor proper is linked in.
+
+| Micro-benchmark | MSVC ns/op | GCC ns/op |
+|---|---|---|
+| arena_push 64 B (cold, commits) | 1.22 | 1.19 |
+| arena_push 64 B (warm) | 0.73 | 0.78 |
+| arena mark + push + rewind | 0.70 | 0.41 |
+| pool alloc + free 64 B | 0.36 | 0.77 |
+| array push u64 | 1.08 | 1.02 |
+| utf8_count ASCII, per byte | 0.42 | 0.22 |
+| utf8_count mixed, per byte | 0.65 | 0.59 |
+| grapheme width ASCII, per byte | 2.08 | 0.74 |
+| grapheme width mixed, per byte | 13.12 | 4.61 |
+| rope build 4 MiB, per byte | 0.23 | 0.23 |
+| rope iterate 4 MiB, per byte | 0.00 | 0.00 |
+| rope insert one char, random position | 3,590 | 3,949 |
+| rope insert one char, typing | 822 | 887 |
+| rope line to byte lookup | 294 | 159 |
+| health_probe (PATH walk) | 1,051,640 | 750,820 |
+
+Notes:
+
+- Rope build is about 4 GB/s. Iteration only touches each chunk, so its
+  per-byte cost rounds to zero.
+- A single-character insert costs 0.8 to 4 microseconds in a 4 MiB document,
+  against a 1 ms keypress reference. Every edit currently copies the whole
+  path from root to leaf; editing unshared leaves in place is the known
+  improvement (see ROADMAP).
+- Grapheme width on non-ASCII text is three times slower under MSVC than
+  GCC. Not investigated; it is table lookups in utf8proc.
+
+## 2026-12-05: foundation (no editor yet)
+
+Machine: Windows 11 Pro, development desktop.
+
+| Build | Floor median | celix median | Added | celix p95 | `--health` median |
+|---|---|---|---|---|---|
+| MSVC 19.44, release | 3.309 | 3.309 | 0.000 | 3.873 | 4.575 |
+| MinGW GCC 13.2, release | 3.402 | 3.443 | 0.041 | 3.978 | 4.320 |
+
+Time inside `main` before "ready": 0.005 ms (MSVC), 0.007 ms (GCC).
+
+| Micro-benchmark | MSVC ns/op | GCC ns/op |
+|---|---|---|
+| arena_push 64 B (cold, commits) | 1.2 | 1.2 |
+| arena_push 64 B (warm) | 0.9 | 0.7 |
+| arena mark + push + rewind | 0.8 | 0.4 |
+| health_probe (PATH walk) | 1,286,140 | 740,580 |
+
+Notes:
+
+- The health probe costs 0.7 to 1.3 ms, a quarter to a third of the whole
+  process floor. It must stay off the startup path.
+- The arena benchmarks measure bookkeeping only; the pushed memory is not
+  touched, so page-fault cost is not included.

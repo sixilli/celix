@@ -1,0 +1,38 @@
+// WhichKey: what the keys that can follow do, shown while a key sequence
+// is half typed ("g", "space", "m a"): each key, and the description of the
+// command it runs.
+//
+// Shown at once by default. The configuration can put it off for a while
+// (so that someone who types the whole sequence quickly never sees it) or
+// turn it off: `which-key` and `which-key-delay` under [editor].
+#ifndef CELIX_EDITOR_WHICH_KEY_H
+#define CELIX_EDITOR_WHICH_KEY_H
+
+#include "base/base.h"
+#include "core/grid.h"
+#include "platform/loop.h"
+
+typedef struct Editor Editor;
+
+#define WHICH_KEY_DELAY_MAX_MS 10000
+
+typedef struct WhichKey {
+    bool enabled;
+    i32 delay_ms;     // how long a sequence must be left half typed first
+    bool shown;       // the hints are on screen (or will be at the next frame)
+    LoopTimer *timer; // waiting out the delay
+} WhichKey;
+
+// After a key has been handled: shows the hints if it left a sequence half
+// typed (at once, or once the delay is up, when there is an event loop to
+// wait with), and hides them otherwise.
+void which_key_after_key(Editor *ed);
+
+// Draws the hints over the text area (the rows above the status line), if
+// they are to be shown.
+MUST_CHECK Status which_key_render(Editor *ed, Grid *g);
+
+// Lets go of the timer, if one is waiting. For the editor's teardown.
+void which_key_stop(Editor *ed);
+
+#endif

@@ -1,0 +1,569 @@
+cmake_minimum_required(VERSION 3.21)
+project(celix VERSION 0.0.1 LANGUAGES C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+# Static C runtime: no CRT DLLs to locate and load at startup.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+option(CELIX_WERROR "Treat warnings as errors" ON)
+option(CELIX_SANITIZE "Build with AddressSanitizer (and UBSan where available)" OFF)
+option(CELIX_ANALYZE "Run the compiler's static analyzer (MSVC /analyze, GCC -fanalyzer)" OFF)
+option(CELIX_CLANG_TIDY "Run clang-tidy on every source file" OFF)
+option(CELIX_TRACY "Build with the Tracy profiler client (fetches Tracy)" OFF)
+
+include(CheckIPOSupported)
+check_ipo_supported(RESULT celix_ipo OUTPUT celix_ipo_output LANGUAGES C)
+if(celix_ipo)
+  set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+endif()
+
+# ---------------------------------------------------------------------------
+# Flags shared by every target of ours
+# ---------------------------------------------------------------------------
+add_library(celix_options INTERFACE)
+target_compile_definitions(celix_options INTERFACE
+  CELIX_VERSION="${PROJECT_VERSION}"
+  $<$<CONFIG:Debug>:CELIX_DEBUG>)
+
+# Warning policy: as strict as each compiler allows, and warnings are errors.
+# A warning is fixed in the code. Disabling one needs a comment saying why.
+if(MSVC)
+  target_compile_options(celix_options INTERFACE
+    /W4 /utf-8
+    # System headers are not ours to fix.
+    /external:anglebrackets /external:W0
+    # Off-by-default warnings worth having:
+    /w14061 /w14062   # enum value not handled in a switch
+    /w14242 /w14254   # narrowing conversions
+    /w14255           # function declared with () instead of (void)
+    /w14287 /w14296   # suspicious unsigned comparisons
+    /w14311 /w14826   # pointer truncation / sign-extended conversion
+    /w14545 /w14546 /w14547 /w14549 /w14555  # expressions with no effect
+    /w14619           # unknown warning number in a pragma
+    /w14668           # undefined macro used in #if
+    /w14777           # printf format / argument mismatch
+    /w14905 /w14906   # string literal casts
+    /w14928           # illegal copy-initialisation
+    /we4013           # call to an undeclared function
+    /we4133           # incompatible pointer types
+    # 4204/4221: aggregate initialisers with non-constant values or addresses
+    # of locals are standard C99; MSVC flags them as extensions.
+    /wd4204 /wd4221)
+  target_compile_definitions(celix_options INTERFACE _CRT_SECURE_NO_WARNINGS)
+  if(CELIX_WERROR)
+    target_compile_options(celix_options INTERFACE /WX)
+    target_link_options(celix_options INTERFACE /WX)
+  endif()
+else()
+  target_compile_options(celix_options INTERFACE
+    -Wall -Wextra -Wpedantic
+    -Wshadow -Wundef -Wvla -Walloca
+    -Wconversion -Wsign-conversion -Wdouble-promotion -Wfloat-equal
+    -Wformat=2
+    -Wcast-qual -Wcast-align -Wbad-function-cast -Wpointer-arith -Wwrite-strings
+    -Wstrict-prototypes -Wmissing-prototypes -Wmissing-declarations
+    -Wold-style-definition -Wredundant-decls -Wnested-externs
+    -Wswitch-enum -Wimplicit-fallthrough -Wnull-dereference
+    -Wuninitialized -Winit-self
+    -fno-common)
+  if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(celix_options INTERFACE
+      -Wlogical-op -Wduplicated-cond -Wduplicated-branches
+      -Wjump-misses-init -Wformat-signedness -Wformat-overflow=2
+      -Wformat-truncation=2 -Wstringop-overflow=4 -Warray-bounds=2
+      -Wtrampolines)
+  else() # Clang and AppleClang
+    target_compile_options(celix_options INTERFACE
+      -Wcomma -Wassign-enum -Wunreachable-code -Wconditional-uninitialized
+      -Wmissing-variable-declarations -Wshorten-64-to-32 -Wextra-semi-stmt
+      -Wnewline-eof)
+  endif()
+  if(CELIX_WERROR)
+    target_compile_options(celix_options INTERFACE -Werror)
+  endif()
+endif()
+
+# Static analysis built into the compilers (the "analyze" presets).
+if(CELIX_ANALYZE)
+  if(MSVC)
+    # 28251: wants MUST_CHECK repeated on every definition. The declaration
+    # in the header is the contract; repeating it adds nothing.
+    target_compile_options(celix_options INTERFACE
+      /analyze /analyze:external- /wd28251)
+  elseif(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(celix_options INTERFACE -fanalyzer)
+  else()
+    message(WARNING "CELIX_ANALYZE: use CELIX_CLANG_TIDY with Clang")
+  endif()
+endif()
+
+# clang-tidy, configured by .clang-tidy at the repository root. It is run
+# on our own targets only (set at the end of this file), not on vendored
+# code, which keeps its own style. The compile commands it reads are the
+# compiler's, so it is told to pass over warning flags that only GCC knows
+# (-Wlogical-op and the like) rather than report each as unknown; and
+# past clang's note on which of several installed GCCs it would take its
+# headers from, which is about the machine, not the code.
+if(CELIX_CLANG_TIDY)
+  find_program(CELIX_CLANG_TIDY_EXE clang-tidy REQUIRED)
+  set(CELIX_CLANG_TIDY_COMMAND "${CELIX_CLANG_TIDY_EXE};--warnings-as-errors=*;--extra-arg=-Wno-unknown-warning-option;--extra-arg=-Wno-gcc-install-dir-libstdcxx")
+endif()
+
+if(CELIX_SANITIZE)
+  target_compile_definitions(celix_options INTERFACE CELIX_DEBUG)
+  if(MSVC)
+    target_compile_options(celix_options INTERFACE /fsanitize=address)
+    # ASan objects cannot be linked incrementally; say so rather than be warned.
+    target_link_options(celix_options INTERFACE /INCREMENTAL:NO)
+  else()
+    target_compile_options(celix_options INTERFACE
+      -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(celix_options INTERFACE -fsanitize=address,undefined)
+  endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# Vendored dependencies (see third_party/README.md). Built with their own
+# warning settings; exposed to us as SYSTEM includes.
+# ---------------------------------------------------------------------------
+add_library(utf8proc STATIC third_party/utf8proc/utf8proc.c)
+target_include_directories(utf8proc SYSTEM PUBLIC third_party/utf8proc)
+target_compile_definitions(utf8proc PUBLIC UTF8PROC_STATIC)
+if(MSVC)
+  target_compile_options(utf8proc PRIVATE /W0)
+else()
+  target_compile_options(utf8proc PRIVATE -w)
+endif()
+
+add_library(tomlc17 STATIC third_party/tomlc17/tomlc17.c)
+target_include_directories(tomlc17 SYSTEM PUBLIC third_party/tomlc17)
+if(MSVC)
+  target_compile_options(tomlc17 PRIVATE /W0)
+  target_compile_definitions(tomlc17 PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(tomlc17 PRIVATE -w)
+endif()
+
+# PCRE2 brings its own CMake build too. The 8-bit library only, static,
+# with the JIT; none of its tools or tests.
+set(PCRE2_BUILD_PCRE2_8 ON CACHE BOOL "" FORCE)
+set(PCRE2_BUILD_PCRE2_16 OFF CACHE BOOL "" FORCE)
+set(PCRE2_BUILD_PCRE2_32 OFF CACHE BOOL "" FORCE)
+set(PCRE2_BUILD_PCRE2GREP OFF CACHE BOOL "" FORCE)
+set(PCRE2_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(PCRE2_SUPPORT_JIT ON CACHE BOOL "" FORCE)
+set(PCRE2_SHOW_REPORT OFF CACHE BOOL "" FORCE)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(BUILD_STATIC_LIBS ON CACHE BOOL "" FORCE)
+add_subdirectory(third_party/pcre2 EXCLUDE_FROM_ALL)
+# Not part of link-time optimisation: that would compile it again at link
+# time, where its warnings cannot be turned off.
+set_target_properties(pcre2-8-static PROPERTIES
+  INTERPROCEDURAL_OPTIMIZATION OFF INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF)
+if(MSVC)
+  target_compile_options(pcre2-8-static PRIVATE /W0)
+else()
+  target_compile_options(pcre2-8-static PRIVATE -w)
+endif()
+
+# yyjson: JSON, for talking to language servers. One file.
+add_library(yyjson STATIC third_party/yyjson/yyjson.c)
+target_include_directories(yyjson SYSTEM PUBLIC third_party/yyjson)
+set_target_properties(yyjson PROPERTIES
+  INTERPROCEDURAL_OPTIMIZATION OFF INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF)
+if(MSVC)
+  target_compile_options(yyjson PRIVATE /W0)
+else()
+  target_compile_options(yyjson PRIVATE -w)
+endif()
+
+# tree-sitter's runtime is one translation unit that includes the rest.
+add_library(tree_sitter STATIC third_party/tree-sitter/lib/src/lib.c)
+target_include_directories(tree_sitter SYSTEM PUBLIC third_party/tree-sitter/lib/include)
+target_include_directories(tree_sitter PRIVATE third_party/tree-sitter/lib/src)
+# Not part of link-time optimisation, for the reason given for PCRE2.
+set_target_properties(tree_sitter PROPERTIES
+  INTERPROCEDURAL_OPTIMIZATION OFF INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF)
+if(MSVC)
+  target_compile_options(tree_sitter PRIVATE /W0)
+else()
+  target_compile_options(tree_sitter PRIVATE -w)
+  # What its own Makefile defines; strict C11 hides POSIX otherwise.
+  target_compile_definitions(tree_sitter PRIVATE
+    _POSIX_C_SOURCE=200112L _DEFAULT_SOURCE _DARWIN_C_SOURCE)
+endif()
+
+# The runtime directory: what celix loads when a feature first needs it,
+# rather than carrying in its executable. It is put together beside the
+# executable, which is one of the places celix looks for it.
+#
+#   runtime/grammars/<language>.<dll|so>   a tree-sitter grammar
+#   runtime/queries/<language>/*.scm       what to make of its syntax trees
+set(CELIX_RUNTIME_DIR ${CMAKE_BINARY_DIR}/runtime)
+add_custom_target(celix_runtime)
+
+# A grammar vendored under third_party/grammars/<name>, as a shared library
+# of its own: none is linked into celix (see README, Grammars).
+function(celix_grammar name)
+  set(dir ${CMAKE_SOURCE_DIR}/third_party/grammars/${name})
+  set(sources ${dir}/src/parser.c)
+  if(EXISTS ${dir}/src/scanner.c)
+    list(APPEND sources ${dir}/src/scanner.c)
+  endif()
+  add_library(grammar_${name} MODULE ${sources})
+  target_include_directories(grammar_${name} PRIVATE ${dir}/src)
+  set_target_properties(grammar_${name} PROPERTIES
+    PREFIX "" OUTPUT_NAME ${name}
+    LIBRARY_OUTPUT_DIRECTORY ${CELIX_RUNTIME_DIR}/grammars
+    INTERPROCEDURAL_OPTIMIZATION OFF INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF)
+  if(MSVC)
+    target_compile_options(grammar_${name} PRIVATE /W0)
+  else()
+    target_compile_options(grammar_${name} PRIVATE -w)
+  endif()
+  # The grammar's own queries, and those written for celix, which are
+  # kept apart from vendored code and win where both have a file.
+  file(GLOB queries ${dir}/queries/*.scm ${CMAKE_SOURCE_DIR}/runtime/queries/${name}/*.scm)
+  foreach(query IN LISTS queries)
+    get_filename_component(query_name ${query} NAME)
+    set(copied ${CELIX_RUNTIME_DIR}/queries/${name}/${query_name})
+    add_custom_command(OUTPUT ${copied}
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${query} ${copied}
+      DEPENDS ${query})
+    list(APPEND copies ${copied})
+  endforeach()
+  add_custom_target(grammar_${name}_queries DEPENDS ${copies})
+  add_dependencies(celix_runtime grammar_${name} grammar_${name}_queries)
+endfunction()
+
+celix_grammar(c)
+
+# The list of languages, beside the grammars.
+add_custom_command(OUTPUT ${CELIX_RUNTIME_DIR}/languages.toml
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          ${CMAKE_SOURCE_DIR}/runtime/languages.toml ${CELIX_RUNTIME_DIR}/languages.toml
+  DEPENDS ${CMAKE_SOURCE_DIR}/runtime/languages.toml)
+add_custom_target(celix_languages DEPENDS ${CELIX_RUNTIME_DIR}/languages.toml)
+add_dependencies(celix_runtime celix_languages)
+
+# libuv brings its own CMake build. Static library only, no tests, and none
+# of its targets are built unless something of ours links them.
+set(LIBUV_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+set(LIBUV_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(LIBUV_BUILD_BENCH OFF CACHE BOOL "" FORCE)
+set(ENABLE_CLANG_TIDY OFF CACHE BOOL "" FORCE)
+add_subdirectory(third_party/libuv EXCLUDE_FROM_ALL)
+# Its own build turns on many warnings; they are not ours to act on. Its
+# warning flags are removed rather than overridden, so that the compiler
+# does not complain about conflicting options.
+get_target_property(celix_uv_options uv_a COMPILE_OPTIONS)
+list(FILTER celix_uv_options EXCLUDE REGEX "^(/W[0-4]|-W.*)$")
+set_target_properties(uv_a PROPERTIES COMPILE_OPTIONS "${celix_uv_options}")
+if(MSVC)
+  target_compile_options(uv_a PRIVATE /W0)
+else()
+  target_compile_options(uv_a PRIVATE -w)
+endif()
+
+# ---------------------------------------------------------------------------
+# Everything except main, as a library, so tests and benchmarks can link it
+# ---------------------------------------------------------------------------
+set(CELIX_CORE_SOURCES
+  src/base/base.c
+  src/mem/arena.c
+  src/mem/pool.c
+  src/prof/prof.c
+  src/core/array.c
+  src/core/changeset.c
+  src/core/fuzzy.c
+  src/core/glob.c
+  src/core/grapheme.c
+  src/core/grid.c
+  src/core/history.c
+  src/core/ignore.c
+  src/core/input.c
+  src/core/key.c
+  src/core/motion.c
+  src/core/path.c
+  src/core/regex.c
+  src/core/rope.c
+  src/core/selection.c
+  src/core/sort.c
+  src/core/str.c
+  src/core/strbuf.c
+  src/core/text.c
+  src/core/textobject.c
+  src/core/transaction.c
+  src/core/utf8.c
+  src/syntax/language.c
+  src/syntax/scope.c
+  src/syntax/syntax.c
+  src/lsp/client.c
+  src/lsp/frame.c
+  src/lsp/position.c
+  src/lsp/uri.c
+  src/term/encode.c
+  src/term/screen.c
+  src/editor/command.c
+  src/editor/config.c
+  src/editor/cursor.c
+  src/editor/diagnostics.c
+  src/editor/document.c
+  src/editor/editor.c
+  src/editor/file_picker.c
+  src/editor/file_walk.c
+  src/editor/global_search.c
+  src/editor/grammar_install.c
+  src/editor/health.c
+  src/editor/jumps.c
+  src/editor/keymap.c
+  src/editor/info_box.c
+  src/editor/language_servers.c
+  src/editor/languages_file.c
+  src/editor/picker.c
+  src/editor/registers.c
+  src/editor/search.c
+  src/editor/theme.c
+  src/editor/typed.c
+  src/editor/view.c
+  src/editor/which_key.c
+  src/editor/workspace.c)
+set(CELIX_PLATFORM_SOURCES
+  src/platform/file_util.c
+  src/platform/os_util.c
+  src/platform/job.c
+  src/platform/loop.c
+  src/platform/process.c
+  src/platform/tty_guard.c
+  src/platform/tty_input.c
+  src/platform/uv_status.c)
+if(WIN32)
+  list(APPEND CELIX_PLATFORM_SOURCES
+    src/platform/clipboard_win32.c src/platform/dylib_win32.c src/platform/file_win32.c
+    src/platform/os_win32.c src/platform/process_tree_win32.c
+    src/platform/tty_win32.c)
+else()
+  list(APPEND CELIX_PLATFORM_SOURCES
+    src/platform/clipboard_posix.c src/platform/dylib_posix.c src/platform/file_posix.c
+    src/platform/os_posix.c src/platform/process_tree_posix.c
+    src/platform/tty_posix.c)
+  # We compile as strict C11, which hides everything POSIX. The platform
+  # layer, and only it, asks for POSIX back. This has to come from the
+  # command line: the macros must be seen before the first system header,
+  # and our own headers include some.
+  set_source_files_properties(${CELIX_PLATFORM_SOURCES} PROPERTIES
+    COMPILE_DEFINITIONS "_POSIX_C_SOURCE=200809L;_DEFAULT_SOURCE;_DARWIN_C_SOURCE")
+endif()
+list(APPEND CELIX_CORE_SOURCES ${CELIX_PLATFORM_SOURCES})
+
+add_library(celix_core STATIC ${CELIX_CORE_SOURCES})
+target_include_directories(celix_core PUBLIC src)
+find_package(Threads REQUIRED)
+target_link_libraries(celix_core PUBLIC celix_options Threads::Threads PRIVATE utf8proc tomlc17 pcre2-8-static tree_sitter yyjson uv_a
+  ${CMAKE_DL_LIBS})
+# Repeated as SYSTEM so that libuv's headers are held to its standards, not ours.
+target_include_directories(celix_core SYSTEM PRIVATE third_party/libuv/include)
+
+# Startup: libuv imports USER32, WS2_32 and (for child processes) ADVAPI32,
+# and Windows loading those before main costs about 2 ms (see bench/results.md). Delay-loading defers that to
+# first use, which happens on the warm-up thread (platform/loop.h).
+# 4199: a program that links us but uses no libuv has nothing to delay.
+# MinGW has no equivalent switch; its builds are for development only.
+if(MSVC)
+  target_link_options(celix_core INTERFACE
+    /DELAYLOAD:USER32.dll /DELAYLOAD:WS2_32.dll /DELAYLOAD:ADVAPI32.dll /IGNORE:4199)
+  target_link_libraries(celix_core INTERFACE delayimp)
+endif()
+
+if(CELIX_TRACY)
+  enable_language(CXX)
+  include(FetchContent)
+  FetchContent_Declare(tracy
+    GIT_REPOSITORY https://github.com/wolfpld/tracy.git
+    GIT_TAG v0.11.1
+    GIT_SHALLOW TRUE)
+  FetchContent_MakeAvailable(tracy)
+  target_link_libraries(celix_core PUBLIC Tracy::TracyClient)
+  target_compile_definitions(celix_core PUBLIC CELIX_TRACY)
+endif()
+
+add_executable(celix src/app/main.c)
+target_link_libraries(celix PRIVATE celix_core)
+add_dependencies(celix celix_runtime)
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+enable_testing()
+
+add_executable(celix_tests
+  tests/test_main.c
+  tests/test_util.c
+  tests/base/test_base.c
+  tests/mem/test_arena.c
+  tests/mem/test_pool.c
+  tests/mem/test_sync_pool.c
+  tests/core/test_array.c
+  tests/core/test_changeset.c
+  tests/core/test_fuzzy.c
+  tests/core/test_glob.c
+  tests/core/test_grapheme.c
+  tests/core/test_grid.c
+  tests/core/test_history.c
+  tests/core/test_ignore.c
+  tests/core/test_input.c
+  tests/core/test_key.c
+  tests/core/test_motion.c
+  tests/core/test_num.c
+  tests/core/test_path.c
+  tests/core/test_regex.c
+  tests/core/test_rope.c
+  tests/core/test_selection.c
+  tests/core/test_sort.c
+  tests/core/test_str.c
+  tests/core/test_strbuf.c
+  tests/core/test_text.c
+  tests/core/test_textobject.c
+  tests/core/test_transaction.c
+  tests/core/test_utf8.c
+  tests/platform/test_clipboard.c
+  tests/platform/test_dylib.c
+  tests/platform/test_file.c
+  tests/platform/test_job.c
+  tests/platform/test_process.c
+  tests/platform/test_os.c
+  tests/platform/test_loop.c
+  tests/platform/test_tty.c
+  tests/lsp/test_client.c
+  tests/lsp/test_frame.c
+  tests/lsp/test_position.c
+  tests/lsp/test_uri.c
+  tests/syntax/test_language.c
+  tests/syntax/test_scope.c
+  tests/syntax/test_syntax.c
+  tests/term/test_encode.c
+  tests/editor/test_buffers.c
+  tests/editor/test_config.c
+  tests/editor/test_document.c
+  tests/editor/test_editor.c
+  tests/editor/test_editor_commands.c
+  tests/editor/test_file_walk.c
+  tests/editor/test_global_search.c
+  tests/editor/test_grammar_install.c
+  tests/editor/test_jumps.c
+  tests/editor/test_keymap.c
+  tests/editor/test_languages_file.c
+  tests/editor/test_macros.c
+  tests/editor/test_picker.c
+  tests/editor/test_registers.c
+  tests/editor/test_search.c
+  tests/editor/test_surround.c
+  tests/editor/test_theme.c
+  tests/editor/test_tree_select.c
+  tests/editor/test_workspace.c
+  tests/editor/test_highlight.c
+  tests/editor/test_diagnostics.c
+  tests/editor/test_which_key.c
+  tests/editor/test_language_servers.c
+  tests/editor/test_health.c)
+target_include_directories(celix_tests PRIVATE tests tests/editor)
+target_link_libraries(celix_tests PRIVATE celix_core)
+add_dependencies(celix_tests celix_runtime)
+# A program for the process tests to run.
+add_executable(test_child tests/child.c)
+add_dependencies(celix_tests test_child)
+# A stand-in language server for the client's tests to talk to.
+add_executable(test_lsp_server tests/lsp_server.c)
+add_dependencies(celix_tests test_lsp_server)
+target_compile_definitions(celix_tests PRIVATE
+  TEST_RUNTIME_DIR="${CELIX_RUNTIME_DIR}"
+  TEST_CHILD_PATH="$<TARGET_FILE:test_child>"
+  TEST_LSP_SERVER_PATH="$<TARGET_FILE:test_lsp_server>")
+
+add_test(NAME unit COMMAND celix_tests)
+add_test(NAME structural-rules
+  COMMAND ${CMAKE_COMMAND} -DSRC_DIR=${CMAKE_SOURCE_DIR}/src
+          -P ${CMAKE_SOURCE_DIR}/tools/check_rules.cmake)
+add_test(NAME smoke-version COMMAND celix --version)
+add_test(NAME smoke-health
+  COMMAND celix --health --config ${CMAKE_SOURCE_DIR}/tests/data/empty.toml)
+# The test runner provides no terminal. With --exit-when-ready celix goes as
+# far as building its first frame and stops; without it, it must refuse to
+# start and say why.
+# Each names a configuration file, so that the result does not depend on
+# what is in the home directory of whoever runs the tests.
+set(CELIX_TEST_CONFIG --config ${CMAKE_SOURCE_DIR}/tests/data/empty.toml)
+add_test(NAME smoke-first-frame
+  COMMAND celix --startup-time --exit-when-ready ${CELIX_TEST_CONFIG})
+add_test(NAME smoke-first-frame-with-file
+  COMMAND celix --exit-when-ready ${CELIX_TEST_CONFIG} ${CMAKE_SOURCE_DIR}/README.md)
+add_test(NAME smoke-first-frame-with-files
+  COMMAND celix --exit-when-ready ${CELIX_TEST_CONFIG} ${CMAKE_SOURCE_DIR}/README.md
+          ${CMAKE_SOURCE_DIR}/ROADMAP.md ${CMAKE_SOURCE_DIR}/no-such-file-yet.txt)
+add_test(NAME smoke-first-frame-with-config
+  COMMAND celix --exit-when-ready --config ${CMAKE_SOURCE_DIR}/bench/config_typical.toml)
+add_test(NAME smoke-no-terminal COMMAND celix ${CELIX_TEST_CONFIG})
+set_tests_properties(smoke-no-terminal PROPERTIES WILL_FAIL TRUE)
+# The benchmark's configuration must itself be free of mistakes, or it
+# would be measuring the error path.
+add_test(NAME bench-config-is-valid
+  COMMAND celix --health --config ${CMAKE_SOURCE_DIR}/bench/config_typical.toml)
+set_tests_properties(bench-config-is-valid PROPERTIES
+  FAIL_REGULAR_EXPRESSION "line [0-9]+ ;not present")
+add_test(NAME smoke-bad-option COMMAND celix --no-such-option)
+set_tests_properties(smoke-bad-option PROPERTIES WILL_FAIL TRUE)
+
+# ---------------------------------------------------------------------------
+# Benchmarks: `cmake --build --preset release --target bench`
+# ---------------------------------------------------------------------------
+add_executable(bench_floor bench/floor.c)
+target_link_libraries(bench_floor PRIVATE celix_options)
+
+add_executable(startup_bench bench/startup.c)
+target_link_libraries(startup_bench PRIVATE celix_core)
+
+add_executable(micro_bench bench/micro.c)
+target_link_libraries(micro_bench PRIVATE celix_core)
+target_compile_definitions(micro_bench PRIVATE
+  BENCH_CONFIG_PATH="${CMAKE_SOURCE_DIR}/bench/config_typical.toml"
+  BENCH_REPO_ROOT="${CMAKE_SOURCE_DIR}"
+  BENCH_RUNTIME_DIR="${CELIX_RUNTIME_DIR}")
+add_dependencies(micro_bench celix_runtime)
+
+add_custom_target(bench-startup
+  COMMAND startup_bench $<TARGET_FILE:bench_floor>
+  COMMAND startup_bench $<TARGET_FILE:celix> --exit-when-ready
+          --config ${CMAKE_SOURCE_DIR}/tests/data/empty.toml
+  COMMAND startup_bench $<TARGET_FILE:celix> --exit-when-ready
+          --config ${CMAKE_SOURCE_DIR}/bench/config_typical.toml ${CMAKE_SOURCE_DIR}/README.md
+  COMMAND startup_bench $<TARGET_FILE:celix> --health
+          --config ${CMAKE_SOURCE_DIR}/tests/data/empty.toml
+  COMMAND celix --startup-time --exit-when-ready
+          --config ${CMAKE_SOURCE_DIR}/bench/config_typical.toml ${CMAKE_SOURCE_DIR}/README.md
+  DEPENDS startup_bench bench_floor celix
+  USES_TERMINAL
+  COMMENT "Startup benchmark (floor = empty program built with the same flags)")
+
+add_custom_target(bench-micro
+  COMMAND micro_bench
+  DEPENDS micro_bench
+  USES_TERMINAL
+  COMMENT "Micro-benchmarks")
+
+add_custom_target(bench DEPENDS bench-startup bench-micro)
+
+# ---------------------------------------------------------------------------
+# Tools run by hand
+# ---------------------------------------------------------------------------
+# Shows what the terminal sends for each key: tools/key_probe.c.
+add_executable(key_probe tools/key_probe.c)
+target_link_libraries(key_probe PRIVATE celix_core)
+
+# clang-tidy on our own targets (see CELIX_CLANG_TIDY above).
+if(CELIX_CLANG_TIDY)
+  set_target_properties(celix_core celix celix_tests test_child test_lsp_server bench_floor
+    startup_bench micro_bench key_probe PROPERTIES C_CLANG_TIDY "${CELIX_CLANG_TIDY_COMMAND}")
+endif()

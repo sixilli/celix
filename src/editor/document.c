@@ -1,0 +1,379 @@
+#include "editor/document.h"
+
+#include "core/str.h"
+#include "platform/file.h"
+
+#define DOCUMENT_READ_CHUNK KB(64)
+
+Status document_init(Document *d, RopePool *ropes, i64 now_ms) {
+    Status st;
+    *d = (Document){0};
+    d->ropes = ropes;
+    d->text = rope_empty(ropes);
+    d->pending_base = rope_empty(ropes);
+    d->untold_base = rope_empty(ropes);
+    syntax_init(&d->syntax, NULL);
+
+    st = arena_init(&d->meta, KB(64));
+    if (st == CX_OK) st = arena_init(&d->history_arena, GB(1));
+    if (st == CX_OK) st = arena_init(&d->selection_arena[0], MB(64));
+    if (st == CX_OK) st = arena_init(&d->selection_arena[1], MB(64));
+    if (st == CX_OK) st = arena_init(&d->pending_arena[0], MB(256));
+    if (st == CX_OK) st = arena_init(&d->pending_arena[1], MB(256));
+    if (st == CX_OK) st = arena_init(&d->pending_before_arena, MB(64));
+    if (st == CX_OK) st = history_init(&d->history, &d->history_arena, 0, now_ms);
+    if (st == CX_OK) st = selection_point(&d->selection_arena[0], 0, &d->selection);
+    if (st != CX_OK) document_destroy(d);
+    return st;
+}
+
+void document_destroy(Document *d) {
+    syntax_destroy(&d->syntax);
+    if (d->ropes) {
+        rope_release(&d->text);
+        rope_release(&d->pending_base);
+        rope_release(&d->untold_base);
+    }
+    diagnostics_destroy(&d->diagnostics);
+    if (d->untold_arena[0].base) arena_destroy(&d->untold_arena[0]);
+    if (d->untold_arena[1].base) arena_destroy(&d->untold_arena[1]);
+    arena_destroy(&d->meta);
+    arena_destroy(&d->history_arena);
+    arena_destroy(&d->selection_arena[0]);
+    arena_destroy(&d->selection_arena[1]);
+    arena_destroy(&d->pending_arena[0]);
+    arena_destroy(&d->pending_arena[1]);
+    arena_destroy(&d->pending_before_arena);
+    *d = (Document){0};
+}
+
+Status document_load(Document *d, Arena *scratch, Str path, i64 now_ms, Err *err) {
+    ArenaMark mark = arena_mark(scratch);
+    RopeBuilder builder;
+    File file = {0};
+    Rope text = rope_empty(d->ropes);
+    u8 *chunk;
+    Status st;
+
+    // The path first, so that a missing file can still be created on save.
+    arena_reset(&d->meta);
+    st = str_copy(&d->meta, path, &d->path);
+    if (st != CX_OK) return ERR(err, st, "cannot remember the path");
+
+    st = file_open(scratch, path, FILE_READ, &file, err);
+    if (st != CX_OK) return st;
+
+    rope_builder_init(&builder, d->ropes);
+    chunk = arena_push(scratch, DOCUMENT_READ_CHUNK, 1);
+    if (!chunk) st = CX_ERR_OOM;
+    while (st == CX_OK) {
+        isize n = 0;
+        st = file_read(&file, chunk, DOCUMENT_READ_CHUNK, &n);
+        if (st != CX_OK || n == 0) break;
+        st = rope_builder_append(&builder, (Str){chunk, n});
+    }
+    file_close(&file);
+    {
+        // Always finish: it hands over the rope, or frees a partial one.
+        Status finish = rope_builder_finish(&builder, &text);
+        if (st == CX_OK) st = finish;
+    }
+    arena_rewind(mark);
+    if (st != CX_OK) {
+        rope_release(&text);
+        return ERR(err, st, "cannot read '%.*s': %s", (int)path.len, (const char *)path.ptr,
+                   status_name(st));
+    }
+
+    // The loaded text is the document's starting point: a fresh history
+    // whose root is this text, and the cursor at the top.
+    arena_reset(&d->history_arena);
+    st = history_init(&d->history, &d->history_arena, text.len, now_ms);
+    if (st != CX_OK) {
+        rope_release(&text);
+        return ERR(err, st, "cannot start a history for '%.*s'", (int)path.len,
+                   (const char *)path.ptr);
+    }
+    rope_release(&d->text);
+    d->text = text;
+    syntax_reset(&d->syntax); // nothing of the old tree holds for this text
+    diagnostics_clear(&d->diagnostics); // nor of what was wrong with it
+    if (d->untold_tracking) {
+        // No change leads from the old text to this one: the whole of it.
+        d->has_untold = true;
+        d->untold_lost = true;
+    }
+    d->saved_revision = 0;
+    d->selection_slot = 0;
+    arena_reset(&d->selection_arena[0]);
+    return selection_point(&d->selection_arena[0], 0, &d->selection);
+}
+
+void document_set_language(Document *d, Language *language) {
+    if (d->syntax.language == language) return;
+    syntax_destroy(&d->syntax);
+    syntax_init(&d->syntax, language);
+}
+
+Status document_set_path(Document *d, Str path) {
+    Str copy;
+    if (path.len <= 0) return CX_ERR_INVALID_ARG;
+    // Copy before resetting: `path` may be the document's own.
+    {
+        Arena *idle = &d->selection_arena[1 - d->selection_slot];
+        arena_reset(idle);
+        TRY(str_copy(idle, path, &copy));
+        arena_reset(&d->meta);
+        TRY(str_copy(&d->meta, copy, &d->path));
+        arena_reset(idle);
+    }
+    d->saved_revision = -1; // no revision is known to match the new file
+    return CX_OK;
+}
+
+Status document_track_changes(Document *d) {
+    if (!d->untold_arena[0].base) TRY(arena_init(&d->untold_arena[0], MB(256)));
+    if (!d->untold_arena[1].base) TRY(arena_init(&d->untold_arena[1], MB(256)));
+    arena_reset(&d->untold_arena[0]);
+    arena_reset(&d->untold_arena[1]);
+    rope_release(&d->untold_base);
+    d->untold_base = rope_retain(d->text);
+    d->untold = (ChangeSet){0};
+    d->has_untold = false;
+    d->untold_lost = false;
+    d->untold_tracking = true;
+    return CX_OK;
+}
+
+void document_untrack_changes(Document *d) {
+    rope_release(&d->untold_base);
+    d->untold = (ChangeSet){0};
+    d->has_untold = false;
+    d->untold_lost = false;
+    d->untold_tracking = false;
+}
+
+// Everything else a change to the text must reach, besides the text, the
+// selection and the history: the syntax tree, the diagnostics, and the
+// changes a language server is still to be told of. `d->text` is still
+// the text from before the change. Nothing here can fail the edit.
+static void note_change(Document *d, const ChangeSet *changes) {
+    syntax_edit(&d->syntax, d->text, changes);
+    diagnostics_map(&d->diagnostics, changes);
+    if (d->untold_tracking && !d->untold_lost) {
+        Arena *idle = &d->untold_arena[1 - d->untold_slot];
+        ChangeSet merged;
+        Status st;
+        arena_reset(idle);
+        st = d->has_untold ? changeset_compose(idle, &d->untold, changes, &merged)
+                           : changeset_copy(idle, changes, &merged);
+        if (st == CX_OK) {
+            d->untold = merged;
+            d->untold_slot = 1 - d->untold_slot;
+        } else {
+            // Out of memory for it: the server gets the whole text instead.
+            d->untold = (ChangeSet){0};
+            d->untold_lost = true;
+        }
+        d->has_untold = true;
+    }
+}
+
+// Makes `selection` (built in the idle selection arena) the current one.
+static void adopt_selection(Document *d, Selection selection) {
+    d->selection_slot = 1 - d->selection_slot;
+    d->selection = selection;
+    arena_reset(&d->selection_arena[1 - d->selection_slot]);
+}
+
+static Arena *idle_selection_arena(Document *d) {
+    Arena *a = &d->selection_arena[1 - d->selection_slot];
+    arena_reset(a);
+    return a;
+}
+
+Status document_apply(Document *d, const Transaction *t) {
+    Rope next = rope_empty(d->ropes);
+    Selection selection;
+    ChangeSet merged = {0};
+    Selection before = {0};
+    bool changes_text = !changeset_is_identity(&t->changes);
+    Arena *pending_idle = &d->pending_arena[1 - d->pending_slot];
+    Status st;
+
+    st = transaction_apply(idle_selection_arena(d), t, d->text, &d->selection, &next, &selection);
+    if (st != CX_OK) return st;
+
+    // Fold the change into the undo step being gathered. Everything that
+    // can fail happens before the document is touched.
+    if (changes_text) {
+        arena_reset(pending_idle);
+        if (d->has_pending) {
+            st = changeset_compose(pending_idle, &d->pending, &t->changes, &merged);
+        } else {
+            arena_reset(&d->pending_before_arena);
+            st = changeset_copy(pending_idle, &t->changes, &merged);
+            if (st == CX_OK) st = selection_copy(&d->pending_before_arena, &d->selection, &before);
+        }
+        if (st != CX_OK) {
+            rope_release(&next);
+            return st;
+        }
+        if (!d->has_pending) {
+            d->pending_base = rope_retain(d->text);
+            d->pending_before = before;
+            d->has_pending = true;
+        }
+        d->pending = merged;
+        d->pending_slot = 1 - d->pending_slot;
+        note_change(d, &t->changes);
+    }
+
+    rope_release(&d->text);
+    d->text = next;
+    adopt_selection(d, selection);
+    return CX_OK;
+}
+
+Status document_set_selection(Document *d, const Selection *selection) {
+    Selection copy;
+    if (!selection_is_valid(selection, d->text.len)) return CX_ERR_INVALID_ARG;
+    TRY(selection_copy(idle_selection_arena(d), selection, &copy));
+    adopt_selection(d, copy);
+    return CX_OK;
+}
+
+Status document_commit(Document *d, i64 now_ms) {
+    if (!d->has_pending) return CX_OK;
+    // If this fails the edits stay pending, to be recorded by a later commit.
+    TRY(history_commit(&d->history, &d->pending, d->pending_base, &d->pending_before,
+                       &d->selection, now_ms));
+    rope_release(&d->pending_base);
+    d->pending = (ChangeSet){0};
+    d->pending_before = (Selection){0};
+    d->has_pending = false;
+    return CX_OK;
+}
+
+// Moves the document to revision `target` of its history.
+static Status move_to(Document *d, Arena *scratch, isize target) {
+    ArenaMark mark = arena_mark(scratch);
+    ChangeSet changes;
+    const Selection *recorded = NULL;
+    Selection selection = {0};
+    Rope next = rope_empty(d->ropes);
+    Status st = history_changes_to(&d->history, target, scratch, &changes, &recorded);
+
+    if (st == CX_OK) st = changeset_apply(&changes, d->text, &next);
+    if (st == CX_OK) {
+        // The selection recorded with the change, or failing that the
+        // current one carried through it.
+        if (recorded && selection_is_valid(recorded, next.len)) {
+            st = selection_copy(idle_selection_arena(d), recorded, &selection);
+        } else {
+            st = changeset_map_selection(idle_selection_arena(d), &changes, &d->selection,
+                                         &selection);
+        }
+    }
+    if (st == CX_OK) {
+        history_move_to(&d->history, target);
+        note_change(d, &changes);
+        rope_release(&d->text);
+        d->text = next;
+        adopt_selection(d, selection);
+    } else {
+        rope_release(&next);
+    }
+    arena_rewind(mark);
+    return st;
+}
+
+// The ways of choosing a revision to move to.
+typedef enum HistoryMove {
+    HISTORY_UNDO,
+    HISTORY_REDO,
+    HISTORY_EARLIER,
+    HISTORY_LATER
+} HistoryMove;
+
+static Status history_move(Document *d, Arena *scratch, i64 now_ms, HistoryMove move, isize steps,
+                           bool *out_moved) {
+    isize target = -1;
+    *out_moved = false;
+    // Edits not yet recorded become a revision first, so that they are the
+    // first thing undone rather than something silently lost.
+    TRY(document_commit(d, now_ms));
+    switch (move) {
+    case HISTORY_UNDO: target = history_undo_target(&d->history); break;
+    case HISTORY_REDO: target = history_redo_target(&d->history); break;
+    case HISTORY_EARLIER: target = history_earlier_target(&d->history, steps); break;
+    case HISTORY_LATER: target = history_later_target(&d->history, steps); break;
+    }
+    if (target < 0) return CX_OK;
+    TRY(move_to(d, scratch, target));
+    *out_moved = true;
+    return CX_OK;
+}
+
+Status document_undo(Document *d, Arena *scratch, i64 now_ms, bool *out_moved) {
+    return history_move(d, scratch, now_ms, HISTORY_UNDO, 1, out_moved);
+}
+
+Status document_redo(Document *d, Arena *scratch, i64 now_ms, bool *out_moved) {
+    return history_move(d, scratch, now_ms, HISTORY_REDO, 1, out_moved);
+}
+
+Status document_earlier(Document *d, Arena *scratch, i64 now_ms, isize steps, bool *out_moved) {
+    return history_move(d, scratch, now_ms, HISTORY_EARLIER, steps, out_moved);
+}
+
+Status document_later(Document *d, Arena *scratch, i64 now_ms, isize steps, bool *out_moved) {
+    return history_move(d, scratch, now_ms, HISTORY_LATER, steps, out_moved);
+}
+
+bool document_is_modified(const Document *d) {
+    return d->has_pending || d->history.current != d->saved_revision;
+}
+
+Status document_save(Document *d, Arena *scratch, i64 now_ms, Err *err) {
+    ArenaMark mark = arena_mark(scratch);
+    File file = {0};
+    RopeIter it;
+    Str chunk, temp_path;
+    isize chunk_start;
+    Status st;
+
+    if (d->path.len == 0) return ERR(err, CX_ERR_INVALID_ARG, "the document has no file name");
+    st = document_commit(d, now_ms);
+    if (st != CX_OK) return ERR(err, st, "cannot record pending edits before saving");
+
+    // Write a new file beside the old one, then swap it in. Until the swap
+    // the old file is untouched, so a failure here loses nothing.
+    st = str_concat(scratch, d->path, S(".celix-tmp"), &temp_path);
+    if (st != CX_OK) {
+        arena_rewind(mark);
+        return ERR(err, st, "cannot build a temporary file name");
+    }
+    st = file_open(scratch, temp_path, FILE_CREATE, &file, err);
+    if (st == CX_OK) {
+        rope_iter_init(&it, d->text, 0);
+        while (st == CX_OK && rope_iter_next(&it, &chunk, &chunk_start)) st = file_write(&file, chunk);
+        if (st == CX_OK) st = file_flush(&file);
+        file_close(&file);
+        if (st != CX_OK) {
+            st = ERR(err, st, "cannot write '%.*s': %s", (int)d->path.len,
+                     (const char *)d->path.ptr, status_name(st));
+        } else {
+            st = file_replace(scratch, temp_path, d->path, err);
+        }
+        if (st != CX_OK) {
+            // Leave no stray temporary file behind; the save has already
+            // failed, so this is best effort.
+            Status cleanup = file_remove(scratch, temp_path);
+            (void)cleanup;
+        }
+    }
+    arena_rewind(mark);
+    if (st == CX_OK) d->saved_revision = d->history.current;
+    return st;
+}

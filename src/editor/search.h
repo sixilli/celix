@@ -1,0 +1,48 @@
+// Search: everything the editor does with a regular expression.
+//
+// Searching for the next or previous match, and the four ways of reshaping
+// the selection by pattern: select the matches inside it, split it at the
+// matches, and keep or drop the ranges that contain one.
+//
+// Each of these is typed on the command line, and shows what it would do
+// while it is being typed. That works by remembering the selection and the
+// view from when the line was opened and applying the pattern to that
+// starting point afresh after every key; leaving the line without accepting
+// puts both back.
+//
+// The pattern syntax and its fixed options are described in core/regex.h.
+// Letter case is "smart": ignored unless the pattern contains a capital.
+#ifndef CELIX_EDITOR_SEARCH_H
+#define CELIX_EDITOR_SEARCH_H
+
+#include "base/base.h"
+#include "editor/editor.h"
+
+// Call when a command line of a kind other than PROMPT_COMMAND opens, with
+// `ed->prompt_kind` already set: remembers where things stand.
+MUST_CHECK Status search_prompt_begin(Editor *ed);
+// Call after anything that may have changed the line: shows what accepting
+// it now would do. A pattern that is not valid yet shows the starting point.
+MUST_CHECK Status search_prompt_preview(Editor *ed);
+// Applies the line for good. A faulty pattern, or one that matches nothing,
+// is reported in the message line and leaves the starting point in place.
+MUST_CHECK Status search_prompt_accept(Editor *ed);
+// Back to the starting point.
+MUST_CHECK Status search_prompt_cancel(Editor *ed);
+
+// Moves to the next (or previous) match of the last pattern searched for,
+// `count` times, going round the ends of the document. When `extend`, each
+// match is added to the selection instead of replacing the primary range.
+MUST_CHECK Status search_next(Editor *ed, bool forward, bool extend, isize count);
+
+// Makes `pattern` the last pattern searched for, which is what `n` and
+// `N` go by. It must not be the search register's own text: writing may
+// move that.
+MUST_CHECK Status search_remember(Editor *ed, Str pattern);
+
+// Makes the selected text the pattern to search for: every range's text,
+// as alternatives. With `whole_words`, an end of a range that lies on a
+// word boundary must also match on one.
+MUST_CHECK Status search_use_selection(Editor *ed, bool whole_words);
+
+#endif

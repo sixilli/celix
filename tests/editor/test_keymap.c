@@ -1,0 +1,104 @@
+#include "editor/keymap.h"
+
+#include "test.h"
+
+// Feeds keys written in notation, space-separated, and returns what the last
+// one did. `*out_command` is the command of the last match.
+static KeymapStep feed(const Keymap *km, i32 *state, const char *keys, i32 *out_command) {
+    KeymapStep step = KEYMAP_UNBOUND;
+    const char *p = keys;
+    while (*p) {
+        const char *start;
+        Key key;
+        while (*p == ' ') p++;
+        start = p;
+        while (*p && *p != ' ') p++;
+        if (p == start) break;
+        if (key_parse((Str){(const u8 *)start, p - start}, &key) != CX_OK) return KEYMAP_UNBOUND;
+        step = keymap_step(km, state, key, out_command);
+    }
+    return step;
+}
+
+void test_keymap(void) {
+    Arena a;
+    Keymap km;
+    i32 state = 0, command = 0;
+    const KeymapNode *children[8];
+    Key keys[KEYMAP_MAX_SEQUENCE + 1] = {{0, 0}};
+
+    CHECK(arena_init(&a, MB(1)) == CX_OK);
+    CHECK(keymap_init(&km, &a) == CX_OK);
+
+    // An empty keymap binds nothing.
+    CHECK(feed(&km, &state, "x", &command) == KEYMAP_UNBOUND && state == 0);
+
+    CHECK(keymap_bind_text(&km, &a, S("x"), 10) == CX_OK);
+    CHECK(keymap_bind_text(&km, &a, S("g g"), 20) == CX_OK);
+    CHECK(keymap_bind_text(&km, &a, S("g e"), 21) == CX_OK);
+    CHECK(keymap_bind_text(&km, &a, S("C-w v"), 30) == CX_OK);
+    CHECK(keymap_bind_text(&km, &a, S("space f f"), 40) == CX_OK);
+
+    // Single keys match at once.
+    CHECK(feed(&km, &state, "x", &command) == KEYMAP_MATCHED && command == 10 && state == 0);
+    // Sequences wait, then match.
+    CHECK(feed(&km, &state, "g", &command) == KEYMAP_PENDING && state != 0);
+    CHECK(command == KEYMAP_NO_COMMAND);
+    CHECK(feed(&km, &state, "g", &command) == KEYMAP_MATCHED && command == 20 && state == 0);
+    CHECK(feed(&km, &state, "g e", &command) == KEYMAP_MATCHED && command == 21);
+    CHECK(feed(&km, &state, "C-w v", &command) == KEYMAP_MATCHED && command == 30);
+    CHECK(feed(&km, &state, "space f", &command) == KEYMAP_PENDING);
+    CHECK(feed(&km, &state, "f", &command) == KEYMAP_MATCHED && command == 40);
+    // A wrong key part-way abandons the sequence, and the next key starts afresh.
+    CHECK(feed(&km, &state, "g z", &command) == KEYMAP_UNBOUND && state == 0);
+    CHECK(feed(&km, &state, "x", &command) == KEYMAP_MATCHED && command == 10);
+    // Modifiers are part of the key.
+    CHECK(feed(&km, &state, "C-x", &command) == KEYMAP_UNBOUND);
+    CHECK(feed(&km, &state, "X", &command) == KEYMAP_UNBOUND);
+
+    // Shift + letter and the capital are the same key, however it arrives.
+    CHECK(keymap_bind_text(&km, &a, S("S-q"), 50) == CX_OK);
+    CHECK(keymap_step(&km, &state, key_new('Q', 0), &command) == KEYMAP_MATCHED && command == 50);
+    CHECK(keymap_step(&km, &state, key_new('q', KEY_MOD_SHIFT), &command) == KEYMAP_MATCHED);
+
+    // Which keys can follow.
+    CHECK(feed(&km, &state, "g", &command) == KEYMAP_PENDING);
+    CHECK(keymap_children(&km, state, children, 8) == 2);
+    CHECK((children[0]->key.code == 'g' && children[1]->key.code == 'e') ||
+          (children[0]->key.code == 'e' && children[1]->key.code == 'g'));
+    state = 0;
+    CHECK(keymap_children(&km, 0, children, 0) == 5); // x, g, C-w, space, Q; counts past the cap
+
+    // Rebinding replaces.
+    CHECK(keymap_bind_text(&km, &a, S("x"), 11) == CX_OK);
+    CHECK(feed(&km, &state, "x", &command) == KEYMAP_MATCHED && command == 11);
+    CHECK(keymap_bind_text(&km, &a, S("g g"), 22) == CX_OK);
+    CHECK(feed(&km, &state, "g g", &command) == KEYMAP_MATCHED && command == 22);
+    CHECK(feed(&km, &state, "g e", &command) == KEYMAP_MATCHED && command == 21); // untouched
+
+    // Binding a key that led to sequences removes them; binding a sequence
+    // through a key that ran a command takes the command off that key.
+    CHECK(keymap_bind_text(&km, &a, S("g"), 60) == CX_OK);
+    CHECK(feed(&km, &state, "g", &command) == KEYMAP_MATCHED && command == 60);
+    CHECK(keymap_bind_text(&km, &a, S("x y"), 70) == CX_OK);
+    CHECK(feed(&km, &state, "x", &command) == KEYMAP_PENDING);
+    CHECK(feed(&km, &state, "y", &command) == KEYMAP_MATCHED && command == 70);
+
+    // Unbinding.
+    CHECK(keymap_bind_text(&km, &a, S("g"), KEYMAP_NO_COMMAND) == CX_OK);
+    CHECK(feed(&km, &state, "g", &command) == KEYMAP_UNBOUND && state == 0);
+    CHECK(keymap_bind_text(&km, &a, S("x y"), KEYMAP_NO_COMMAND) == CX_OK);
+    CHECK(feed(&km, &state, "x", &command) == KEYMAP_PENDING);
+    CHECK(feed(&km, &state, "y", &command) == KEYMAP_UNBOUND);
+
+    // Malformed bindings are refused and change nothing.
+    CHECK(keymap_bind_text(&km, &a, S(""), 1) == CX_ERR_INVALID_ARG);
+    CHECK(keymap_bind_text(&km, &a, S("   "), 1) == CX_ERR_INVALID_ARG);
+    CHECK(keymap_bind_text(&km, &a, S("g nosuchkey"), 1) == CX_ERR_INVALID_ARG);
+    CHECK(keymap_bind_text(&km, &a, S("a b c d e f g h i"), 1) == CX_ERR_INVALID_ARG);
+    CHECK(keymap_bind(&km, &a, keys, 0, 1) == CX_ERR_INVALID_ARG);
+    CHECK(keymap_bind(&km, &a, keys, KEYMAP_MAX_SEQUENCE + 1, 1) == CX_ERR_INVALID_ARG);
+    CHECK(feed(&km, &state, "C-w v", &command) == KEYMAP_MATCHED && command == 30);
+
+    arena_destroy(&a);
+}

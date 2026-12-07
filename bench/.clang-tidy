@@ -1,0 +1,6 @@
+# The benchmarks' own additions to the configuration at the repository root.
+InheritParentConfig: true
+# optin.taint.GenericTaint: the startup benchmark runs whatever program its
+# command line names; that is its job, not data to be cleaned.
+Checks: >
+  -clang-analyzer-optin.taint.GenericTaint
