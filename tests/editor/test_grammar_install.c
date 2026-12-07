@@ -42,18 +42,19 @@ static void on_done(void *user, Language *language, Status st, const char *messa
     snprintf(o->message, sizeof o->message, "%s", message);
 }
 
-static void make_dir(Arena *a, const char *path) {
-    Status st = dir_create(a, (Str){(const u8 *)path, (isize)strlen(path)});
-    CHECK(st == CX_OK || st == CX_ERR_EXISTS);
-}
+static const char *const ROOT_DIRS[] = {ROOT "/"};
+static const char *const SOURCE_DIRS[] = {SOURCES "/", SOURCES "/tiny/", SOURCES "/tiny/src/",
+                                          SOURCES "/tiny/queries/"};
+static const char *const ORIGIN_DIRS[] = {ORIGIN "/", ORIGIN "/inner/", ORIGIN "/inner/src/",
+                                          ORIGIN "/queries/"};
 
 static bool write_file(Arena *a, const char *path, const char *text) {
-    return test_write_file(a, (Str){(const u8 *)path, (isize)strlen(path)},
-                           (Str){(const u8 *)text, (isize)strlen(text)});
+    return test_write_file(a, str_from_cstr(path),
+                           str_from_cstr(text));
 }
 
 static bool exists(Arena *a, const char *path) {
-    return file_exists(a, (Str){(const u8 *)path, (isize)strlen(path)});
+    return file_exists(a, str_from_cstr(path));
 }
 
 // Removes everything below `path`, and it. For the test's own directory
@@ -98,7 +99,7 @@ static bool run_in(Loop *loop, Arena *a, const char *cwd, const Str *args, isize
     Err err = {0};
     o.args = args;
     o.arg_count = count;
-    o.cwd = (Str){(const u8 *)cwd, (isize)strlen(cwd)};
+    o.cwd = str_from_cstr(cwd);
     o.on_exit = ran_exit;
     o.user = &ran;
     if (process_spawn(loop, a, &o, NULL, &err) != CX_OK) return false;
@@ -115,10 +116,7 @@ static void test_grammar_build(Loop *loop, Arena *a, Languages *languages) {
 
     // Source that is there already (as after a fetch): built, and its
     // query put in place.
-    make_dir(a, SOURCES);
-    make_dir(a, SOURCES "/tiny");
-    make_dir(a, SOURCES "/tiny/src");
-    make_dir(a, SOURCES "/tiny/queries");
+    CHECK(test_make_tree(a, SOURCE_DIRS, ARRAY_COUNT(SOURCE_DIRS)));
     CHECK(write_file(a, SOURCES "/tiny/src/parser.c", PARSER));
     CHECK(write_file(a, SOURCES "/tiny/queries/highlights.scm", QUERY));
     CHECK(grammar_install_start(&g, loop, tiny, S(RUNTIME), S(SOURCES), GRAMMAR_BUILD, on_done, &o) ==
@@ -206,10 +204,7 @@ static void test_grammar_fetch(Loop *loop, Arena *a, Languages *languages) {
         fprintf(stderr, "  (git is not installed: fetching a grammar not tested)\n");
         return;
     }
-    make_dir(a, ORIGIN);
-    make_dir(a, ORIGIN "/inner");
-    make_dir(a, ORIGIN "/inner/src");
-    make_dir(a, ORIGIN "/queries");
+    CHECK(test_make_tree(a, ORIGIN_DIRS, ARRAY_COUNT(ORIGIN_DIRS)));
     {
         // The grammar is in a directory of the repository, and the
         // queries at its top, as in a repository of several grammars.
@@ -303,7 +298,7 @@ void test_grammar_install(void) {
     languages_init(&languages);
     CHECK(languages_add(&languages, &tiny) == CX_OK && languages_add(&languages, &absent) == CX_OK);
     remove_tree(&a, S(ROOT)); // whatever an earlier run left
-    make_dir(&a, ROOT);
+    CHECK(test_make_tree(&a, ROOT_DIRS, ARRAY_COUNT(ROOT_DIRS)));
 
     test_grammar_build(loop, &a, &languages);
     test_grammar_fetch(loop, &a, &languages);

@@ -7,11 +7,7 @@
 #define DOC_FILE "celix_test_document.tmp"
 
 static bool text_is(Arena *scratch, const Document *d, Str want) {
-    ArenaMark mark = arena_mark(scratch);
-    Str flat;
-    bool ok = rope_to_str(scratch, d->text, &flat) == CX_OK && str_eq(flat, want);
-    arena_rewind(mark);
-    return ok;
+    return test_rope_is(scratch, d->text, want);
 }
 
 // Replaces [from, to) with `text`, as one transaction with no selection of
@@ -26,14 +22,6 @@ static Status edit(Document *d, Arena *scratch, isize from, isize to, Str text) 
     return st;
 }
 
-static bool file_is(Arena *scratch, Str path, Str want) {
-    ArenaMark mark = arena_mark(scratch);
-    Str content;
-    bool ok = test_read_file(scratch, path, &content) && str_eq(content, want);
-    arena_rewind(mark);
-    return ok;
-}
-
 static void test_document_editing(Arena *scratch, RopePool *pool) {
     Document d;
     bool moved = false;
@@ -44,8 +32,8 @@ static void test_document_editing(Arena *scratch, RopePool *pool) {
     CHECK(d.text.len == 0 && d.path.len == 0);
     CHECK(d.selection.len == 1 && range_eq(d.selection.items[0], range_point(0)));
     CHECK(!document_is_modified(&d));
-    CHECK(document_undo(&d, scratch, 1, &moved) == CX_OK && !moved);
-    CHECK(document_redo(&d, scratch, 1, &moved) == CX_OK && !moved);
+    CHECK(document_history_move(&d, scratch, 1, HISTORY_UNDO, 1, &moved) == CX_OK && !moved);
+    CHECK(document_history_move(&d, scratch, 1, HISTORY_REDO, 1, &moved) == CX_OK && !moved);
 
     // Typing: several edits, one undo step. The cursor follows the text.
     CHECK(edit(&d, scratch, 0, 0, S("h")) == CX_OK);
@@ -66,26 +54,26 @@ static void test_document_editing(Arena *scratch, RopePool *pool) {
     CHECK(text_is(scratch, &d, S("hey there")));
 
     // Undo takes back a whole step and restores the cursor; redo replays it.
-    CHECK(document_undo(&d, scratch, 30, &moved) == CX_OK && moved);
+    CHECK(document_history_move(&d, scratch, 30, HISTORY_UNDO, 1, &moved) == CX_OK && moved);
     CHECK(text_is(scratch, &d, S("hey")));
     CHECK(range_eq(d.selection.items[0], range_point(3)));
-    CHECK(document_undo(&d, scratch, 30, &moved) == CX_OK && moved);
+    CHECK(document_history_move(&d, scratch, 30, HISTORY_UNDO, 1, &moved) == CX_OK && moved);
     CHECK(text_is(scratch, &d, S("")));
     CHECK(range_eq(d.selection.items[0], range_point(0)));
     CHECK(!document_is_modified(&d)); // back where it started
-    CHECK(document_undo(&d, scratch, 30, &moved) == CX_OK && !moved);
-    CHECK(document_redo(&d, scratch, 30, &moved) == CX_OK && moved);
-    CHECK(document_redo(&d, scratch, 30, &moved) == CX_OK && moved);
+    CHECK(document_history_move(&d, scratch, 30, HISTORY_UNDO, 1, &moved) == CX_OK && !moved);
+    CHECK(document_history_move(&d, scratch, 30, HISTORY_REDO, 1, &moved) == CX_OK && moved);
+    CHECK(document_history_move(&d, scratch, 30, HISTORY_REDO, 1, &moved) == CX_OK && moved);
     CHECK(text_is(scratch, &d, S("hey there")));
     CHECK(range_eq(d.selection.items[0], range_point(9)));
-    CHECK(document_redo(&d, scratch, 30, &moved) == CX_OK && !moved);
+    CHECK(document_history_move(&d, scratch, 30, HISTORY_REDO, 1, &moved) == CX_OK && !moved);
 
     // Undo with edits not yet committed: they are recorded first, then
     // undone, so nothing typed is ever silently dropped from the history.
     CHECK(edit(&d, scratch, 0, 3, S("HEY")) == CX_OK);
-    CHECK(document_undo(&d, scratch, 40, &moved) == CX_OK && moved);
+    CHECK(document_history_move(&d, scratch, 40, HISTORY_UNDO, 1, &moved) == CX_OK && moved);
     CHECK(text_is(scratch, &d, S("hey there")));
-    CHECK(document_redo(&d, scratch, 40, &moved) == CX_OK && moved);
+    CHECK(document_history_move(&d, scratch, 40, HISTORY_REDO, 1, &moved) == CX_OK && moved);
     CHECK(text_is(scratch, &d, S("HEY there")));
 
     // Moving the cursors without editing.
@@ -139,7 +127,7 @@ static void test_document_files(Arena *scratch, RopePool *pool) {
     CHECK(document_is_modified(&d));
     CHECK(document_save(&d, scratch, 5, &err) == CX_OK);
     CHECK(!document_is_modified(&d));
-    CHECK(file_is(scratch, S(DOC_FILE), S("line one\nline two\n")));
+    CHECK(test_file_is(scratch, S(DOC_FILE), S("line one\nline two\n")));
     CHECK(!file_exists(scratch, S(DOC_FILE ".celix-tmp"))); // no stray temporary
     document_destroy(&d);
 
@@ -149,20 +137,21 @@ static void test_document_files(Arena *scratch, RopePool *pool) {
     CHECK(text_is(scratch, &d, S("line one\nline two\n")));
     CHECK(!document_is_modified(&d));
     CHECK(d.text.newlines == 2);
-    CHECK(document_undo(&d, scratch, 1, &moved) == CX_OK && !moved); // loading is not undoable
+    // Loading is not undoable.
+    CHECK(document_history_move(&d, scratch, 1, HISTORY_UNDO, 1, &moved) == CX_OK && !moved);
 
     // "Modified" tracks the saved state through undo and redo.
     CHECK(edit(&d, scratch, 0, 4, S("LINE")) == CX_OK);
     CHECK(document_commit(&d, 10) == CX_OK);
     CHECK(document_is_modified(&d));
-    CHECK(document_undo(&d, scratch, 11, &moved) == CX_OK && moved);
+    CHECK(document_history_move(&d, scratch, 11, HISTORY_UNDO, 1, &moved) == CX_OK && moved);
     CHECK(!document_is_modified(&d));
-    CHECK(document_redo(&d, scratch, 12, &moved) == CX_OK && moved);
+    CHECK(document_history_move(&d, scratch, 12, HISTORY_REDO, 1, &moved) == CX_OK && moved);
     CHECK(document_is_modified(&d));
     CHECK(document_save(&d, scratch, 13, &err) == CX_OK);
     CHECK(!document_is_modified(&d));
-    CHECK(file_is(scratch, S(DOC_FILE), S("LINE one\nline two\n")));
-    CHECK(document_undo(&d, scratch, 14, &moved) == CX_OK && moved);
+    CHECK(test_file_is(scratch, S(DOC_FILE), S("LINE one\nline two\n")));
+    CHECK(document_history_move(&d, scratch, 14, HISTORY_UNDO, 1, &moved) == CX_OK && moved);
     CHECK(document_is_modified(&d)); // now it is the undone state that differs from the file
     document_destroy(&d);
 

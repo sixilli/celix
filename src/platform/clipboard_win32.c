@@ -74,21 +74,8 @@ Status clipboard_get(Arena *a, ClipboardKind kind, Str *out, Err *err) {
     block = GetClipboardData(CF_UNICODETEXT);
     wide = block ? GlobalLock(block) : NULL;
     if (wide) {
-        usize wide_len = wcslen(wide);
-        int len = 0;
-        u8 *buf = NULL;
-        if (wide_len > INT_MAX) {
-            st = ERR(err, CX_ERR_OVERFLOW, "too much text on the clipboard");
-        } else if (wide_len > 0) {
-            len = WideCharToMultiByte(CP_UTF8, 0, wide, (int)wide_len, NULL, 0, NULL, NULL);
-            buf = len > 0 ? arena_push(a, (usize)len, 1) : NULL;
-            if (!buf) {
-                st = ERR(err, len > 0 ? CX_ERR_OOM : CX_ERR_IO, "cannot read the clipboard");
-            } else {
-                WideCharToMultiByte(CP_UTF8, 0, wide, (int)wide_len, (char *)buf, len, NULL, NULL);
-                *out = (Str){buf, len};
-            }
-        }
+        st = win32_utf8(a, wide, (isize)wcslen(wide), out);
+        if (st != CX_OK) st = ERR(err, st, "cannot read the clipboard");
         GlobalUnlock(block);
     }
     CloseClipboard();

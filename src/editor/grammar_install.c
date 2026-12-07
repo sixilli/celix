@@ -42,45 +42,31 @@ static void finish(GrammarInstall *g, Status st, const char *fmt, ...) {
 // Keeps the last line of what the program prints.
 static void on_output(void *user, Str bytes) {
     GrammarInstall *g = user;
-    isize i;
-    for (i = 0; i < bytes.len; i++) {
-        u8 c = bytes.ptr[i];
-        if (c == '\n') {
-            g->line_ended = true;
-            continue;
-        }
-        if (c < ' ') continue;
-        if (g->line_ended) { // the first character of a further line
-            g->last_len = 0;
-            g->line_ended = false;
-        }
-        if (g->last_len < (isize)sizeof g->last_line - 1) g->last_line[g->last_len++] = c;
-    }
+    last_line_feed(&g->last_line, bytes);
 }
 
 static void on_exit(void *user, i64 exit_code, bool killed) {
     GrammarInstall *g = user;
     g->process = NULL;
     if (killed || exit_code != 0) {
-        g->last_line[g->last_len] = 0;
+        const char *why = last_line_text(&g->last_line);
         finish(g, CX_ERR_IO, "%s: %s failed: %s", g->language->name, g->doing,
-               g->last_len > 0 ? (const char *)g->last_line : "it did not say why");
+               why[0] ? why : "it did not say why");
         return;
     }
     advance(g);
 }
 
 // Runs a program in `cwd`; when it ends well, the install goes on from
-// `next`. False, with the install ended, if it could not be started.
-static bool run(GrammarInstall *g, const char *doing, const Str *args, isize count, Str cwd,
-                int next) {
+// `next`. If it cannot be started the install ends.
+static void run(GrammarInstall *g, const char *doing, const Str *args, isize count, Str cwd,
+                 int next) {
     ProcessOptions options = {0};
     Err err = {0};
     Status st;
 
     g->doing = doing;
-    g->last_len = 0;
-    g->line_ended = false;
+    g->last_line = (LastLine){0};
     g->phase = next;
     options.args = args;
     options.arg_count = count;
@@ -90,9 +76,9 @@ static bool run(GrammarInstall *g, const char *doing, const Str *args, isize cou
     options.on_exit = on_exit;
     options.user = g;
     st = process_spawn(g->loop, &g->arena, &options, &g->process, &err);
-    if (st == CX_OK) return true;
-    finish(g, st, "%s: %s", g->language->name, err.msg[0] ? err.msg : status_name(st));
-    return false;
+    if (st != CX_OK) {
+        finish(g, st, "%s: %s", g->language->name, err.msg[0] ? err.msg : status_name(st));
+    }
 }
 
 // --- Fetching ---------------------------------------------------------------------
@@ -124,7 +110,7 @@ static bool already_fetched(GrammarInstall *g) {
 // here (it failed, or a program was started and the rest follows it).
 static bool prepare(GrammarInstall *g) {
     const Language *language = g->language;
-    Str git, git_dir, args[3];
+    Str git_dir, args[3];
     Status st;
 
     if (!(g->what & GRAMMAR_FETCH)) {
@@ -147,7 +133,7 @@ static bool prepare(GrammarInstall *g) {
         return true;
     }
     g->fetched = true;
-    if (os_find_program(&g->arena, S("git" CX_EXE_SUFFIX), &git) != CX_OK) {
+    if (os_find_program(&g->arena, S("git" CX_EXE_SUFFIX), &g->git) != CX_OK) {
         finish(g, CX_ERR_NOT_FOUND, "%s: fetching a grammar needs git, which is not installed",
                language->name);
         return false;
@@ -160,36 +146,31 @@ static bool prepare(GrammarInstall *g) {
         g->phase = PHASE_FETCH;
         return true;
     }
-    args[0] = git;
+    args[0] = g->git;
     args[1] = S("init");
     args[2] = S("--quiet");
-    (void)run(g, "git init", args, 3, g->source_dir, PHASE_FETCH);
+    run(g, "git init", args, 3, g->source_dir, PHASE_FETCH);
     return false;
 }
 
 static void fetch(GrammarInstall *g, bool checkout) {
-    Str git, args[6];
-    if (os_find_program(&g->arena, S("git" CX_EXE_SUFFIX), &git) != CX_OK) {
-        finish(g, CX_ERR_NOT_FOUND, "%s: fetching a grammar needs git, which is not installed",
-               g->language->name);
-        return;
-    }
-    args[0] = git;
+    Str args[6];
+    args[0] = g->git;
     if (checkout) {
         args[1] = S("checkout");
         args[2] = S("--quiet");
         args[3] = S("--force");
         args[4] = S("FETCH_HEAD");
-        (void)run(g, "git checkout", args, 5, g->source_dir, PHASE_COMPILE);
+        run(g, "git checkout", args, 5, g->source_dir, PHASE_COMPILE);
         return;
     }
     // That one commit and nothing of its history.
     args[1] = S("fetch");
     args[2] = S("--quiet");
     args[3] = S("--depth=1");
-    args[4] = (Str){(const u8 *)g->language->source, (isize)strlen(g->language->source)};
-    args[5] = (Str){(const u8 *)g->language->rev, (isize)strlen(g->language->rev)};
-    (void)run(g, "git fetch", args, 6, g->source_dir, PHASE_CHECKOUT);
+    args[4] = str_from_cstr(g->language->source);
+    args[5] = str_from_cstr(g->language->rev);
+    run(g, "git fetch", args, 6, g->source_dir, PHASE_CHECKOUT);
 }
 
 // --- Building ---------------------------------------------------------------------
@@ -204,11 +185,8 @@ static CompilerKind compiler_kind(Str program) {
     Str base = path_base(program);
     // Without ".exe", and whatever the case: "CL.EXE" is cl.
     if (base.len > 4 && base.ptr[base.len - 4] == '.') base.len -= 4;
-    if (base.len == 2 && (base.ptr[0] | 0x20) == 'c' && (base.ptr[1] | 0x20) == 'l') return COMPILER_CL;
-    if (base.len == 3 && (base.ptr[0] | 0x20) == 'z' && (base.ptr[1] | 0x20) == 'i' &&
-        (base.ptr[2] | 0x20) == 'g') {
-        return COMPILER_ZIG;
-    }
+    if (str_eq_ascii_case(base, S("cl"))) return COMPILER_CL;
+    if (str_eq_ascii_case(base, S("zig"))) return COMPILER_ZIG;
     return COMPILER_CC;
 }
 
@@ -326,7 +304,7 @@ static void compile(GrammarInstall *g) {
         finish(g, st, "%s: out of memory", language->name);
         return;
     }
-    (void)run(g, "the compiler", args, n, g->grammar_dir, PHASE_QUERIES);
+    run(g, "the compiler", args, n, g->grammar_dir, PHASE_QUERIES);
 }
 
 // Puts the grammar's own highlight query where the editor looks, unless
@@ -397,11 +375,6 @@ static void advance(GrammarInstall *g) {
     }
 }
 
-// `path` from the top of the file system, in the install's arena.
-static Status full_path(GrammarInstall *g, Str path, Str *out) {
-    return os_full_path(&g->arena, path, out);
-}
-
 Status grammar_install_start(GrammarInstall *g, Loop *loop, Language *language, Str runtime,
                              Str sources, int what, GrammarDoneFn done, void *user) {
     Str name = {(const u8 *)language->name, (isize)strlen(language->name)};
@@ -422,12 +395,12 @@ Status grammar_install_start(GrammarInstall *g, Loop *loop, Language *language, 
     g->message[0] = 0;
 
     // Full paths: the programs run in other directories than this one.
-    TRY(full_path(g, runtime, &g->runtime));
+    TRY(os_full_path(&g->arena, runtime, &g->runtime));
     TRY(path_join(&g->arena, g->runtime, S("grammars"), &grammars));
     if (sources.len == 0) {
         TRY(path_join(&g->arena, grammars, S("sources"), &sources));
     } else {
-        TRY(full_path(g, sources, &sources));
+        TRY(os_full_path(&g->arena, sources, &sources));
     }
     TRY(path_join(&g->arena, sources, name, &g->source_dir));
     g->grammar_dir = g->source_dir;

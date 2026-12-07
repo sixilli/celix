@@ -127,3 +127,12 @@ Status key_format(Key k, StrBuf *out) {
     TRY(utf8_encode(k.code, encoded, &encoded_len));
     return strbuf_append(out, (Str){encoded, encoded_len});
 }
+
+Status key_format_sequence(const Key *keys, isize count, StrBuf *out) {
+    isize i;
+    for (i = 0; i < count; i++) {
+        if (i > 0) TRY(strbuf_append_byte(out, ' '));
+        TRY(key_format(keys[i], out));
+    }
+    return CX_OK;
+}

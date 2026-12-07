@@ -1,6 +1,8 @@
 // Registers: the store, and the commands that read and write them.
 #include "editor/registers.h"
 
+#include "core/str.h"
+
 #include "editor_fixture.h"
 
 static bool holds(const Registers *r, u32 name, const char *first, isize count) {
@@ -8,7 +10,7 @@ static bool holds(const Registers *r, u32 name, const char *first, isize count) 
     isize got = 0;
     bool some = registers_get(r, name, &values, &got);
     if (count == 0) return !some && got == 0;
-    return some && got == count && str_eq(values[0], (Str){(const u8 *)first, (isize)strlen(first)});
+    return some && got == count && str_eq(values[0], str_from_cstr(first));
 }
 
 static void test_registers_store(void) {
@@ -72,8 +74,7 @@ static void test_register_commands(void) {
     static Fixture f; // too big for the stack
     Grid g;
     ViewCursor cursor = {0, 0, false};
-    CHECK(start_with(&f, "one two\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "one two\n")) return;
 
     // `"a` chooses a register for the next command, and shows in the
     // status line until then.
@@ -127,8 +128,7 @@ static void test_register_commands(void) {
 
 static void test_special_registers(void) {
     static Fixture f; // too big for the stack
-    CHECK(start_with(&f, "ab cd\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "ab cd\n")) return;
 
     // "%": the file name. "#": a number per selection. ".": the selections.
     press(&f, "\" % P");
@@ -161,8 +161,7 @@ static void test_special_registers(void) {
 
 static void test_insert_register(void) {
     static Fixture f; // too big for the stack
-    CHECK(start_with(&f, "ab cd\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "ab cd\n")) return;
     press(&f, "e y A C-r");
     CHECK(f.ed.mode == MODE_INSERT);
     press(&f, "\"");
@@ -189,8 +188,7 @@ static void test_insert_register(void) {
 // like any other, and the clipboard commands use it.
 static void test_clipboard_commands(void) {
     static Fixture f; // too big for the stack
-    CHECK(start_with(&f, "ab cd\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "ab cd\n")) return;
     CHECK(!f.ed.use_system_clipboard);
 
     press(&f, "space p");

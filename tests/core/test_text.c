@@ -22,7 +22,8 @@ static bool graphemes_match_flat(Arena *scratch, Rope r) {
         isize next = grapheme_next(flat, at);
         if (text_next_grapheme(r, at) != next) ok = false;
         if (text_prev_grapheme(r, next) != at) ok = false;
-        if (ok && text_grapheme_width(r, at, next) != grapheme_width((Str){flat.ptr + at, next - at})) {
+        if (ok && text_cluster_columns(r, at, next, 0, 8) !=
+                      grapheme_width((Str){flat.ptr + at, next - at})) {
             ok = false;
         }
         at = next;

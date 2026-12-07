@@ -117,7 +117,7 @@ void document_set_language(Document *d, Language *language) {
 
 Status document_set_path(Document *d, Str path) {
     Str copy;
-    if (path.len <= 0) return CX_ERR_INVALID_ARG;
+    ASSERT(path.len > 0);
     // Copy before resetting: `path` may be the document's own.
     {
         Arena *idle = &d->selection_arena[1 - d->selection_slot];
@@ -136,11 +136,8 @@ Status document_track_changes(Document *d) {
     if (!d->untold_arena[1].base) TRY(arena_init(&d->untold_arena[1], MB(256)));
     arena_reset(&d->untold_arena[0]);
     arena_reset(&d->untold_arena[1]);
-    rope_release(&d->untold_base);
+    document_untrack_changes(d);
     d->untold_base = rope_retain(d->text);
-    d->untold = (ChangeSet){0};
-    d->has_untold = false;
-    d->untold_lost = false;
     d->untold_tracking = true;
     return CX_OK;
 }
@@ -288,16 +285,8 @@ static Status move_to(Document *d, Arena *scratch, isize target) {
     return st;
 }
 
-// The ways of choosing a revision to move to.
-typedef enum HistoryMove {
-    HISTORY_UNDO,
-    HISTORY_REDO,
-    HISTORY_EARLIER,
-    HISTORY_LATER
-} HistoryMove;
-
-static Status history_move(Document *d, Arena *scratch, i64 now_ms, HistoryMove move, isize steps,
-                           bool *out_moved) {
+Status document_history_move(Document *d, Arena *scratch, i64 now_ms, HistoryMove move,
+                             isize steps, bool *out_moved) {
     isize target = -1;
     *out_moved = false;
     // Edits not yet recorded become a revision first, so that they are the
@@ -313,22 +302,6 @@ static Status history_move(Document *d, Arena *scratch, i64 now_ms, HistoryMove 
     TRY(move_to(d, scratch, target));
     *out_moved = true;
     return CX_OK;
-}
-
-Status document_undo(Document *d, Arena *scratch, i64 now_ms, bool *out_moved) {
-    return history_move(d, scratch, now_ms, HISTORY_UNDO, 1, out_moved);
-}
-
-Status document_redo(Document *d, Arena *scratch, i64 now_ms, bool *out_moved) {
-    return history_move(d, scratch, now_ms, HISTORY_REDO, 1, out_moved);
-}
-
-Status document_earlier(Document *d, Arena *scratch, i64 now_ms, isize steps, bool *out_moved) {
-    return history_move(d, scratch, now_ms, HISTORY_EARLIER, steps, out_moved);
-}
-
-Status document_later(Document *d, Arena *scratch, i64 now_ms, isize steps, bool *out_moved) {
-    return history_move(d, scratch, now_ms, HISTORY_LATER, steps, out_moved);
 }
 
 bool document_is_modified(const Document *d) {

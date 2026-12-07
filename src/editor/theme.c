@@ -1,5 +1,7 @@
 #include "editor/theme.h"
 
+#include "core/str.h"
+
 // The terminal's own sixteen colours and a few attributes.
 static Theme terminal_theme(void) {
     Theme t = {0};
@@ -23,10 +25,6 @@ static Theme terminal_theme(void) {
     t.diagnostic[DIAGNOSTIC_WARNING] = (Style){color_indexed(11), COLOR_DEFAULT, 0};
     t.diagnostic[DIAGNOSTIC_INFO] = (Style){color_indexed(12), COLOR_DEFAULT, 0};
     t.diagnostic[DIAGNOSTIC_HINT] = (Style){color_indexed(14), COLOR_DEFAULT, 0};
-    t.diagnostic_text[DIAGNOSTIC_ERROR] = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_UNDERLINE};
-    t.diagnostic_text[DIAGNOSTIC_WARNING] = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_UNDERLINE};
-    t.diagnostic_text[DIAGNOSTIC_INFO] = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_UNDERLINE};
-    t.diagnostic_text[DIAGNOSTIC_HINT] = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_UNDERLINE};
 
     // Source text. Kinds not named here (variables, operators, punctuation)
     // are left as plain text: colour is for what stands apart.
@@ -95,11 +93,6 @@ static Theme one_dark_theme(void) {
     t.diagnostic[DIAGNOSTIC_WARNING] = (Style){ONE_YELLOW, COLOR_DEFAULT, 0};
     t.diagnostic[DIAGNOSTIC_INFO] = (Style){ONE_BLUE, COLOR_DEFAULT, 0};
     t.diagnostic[DIAGNOSTIC_HINT] = (Style){ONE_CYAN, COLOR_DEFAULT, 0};
-    // The text keeps its colour; the underline says something is said of it.
-    t.diagnostic_text[DIAGNOSTIC_ERROR] = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_UNDERLINE};
-    t.diagnostic_text[DIAGNOSTIC_WARNING] = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_UNDERLINE};
-    t.diagnostic_text[DIAGNOSTIC_INFO] = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_UNDERLINE};
-    t.diagnostic_text[DIAGNOSTIC_HINT] = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_UNDERLINE};
 
     // Variables, parameters and punctuation are left in the text's colour.
     t.syntax[SCOPE_COMMENT] = (Style){ONE_MONO_3, COLOR_DEFAULT, ATTR_ITALIC};
@@ -126,21 +119,21 @@ static Theme one_dark_theme(void) {
     return t;
 }
 
+// The text of a diagnostic keeps its colour in both themes; the underline
+// says something is said of it.
 Theme theme_base(ThemeBase base) {
-    switch (base) {
-    case THEME_TERMINAL: return terminal_theme();
-    case THEME_ONE_DARK: break;
+    Theme t = base == THEME_TERMINAL ? terminal_theme() : one_dark_theme();
+    int i;
+    for (i = 0; i < DIAGNOSTIC_SEVERITY_COUNT; i++) {
+        t.diagnostic_text[i] = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_UNDERLINE};
     }
-    return one_dark_theme();
+    return t;
 }
 
 bool theme_base_from_name(Str name, ThemeBase *out) {
-    *out = THEME_ONE_DARK;
-    if (str_eq(name, S("one-dark"))) return true;
-    *out = THEME_TERMINAL;
-    if (str_eq(name, S("terminal"))) return true;
-    *out = THEME_ONE_DARK;
-    return false;
+    bool terminal = str_eq(name, S("terminal"));
+    *out = terminal ? THEME_TERMINAL : THEME_ONE_DARK;
+    return terminal || str_eq(name, S("one-dark"));
 }
 
 Theme theme_default(void) {
@@ -151,110 +144,49 @@ Theme theme_default(void) {
 
 // --- Names ---------------------------------------------------------------------
 
-// The styles of the interface.
-typedef enum UiStyle {
-    UI_NONE,
-    UI_TEXT,
-    UI_SELECTION,
-    UI_CURSOR,
-    UI_CURSOR_SECONDARY,
-    UI_LINE_NUMBER,
-    UI_LINE_NUMBER_CURRENT,
-    UI_PAST_END,
-    UI_STATUS,
-    UI_STATUS_MODE,
-    UI_MESSAGE,
-    UI_MESSAGE_ERROR,
-    UI_PICKER_BORDER,
-    UI_PICKER_SELECTED,
-    UI_PICKER_MATCH,
-    UI_HINT_BOX,
-    UI_HINT_BOX_KEY,
-    UI_ERROR,
-    UI_WARNING,
-    UI_INFO,
-    UI_HINT,
-    UI_DIAGNOSTIC_ERROR,
-    UI_DIAGNOSTIC_WARNING,
-    UI_DIAGNOSTIC_INFO,
-    UI_DIAGNOSTIC_HINT,
-    UI_COUNT
-} UiStyle;
-
-static Style *ui_style(Theme *t, UiStyle which) {
-    switch (which) {
-    case UI_TEXT: return &t->text;
-    case UI_SELECTION: return &t->selection;
-    case UI_CURSOR: return &t->cursor;
-    case UI_CURSOR_SECONDARY: return &t->cursor_secondary;
-    case UI_LINE_NUMBER: return &t->line_number;
-    case UI_LINE_NUMBER_CURRENT: return &t->line_number_current;
-    case UI_PAST_END: return &t->past_end;
-    case UI_STATUS: return &t->status;
-    case UI_STATUS_MODE: return &t->status_mode;
-    case UI_MESSAGE: return &t->message;
-    case UI_MESSAGE_ERROR: return &t->message_error;
-    case UI_PICKER_BORDER: return &t->picker_border;
-    case UI_PICKER_SELECTED: return &t->picker_selected;
-    case UI_PICKER_MATCH: return &t->picker_match;
-    case UI_HINT_BOX: return &t->info;
-    case UI_HINT_BOX_KEY: return &t->info_key;
-    case UI_ERROR: return &t->diagnostic[DIAGNOSTIC_ERROR];
-    case UI_WARNING: return &t->diagnostic[DIAGNOSTIC_WARNING];
-    case UI_INFO: return &t->diagnostic[DIAGNOSTIC_INFO];
-    case UI_HINT: return &t->diagnostic[DIAGNOSTIC_HINT];
-    case UI_DIAGNOSTIC_ERROR: return &t->diagnostic_text[DIAGNOSTIC_ERROR];
-    case UI_DIAGNOSTIC_WARNING: return &t->diagnostic_text[DIAGNOSTIC_WARNING];
-    case UI_DIAGNOSTIC_INFO: return &t->diagnostic_text[DIAGNOSTIC_INFO];
-    case UI_DIAGNOSTIC_HINT: return &t->diagnostic_text[DIAGNOSTIC_HINT];
-    case UI_NONE:
-    case UI_COUNT: break;
-    }
-    // Not one of the styles: a mistake in this file's own table.
-    ASSERT(which > UI_NONE && which < UI_COUNT);
-    return &t->text;
-}
-
-// A name of the interface, and the styles it stands for. A general name
-// stands for two.
+// A name of the interface, and the offsets in Theme of the styles it stands
+// for. A general name stands for two.
 typedef struct UiKey {
     const char *name;
-    UiStyle first;
-    UiStyle second; // UI_NONE if it stands for one only
+    usize first;
+    usize second; // 0 if it stands for one only: the text is never a second
 } UiKey;
+
+// The styles of Theme from `text` up to `diagnostic_text` lie in one run, which
+// is what theme_finish gives the background to.
+#define THEME_FINISH_END offsetof(Theme, diagnostic_text)
+_Static_assert(offsetof(Theme, text) == 0 &&
+                   THEME_FINISH_END == (16 + DIAGNOSTIC_SEVERITY_COUNT) * sizeof(Style),
+               "theme_finish walks the styles from text to diagnostic as one run");
 
 // A general name before the particular ones it covers.
 static const UiKey UI_KEYS[] = {
-    {"ui.text", UI_TEXT, UI_NONE},
-    {"ui.background", UI_TEXT, UI_NONE},
-    {"ui.selection", UI_SELECTION, UI_NONE},
-    {"ui.cursor", UI_CURSOR_SECONDARY, UI_CURSOR},
-    {"ui.cursor.primary", UI_CURSOR, UI_NONE},
-    {"ui.linenr", UI_LINE_NUMBER, UI_LINE_NUMBER_CURRENT},
-    {"ui.linenr.selected", UI_LINE_NUMBER_CURRENT, UI_NONE},
-    {"ui.past-end", UI_PAST_END, UI_NONE},
-    {"ui.statusline", UI_STATUS, UI_STATUS_MODE},
-    {"ui.statusline.mode", UI_STATUS_MODE, UI_NONE},
-    {"ui.message", UI_MESSAGE, UI_NONE},
-    {"ui.message.error", UI_MESSAGE_ERROR, UI_NONE},
-    {"ui.picker.border", UI_PICKER_BORDER, UI_NONE},
-    {"ui.picker.selected", UI_PICKER_SELECTED, UI_NONE},
-    {"ui.picker.match", UI_PICKER_MATCH, UI_NONE},
-    {"ui.popup.info", UI_HINT_BOX, UI_HINT_BOX_KEY},
-    {"ui.popup.info.key", UI_HINT_BOX_KEY, UI_NONE},
-    {"error", UI_ERROR, UI_NONE},
-    {"warning", UI_WARNING, UI_NONE},
-    {"info", UI_INFO, UI_NONE},
-    {"hint", UI_HINT, UI_NONE},
-    {"diagnostic.error", UI_DIAGNOSTIC_ERROR, UI_NONE},
-    {"diagnostic.warning", UI_DIAGNOSTIC_WARNING, UI_NONE},
-    {"diagnostic.info", UI_DIAGNOSTIC_INFO, UI_NONE},
-    {"diagnostic.hint", UI_DIAGNOSTIC_HINT, UI_NONE},
+    {"ui.text", offsetof(Theme, text), 0},
+    {"ui.background", offsetof(Theme, text), 0},
+    {"ui.selection", offsetof(Theme, selection), 0},
+    {"ui.cursor", offsetof(Theme, cursor_secondary), offsetof(Theme, cursor)},
+    {"ui.cursor.primary", offsetof(Theme, cursor), 0},
+    {"ui.linenr", offsetof(Theme, line_number), offsetof(Theme, line_number_current)},
+    {"ui.linenr.selected", offsetof(Theme, line_number_current), 0},
+    {"ui.past-end", offsetof(Theme, past_end), 0},
+    {"ui.statusline", offsetof(Theme, status), offsetof(Theme, status_mode)},
+    {"ui.statusline.mode", offsetof(Theme, status_mode), 0},
+    {"ui.message", offsetof(Theme, message), 0},
+    {"ui.message.error", offsetof(Theme, message_error), 0},
+    {"ui.picker.border", offsetof(Theme, picker_border), 0},
+    {"ui.picker.selected", offsetof(Theme, picker_selected), 0},
+    {"ui.picker.match", offsetof(Theme, picker_match), 0},
+    {"ui.popup.info", offsetof(Theme, info), offsetof(Theme, info_key)},
+    {"ui.popup.info.key", offsetof(Theme, info_key), 0},
+    {"error", offsetof(Theme, diagnostic[DIAGNOSTIC_ERROR]), 0},
+    {"warning", offsetof(Theme, diagnostic[DIAGNOSTIC_WARNING]), 0},
+    {"info", offsetof(Theme, diagnostic[DIAGNOSTIC_INFO]), 0},
+    {"hint", offsetof(Theme, diagnostic[DIAGNOSTIC_HINT]), 0},
+    {"diagnostic.error", offsetof(Theme, diagnostic_text[DIAGNOSTIC_ERROR]), 0},
+    {"diagnostic.warning", offsetof(Theme, diagnostic_text[DIAGNOSTIC_WARNING]), 0},
+    {"diagnostic.info", offsetof(Theme, diagnostic_text[DIAGNOSTIC_INFO]), 0},
+    {"diagnostic.hint", offsetof(Theme, diagnostic_text[DIAGNOSTIC_HINT]), 0},
 };
-
-const char *theme_ui_key_name(isize index) {
-    return index >= 0 && index < (isize)ARRAY_COUNT(UI_KEYS) ? UI_KEYS[index].name : NULL;
-}
 
 ThemeKey theme_set(Theme *t, Str key, Style style) {
     Scope scope = scope_from_exact_name(key);
@@ -275,23 +207,23 @@ ThemeKey theme_set(Theme *t, Str key, Style style) {
         return THEME_KEY_SET;
     }
     for (i = 0; i < ARRAY_COUNT(UI_KEYS); i++) {
-        Str name = {(const u8 *)UI_KEYS[i].name, (isize)strlen(UI_KEYS[i].name)};
-        if (!str_eq(key, name)) continue;
-        *ui_style(t, UI_KEYS[i].first) = style;
-        if (UI_KEYS[i].second != UI_NONE) *ui_style(t, UI_KEYS[i].second) = style;
+        if (!str_eq(key, str_from_cstr(UI_KEYS[i].name))) continue;
+        memcpy((u8 *)t + UI_KEYS[i].first, &style, sizeof style);
+        if (UI_KEYS[i].second != 0) memcpy((u8 *)t + UI_KEYS[i].second, &style, sizeof style);
         return THEME_KEY_SET;
     }
     return scope_from_name(key) != SCOPE_NONE ? THEME_KEY_FINER : THEME_KEY_UNKNOWN;
 }
 
 void theme_finish(Theme *t) {
-    int which;
+    usize at;
     if (t->text.bg == COLOR_DEFAULT) return;
-    for (which = UI_NONE + 1; which < UI_COUNT; which++) {
-        Style *style = ui_style(t, (UiStyle)which);
-        // Laid over the text, keeping its background: not given one.
-        if (which >= UI_DIAGNOSTIC_ERROR && which <= UI_DIAGNOSTIC_HINT) continue;
-        if (style->bg == COLOR_DEFAULT) style->bg = t->text.bg;
+    for (at = 0; at < THEME_FINISH_END; at += sizeof(Style)) {
+        Style style;
+        memcpy(&style, (u8 *)t + at, sizeof style);
+        if (style.bg != COLOR_DEFAULT) continue;
+        style.bg = t->text.bg;
+        memcpy((u8 *)t + at, &style, sizeof style);
     }
 }
 
@@ -310,14 +242,6 @@ static const ColorName COLOR_NAMES[] = {
     {"grey", 8},          {"light-grey", 7},
 };
 
-// The value of a hexadecimal digit, or -1.
-static int hex_digit(u8 c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
 bool theme_color_from_name(Str name, Color *out) {
     usize i;
     isize k;
@@ -325,7 +249,7 @@ bool theme_color_from_name(Str name, Color *out) {
     if (str_eq(name, S("default"))) return true;
     for (i = 0; i < ARRAY_COUNT(COLOR_NAMES); i++) {
         const char *known = COLOR_NAMES[i].name;
-        if (str_eq(name, (Str){(const u8 *)known, (isize)strlen(known)})) {
+        if (str_eq(name, str_from_cstr(known))) {
             *out = color_indexed(COLOR_NAMES[i].index);
             return true;
         }
@@ -333,7 +257,7 @@ bool theme_color_from_name(Str name, Color *out) {
     if (name.len == 7 && name.ptr[0] == '#') {
         int digits[6];
         for (k = 0; k < 6; k++) {
-            digits[k] = hex_digit(name.ptr[k + 1]);
+            digits[k] = str_hex_digit(name.ptr[k + 1]);
             if (digits[k] < 0) return false;
         }
         *out = color_rgb((u8)(digits[0] * 16 + digits[1]), (u8)(digits[2] * 16 + digits[3]),
@@ -368,7 +292,7 @@ bool theme_attr_from_name(Str name, u32 *out) {
     *out = 0;
     for (i = 0; i < ARRAY_COUNT(ATTR_NAMES); i++) {
         const char *known = ATTR_NAMES[i].name;
-        if (str_eq(name, (Str){(const u8 *)known, (isize)strlen(known)})) {
+        if (str_eq(name, str_from_cstr(known))) {
             *out = ATTR_NAMES[i].attr;
             return true;
         }

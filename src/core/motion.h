@@ -19,9 +19,6 @@ isize motion_left(Rope r, isize pos, isize count);
 
 // --- Within the line ---------------------------------------------------------
 
-isize motion_line_start(Rope r, isize pos);
-// End of the line's text, before its line break.
-isize motion_line_end(Rope r, isize pos);
 // The first character that is not a space or tab; the end of the line if
 // there is none.
 isize motion_first_nonblank(Rope r, isize pos);
@@ -50,6 +47,11 @@ isize motion_up(Rope r, isize pos, isize count, i32 tab_width, isize *goal_colum
 // `pos` moved past any line breaks directly ahead of it (or, not `forward`,
 // directly behind it): where a word motion from `pos` really starts.
 isize motion_skip_line_breaks(Rope r, isize pos, bool forward);
+
+// `pos` moved forward (or backward) over code points whose text_word_kind
+// is `kind`.
+isize motion_skip_forward(Rope r, isize pos, bool big, int kind);
+isize motion_skip_backward(Rope r, isize pos, bool big, int kind);
 
 // Start of the next word after `pos`.
 isize motion_next_word_start(Rope r, isize pos, bool big);

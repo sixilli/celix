@@ -105,9 +105,7 @@ static void test_jumps_list(void) {
 static void test_jump_commands(void) {
     static Fixture f; // too big for the stack
     int i;
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
     press(&f, "i");
     for (i = 0; i < 9; i++) type(&f, "line\n"); // lines start at 0, 5, 10...
     type(&f, "needle\n");
@@ -175,9 +173,7 @@ static void test_jump_commands(void) {
 
 static void test_jumps_between_buffers(void) {
     static Fixture f; // too big for the stack
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
     press(&f, "i");
     type(&f, "first buffer");
     press(&f, "esc g h l l");

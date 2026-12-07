@@ -1,20 +1,29 @@
 // The theme's names, colours and attributes, apart from any file.
 #include "editor/theme.h"
 
+#include "core/str.h"
+
 #include "test.h"
 
 static Color color_of(const char *name) {
     Color c = color_rgb(1, 2, 3); // something no name gives
-    bool ok = theme_color_from_name((Str){(const u8 *)name, (isize)strlen(name)}, &c);
+    bool ok = theme_color_from_name(str_from_cstr(name), &c);
     return ok ? c : color_rgb(9, 9, 9);
 }
 
 static bool is_color(const char *name) {
     Color c;
-    return theme_color_from_name((Str){(const u8 *)name, (isize)strlen(name)}, &c);
+    return theme_color_from_name(str_from_cstr(name), &c);
 }
 
 void test_theme(void) {
+    static const char *const UI_NAMES[] = {
+        "ui.text", "ui.background", "ui.selection", "ui.cursor", "ui.cursor.primary",
+        "ui.linenr", "ui.linenr.selected", "ui.past-end", "ui.statusline",
+        "ui.statusline.mode", "ui.message", "ui.message.error", "ui.picker.border",
+        "ui.picker.selected", "ui.picker.match", "ui.popup.info", "ui.popup.info.key",
+        "error", "warning", "info", "hint", "diagnostic.error", "diagnostic.warning",
+        "diagnostic.info", "diagnostic.hint"};
     static const char *const ATTRS[] = {"bold", "dim", "italic", "underlined", "reversed", "crossed_out"};
     const Style marker = {color_indexed(200), color_indexed(201), ATTR_ITALIC};
     Theme t = theme_base(THEME_TERMINAL);
@@ -37,7 +46,7 @@ void test_theme(void) {
 
     // Attributes: each name its own bit.
     for (i = 0; i < (isize)ARRAY_COUNT(ATTRS); i++) {
-        CHECK(theme_attr_from_name((Str){(const u8 *)ATTRS[i], (isize)strlen(ATTRS[i])}, &attr));
+        CHECK(theme_attr_from_name(str_from_cstr(ATTRS[i]), &attr));
         CHECK(attr != 0 && (attr & all) == 0 && (attr & ~(u32)ATTR_ALL) == 0);
         all |= attr;
     }
@@ -49,21 +58,19 @@ void test_theme(void) {
     for (scope = SCOPE_NONE + 1; scope < SCOPE_COUNT; scope++) {
         const char *name = scope_name((Scope)scope);
         Theme before = t;
-        CHECK(theme_set(&t, (Str){(const u8 *)name, (isize)strlen(name)}, marker) == THEME_KEY_SET);
+        CHECK(theme_set(&t, str_from_cstr(name), marker) == THEME_KEY_SET);
         CHECK(style_eq(t.syntax[scope], marker));
         before.syntax[scope] = marker;
         CHECK(memcmp(&before, &t, sizeof t) == 0);
     }
-    // Every name of the interface is one that can be set.
-    for (i = 0; theme_ui_key_name(i); i++) {
-        const char *name = theme_ui_key_name(i);
-        // The interface's own, and the styles of what language servers say.
-        CHECK(strncmp(name, "ui.", 3) == 0 || strncmp(name, "diagnostic.", 11) == 0 ||
-              strcmp(name, "error") == 0 || strcmp(name, "warning") == 0 ||
-              strcmp(name, "info") == 0 || strcmp(name, "hint") == 0);
-        CHECK(theme_set(&t, (Str){(const u8 *)name, (isize)strlen(name)}, marker) == THEME_KEY_SET);
+    // Every name of the interface can be set, and changes the theme.
+    for (i = 0; i < (isize)ARRAY_COUNT(UI_NAMES); i++) {
+        Theme fresh = theme_base(THEME_TERMINAL);
+        Theme base = fresh;
+        CHECK(theme_set(&fresh, str_from_cstr(UI_NAMES[i]), marker) == THEME_KEY_SET);
+        CHECK(memcmp(&base, &fresh, sizeof fresh) != 0);
+        CHECK(theme_set(&t, str_from_cstr(UI_NAMES[i]), marker) == THEME_KEY_SET);
     }
-    CHECK(i >= 12 && theme_ui_key_name(-1) == NULL && theme_ui_key_name(i + 1) == NULL);
     // And with all of them set, no style of the interface is as it was.
     CHECK(style_eq(t.selection, marker) && style_eq(t.cursor, marker));
     CHECK(style_eq(t.cursor_secondary, marker) && style_eq(t.line_number, marker));

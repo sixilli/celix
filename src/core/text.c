@@ -122,13 +122,6 @@ Str text_slice(Rope r, isize from, isize to, u8 *buf, isize cap) {
     return trim_partial_codepoint((Str){buf, cap});
 }
 
-i32 text_grapheme_width(Rope r, isize from, isize to) {
-    // The width is settled by the first few code points, so a prefix is
-    // enough for a cluster too long for the buffer.
-    u8 buf[64];
-    return grapheme_width(text_slice(r, from, to, buf, (isize)sizeof buf));
-}
-
 // ---------------------------------------------------------------------------
 // Lines
 // ---------------------------------------------------------------------------
@@ -158,7 +151,10 @@ isize text_cluster_columns(Rope r, isize from, isize to, isize column, i32 tab_w
     if (to - from == 1 && rope_byte_at(r, from) == TAB_BYTE) {
         return tab_width > 0 ? tab_width - column % tab_width : 1;
     }
-    return text_grapheme_width(r, from, to);
+    // The width is settled by the first few code points, so a prefix is
+    // enough for a cluster too long for the buffer.
+    u8 buf[64];
+    return grapheme_width(text_slice(r, from, to, buf, (isize)sizeof buf));
 }
 
 isize text_column_at(Rope r, isize at, i32 tab_width) {
@@ -190,6 +186,16 @@ isize text_at_column(Rope r, isize line_start, isize column, i32 tab_width) {
 // ---------------------------------------------------------------------------
 // Character classes
 // ---------------------------------------------------------------------------
+
+int text_word_kind(u32 codepoint, bool big) {
+    switch (text_char_class(codepoint)) {
+    case CHAR_EOL: return TEXT_WORD_BREAK;
+    case CHAR_SPACE: return TEXT_WORD_BLANK;
+    case CHAR_WORD: return 1;
+    case CHAR_PUNCT: return big ? 1 : 2;
+    }
+    return 0;
+}
 
 CharClass text_char_class(u32 codepoint) {
     utf8proc_category_t cat;

@@ -80,8 +80,4 @@ MUST_CHECK Status history_changes_to(const History *h, isize target, Arena *a,
 // Makes `target` (a valid revision index) the current revision.
 void history_move_to(History *h, isize target);
 
-// Both steps at once, for callers with nothing to apply in between.
-MUST_CHECK Status history_jump(History *h, isize target, Arena *a, ChangeSet *out_changes,
-                               const Selection **out_selection);
-
 #endif

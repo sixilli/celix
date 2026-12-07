@@ -51,13 +51,6 @@ void tty_platform_restore(const TtyState *state) {
     (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved); // nothing useful to do if this fails
 }
 
-void tty_raw_leave(TtyState *state) {
-    if (!state->saved) return;
-    tty_guard_disarm();
-    tty_platform_restore(state);
-    state->saved = false;
-}
-
 void tty_platform_write_raw(const u8 *bytes, isize len) {
     // One attempt: this runs while the process is dying. write() is one of
     // the calls allowed in a signal handler.

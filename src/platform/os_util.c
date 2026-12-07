@@ -5,23 +5,6 @@
 #include "core/path.h"
 #include "core/str.h"
 
-// True if `name` says where it is: it has a directory in it.
-static bool has_directory(Str name) {
-    isize i;
-    for (i = 0; i < name.len; i++) {
-        if (path_is_sep(name.ptr[i])) return true;
-    }
-    return false;
-}
-
-// `name` where it stands, or on PATH: one candidate spelling.
-static Status find_exact(Arena *a, Str name, Str *out) {
-    *out = (Str){0};
-    if (!has_directory(name)) return os_find_program(a, name, out);
-    if (!os_is_executable_file(a, name)) return CX_ERR_NOT_FOUND;
-    return str_copy(a, name, out);
-}
-
 // The endings of the programs that can be started, as opposed to opened
 // with something else (.vbs, .js, .py are in PATHEXT on many machines).
 static bool can_start(Str ending) {
@@ -53,20 +36,27 @@ Status os_find_command(Arena *a, Str name, Str *out) {
     Str endings = {0}, path_var = {0}, dir;
     isize cursor = 0;
     Status st;
+    bool has_directory = path_base(name).len != name.len;
 
     *out = (Str){0};
     if (name.len == 0) return CX_ERR_NOT_FOUND;
     // Anywhere but Windows, or a name that has an ending of its own: as
     // given. (On Windows a file with no ending is no program.)
     if (!CX_BACKSLASH_IS_SEP || path_extension(name).len > 0) {
-        st = find_exact(a, name, out);
+        if (!has_directory) {
+            st = os_find_program(a, name, out);
+        } else if (!os_is_executable_file(a, name)) {
+            st = CX_ERR_NOT_FOUND;
+        } else {
+            st = str_copy(a, name, out);
+        }
         if (st != CX_ERR_NOT_FOUND || !CX_BACKSLASH_IS_SEP) return st;
     }
     // Windows: as the command interpreter looks, a directory at a time,
     // and in each, the name with each ending that it may have, in the
     // user's order (PATHEXT), or the usual one.
     if (os_env_get(a, S("PATHEXT"), &endings) != CX_OK) endings = S(".COM;.EXE;.BAT;.CMD");
-    if (has_directory(name)) return find_in(a, (Str){0}, name, endings, out);
+    if (has_directory) return find_in(a, (Str){0}, name, endings, out);
     if (os_env_get(a, S("PATH"), &path_var) != CX_OK) return CX_ERR_NOT_FOUND;
     while (path_list_next(path_var, &cursor, &dir)) {
         st = find_in(a, dir, name, endings, out);

@@ -29,6 +29,7 @@ int main(void) {
     test_textobject();
     test_motion();
     test_key();
+    test_last_line();
     test_input();
     test_grid();
     test_os();

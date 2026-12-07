@@ -306,16 +306,12 @@ static ParseResult parse_csi(InputParser *p, const u8 *buf, isize len, bool flus
 // Escape sequences
 // ---------------------------------------------------------------------------
 
-// Keys sent as ESC O <letter> (SS3), by terminals in "application" mode.
-static u32 ss3_key(u8 b) {
-    return csi_letter_key(b);
-}
-
 // `buf` starts with ESC.
 static ParseResult parse_escape(InputParser *p, const u8 *buf, isize len, bool flush,
                                 isize *consumed, InputEvent *out) {
     ParseResult r;
     isize n = 0;
+    u32 key;
 
     if (len == 1) {
         if (!flush) return PARSE_NEED_MORE;
@@ -331,7 +327,9 @@ static ParseResult parse_escape(InputParser *p, const u8 *buf, isize len, bool f
             return emit_key(out, 'O', KEY_MOD_ALT);
         }
         *consumed = 3;
-        if (ss3_key(buf[2])) return emit_key(out, ss3_key(buf[2]), 0);
+        // Keys sent as ESC O <letter> (SS3), by terminals in "application" mode.
+        key = csi_letter_key(buf[2]);
+        if (key) return emit_key(out, key, 0);
         return emit_unknown(out, buf, 3);
     case ESC:
         // Two in a row: the first is the Escape key, the second starts
@@ -368,12 +366,11 @@ static ParseResult parse_one(InputParser *p, const u8 *buf, isize len, bool flus
 
 static const u8 PASTE_END[] = {ESC, '[', '2', '0', '1', '~'};
 
-static bool emit_paste(InputEvent *out, const u8 *text, isize len, bool end) {
+static void emit_paste(InputEvent *out, const u8 *text, isize len, bool end) {
     *out = (InputEvent){0};
     out->kind = INPUT_PASTE;
     out->text = (Str){text, len};
     out->paste_end = end;
-    return true;
 }
 
 // Inside a paste everything is text, up to the end marker. `pending` holds a
@@ -385,10 +382,10 @@ static bool paste_next(InputParser *p, Str *input, InputEvent *out) {
             isize n = esc ? (isize)(esc - input->ptr) : input->len;
             if (n > 0) {
                 // Text up to the next ESC, straight from the input.
-                bool ok = emit_paste(out, input->ptr, n, false);
+                emit_paste(out, input->ptr, n, false);
                 input->ptr += n;
                 input->len -= n;
-                return ok;
+                return true;
             }
         }
         // Collect what may be the end marker, a byte at a time.
@@ -400,7 +397,7 @@ static bool paste_next(InputParser *p, Str *input, InputEvent *out) {
             // the match is itself an ESC, it may start the real marker.
             bool restart = p->pending[p->pending_len - 1] == ESC && p->pending_len > 1;
             isize n = restart ? p->pending_len - 1 : p->pending_len;
-            bool ok = emit_paste(out, p->pending, n, false);
+            emit_paste(out, p->pending, n, false);
             // The event's text stays in `pending` until the next call; the
             // ESC kept for a restart is put back in front of the input by
             // rewinding it one byte, which is always possible here.
@@ -409,12 +406,13 @@ static bool paste_next(InputParser *p, Str *input, InputEvent *out) {
                 input->len++;
             }
             p->pending_len = 0;
-            return ok;
+            return true;
         }
         if (p->pending_len == (i32)sizeof PASTE_END) {
             p->pending_len = 0;
             p->in_paste = false;
-            return emit_paste(out, NULL, 0, true);
+            emit_paste(out, NULL, 0, true);
+            return true;
         }
     }
     return false;
@@ -463,14 +461,10 @@ bool input_parser_next(InputParser *p, Str *input, InputEvent *out) {
                 input->len--;
                 continue;
             }
-            if (consumed < p->pending_len) {
-                // What is left moves to the front, over any text the event
-                // points at; no event that leaves a remainder needs its text.
-                out->text = (Str){0};
-                pending_drop(p, consumed);
-            } else {
-                p->pending_len = 0;
-            }
+            // What is left moves to the front, over any text the event
+            // points at; no event that leaves a remainder needs its text.
+            if (consumed < p->pending_len) out->text = (Str){0};
+            pending_drop(p, consumed);
             if (r == PARSE_EVENT) return true;
             continue;
         }
@@ -507,19 +501,14 @@ bool input_parser_flush(InputParser *p, InputEvent *out) {
     while (p->pending_len > 0) {
         if (p->in_paste) {
             // A partial end marker that never completed was text.
-            bool ok = emit_paste(out, p->pending, p->pending_len, false);
+            emit_paste(out, p->pending, p->pending_len, false);
             p->pending_len = 0;
-            return ok;
+            return true;
         }
         r = parse_one(p, p->pending, p->pending_len, true, &consumed, out);
         ASSERT(r != PARSE_NEED_MORE && consumed > 0);
-        if (r == PARSE_NEED_MORE || consumed <= 0) consumed = p->pending_len; // never loop
-        if (consumed < p->pending_len) {
-            out->text = (Str){0};
-            pending_drop(p, consumed);
-        } else {
-            p->pending_len = 0;
-        }
+        if (consumed < p->pending_len) out->text = (Str){0};
+        pending_drop(p, consumed);
         if (r == PARSE_EVENT) return true;
     }
     return false;

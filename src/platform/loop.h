@@ -79,10 +79,6 @@ MUST_CHECK Status loop_timer_start(Loop *l, u64 delay_ms, u64 repeat_ms, LoopTim
 // from inside `fn`. The pointer must not be used afterwards.
 void loop_timer_cancel(LoopTimer *t);
 
-// Calls `fn(user)` once, on the next turn of the loop, and cleans up after
-// itself. For work that must not run inside the current callback.
-MUST_CHECK Status loop_defer(Loop *l, LoopTimerFn fn, void *user, Err *err);
-
 // Timers currently allocated, for leak checks.
 isize loop_live_timers(const Loop *l);
 

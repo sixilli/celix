@@ -1,6 +1,7 @@
 #include "core/selection.h"
 
 #include "core/array.h"
+#include "core/sort.h"
 
 // Order by start, then by end.
 static bool range_less(Range a, Range b) {
@@ -9,31 +10,11 @@ static bool range_less(Range a, Range b) {
     return range_to(a) < range_to(b);
 }
 
-static void sift_down(Range *items, isize root, isize end) {
-    for (;;) {
-        isize child = 2 * root + 1;
-        Range tmp;
-        if (child >= end) return;
-        if (child + 1 < end && range_less(items[child], items[child + 1])) child++;
-        if (!range_less(items[root], items[child])) return;
-        tmp = items[root];
-        items[root] = items[child];
-        items[child] = tmp;
-        root = child;
-    }
-}
-
-// Heapsort: in place, no extra memory, and no bad cases. Selections are
-// almost always sorted already, in which case this is never reached.
-static void sort_ranges(Range *items, isize count) {
-    isize i;
-    for (i = count / 2 - 1; i >= 0; i--) sift_down(items, i, count);
-    for (i = count - 1; i > 0; i--) {
-        Range tmp = items[0];
-        items[0] = items[i];
-        items[i] = tmp;
-        sift_down(items, 0, i);
-    }
+static int compare_ranges(const void *a, const void *b, void *ctx) {
+    Range x = *(const Range *)a, y = *(const Range *)b;
+    (void)ctx;
+    if (range_less(x, y)) return -1;
+    return range_less(y, x) ? 1 : 0;
 }
 
 // For a at or before b in sort order.
@@ -51,7 +32,7 @@ void selection_normalize(Selection *s) {
     for (i = 1; i < s->len && sorted; i++) {
         if (range_less(s->items[i], s->items[i - 1])) sorted = false;
     }
-    if (!sorted) sort_ranges(s->items, s->len);
+    if (!sorted) sort_array(s->items, s->len, sizeof s->items[0], compare_ranges, NULL);
 
     for (i = 1; i < s->len; i++) {
         Range a = s->items[last], b = s->items[i];

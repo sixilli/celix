@@ -64,13 +64,13 @@ static Status bind_defaults(Editor *ed, Err *err) {
 
 #define DEFAULT_TAB_WIDTH 4
 #define CONFIG_FILE_MAX_BYTES MB(4)
+// How long a frame spends matching a picker's list before it is drawn
+// with the list as it was and the matching carried on afterwards.
+#define PICKER_SLICE_NS 4000000U
 // How long a frame will wait for the text to be parsed. With an event
 // loop, a parse that needs longer goes on in the background, so the wait
 // is kept short; without one (tests, mostly) it is this or nothing, and
 // the document is left as plain text if it is not enough.
-// How long a frame spends matching a picker's list before it is drawn
-// with the list as it was and the matching carried on afterwards.
-#define PICKER_SLICE_NS 4000000U
 #define PARSE_BUDGET_MS 50
 #define PARSE_BUDGET_ALONE_MS 500
 
@@ -161,17 +161,10 @@ Status editor_load_config(Editor *ed, Str path, Err *err) {
     }
 
     st = file_read_all(ed->scratch, chosen, (isize)CONFIG_FILE_MAX_BYTES, &text, &read_err);
-    if (st == CX_ERR_NOT_FOUND) {
-        // No configuration file is the ordinary case, unless one was named.
-        if (path.len > 0) {
-            editor_message(ed, true, "%s", read_err.msg);
-        }
-        arena_rewind(mark);
-        return CX_OK;
-    }
     if (st != CX_OK) {
-        // Unreadable: say so and carry on with the defaults.
-        editor_message(ed, true, "%s", read_err.msg);
+        // No configuration file is the ordinary case, unless one was named;
+        // otherwise say so and carry on with the defaults.
+        if (st != CX_ERR_NOT_FOUND || path.len > 0) editor_message(ed, true, "%s", read_err.msg);
         arena_rewind(mark);
         return CX_OK;
     }
@@ -426,6 +419,21 @@ Status editor_open(Editor *ed, Str path, Err *err) {
     return CX_OK;
 }
 
+Status editor_select(Editor *ed, const Range *ranges, isize count, isize primary) {
+    Selection next;
+    TRY(selection_from_ranges(ed->scratch, ranges, count, primary, &next));
+    return document_set_selection(ed->doc, &next);
+}
+
+Status editor_go_to_file(Editor *ed, Str path) {
+    Err err = {0};
+    Status st;
+    TRY(editor_record_jump(ed));
+    st = editor_open(ed, path, &err);
+    if (st != CX_OK) editor_message(ed, true, "%s", err.msg[0] ? err.msg : status_name(st));
+    return st;
+}
+
 isize editor_buffer_index(const Editor *ed, const Buffer *b) {
     isize i;
     for (i = 0; i < ed->buffer_count; i++) {
@@ -469,7 +477,6 @@ Status editor_jump(Editor *ed, bool forward, isize count) {
     Jump jump;
     Buffer *target = NULL;
     Range *ranges;
-    Selection selection;
     bool moved;
     isize i;
 
@@ -496,9 +503,7 @@ Status editor_jump(Editor *ed, bool forward, isize count) {
         isize len = ed->doc->text.len;
         ranges[i] = range_new(r.anchor < len ? r.anchor : len, r.head < len ? r.head : len);
     }
-    TRY(selection_from_ranges(ed->scratch, ranges, jump.selection.len, jump.selection.primary,
-                              &selection));
-    return document_set_selection(ed->doc, &selection);
+    return editor_select(ed, ranges, jump.selection.len, jump.selection.primary);
 }
 
 isize editor_modified_count(const Editor *ed) {
@@ -730,28 +735,23 @@ void editor_handle_paste(Editor *ed, Str text) {
     ed->next_key = NULL;
     if (text.len == 0) return;
 
-    if (ed->mode == MODE_PROMPT) {
-        // The command line is one line: stop at the first line break.
+    if (ed->mode == MODE_PROMPT || ed->mode == MODE_PICKER) {
+        // Both are one line: stop at the first line break. What does not fit
+        // in the picker's query ends the paste.
         while (at < text.len) {
             Utf8Decoded d = utf8_decode(text, at);
             if (d.codepoint == '\n' || d.codepoint == '\r') break;
-            if (d.valid && d.codepoint >= ' ') prompt_insert(ed, d.codepoint);
-            at += d.len;
-        }
-        prompt_changed(ed);
-        return;
-    }
-    if (ed->mode == MODE_PICKER) {
-        while (at < text.len) {
-            Utf8Decoded d = utf8_decode(text, at);
-            if (d.codepoint == '\n' || d.codepoint == '\r') break;
-            if (d.valid && d.codepoint >= ' ' &&
-                !utf8_append(ed->picker.query, PICKER_QUERY_MAX, &ed->picker.query_len,
-                             d.codepoint)) {
-                break;
+            if (d.valid && d.codepoint >= ' ') {
+                if (ed->mode == MODE_PROMPT) {
+                    prompt_insert(ed, d.codepoint);
+                } else if (!utf8_append(ed->picker.query, PICKER_QUERY_MAX,
+                                        &ed->picker.query_len, d.codepoint)) {
+                    break;
+                }
             }
             at += d.len;
         }
+        if (ed->mode == MODE_PROMPT) prompt_changed(ed);
         return;
     }
     st = command_insert_text(ed, text);
@@ -928,9 +928,6 @@ Status editor_find_runtime(Editor *ed) {
     return st;
 }
 
-// Brings the syntax tree of the document on screen up to date. Whatever
-// goes wrong leaves the text plain, and is said once: the tree and the
-// language each remember that they are not to be tried again.
 // The picker's list is being matched a piece at a time: time for the next
 // piece, and a frame to show how far it has got.
 static void on_picker_slice(void *user) {
@@ -946,7 +943,6 @@ static void on_picker_slice(void *user) {
 // so that typing is never held up by matching.
 static void refresh_picker(Editor *ed) {
     bool done = true;
-    Err err = {0};
     Status st = picker_filter_for(&ed->picker, ed->loop ? PICKER_SLICE_NS : 0, &done);
     if (st != CX_OK) {
         editor_message(ed, true, "picker: %s", status_name(st));
@@ -955,8 +951,8 @@ static void refresh_picker(Editor *ed) {
     if (done || ed->picker_timer) return;
     // Failing to arrange the next piece leaves the list as it is until
     // the next key, which will try again.
-    st = loop_timer_start(ed->loop, 0, 0, on_picker_slice, ed, &ed->picker_timer, &err);
-    if (st != CX_OK) ed->picker_timer = NULL;
+    st = loop_timer_start(ed->loop, 0, 0, on_picker_slice, ed, &ed->picker_timer, NULL);
+    (void)st;
 }
 
 // A parse in the background has finished: the frame can have colour now.
@@ -964,6 +960,9 @@ static void on_parsed(void *user) {
     editor_wake(user);
 }
 
+// Brings the syntax tree of the document on screen up to date. Whatever
+// goes wrong leaves the text plain, and is said once: the tree and the
+// language each remember that they are not to be tried again.
 static void refresh_syntax(Editor *ed) {
     SyntaxBackground background = {ed->loop, on_parsed, ed};
     Err err = {0};

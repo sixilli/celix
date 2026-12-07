@@ -14,6 +14,7 @@
 #define CELIX_EDITOR_GLOBAL_SEARCH_H
 
 #include "base/base.h"
+#include "core/last_line.h"
 #include "platform/process.h"
 
 typedef struct Editor Editor;
@@ -33,9 +34,7 @@ typedef struct GlobalSearch {
     isize partial_len;
     bool overlong; // the line being read is too long, and is being skipped
     // The last line ripgrep printed as an error, to show if it fails.
-    u8 error[200];
-    isize error_len;
-    bool error_ended; // that line is complete: another would replace it
+    LastLine error;
 } GlobalSearch;
 
 // Starts a search for `pattern` in the files below `root`, ending any

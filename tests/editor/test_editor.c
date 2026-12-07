@@ -2,6 +2,7 @@
 // command line, and files.
 #include "editor/editor.h"
 
+#include "core/str.h"
 #include "platform/file.h"
 
 #include "editor_fixture.h"
@@ -12,9 +13,7 @@
 
 static void test_typing_and_undo(void) {
     static Fixture f; // too big for the stack
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
 
     CHECK(f.ed.mode == MODE_NORMAL && text_is(&f, "") && sel_is(&f, "0-0"));
     CHECK(!document_is_modified(f.ed.doc));
@@ -64,9 +63,7 @@ static void test_typing_and_undo(void) {
 
 static void test_movement(void) {
     static Fixture f; // too big for the stack
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
 
     press(&f, "i");
     type(&f, "hello world\nsecond line\n");
@@ -159,9 +156,7 @@ static void test_movement(void) {
 
 static void test_editing(void) {
     static Fixture f; // too big for the stack
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
 
     press(&f, "i");
     type(&f, "foo bar baz");
@@ -233,16 +228,12 @@ static void test_editing(void) {
 static void test_multiple_cursors(void) {
     static Fixture f; // too big for the stack
     Range ranges[3] = {{0, 1}, {4, 5}, {8, 9}};
-    Selection sel;
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
 
     press(&f, "i");
     type(&f, "aaa\nbbb\nccc\n");
     press(&f, "esc");
-    CHECK(selection_from_ranges(&f.check, ranges, 3, 1, &sel) == CX_OK);
-    CHECK(document_set_selection(f.ed.doc, &sel) == CX_OK);
+    CHECK(editor_select(&f.ed, ranges, 3, 1) == CX_OK);
     CHECK(sel_is(&f, "0-1 4-5* 8-9"));
 
     // Every command applies to every cursor.
@@ -265,8 +256,7 @@ static void test_multiple_cursors(void) {
     press(&f, "g g");
     CHECK(sel_is(&f, "0-1"));
 
-    CHECK(selection_from_ranges(&f.check, ranges, 3, 2, &sel) == CX_OK);
-    CHECK(document_set_selection(f.ed.doc, &sel) == CX_OK);
+    CHECK(editor_select(&f.ed, ranges, 3, 2) == CX_OK);
     press(&f, "x d");
     CHECK(text_is(&f, ""));
     press(&f, "u");
@@ -283,9 +273,7 @@ static void test_screen(void) {
     ViewCursor cursor = {0, 0, false};
     i32 cx = -1, cy = -1;
     int i;
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
 
     // An empty document.
     CHECK(draw(&f, &g, &cursor));
@@ -386,9 +374,7 @@ static void test_command_line(void) {
     static Fixture f; // too big for the stack
     Grid g;
     ViewCursor cursor = {0, 0, false};
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
 
     // Typing on the command line: shown at the bottom with a bar cursor,
     // and none of it reaches the text.
@@ -460,10 +446,7 @@ static void test_command_line(void) {
 static void test_files_and_quit(void) {
     static Fixture f; // too big for the stack
     Err err = {0};
-    Str content;
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
     test_remove_file(&f.check, S(EDITOR_FILE));
     test_remove_file(&f.check, S(EDITOR_FILE "2"));
 
@@ -482,8 +465,7 @@ static void test_files_and_quit(void) {
     command(&f, "w");
     CHECK(!f.ed.message_is_error && strstr(f.ed.message, "Wrote 11 bytes") != NULL);
     CHECK(!document_is_modified(f.ed.doc));
-    arena_reset(&f.check);
-    CHECK(test_read_file(&f.check, S(EDITOR_FILE), &content) && str_eq(content, S("saved text\n")));
+    CHECK(test_file_is(&f.check, S(EDITOR_FILE), S("saved text\n")));
 
     // :q refuses while there are unsaved changes; :q! does not.
     press(&f, "g e i");
@@ -507,15 +489,13 @@ static void test_files_and_quit(void) {
     press(&f, "g g i # esc");
     command(&f, "x");
     CHECK(f.ed.quit);
-    arena_reset(&f.check);
-    CHECK(test_read_file(&f.check, S(EDITOR_FILE), &content) && str_eq(content, S("#saved text\nmore")));
+    CHECK(test_file_is(&f.check, S(EDITOR_FILE), S("#saved text\nmore")));
 
     // :w with a name saves there and makes it the document's file.
     f.ed.quit = false;
     command(&f, "write " EDITOR_FILE "2");
     CHECK(str_eq(f.ed.doc->path, S(EDITOR_FILE "2")) && !document_is_modified(f.ed.doc));
-    arena_reset(&f.check);
-    CHECK(test_read_file(&f.check, S(EDITOR_FILE "2"), &content) && str_eq(content, S("#saved text\nmore")));
+    CHECK(test_file_is(&f.check, S(EDITOR_FILE "2"), S("#saved text\nmore")));
     // A save that fails leaves the editor running, even for :wq.
     command(&f, "wq no_such_directory_celix/file.txt");
     CHECK(!f.ed.quit && f.ed.message_is_error);
@@ -525,10 +505,8 @@ static void test_files_and_quit(void) {
     fixture_end(&f);
 
     // Opening the file that was written.
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
-    CHECK(editor_open(&f.ed, S(EDITOR_FILE), &err) == CX_OK);
+    if (!fixture_start(&f)) return;
+    CHECK(editor_go_to_file(&f.ed, S(EDITOR_FILE)) == CX_OK);
     CHECK(text_is(&f, "#saved text\nmore") && !document_is_modified(f.ed.doc));
     CHECK(sel_is(&f, "0-0"));
     press(&f, "l");
@@ -549,7 +527,7 @@ static void test_command_table(void) {
             ok = 0;
             continue;
         }
-        if (command_find((Str){(const u8 *)c->name, (isize)strlen(c->name)}) != i) ok = 0; // unique
+        if (command_find(str_from_cstr(c->name)) != i) ok = 0; // unique
         for (j = 0; c->name[j]; j++) {
             if (!((c->name[j] >= 'a' && c->name[j] <= 'z') || c->name[j] == '_')) ok = 0;
         }
@@ -558,7 +536,7 @@ static void test_command_table(void) {
     CHECK(command_find(S("no_such_command")) == -1);
     for (i = 0; i < default_binding_count(); i++) {
         const DefaultBinding *b = default_binding_at(i);
-        if (command_find((Str){(const u8 *)b->command, (isize)strlen(b->command)}) < 0) ok = 0;
+        if (command_find(str_from_cstr(b->command)) < 0) ok = 0;
         if (b->modes == 0 || b->modes >= (1U << MODE_COUNT)) ok = 0;
     }
     CHECK(ok);

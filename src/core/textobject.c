@@ -1,54 +1,26 @@
 #include "core/textobject.h"
 
+#include "core/motion.h"
 #include "core/text.h"
 
 // --- Words -------------------------------------------------------------------------
 
-// What a word is made of, for telling where one stops: blanks are one
-// kind, and with `big` everything that is not blank is another.
-static int kind_of(u32 codepoint, bool big) {
-    switch (text_char_class(codepoint)) {
-    case CHAR_EOL: return -1;
-    case CHAR_SPACE: return 0;
-    case CHAR_WORD: return 1;
-    case CHAR_PUNCT: return big ? 1 : 2;
-    }
-    return 0;
-}
-
-// Where the run of `kind` that holds `pos` starts and ends.
-static void run_of(Rope r, isize pos, int kind, bool big, isize *out_from, isize *out_to) {
-    isize from = pos, to = pos;
-    while (from > 0) {
-        isize before = text_prev_codepoint(r, from);
-        if (kind_of(text_codepoint_at(r, before).codepoint, big) != kind) break;
-        from = before;
-    }
-    while (to < r.len) {
-        Utf8Decoded d = text_codepoint_at(r, to);
-        if (kind_of(d.codepoint, big) != kind) break;
-        to += d.len;
-    }
-    *out_from = from;
-    *out_to = to;
-}
-
 bool textobject_word(Rope r, isize pos, bool big, bool around, isize *out_from, isize *out_to) {
-    isize from, to, blank_from, blank_to;
+    isize from, to, blank_to;
     int kind;
     *out_from = *out_to = pos;
     if (pos < 0 || pos >= r.len) return false;
-    kind = kind_of(text_codepoint_at(r, pos).codepoint, big);
-    if (kind < 0) return false;
-    run_of(r, pos, kind, big, &from, &to);
-    if (around && kind != 0) {
+    kind = text_word_kind(text_codepoint_at(r, pos).codepoint, big);
+    if (kind == TEXT_WORD_BREAK) return false;
+    from = motion_skip_backward(r, pos, big, kind);
+    to = motion_skip_forward(r, pos, big, kind);
+    if (around && kind != TEXT_WORD_BLANK) {
         // The blanks after it; failing those, the blanks before.
-        run_of(r, to, 0, big, &blank_from, &blank_to);
+        blank_to = motion_skip_forward(r, to, big, TEXT_WORD_BLANK);
         if (blank_to > to) {
             to = blank_to;
         } else {
-            run_of(r, from, 0, big, &blank_from, &blank_to);
-            from = blank_from;
+            from = motion_skip_backward(r, from, big, TEXT_WORD_BLANK);
         }
     }
     *out_from = from;

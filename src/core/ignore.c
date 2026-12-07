@@ -2,6 +2,7 @@
 
 #include "core/array.h"
 #include "core/glob.h"
+#include "core/str.h"
 
 // Turns one line of an ignore file into a rule. False if the line holds
 // none.
@@ -58,7 +59,7 @@ static bool rule_matches(const IgnoreRule *rule, Str path, bool is_dir) {
     if (rule->base.len > 0) {
         // Only what lies below the rule's directory.
         if (path.len <= rule->base.len || path.ptr[rule->base.len] != '/' ||
-            memcmp(path.ptr, rule->base.ptr, (usize)rule->base.len) != 0) {
+            !str_starts_with(path, rule->base)) {
             return false;
         }
         rel = (Str){path.ptr + rule->base.len + 1, path.len - rule->base.len - 1};

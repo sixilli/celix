@@ -92,17 +92,11 @@ u64 clock_process_age_ns(void) {
 }
 
 Status os_env_get(Arena *a, Str name, Str *out) {
-    wchar_t wname[64];
-    wchar_t *wval;
-    int wname_len;
+    wchar_t *wname, *wval;
     DWORD need, got;
 
     *out = (Str){0};
-    if (name.len <= 0 || name.len >= (isize)ARRAY_COUNT(wname)) return CX_ERR_INVALID_ARG;
-    wname_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)name.ptr,
-                                    (int)name.len, wname, (int)ARRAY_COUNT(wname) - 1);
-    if (wname_len <= 0) return CX_ERR_INVALID_ARG;
-    wname[wname_len] = 0;
+    TRY(win32_wide_path(a, name, &wname));
 
     need = GetEnvironmentVariableW(wname, NULL, 0); // counts the terminator
     if (need <= 1) return CX_ERR_NOT_FOUND;

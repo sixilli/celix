@@ -2,6 +2,8 @@
 
 #include "test.h"
 
+static const u8 BIG[MB(1)] = {0};
+
 void test_strbuf(void) {
     Arena a;
     StrBuf b;
@@ -43,9 +45,7 @@ void test_strbuf(void) {
     CHECK(arena_init(&a, KB(64)) == CX_OK);
     strbuf_init(&b, &a);
     CHECK(strbuf_append(&b, S("keep")) == CX_OK);
-    CHECK(strbuf_reserve(&b, MB(1)) == CX_ERR_OOM);
-    CHECK(strbuf_reserve(&b, -1) == CX_ERR_INVALID_ARG);
-    CHECK(strbuf_reserve(&b, PTRDIFF_MAX) == CX_ERR_OVERFLOW);
+    CHECK(strbuf_append(&b, (Str){BIG, sizeof BIG}) == CX_ERR_OOM);
     CHECK(str_eq(strbuf_str(&b), S("keep")));
 
     arena_destroy(&a);

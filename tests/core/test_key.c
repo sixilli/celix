@@ -88,6 +88,16 @@ void test_key(void) {
     CHECK(rejected(S("\xC3")));      // not a whole character
     CHECK(rejected(S("\xFF")));
 
+    {
+        Key seq[3] = {key_new('g', 0), key_new('q', KEY_MOD_CTRL), key_new(KEY_UP, 0)};
+        StrBuf buf;
+        strbuf_init(&buf, &a);
+        CHECK(key_format_sequence(seq, 3, &buf) == CX_OK);
+        CHECK(str_eq(strbuf_str(&buf), S("g C-q up")));
+        strbuf_init(&buf, &a);
+        CHECK(key_format_sequence(seq, 0, &buf) == CX_OK && buf.len == 0);
+    }
+
     // Normalising on its own.
     CHECK(key_eq(key_normalize(key_new('q', KEY_MOD_SHIFT)), key_new('Q', 0)));
     CHECK(key_eq(key_normalize(key_new(KEY_UP, KEY_MOD_SHIFT)), key_new(KEY_UP, KEY_MOD_SHIFT)));

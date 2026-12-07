@@ -220,9 +220,3 @@ Status term_encode_leave(const TermCaps *caps, const TermModes *modes, StrBuf *o
                                 CSI "?25h"
                                 CSI "?1049l"));
 }
-
-Status term_encode_queries(StrBuf *out) {
-    return strbuf_append(out, S(CSI "?u"        // kitty keyboard flags
-                                CSI "?2026$p"   // is synchronised output supported?
-                                CSI "c"));      // device attributes: always answered
-}

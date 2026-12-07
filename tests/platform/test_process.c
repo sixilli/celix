@@ -2,6 +2,7 @@
 // The child is tests/child.c, built alongside.
 #include "platform/process.h"
 
+#include "core/str.h"
 #include "core/strbuf.h"
 #include "platform/file.h"
 
@@ -77,17 +78,12 @@ static bool run(Run *r, Loop *loop, Arena *a, const Str *args, isize count) {
     return loop_run(loop) == CX_OK && r->exits == 1 && !r->failed;
 }
 
-static void stop_loop(void *user) {
-    loop_stop(user);
-}
-
 // Lets the loop run for about `ms`, whatever else it is waiting for.
 static void wait_ms(Loop *loop, u64 ms) {
-    LoopTimer *timer = NULL;
-    Err err = {0};
-    CHECK(loop_timer_start(loop, ms, 0, stop_loop, loop, &timer, &err) == CX_OK);
+    TestTimeout limit;
+    CHECK(test_timeout_start(&limit, loop, ms));
     CHECK(loop_run(loop) == CX_OK);
-    if (timer) loop_timer_cancel(timer);
+    test_timeout_cancel(&limit);
 }
 
 // What it printed, with line endings as "\n" whatever the system's are.
@@ -339,7 +335,7 @@ void test_process(void) {
                                               "a^b",     "x & calc"};
             usize b;
             for (b = 0; b < ARRAY_COUNT(BAD); b++) {
-                args[1] = (Str){(const u8 *)BAD[b], (isize)strlen(BAD[b])};
+                args[1] = str_from_cstr(BAD[b]);
                 r = (Run){0};
                 CHECK(process_spawn(loop, &a, &o, &r.process, &err) == CX_ERR_INVALID_ARG);
                 CHECK(r.process == NULL && strstr(err.msg, "batch file") != NULL);

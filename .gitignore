@@ -4,3 +4,4 @@ compile_commands.json
 .vscode/
 AGENTS.md
 CLAUDE.md
+agents/

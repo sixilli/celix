@@ -9,8 +9,7 @@
 
 static void test_search_next_and_prev(void) {
     static Fixture f; // too big for the stack
-    CHECK(start_with(&f, SAMPLE));
-    if (!f.ready) return;
+    if (!start_with(&f, SAMPLE)) return;
 
     // Before anything has been searched for.
     press(&f, "n");
@@ -81,9 +80,7 @@ static void test_search_preview(void) {
     Grid g;
     ViewCursor cursor = {0, 0, false};
     int i;
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
     press(&f, "i");
     for (i = 0; i < 40; i++) type(&f, "line\n");
     type(&f, "needle\n");
@@ -132,8 +129,7 @@ static void test_search_preview(void) {
 
 static void test_search_extend(void) {
     static Fixture f; // too big for the stack
-    CHECK(start_with(&f, SAMPLE));
-    if (!f.ready) return;
+    if (!start_with(&f, SAMPLE)) return;
     // In select mode each match joins the selection and becomes primary.
     press(&f, "v /");
     type(&f, "foo");
@@ -151,8 +147,7 @@ static void test_search_extend(void) {
 
 static void test_search_selection(void) {
     static Fixture f; // too big for the stack
-    CHECK(start_with(&f, "foo food foo\na.c abc a.c\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "foo food foo\na.c abc a.c\n")) return;
 
     // "*": the selection, as a whole word where it is one.
     press(&f, "e *");
@@ -188,8 +183,7 @@ static void test_search_selection(void) {
 
 static void test_select_and_split(void) {
     static Fixture f; // too big for the stack
-    CHECK(start_with(&f, SAMPLE));
-    if (!f.ready) return;
+    if (!start_with(&f, SAMPLE)) return;
 
     // Select every match inside the selection.
     press(&f, "% s");
@@ -235,8 +229,7 @@ static void test_select_and_split(void) {
     fixture_end(&f);
 
     // Split at every match: what lies between is selected.
-    CHECK(start_with(&f, "a, b,c\n,x"));
-    if (!f.ready) return;
+    if (!start_with(&f, "a, b,c\n,x")) return;
     press(&f, "x S");
     CHECK(f.ed.prompt_kind == PROMPT_SPLIT);
     type(&f, ",\\s*");
@@ -252,8 +245,7 @@ static void test_select_and_split(void) {
 
 static void test_keep_and_remove(void) {
     static Fixture f; // too big for the stack
-    CHECK(start_with(&f, "one\ntwo\nthree\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "one\ntwo\nthree\n")) return;
     press(&f, "% S");
     type(&f, "\\n");
     press(&f, "enter");
@@ -287,9 +279,7 @@ static void test_keep_and_remove(void) {
 
 static void test_search_limits(void) {
     static Fixture f; // too big for the stack
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
     // An empty document.
     press(&f, "/");
     type(&f, "a");

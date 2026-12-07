@@ -9,7 +9,6 @@
 // Appends a retain or delete, merging with a preceding step of the same kind.
 static Status push_span(Arena *a, ChangeSet *cs, ChangeKind kind, isize n) {
     ChangeOp op = {kind, n, NULL};
-    if (n < 0) return CX_ERR_INVALID_ARG;
     if (n == 0) return CX_OK;
     if (cs->len > 0 && cs->items[cs->len - 1].kind == kind) {
         cs->items[cs->len - 1].len += n;
@@ -73,7 +72,6 @@ static Status insert_slot(Arena *a, ChangeSet *cs, isize len, u8 **out_text) {
 
 Status changeset_insert(Arena *a, ChangeSet *cs, Str text) {
     u8 *dst;
-    if (text.len < 0) return CX_ERR_INVALID_ARG;
     if (text.len == 0) return CX_OK;
     TRY(insert_slot(a, cs, text.len, &dst));
     memcpy(dst, text.ptr, (usize)text.len);
@@ -84,7 +82,6 @@ Status changeset_from_edits(Arena *a, isize doc_len, const TextEdit *edits, isiz
                             ChangeSet *out) {
     isize pos = 0, i;
     *out = (ChangeSet){0};
-    if (doc_len < 0 || count < 0) return CX_ERR_INVALID_ARG;
     for (i = 0; i < count; i++) {
         TextEdit e = edits[i];
         if (e.from < pos || e.to < e.from || e.to > doc_len) {
@@ -231,7 +228,6 @@ Status changeset_compose(Arena *a, const ChangeSet *first, const ChangeSet *seco
         if (!opa && !opb) break;
         // Lengths were checked above, so the two run out together.
         ASSERT(opa && opb);
-        if (!opa || !opb) return CX_ERR_INVALID_ARG;
 
         // `opa` produces a stretch of Y (retain or insert) and `opb`
         // consumes one (retain or delete). Handle the part they share.

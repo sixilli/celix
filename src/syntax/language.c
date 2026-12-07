@@ -119,25 +119,12 @@ Status languages_add_runtime_dir(Languages *l, Str dir) {
     return CX_OK;
 }
 
-// True if `word` is one of the words of `list`, which are separated by
-// single spaces.
-static bool list_has(const char *list, Str word) {
-    const char *at = list;
-    while (*at) {
-        const char *end = at;
-        while (*end && *end != ' ') end++;
-        if (str_eq((Str){(const u8 *)at, end - at}, word)) return true;
-        at = *end ? end + 1 : end;
-    }
-    return false;
-}
-
 Language *languages_for_path(Languages *l, Str path) {
     Str extension = path_extension(path);
     isize i;
     if (extension.len == 0) return NULL;
     for (i = 0; i < l->count; i++) {
-        if (list_has(l->items[i].file_types, extension)) return &l->items[i];
+        if (str_has_word(str_from_cstr(l->items[i].file_types), extension)) return &l->items[i];
     }
     return NULL;
 }
@@ -146,7 +133,7 @@ Language *languages_by_name(Languages *l, Str name) {
     isize i;
     for (i = 0; i < l->count; i++) {
         const char *item = l->items[i].name;
-        if (str_eq((Str){(const u8 *)item, (isize)strlen(item)}, name)) return &l->items[i];
+        if (str_eq(str_from_cstr(item), name)) return &l->items[i];
     }
     return NULL;
 }
@@ -248,7 +235,7 @@ static Status add_predicate(Languages *l, const TSQuery *query, const TSQueryPre
 
     if (count == 0 || steps[0].type != TSQueryPredicateStepTypeString) return CX_OK;
     name = query_string(query, steps[0].value_id);
-    if (name.len > 4 && memcmp(name.ptr, "not-", 4) == 0) {
+    if (name.len > 4 && str_starts_with(name, S("not-"))) {
         p.negated = true;
         name = (Str){name.ptr + 4, name.len - 4};
     }
@@ -291,8 +278,6 @@ static Status add_predicate(Languages *l, const TSQuery *query, const TSQueryPre
     return ARRAY_PUSH(&l->arena, out, &p);
 }
 
-// Reads the highlight query, if the language has one, and works out what
-// each of its captures and predicates means.
 // Finds one of the language's query files in the runtime directories and
 // compiles it. `*out` is NULL, and that is not an error, if the language
 // has no such file; `*out_path`, in `scratch`, is where it was found.
@@ -305,7 +290,7 @@ static Status load_query(const Languages *l, const Language *language, Arena *sc
 
     *out = NULL;
     parts[0] = S("queries");
-    parts[1] = (Str){(const u8 *)language->name, (isize)strlen(language->name)};
+    parts[1] = str_from_cstr(language->name);
     parts[2] = file;
     TRY(find_in_runtime(l, scratch, parts, 3, out_path));
     if (out_path->len == 0) return CX_OK;
@@ -316,7 +301,7 @@ static Status load_query(const Languages *l, const Language *language, Arena *sc
     // the other's goes first, and the two are read as one.
     if (language->inherits[0]) {
         Str before, joined;
-        parts[1] = (Str){(const u8 *)language->inherits, (isize)strlen(language->inherits)};
+        parts[1] = str_from_cstr(language->inherits);
         TRY(find_in_runtime(l, scratch, parts, 3, &base_path));
         if (base_path.len == 0) {
             return ERR(err, CX_ERR_NOT_FOUND,
@@ -366,7 +351,9 @@ static Status load_textobjects(Languages *l, Language *language, Arena *scratch,
         for (object = 0; object < LANGUAGE_OBJECT_COUNT; object++) {
             isize n = (isize)strlen(NAMES[object]);
             Str form;
-            if (name.len <= n + 1 || memcmp(name.ptr, NAMES[object], (usize)n) != 0) continue;
+            if (name.len <= n + 1 || !str_starts_with(name, str_from_cstr(NAMES[object]))) {
+                continue;
+            }
             if (name.ptr[n] != '.') continue;
             form = (Str){name.ptr + n + 1, name.len - n - 1};
             if (str_eq(form, S("around"))) language->object_capture[i] = (u8)(1 + 2 * object);
@@ -376,6 +363,8 @@ static Status load_textobjects(Languages *l, Language *language, Arena *scratch,
     return CX_OK;
 }
 
+// Reads the highlight query, if the language has one, and works out what
+// each of its captures and predicates means.
 static Status load_highlights(Languages *l, Language *language, Arena *scratch, Err *err) {
     Str path;
     u32 i, p;
@@ -403,12 +392,12 @@ static Status load_highlights(Languages *l, Language *language, Arena *scratch, 
             ts_query_predicates_for_pattern(language->highlights, p, &count);
         for (i = 0; i < count; i++) {
             if (steps[i].type != TSQueryPredicateStepTypeDone) continue;
-            if (add_predicate(l, language->highlights, steps + start, i - start,
-                              &language->predicates[p], err) != CX_OK) {
-                // Say where; the reason is already in `err`.
-                Err reason = err ? *err : (Err){0};
-                return ERR(err, CX_ERR_INVALID_ARG, "%.*s: %s", (int)path.len,
-                           (const char *)path.ptr, reason.msg);
+            Err reason = {0};
+            Status st = add_predicate(l, language->highlights, steps + start, i - start,
+                                      &language->predicates[p], &reason);
+            if (st != CX_OK) {
+                return ERR(err, st, "%.*s: %s", (int)path.len, (const char *)path.ptr,
+                           reason.msg[0] ? reason.msg : status_name(st));
             }
             start = i + 1;
         }

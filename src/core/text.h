@@ -27,8 +27,6 @@ isize text_prev_codepoint(Rope r, isize at);
 isize text_next_grapheme(Rope r, isize at);
 // Start of the cluster ending at `at`; 0 if `at` is at the start.
 isize text_prev_grapheme(Rope r, isize at);
-// Display width (0, 1 or 2) of the cluster occupying [from, to).
-i32 text_grapheme_width(Rope r, isize from, isize to);
 
 // Clusters longer than this many bytes are split, so that no input can make
 // a single step unbounded. Real text is nowhere near it.
@@ -76,6 +74,13 @@ typedef enum CharClass {
 } CharClass;
 
 CharClass text_char_class(u32 codepoint);
+
+// What kind of thing a word motion sees at a code point: TEXT_WORD_BLANK for
+// spaces and tabs, TEXT_WORD_BREAK for line breaks, otherwise a value shared
+// by characters that belong to the same kind of word. With `big`, all
+// non-blank characters are one kind.
+enum { TEXT_WORD_BREAK = -1, TEXT_WORD_BLANK = 0 };
+int text_word_kind(u32 codepoint, bool big);
 
 // The upper- or lower-case form of a code point; the code point itself if
 // it has none. One code point in, one out: the few characters whose other

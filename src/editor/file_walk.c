@@ -80,9 +80,8 @@ static Status walk_dir(Walker *w, Str rel, int depth, Err *err) {
         Str child;
         if (e->name.len == 0 || e->name.ptr[0] == '.') continue; // hidden
         if (rel.len > 0) {
-            Str with_slash;
-            TRY(str_concat(w->scratch, rel, S("/"), &with_slash));
-            TRY(str_concat(w->scratch, with_slash, e->name, &child));
+            Str parts[2] = {rel, e->name};
+            TRY(str_join(w->scratch, parts, 2, S("/"), &child));
         } else {
             child = e->name;
         }

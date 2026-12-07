@@ -28,7 +28,6 @@ typedef struct FileListing {
     Editor *editor;
     Job *job;
     bool running;
-    bool wanted; // false once the picker it was for has gone
     // The worker's, from when the job starts until it is done.
     Arena arena;
     Arena scratch;

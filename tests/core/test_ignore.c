@@ -1,9 +1,11 @@
 #include "core/ignore.h"
 
+#include "core/str.h"
+
 #include "test.h"
 
 static bool ignored(const IgnoreSet *set, const char *path, bool is_dir) {
-    return ignore_matches(set, (Str){(const u8 *)path, (isize)strlen(path)}, is_dir);
+    return ignore_matches(set, str_from_cstr(path), is_dir);
 }
 
 void test_ignore(void) {

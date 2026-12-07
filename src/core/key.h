@@ -84,4 +84,8 @@ MUST_CHECK Status key_parse(Str text, Key *out);
 // gives back the same key.
 MUST_CHECK Status key_format(Key k, StrBuf *out);
 
+// Appends the notation for each of the `count` keys, one space between
+// neighbours and none before the first, whatever `out` already holds.
+MUST_CHECK Status key_format_sequence(const Key *keys, isize count, StrBuf *out);
+
 #endif

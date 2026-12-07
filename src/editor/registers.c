@@ -1,16 +1,16 @@
 #include "editor/registers.h"
 
+#include "core/str.h"
+
 // Waste is tolerated up to this much, plus as much again as is in use.
 #define REGISTERS_SLACK KB(256)
 
 Status registers_init(Registers *r) {
     memset(r, 0, sizeof *r);
     TRY(arena_init(&r->arena[0], GB(1)));
-    if (arena_init(&r->arena[1], GB(1)) != CX_OK) {
-        arena_destroy(&r->arena[0]);
-        return CX_ERR_OOM;
-    }
-    return CX_OK;
+    Status st = arena_init(&r->arena[1], GB(1));
+    if (st != CX_OK) arena_destroy(&r->arena[0]);
+    return st;
 }
 
 void registers_destroy(Registers *r) {
@@ -43,15 +43,7 @@ static Status copy_values(Arena *a, const Str *values, isize count, Str **out) {
     if (count == 0) return CX_OK;
     copy = ARENA_ARRAY(a, Str, count);
     if (!copy) return CX_ERR_OOM;
-    for (i = 0; i < count; i++) {
-        u8 *bytes = NULL;
-        if (values[i].len > 0) {
-            bytes = arena_push(a, (usize)values[i].len, 1);
-            if (!bytes) return CX_ERR_OOM;
-            memcpy(bytes, values[i].ptr, (usize)values[i].len);
-        }
-        copy[i] = (Str){bytes, values[i].len};
-    }
+    for (i = 0; i < count; i++) TRY(str_copy(a, values[i], &copy[i]));
     *out = copy;
     return CX_OK;
 }
@@ -62,7 +54,6 @@ static Status compact(Registers *r) {
     Arena *to = &r->arena[1 - r->live];
     Str *moved[REGISTERS_MAX];
     isize i, n = r->len;
-    ASSERT(n >= 0 && n <= REGISTERS_MAX);
     arena_reset(to);
     for (i = 0; i < n; i++) TRY(copy_values(to, r->slots[i].values, r->slots[i].count, &moved[i]));
     for (i = 0; i < n; i++) r->slots[i].values = moved[i];

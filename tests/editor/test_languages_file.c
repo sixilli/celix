@@ -13,7 +13,7 @@
 
 static bool apply(Languages *l, Arena *scratch, const char *toml, LanguagesFileReport *report) {
     *report = (LanguagesFileReport){0};
-    return languages_file_apply(l, scratch, S("test.toml"), (Str){(const u8 *)toml, (isize)strlen(toml)},
+    return languages_file_apply(l, scratch, S("test.toml"), str_from_cstr(toml),
                                 report) == CX_OK;
 }
 
@@ -46,7 +46,7 @@ static void test_languages_file_shipped(void) {
         CHECK(strlen(lang->rev) == 40);
         CHECK(lang->state == LANGUAGE_UNLOADED);
         if (lang->inherits[0]) {
-            CHECK(languages_by_name(&l, (Str){(const u8 *)lang->inherits, (isize)strlen(lang->inherits)}));
+            CHECK(languages_by_name(&l, str_from_cstr(lang->inherits)));
         }
     }
     CHECK(languages_for_path(&l, S("a/b/main.c")) == languages_by_name(&l, S("c")));
@@ -148,6 +148,21 @@ static void test_languages_file_problems(void) {
     arena_destroy(&scratch);
 }
 
+static const char *const HINT_FILES[] = {
+    USER_RUNTIME "/",
+    USER_RUNTIME "/languages.toml=",
+    "celix_hint_probe.c=",
+    "celix_hint_probe.rs=",
+};
+
+static const char *const INSTALL_FILES[] = {
+    USER_RUNTIME "/",
+    USER_RUNTIME "/languages.toml=",
+    USER_RUNTIME "/grammars/",
+    USER_RUNTIME "/grammars/sources/",
+    USER_RUNTIME "/grammars/sources/nosource/",
+};
+
 // A file of the user's own adds languages and changes those that came
 // with celix; and the editor says, once, that a grammar can be had.
 static void test_languages_file_in_editor(void) {
@@ -157,9 +172,7 @@ static void test_languages_file_in_editor(void) {
     Language *rust, *mine;
     Status st;
 
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
     st = dir_create(&f.check, S(USER_RUNTIME));
     CHECK(st == CX_OK || st == CX_ERR_EXISTS);
     CHECK(test_write_file(&f.check, S(USER_RUNTIME "/languages.toml"),
@@ -204,20 +217,8 @@ static void test_languages_file_in_editor(void) {
     f.ed.message[0] = 0;
     CHECK(draw(&f, &g, &cursor) && message_text(&f, "No grammar for rust"));
 
-    st = file_remove(&f.check, S("celix_hint_probe.rs"));
-    CHECK(st == CX_OK);
-    st = file_remove(&f.check, S("celix_hint_probe.c"));
-    CHECK(st == CX_OK);
-    st = file_remove(&f.check, S(USER_RUNTIME "/languages.toml"));
-    CHECK(st == CX_OK);
-    st = dir_remove(&f.check, S(USER_RUNTIME));
-    CHECK(st == CX_OK);
+    CHECK(test_remove_tree(&f.check, HINT_FILES, ARRAY_COUNT(HINT_FILES)));
     fixture_end(&f);
-}
-
-static void count_wake(void *user) {
-    int *wakes = user;
-    (*wakes)++;
 }
 
 // ":grammar-install" in the editor: what it says when it cannot start, and
@@ -225,15 +226,9 @@ static void count_wake(void *user) {
 // itself is tests/editor/test_grammar_install.c's.)
 static void test_grammar_install_command(void) {
     static Fixture f; // too big for the stack
-    Arena loop_arena; // the loop outlives the editor, so it is not in the fixture's
-    Loop *loop = NULL;
-    Err err = {0};
     Status st;
-    int wakes = 0;
 
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
     // No runtime directory, no event loop: nothing to install into or with.
     command(&f, "grammar-install rust");
     CHECK(f.ed.message_is_error && message_text(&f, "no language called 'rust'"));
@@ -246,10 +241,7 @@ static void test_grammar_install_command(void) {
     command(&f, "grammar-install rust");
     CHECK(f.ed.message_is_error && message_text(&f, "not available here"));
 
-    CHECK(arena_init(&loop_arena, MB(4)) == CX_OK);
-    CHECK(loop_create(&loop_arena, &loop, &err) == CX_OK);
-    if (!loop) return;
-    editor_attach_loop(&f.ed, loop, count_wake, &wakes);
+    if (!fixture_attach_loop(&f, NULL, NULL)) return;
     // Names that are not languages, and a file that is in none.
     command(&f, "grammar-install cobol");
     CHECK(f.ed.message_is_error && message_text(&f, "no language called 'cobol'"));
@@ -270,26 +262,11 @@ static void test_grammar_install_command(void) {
     CHECK(str_eq(editor_install_dir(&f.ed), S(USER_RUNTIME)));
     command(&f, "grammar-install nosource");
     CHECK(f.ed.message_is_error && message_text(&f, "nosource: languages.toml does not say where"));
-    CHECK(!f.ed.grammar_install.running && wakes >= 1);
-    CHECK(loop_run(loop) == CX_OK);
+    CHECK(!f.ed.grammar_install.running && f.wakes >= 1);
+    CHECK(loop_run(f.loop) == CX_OK);
 
-    {
-        // What the attempt left: the directories it made before it knew.
-        static const char *const DIRS[] = {USER_RUNTIME "/grammars/sources/nosource",
-                                           USER_RUNTIME "/grammars/sources", USER_RUNTIME "/grammars"};
-        usize i;
-        for (i = 0; i < ARRAY_COUNT(DIRS); i++) {
-            st = dir_remove(&f.check, (Str){(const u8 *)DIRS[i], (isize)strlen(DIRS[i])});
-            CHECK(st == CX_OK || st == CX_ERR_NOT_FOUND);
-        }
-    }
-    st = file_remove(&f.check, S(USER_RUNTIME "/languages.toml"));
-    CHECK(st == CX_OK);
-    st = dir_remove(&f.check, S(USER_RUNTIME));
-    CHECK(st == CX_OK);
+    CHECK(test_remove_tree(&f.check, INSTALL_FILES, ARRAY_COUNT(INSTALL_FILES)));
     fixture_end(&f);
-    loop_destroy(loop);
-    arena_destroy(&loop_arena);
 }
 
 void test_languages_file(void) {

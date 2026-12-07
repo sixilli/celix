@@ -151,14 +151,6 @@ void grid_fill(Grid *g, i32 x, i32 y, i32 width, i32 height, Style style) {
     }
 }
 
-void grid_restyle(Grid *g, i32 x, i32 y, i32 width, i32 height, Style style) {
-    i32 row, col;
-    if (!clip(g, &x, &y, &width, &height)) return;
-    for (row = y; row < y + height; row++) {
-        for (col = x; col < x + width; col++) grid_cell(g, col, row)->style = style;
-    }
-}
-
 // --- Boxes -----------------------------------------------------------------------
 
 Status grid_put_rule(Grid *g, i32 x, i32 y, i32 width, GridRule kind, Str label, Str tail,

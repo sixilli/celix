@@ -458,8 +458,8 @@ Status syntax_highlight(Syntax *s, Arena *a, Rope text, isize from, isize to, u8
             continue;
         }
         if (scope == SCOPE_NONE) continue;
-        if (start < from) start = from;
-        if (end > to) end = to;
+        start = num_max(start, from);
+        end = num_min(end, to);
         for (i = start - from; i < end - from; i++) {
             bool over = scopes[i] == SCOPE_NONE || len < painted_len[i] ||
                         (len == painted_len[i] && match.pattern_index >= painted_pattern[i]);

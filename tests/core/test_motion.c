@@ -1,5 +1,7 @@
 #include "core/motion.h"
 
+#include "core/text.h"
+
 #include "test.h"
 
 #define E_ACUTE "e\xCC\x81"
@@ -51,14 +53,14 @@ void test_motion(void) {
     //                            0         1         2
     //                            0123456789012345 6789012345
     CHECK(rope_from_str(&pool, S("  \tindented line\n\nplain\n   "), &r) == CX_OK);
-    CHECK(motion_line_start(r, 7) == 0);
-    CHECK(motion_line_end(r, 7) == 16);
+    CHECK(text_line_start(r, 7) == 0);
+    CHECK(text_line_end(r, 7) == 16);
     CHECK(motion_first_nonblank(r, 12) == 3);
     CHECK(motion_first_nonblank(r, 0) == 3);
     CHECK(motion_first_nonblank(r, 17) == 17); // empty line
     CHECK(motion_first_nonblank(r, 20) == 18);
     CHECK(motion_first_nonblank(r, 24) == 27); // only blanks: the end of the line
-    CHECK(motion_line_start(r, 27) == 24 && motion_line_end(r, 24) == 27);
+    CHECK(text_line_start(r, 27) == 24 && text_line_end(r, 24) == 27);
     rope_release(&r);
 
     // --- Between lines: the goal column survives short lines ---
@@ -134,7 +136,7 @@ void test_motion(void) {
     CHECK(motion_next_word_start(r, 0, false) == 0);
     CHECK(motion_prev_word_start(r, 0, false) == 0);
     CHECK(motion_next_word_end(r, 0, false) == 0);
-    CHECK(motion_line_start(r, 0) == 0 && motion_line_end(r, 0) == 0);
+    CHECK(text_line_start(r, 0) == 0 && text_line_end(r, 0) == 0);
     CHECK(rope_from_str(&pool, S("  \n  "), &r) == CX_OK);
     CHECK(motion_next_word_start(r, 0, false) == 2);
     CHECK(motion_next_word_end(r, 0, false) == 2);

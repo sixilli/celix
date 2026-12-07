@@ -7,13 +7,6 @@
 
 typedef ARRAY_OF(Range) RangeList;
 
-// The whole document as one string in scratch memory. PCRE2 matches against
-// contiguous text only, so every use of a pattern starts with this copy; see
-// the README (Search) for what that costs and what could replace it.
-static Status flatten(Editor *ed, Str *out) {
-    return rope_to_str(ed->scratch, ed->doc->text, out);
-}
-
 // Compiles `pattern` as the editor always does. A faulty pattern is not a
 // failure of the command: `*out_ok` is false and, if `report`, the message
 // line says what is wrong with it.
@@ -97,7 +90,6 @@ static Status step(Editor *ed, Regex *re, Str flat, bool forward, bool extend, b
     Range match;
     Range *ranges;
     isize count = sel->len, at = sel->primary;
-    Selection next;
 
     TRY(find_from(re, flat, start, forward, out_found, &match, out_wrapped));
     if (!*out_found) return CX_OK;
@@ -107,8 +99,7 @@ static Status step(Editor *ed, Regex *re, Str flat, bool forward, bool extend, b
     memcpy(ranges, sel->items, (usize)sel->len * sizeof ranges[0]);
     if (extend) at = count++;
     ranges[at] = match;
-    TRY(selection_from_ranges(ed->scratch, ranges, count, at, &next));
-    return document_set_selection(ed->doc, &next);
+    return editor_select(ed, ranges, count, at);
 }
 
 // The last pattern searched for is the contents of this register, so that
@@ -138,7 +129,9 @@ Status search_next(Editor *ed, bool forward, bool extend, isize count) {
     }
     TRY(compile(ed, pattern, true, &re, &ok));
     if (!ok) return CX_OK;
-    st = flatten(ed, &flat);
+    // PCRE2 matches against contiguous text only, so every use of a pattern starts with this
+    // copy; see the README (Search) for what that costs and what could replace it.
+    st = rope_to_str(ed->scratch, ed->doc->text, &flat);
     for (i = 0; st == CX_OK && found && i < count; i++) {
         st = step(ed, &re, flat, forward, extend, true, &found, &wrapped);
         any_wrapped = any_wrapped || wrapped;
@@ -174,14 +167,12 @@ Status search_use_selection(Editor *ed, bool whole_words) {
     strbuf_init(&pattern, ed->scratch);
     for (i = 0; i < sel->len; i++) {
         isize from = range_from(sel->items[i]), to = range_to(sel->items[i]);
-        u8 *copy;
+        Str chosen;
         if (from == to) continue;
-        copy = arena_push(ed->scratch, (usize)(to - from), 1);
-        if (!copy) return CX_ERR_OOM;
-        rope_copy(text, from, to, copy);
+        TRY(rope_slice(ed->scratch, text, from, to, &chosen));
         if (pattern.len > 0) TRY(strbuf_append_byte(&pattern, '|'));
         if (whole_words && is_word_boundary(text, from)) TRY(strbuf_append(&pattern, S("\\b")));
-        TRY(regex_escape(&pattern, (Str){copy, to - from}));
+        TRY(regex_escape(&pattern, chosen));
         if (whole_words && is_word_boundary(text, to)) TRY(strbuf_append(&pattern, S("\\b")));
     }
     if (pattern.len == 0) return CX_OK;
@@ -236,7 +227,6 @@ static Status reshape(Editor *ed, Regex *re, Str flat, PromptKind kind, bool *ou
     const Selection *sel = &ed->doc->selection;
     RangeList ranges = {0};
     isize i, primary = 0;
-    Selection next;
 
     *out_changed = false;
     for (i = 0; i < sel->len; i++) {
@@ -246,8 +236,7 @@ static Status reshape(Editor *ed, Regex *re, Str flat, PromptKind kind, bool *ou
         if (i == sel->primary && ranges.len > before) primary = before;
     }
     if (ranges.len == 0) return CX_OK;
-    TRY(selection_from_ranges(ed->scratch, ranges.items, ranges.len, primary, &next));
-    TRY(document_set_selection(ed->doc, &next));
+    TRY(editor_select(ed, ranges.items, ranges.len, primary));
     *out_changed = true;
     return CX_OK;
 }
@@ -260,7 +249,7 @@ static bool kind_is_search(PromptKind kind) {
     return kind == PROMPT_SEARCH || kind == PROMPT_SEARCH_BACKWARD;
 }
 
-static Status restore(Editor *ed) {
+Status search_prompt_cancel(Editor *ed) {
     *ed->view = ed->prompt_view;
     return document_set_selection(ed->doc, &ed->prompt_selection);
 }
@@ -269,10 +258,6 @@ Status search_prompt_begin(Editor *ed) {
     arena_reset(&ed->prompt_arena);
     ed->prompt_view = *ed->view;
     return selection_copy(&ed->prompt_arena, &ed->doc->selection, &ed->prompt_selection);
-}
-
-Status search_prompt_cancel(Editor *ed) {
-    return restore(ed);
 }
 
 // Starts again from where the line was opened and applies `pattern`.
@@ -285,7 +270,7 @@ static Status apply(Editor *ed, Str pattern, bool final) {
     bool ok = false, found = false, wrapped = false;
     Status st;
 
-    TRY(restore(ed));
+    TRY(search_prompt_cancel(ed));
     // Accepting an empty search repeats the last one.
     if (pattern.len == 0 && final && kind_is_search(kind)) {
         pattern = last_pattern(ed);
@@ -296,7 +281,7 @@ static Status apply(Editor *ed, Str pattern, bool final) {
     TRY(compile(ed, pattern, final, &re, &ok));
     if (!ok) return CX_OK;
 
-    st = flatten(ed, &flat);
+    st = rope_to_str(ed->scratch, ed->doc->text, &flat);
     if (st == CX_OK && kind_is_search(kind)) {
         st = step(ed, &re, flat, kind == PROMPT_SEARCH, ed->prompt_return == MODE_SELECT, final,
                   &found, &wrapped);
@@ -310,7 +295,7 @@ static Status apply(Editor *ed, Str pattern, bool final) {
     if (st == CX_OK && final && !found) say_no_match(ed, pattern);
     st = settle_search(ed, st, final);
     // An abandoned search may have stopped part of the way through.
-    if (st == CX_OK && !found) st = restore(ed);
+    if (st == CX_OK && !found) st = search_prompt_cancel(ed);
     return st;
 }
 

@@ -78,9 +78,4 @@ typedef struct TermModes {
 MUST_CHECK Status term_encode_enter(const TermCaps *caps, const TermModes *modes, StrBuf *out);
 MUST_CHECK Status term_encode_leave(const TermCaps *caps, const TermModes *modes, StrBuf *out);
 
-// Asks the terminal what it supports. The answers arrive as INPUT_REPLY
-// events; the last one asked for (device attributes) is answered by every
-// terminal, so its arrival means no more answers are coming.
-MUST_CHECK Status term_encode_queries(StrBuf *out);
-
 #endif

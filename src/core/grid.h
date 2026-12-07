@@ -135,9 +135,6 @@ MUST_CHECK Status grid_put_text_within(Grid *g, i32 x, i32 y, i32 max_columns, S
 // Fills the rectangle with spaces in `style`.
 void grid_fill(Grid *g, i32 x, i32 y, i32 width, i32 height, Style style);
 
-// Changes the style of the cells in the rectangle, keeping their text.
-void grid_restyle(Grid *g, i32 x, i32 y, i32 width, i32 height, Style style);
-
 // --- Boxes -----------------------------------------------------------------------
 
 // Which line of a box a horizontal rule is: its ends are the box's top

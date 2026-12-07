@@ -37,7 +37,7 @@ static bool cells_are(const Fixture *f, const Grid *g, i32 x, i32 y, i32 len, Sc
 }
 
 static void remove_file(Fixture *f, const char *name) {
-    Status st = file_remove(&f->check, (Str){(const u8 *)name, (isize)strlen(name)});
+    Status st = file_remove(&f->check, str_from_cstr(name));
     CHECK(st == CX_OK || st == CX_ERR_NOT_FOUND);
 }
 
@@ -46,9 +46,7 @@ static void test_highlight_frames(void) {
     Grid g;
     ViewCursor cursor = {0, 0, false};
 
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
     editor_resize(&f.ed, 60, 10);
     CHECK(test_write_file(&f.check, S(PROBE), str_from_cstr(SOURCE)));
     command(&f, "o " PROBE);
@@ -139,9 +137,7 @@ static void test_highlight_scrolled(void) {
     int i;
     bool ok = true;
 
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
     editor_resize(&f.ed, 60, 10);
     strbuf_init(&text, &f.perm);
     for (i = 0; i < 500 && ok; i++) {
@@ -176,27 +172,24 @@ static void test_highlight_scrolled(void) {
     fixture_end(&f);
 }
 
+static const char *const BAD_RUNTIME_TREE[] = {
+    BAD_RUNTIME "/",
+    BAD_RUNTIME "/queries/",
+    BAD_RUNTIME "/queries/c/",
+    BAD_RUNTIME "/queries/c/highlights.scm=(no_such_thing) @keyword\n",
+};
+
 // A language whose files are broken says so once and the text stays plain.
 static void test_highlight_broken(void) {
     static Fixture f; // too big for the stack
     Grid g;
     ViewCursor cursor = {0, 0, false};
-    Status st;
 
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
     editor_resize(&f.ed, 60, 10);
     CHECK(test_write_file(&f.check, S(PROBE), str_from_cstr(SOURCE)));
     // A runtime directory, ahead of the real one, whose C query is wrong.
-    st = dir_create(&f.check, S(BAD_RUNTIME));
-    CHECK(st == CX_OK || st == CX_ERR_EXISTS);
-    st = dir_create(&f.check, S(BAD_RUNTIME "/queries"));
-    CHECK(st == CX_OK || st == CX_ERR_EXISTS);
-    st = dir_create(&f.check, S(BAD_RUNTIME "/queries/c"));
-    CHECK(st == CX_OK || st == CX_ERR_EXISTS);
-    CHECK(test_write_file(&f.check, S(BAD_RUNTIME "/queries/c/highlights.scm"),
-                          S("(no_such_thing) @keyword\n")));
+    CHECK(test_make_tree(&f.check, BAD_RUNTIME_TREE, ARRAY_COUNT(BAD_RUNTIME_TREE)));
     CHECK(editor_add_runtime_dir(&f.ed, S(BAD_RUNTIME)) == CX_OK);
     CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
 
@@ -215,43 +208,24 @@ static void test_highlight_broken(void) {
     CHECK(draw(&f, &g, &cursor) && f.ed.message[0] == 0);
 
     remove_file(&f, PROBE);
-    remove_file(&f, BAD_RUNTIME "/queries/c/highlights.scm");
-    st = dir_remove(&f.check, S(BAD_RUNTIME "/queries/c"));
-    CHECK(st == CX_OK);
-    st = dir_remove(&f.check, S(BAD_RUNTIME "/queries"));
-    CHECK(st == CX_OK);
-    st = dir_remove(&f.check, S(BAD_RUNTIME));
-    CHECK(st == CX_OK);
+    CHECK(test_remove_tree(&f.check, BAD_RUNTIME_TREE, ARRAY_COUNT(BAD_RUNTIME_TREE)));
     fixture_end(&f);
-}
-
-static void count_wake(void *user) {
-    int *wakes = user;
-    (*wakes)++;
 }
 
 // With an event loop, a large file is drawn plain at once and gets its
 // colour when the parse, on another thread, is done.
 static void test_highlight_background(void) {
     static Fixture f; // too big for the stack
-    Arena loop_arena; // the loop outlives the editor, so it is not in the fixture's
-    Loop *loop = NULL;
-    Err err = {0};
     Grid g;
     ViewCursor cursor = {0, 0, false};
     StrBuf text;
     // Twelve thousand lines: the gutter is a mark, five digits and a space.
     const i32 x0 = 7;
-    int wakes = 0, i;
+    int i;
     bool ok = true;
 
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
-    CHECK(arena_init(&loop_arena, MB(4)) == CX_OK);
-    CHECK(loop_create(&loop_arena, &loop, &err) == CX_OK);
-    if (!loop) return;
-    editor_attach_loop(&f.ed, loop, count_wake, &wakes);
+    if (!fixture_start(&f)) return;
+    if (!fixture_attach_loop(&f, NULL, NULL)) return;
     editor_resize(&f.ed, 60, 10);
     strbuf_init(&text, &f.perm);
     for (i = 0; i < 12000 && ok; i++) {
@@ -265,7 +239,7 @@ static void test_highlight_background(void) {
     // The frame does not wait, and says what it is waiting for.
     CHECK(draw(&f, &g, &cursor) && row_has(&g, 1, "int value_00001"));
     CHECK(row_has(&g, 8, "parsing..."));
-    CHECK(syntax_is_parsing(&f.ed.doc->syntax) && wakes == 0);
+    CHECK(syntax_is_parsing(&f.ed.doc->syntax) && f.wakes == 0);
     CHECK(cells_are(&f, &g, x0 + 1, 1, 2, SCOPE_NONE));
     // Editing meanwhile is as ever, and still plain.
     press(&f, "i");
@@ -276,12 +250,12 @@ static void test_highlight_background(void) {
     CHECK(cells_are(&f, &g, x0 + 1, 1, 2, SCOPE_NONE));
     // The parse ends, the editor asks for a frame, and that frame has
     // colour, with the edit made meanwhile taken in.
-    CHECK(loop_run(loop) == CX_OK && wakes == 1);
+    CHECK(loop_run(f.loop) == CX_OK && f.wakes == 1);
     CHECK(draw(&f, &g, &cursor) && f.ed.message[0] == 0);
     // (On a very slow machine, taking in the edit may itself go to the
     // background: wait for that too.)
     while (syntax_is_parsing(&f.ed.doc->syntax)) {
-        CHECK(loop_run(loop) == CX_OK && draw(&f, &g, &cursor));
+        CHECK(loop_run(f.loop) == CX_OK && draw(&f, &g, &cursor));
     }
     {
         char row[512];
@@ -299,9 +273,6 @@ static void test_highlight_background(void) {
     CHECK(f.ed.languages.parses_running == 1);
     remove_file(&f, PROBE);
     fixture_end(&f);
-    CHECK(job_live_count(loop) == 0);
-    loop_destroy(loop);
-    arena_destroy(&loop_arena);
 }
 
 void test_highlight(void) {

@@ -7,7 +7,7 @@
 //   - what a piece of source text is: the scopes of syntax/scope.h
 //     ("keyword", "function.builtin", "comment");
 //   - a part of the editor's own interface, all beginning "ui."
-//     ("ui.selection", "ui.statusline"): theme_ui_key_name lists them.
+//     ("ui.selection", "ui.statusline").
 //
 // Some names are a general form of others: "ui.cursor" is every cursor and
 // "ui.cursor.primary" the main one. Setting the general name sets the
@@ -88,10 +88,6 @@ ThemeKey theme_set(Theme *t, Str key, Style style);
 // style that has none of its own, so that a theme with a background is
 // drawn over all of the screen and not just under the text.
 void theme_finish(Theme *t);
-
-// The names of the interface's styles, for documentation and for saying
-// what there is: NULL when `index` is past the last.
-const char *theme_ui_key_name(isize index);
 
 // A colour from how a theme writes one: a name ("red", "light-blue",
 // "gray", "default"), "#rrggbb", or a number from 0 to 255 for one of the

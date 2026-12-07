@@ -22,26 +22,13 @@
 Status picker_begin(Picker *p, const char *title, PickerAcceptFn accept) {
     if (!p->arena.base) TRY(arena_init(&p->arena, GB(1)));
     if (!p->match_arena.base) TRY(arena_init(&p->match_arena, MB(256)));
-    arena_reset(&p->arena);
-    arena_reset(&p->match_arena);
+    Arena arena = p->arena, match_arena = p->match_arena, work_arena = p->work_arena;
+    arena_reset(&arena);
+    arena_reset(&match_arena);
+    *p = (Picker){.arena = arena, .match_arena = match_arena, .work_arena = work_arena};
     p->title = title;
     p->accept = accept;
-    p->items = NULL;
-    p->count = 0;
-    p->cap = 0;
-    p->note = (Str){0};
-    p->matches = NULL;
-    p->match_count = 0;
-    p->selected = 0;
-    p->top = 0;
-    p->query_len = 0;
-    p->match_cap = 0;
-    p->filtered_count = 0;
     p->filtered_len = -1;
-    p->working = false;
-    p->work = NULL;
-    p->work_count = 0;
-    p->work_cap = 0;
     return CX_OK;
 }
 
@@ -64,13 +51,12 @@ Status picker_set_note(Picker *p, Str note) {
 
 // The words of a query. Returns how many.
 static isize split_terms(const u8 *query, isize len, Str terms[PICKER_MAX_TERMS]) {
+    Str text = {query, len};
     isize count = 0, at = 0;
-    while (at < len && count < PICKER_MAX_TERMS) {
-        isize start;
-        while (at < len && query[at] == ' ') at++;
-        start = at;
-        while (at < len && query[at] != ' ') at++;
-        if (at > start) terms[count++] = (Str){query + start, at - start};
+    while (count < PICKER_MAX_TERMS) {
+        Str word = str_next_word(text, &at);
+        if (word.len == 0) break;
+        terms[count++] = word;
     }
     return count;
 }
@@ -156,14 +142,9 @@ static Status put_in_order(Arena *scratch, PickerMatch *matches, isize count) {
     return CX_OK;
 }
 
-// True if the matches are those of the query and the items as they stand.
-static bool is_current(const Picker *p) {
-    return !p->working && p->filtered_len == p->query_len && p->filtered_count == p->count &&
-           (p->query_len == 0 || memcmp(p->filtered, p->query, (usize)p->query_len) == 0);
-}
-
 bool picker_is_matching(const Picker *p) {
-    return !is_current(p);
+    return p->working || p->filtered_len != p->query_len || p->filtered_count != p->count ||
+           (p->query_len != 0 && memcmp(p->filtered, p->query, (usize)p->query_len) != 0);
 }
 
 // Sets out to make a new list of matches, for the query as it now is,
@@ -204,9 +185,6 @@ static Status finish_work(Picker *p, isize term_count) {
     p->work_arena = arena;
     p->matches = p->work;
     p->match_count = p->work_count;
-    p->work = NULL;
-    p->work_count = 0;
-    p->work_cap = 0;
     memcpy(p->filtered, p->work_query, (usize)p->work_query_len);
     p->filtered_len = p->work_query_len;
     p->filtered_count = p->work_item_at;
@@ -232,7 +210,7 @@ Status picker_filter_for(Picker *p, u64 budget_ns, bool *out_done) {
 
     *out_done = false;
     for (;;) {
-        if (is_current(p)) {
+        if (!picker_is_matching(p)) {
             *out_done = true;
             return CX_OK;
         }
@@ -368,7 +346,7 @@ Status picker_render(Picker *p, const Theme *theme, Arena *scratch, Grid *g, i32
     }
     grid_fill(g, x, y, width, height, theme->text);
     TRY(grid_put_rule(g, x, y, width, GRID_RULE_TOP,
-                      (Str){(const u8 *)p->title, (isize)strlen(p->title)}, strbuf_str(&counts),
+                      str_from_cstr(p->title), strbuf_str(&counts),
                       border));
     TRY(grid_put_rule(g, x, y + 2, width, GRID_RULE_MIDDLE, (Str){0}, (Str){0}, border));
     TRY(grid_put_rule(g, x, y + height - 1, width, GRID_RULE_BOTTOM, (Str){0}, (Str){0}, border));

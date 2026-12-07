@@ -1,15 +1,13 @@
 #include "core/fuzzy.h"
 
-#include "test.h"
+#include "core/str.h"
 
-static Str s(const char *text) {
-    return (Str){(const u8 *)text, (isize)strlen(text)};
-}
+#include "test.h"
 
 // The score of `pattern` against `text`; INT32_MIN if it does not match.
 static i32 score(const char *pattern, const char *text) {
     i32 value = 12345;
-    if (!fuzzy_score(s(pattern), s(text), &value)) return INT32_MIN;
+    if (!fuzzy_score(str_from_cstr(pattern), str_from_cstr(text), &value)) return INT32_MIN;
     return value;
 }
 
@@ -32,7 +30,10 @@ static bool matched_at(Arena *a, const char *pattern, const char *text, const ch
     char got[128];
     isize i, n = (isize)strlen(pattern), w = (isize)strlen(text);
     usize before = a->used;
-    if (!fuzzy_positions(a, s(pattern), s(text), positions) || a->used != before) return false;
+    if (!fuzzy_positions(a, str_from_cstr(pattern), str_from_cstr(text), positions) ||
+        a->used != before) {
+        return false;
+    }
     memset(got, ' ', (usize)w);
     got[w] = 0;
     for (i = 0; i < n; i++) got[positions[i]] = 'x';
@@ -79,28 +80,30 @@ void test_fuzzy(void) {
     CHECK(matched_at(&a, "a", "a", "x"));
     {
         isize positions[4] = {-1, -1, -1, -1};
-        CHECK(fuzzy_positions(&a, s(""), s("abc"), positions) && positions[0] == -1);
-        CHECK(!fuzzy_positions(&a, s("zz"), s("abc"), positions));
+        CHECK(fuzzy_positions(&a, str_from_cstr(""), str_from_cstr("abc"), positions) &&
+              positions[0] == -1);
+        CHECK(!fuzzy_positions(&a, str_from_cstr("zz"), str_from_cstr("abc"), positions));
     }
 
     // Limits. A text too long to score still matches, last in line.
     memset(big, 'a', sizeof big - 1);
     big[sizeof big - 1] = 0;
     big[300] = 'q';
-    CHECK(fuzzy_score(s("aqa"), s(big), &value) && value == FUZZY_SCORE_MIN);
-    CHECK(!fuzzy_score(s("aqq"), s(big), &value));
+    CHECK(fuzzy_score(str_from_cstr("aqa"), str_from_cstr(big), &value) &&
+          value == FUZZY_SCORE_MIN);
+    CHECK(!fuzzy_score(str_from_cstr("aqq"), str_from_cstr(big), &value));
     {
         isize positions[3];
-        CHECK(fuzzy_positions(&a, s("aqa"), s(big), positions));
+        CHECK(fuzzy_positions(&a, str_from_cstr("aqa"), str_from_cstr(big), positions));
         CHECK(positions[0] == 0 && positions[1] == 300 && positions[2] == 301);
     }
     big[FUZZY_TEXT_MAX] = 0; // exactly at the limit: scored properly
-    CHECK(fuzzy_score(s("aqa"), s(big), &value) && value > FUZZY_SCORE_MIN);
+    CHECK(fuzzy_score(str_from_cstr("aqa"), str_from_cstr(big), &value) && value > FUZZY_SCORE_MIN);
     // A pattern too long matches nothing.
     big[FUZZY_PATTERN_MAX + 1] = 0;
-    CHECK(!fuzzy_score(s(big), s(big), &value));
+    CHECK(!fuzzy_score(str_from_cstr(big), str_from_cstr(big), &value));
     big[FUZZY_PATTERN_MAX] = 0;
-    CHECK(fuzzy_score(s(big), s(big), &value));
+    CHECK(fuzzy_score(str_from_cstr(big), str_from_cstr(big), &value));
 
     arena_destroy(&a);
 }

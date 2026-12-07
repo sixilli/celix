@@ -6,6 +6,24 @@ Appended after each milestone. Newest first. Produced by
 Startup rows are wall-clock milliseconds from process creation to exit, over
 200 runs. "Added" is the celix median minus the floor median.
 
+## 2026-12-07: simplification pass
+
+Windows 11 Pro, development desktop, MSVC 19.44, release.
+
+| Run (median of 200) | ms | Over the floor |
+|---|---|---|
+| Empty program (floor) | 3.42 | |
+| First frame, no file | 3.58 | 0.16 |
+| First frame, typical config, README.md | 4.35 | 0.93 |
+| `--health` | 60.96 | 57.54 |
+
+About 690 lines fewer, with the same behaviour. Nothing got slower. The
+selection now sorts with the shared `sort_array` instead of its own
+heapsort, grapheme stepping uses `utf8_prev`, and `str_copy`,
+`str_concat` and `path_join` are built on `str_join`. None of these show
+in the rows that use them: picker filter over 50,000 paths 5.05 ms (5.21),
+grapheme width 1.80 / 13.08 ns a byte, parse and highlight as before.
+
 ## 2026-12-06: language servers (diagnostics, go to definition)
 
 Windows 11 Pro, development desktop, MSVC 19.44, release.

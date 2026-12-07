@@ -104,16 +104,15 @@ MUST_CHECK Status document_set_selection(Document *d, const Selection *selection
 // Ends the current undo step. Does nothing if there are no edits to record.
 MUST_CHECK Status document_commit(Document *d, i64 now_ms);
 
-// `*out_moved` is false if there was nothing to undo or redo.
-MUST_CHECK Status document_undo(Document *d, Arena *scratch, i64 now_ms, bool *out_moved);
-MUST_CHECK Status document_redo(Document *d, Arena *scratch, i64 now_ms, bool *out_moved);
+// The ways of choosing a revision to move to: one step back or forward along the current
+// branch, or `steps` revisions earlier or later in the order changes were made, across
+// branches.
+typedef enum HistoryMove { HISTORY_UNDO, HISTORY_REDO, HISTORY_EARLIER, HISTORY_LATER } HistoryMove;
 
-// Back or forward through the history in the order changes were made,
-// across branches: `steps` revisions earlier or later than the current one.
-MUST_CHECK Status document_earlier(Document *d, Arena *scratch, i64 now_ms, isize steps,
-                                   bool *out_moved);
-MUST_CHECK Status document_later(Document *d, Arena *scratch, i64 now_ms, isize steps,
-                                 bool *out_moved);
+// `steps` is used by HISTORY_EARLIER and HISTORY_LATER only. `*out_moved` is false if there
+// was nowhere to go.
+MUST_CHECK Status document_history_move(Document *d, Arena *scratch, i64 now_ms, HistoryMove move,
+                                        isize steps, bool *out_moved);
 
 // True if the text differs from what was last loaded or saved.
 bool document_is_modified(const Document *d);

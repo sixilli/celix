@@ -31,10 +31,6 @@ typedef struct ViewCursor {
     bool visible; // false if the primary cursor is scrolled out of view
 } ViewCursor;
 
-// Columns taken by the gutter for this text: a column for a diagnostic's
-// mark, the line numbers, and a space before the text.
-i32 view_gutter_width(Rope text);
-
 // Scrolls as little as needed to bring `pos` into a view of the given size.
 void view_scroll_to(View *v, Rope text, isize pos, i32 width, i32 height, i32 tab_width);
 

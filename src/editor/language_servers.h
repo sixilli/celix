@@ -60,6 +60,7 @@ typedef struct ServerPlace {
 typedef struct LanguageServers {
     LanguageServer items[LANGUAGE_SERVERS_MAX];
     bool full_said; // that there is no room for another has been said
+    bool memory_said; // that a server could not be set up for lack of memory has been said
     // Questions about places sent and not yet answered. Servers answer in
     // the order asked, and only the answer to the last is acted on: the
     // one that leaves none waiting. `waiting_encoding` is how its server

@@ -1,10 +1,12 @@
 #include "core/glob.h"
 
+#include "core/str.h"
+
 #include "test.h"
 
 static bool m(const char *pattern, const char *text) {
-    return glob_match((Str){(const u8 *)pattern, (isize)strlen(pattern)},
-                      (Str){(const u8 *)text, (isize)strlen(text)});
+    return glob_match(str_from_cstr(pattern),
+                      str_from_cstr(text));
 }
 
 void test_glob(void) {

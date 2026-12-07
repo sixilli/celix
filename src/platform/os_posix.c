@@ -111,7 +111,7 @@ Status os_env_get(Arena *a, Str name, Str *out) {
     name_buf[name.len] = 0;
     val = getenv(name_buf);
     if (!val || !val[0]) return CX_ERR_NOT_FOUND;
-    *out = (Str){(const u8 *)val, (isize)strlen(val)};
+    *out = str_from_cstr(val);
     return CX_OK;
 }
 
@@ -140,7 +140,7 @@ Status os_cwd(Arena *a, Str *out) {
         char *buf = arena_push(a, cap, 1);
         if (!buf) return CX_ERR_OOM;
         if (getcwd(buf, cap)) {
-            *out = (Str){(const u8 *)buf, (isize)strlen(buf)};
+            *out = str_from_cstr(buf);
             return CX_OK;
         }
         arena_rewind(mark);
@@ -165,7 +165,7 @@ Status os_exe_path(Arena *a, Str *out) {
         {
             u32 size = (u32)cap;
             if (_NSGetExecutablePath(buf, &size) == 0) {
-                *out = (Str){(const u8 *)buf, (isize)strlen(buf)};
+                *out = str_from_cstr(buf);
                 return CX_OK;
             }
         }

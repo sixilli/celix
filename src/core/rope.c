@@ -403,7 +403,6 @@ static Status builder_flush(RopeBuilder *b, usize len) {
 
 Status rope_builder_append(RopeBuilder *b, Str bytes) {
     isize done = 0;
-    if (bytes.len < 0) return CX_ERR_INVALID_ARG;
     while (done < bytes.len) {
         isize room = (isize)ROPE_LEAF_CAP - b->pending_len;
         isize take = bytes.len - done < room ? bytes.len - done : room;
@@ -489,7 +488,7 @@ Status rope_insert(Rope r, isize at, Str text, Rope *out) {
     Status st;
 
     *out = rope_empty(p);
-    if (at < 0 || at > r.len || text.len < 0) return CX_ERR_INVALID_ARG;
+    if (at < 0 || at > r.len) return CX_ERR_INVALID_ARG;
     if (text.len == 0) {
         *out = rope_retain(r);
         return CX_OK;
@@ -599,8 +598,8 @@ Str rope_chunk_at(Rope r, isize at, isize *out_chunk_start) {
     RopeIter it;
     ASSERT(at >= 0 && at < r.len);
     rope_iter_init(&it, r, at);
+    ASSERT(it.leaf);
     *out_chunk_start = it.leaf_start;
-    if (!it.leaf) return (Str){0}; // only if `at` is out of range
     return (Str){it.leaf->u.text, (isize)it.leaf->count};
 }
 
@@ -673,15 +672,19 @@ void rope_copy(Rope r, isize start, isize end, u8 *out) {
     }
 }
 
-Status rope_to_str(Arena *a, Rope r, Str *out) {
+Status rope_slice(Arena *a, Rope r, isize from, isize to, Str *out) {
     u8 *buf;
     *out = (Str){0};
-    if (r.len == 0) return CX_OK;
-    buf = arena_push(a, (usize)r.len, 1);
+    if (to <= from) return CX_OK;
+    buf = arena_push(a, (usize)(to - from), 1);
     if (!buf) return CX_ERR_OOM;
-    rope_copy(r, 0, r.len, buf);
-    *out = (Str){buf, r.len};
+    rope_copy(r, from, to, buf);
+    *out = (Str){buf, to - from};
     return CX_OK;
+}
+
+Status rope_to_str(Arena *a, Rope r, Str *out) {
+    return rope_slice(a, r, 0, r.len, out);
 }
 
 // ---------------------------------------------------------------------------

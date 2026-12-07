@@ -1,6 +1,7 @@
 #include "editor/global_search.h"
 
 #include "core/path.h"
+#include "core/str.h"
 #include "core/strbuf.h"
 #include "core/text.h"
 #include "editor/cursor.h"
@@ -25,18 +26,10 @@ static Status open_result(Editor *ed, const PickerItem *item) {
     isize path_len = (isize)(packed & 0xFFFF), column = (isize)((packed >> 16) & 0xFFFF);
     isize line = (isize)(packed >> 32), pos, end;
     Str path = {item->text.ptr, path_len};
-    Selection cursor;
     Range where;
     Rope text;
-    Err err = {0};
-    Status st;
 
-    TRY(editor_record_jump(ed));
-    st = editor_open(ed, path, &err);
-    if (st != CX_OK) {
-        editor_message(ed, true, "%s", err.msg[0] ? err.msg : status_name(st));
-        return st;
-    }
+    TRY(editor_go_to_file(ed, path));
     // The file may have changed since it was searched: as near as can be.
     text = ed->doc->text;
     if (line < 1) line = 1;
@@ -47,8 +40,7 @@ static Status open_result(Editor *ed, const PickerItem *item) {
     if (pos > end) pos = end;
     // The character there, as a cursor is outside insert mode.
     where = cursor_widen(text, range_point(pos));
-    TRY(selection_from_ranges(ed->scratch, &where, 1, 0, &cursor));
-    return document_set_selection(ed->doc, &cursor);
+    return editor_select(ed, &where, 1, 0);
 }
 
 // True while the picker on screen is the one showing this search.
@@ -123,7 +115,7 @@ static Status add_result(Editor *ed, Str line) {
 static void finish(Editor *ed, const char *note) {
     Status st;
     if (!picker_is_ours(ed)) return;
-    st = picker_set_note(&ed->picker, (Str){(const u8 *)note, (isize)strlen(note)});
+    st = picker_set_note(&ed->picker, str_from_cstr(note));
     // Out of memory for a note: it is left as it was.
     (void)st;
 }
@@ -170,21 +162,7 @@ static void on_output(void *user, Str bytes) {
 // "error: unclosed group".
 static void on_error_output(void *user, Str bytes) {
     Editor *ed = user;
-    GlobalSearch *g = &ed->global_search;
-    isize i;
-    for (i = 0; i < bytes.len; i++) {
-        u8 c = bytes.ptr[i];
-        if (c == '\n') {
-            g->error_ended = true;
-            continue;
-        }
-        if (c < ' ') continue;
-        if (g->error_ended) { // the first character of a further line
-            g->error_len = 0;
-            g->error_ended = false;
-        }
-        if (g->error_len < (isize)sizeof g->error - 1) g->error[g->error_len++] = c;
-    }
+    last_line_feed(&ed->global_search.error, bytes);
 }
 
 static void on_exit(void *user, i64 exit_code, bool killed) {
@@ -196,10 +174,9 @@ static void on_exit(void *user, i64 exit_code, bool killed) {
     if (killed) {
         finish(ed, "(stopped)");
     } else if (exit_code != 0 && exit_code != 1 && g->found == 0) {
-        g->error[g->error_len] = 0;
+        const char *why = last_line_text(&g->error);
         if (picker_is_ours(ed)) editor_close_picker(ed);
-        editor_message(ed, true, "ripgrep: %s",
-                       g->error_len > 0 ? (const char *)g->error : "failed, and did not say why");
+        editor_message(ed, true, "ripgrep: %s", why[0] ? why : "failed, and did not say why");
     } else if (g->found == 0) {
         if (picker_is_ours(ed)) editor_close_picker(ed);
         editor_message(ed, true, "No matches in any file");
@@ -268,9 +245,8 @@ Status global_search_start(Editor *ed, Str pattern, Str root) {
     g->found = 0;
     g->partial_len = 0;
     g->overlong = false;
-    g->error_len = 0;
-    g->error_ended = false;
-    st = process_spawn(ed->loop, ed->scratch, &options, &g->process, &err);
+    g->error = (LastLine){0};
+    st =process_spawn(ed->loop, ed->scratch, &options, &g->process, &err);
     if (st != CX_OK) {
         editor_message(ed, true, "%s", err.msg[0] ? err.msg : status_name(st));
         return CX_OK;

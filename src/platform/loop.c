@@ -3,6 +3,7 @@
 #include <uv.h>
 
 #include "platform/loop_internal.h"
+#include "platform/process.h"
 #include "platform/uv_status.h"
 
 struct LoopTimer {
@@ -10,7 +11,6 @@ struct LoopTimer {
     Loop *loop;
     LoopTimerFn fn;
     void *user;
-    bool one_shot_self_cancel; // made by loop_defer
     bool cancelled;
 };
 
@@ -49,10 +49,6 @@ Status loop_create(Arena *perm, Loop **out, Err *err) {
     return CX_OK;
 }
 
-uv_loop_t *loop_uv(Loop *l) {
-    return &l->uv;
-}
-
 static void close_walk_cb(uv_handle_t *handle, void *arg) {
     (void)arg;
     if (uv_is_closing(handle)) return;
@@ -61,7 +57,7 @@ static void close_walk_cb(uv_handle_t *handle, void *arg) {
         loop_timer_cancel((LoopTimer *)handle);
     } else if (handle->type == UV_PROCESS) {
         // Its pipes are its own to close: see process.c.
-        process_abandon_handle(handle);
+        process_abandon((Process *)handle);
     } else if (handle->type == UV_NAMED_PIPE && handle->data) {
         // A child process's pipe: closed with the process, above.
     } else {
@@ -121,16 +117,11 @@ void loop_timer_cancel(LoopTimer *t) {
 
 static void timer_fired_cb(uv_timer_t *handle) {
     LoopTimer *t = (LoopTimer *)handle;
-    LoopTimerFn fn = t->fn;
-    void *user = t->user;
-    // Cancel a deferred call before running it, so that the callback may do
-    // anything at all, including destroying what `user` points to.
-    if (t->one_shot_self_cancel) loop_timer_cancel(t);
-    fn(user);
+    t->fn(t->user);
 }
 
-static Status timer_start(Loop *l, u64 delay_ms, u64 repeat_ms, LoopTimerFn fn, void *user,
-                          bool self_cancel, LoopTimer **out, Err *err) {
+Status loop_timer_start(Loop *l, u64 delay_ms, u64 repeat_ms, LoopTimerFn fn, void *user,
+                        LoopTimer **out, Err *err) {
     LoopTimer *t = pool_alloc_zero(&l->timers);
     int rc;
     if (out) *out = NULL;
@@ -138,7 +129,6 @@ static Status timer_start(Loop *l, u64 delay_ms, u64 repeat_ms, LoopTimerFn fn, 
     t->loop = l;
     t->fn = fn;
     t->user = user;
-    t->one_shot_self_cancel = self_cancel;
     rc = uv_timer_init(&l->uv, &t->uv);
     if (rc < 0) {
         pool_free(&l->timers, t);
@@ -151,15 +141,6 @@ static Status timer_start(Loop *l, u64 delay_ms, u64 repeat_ms, LoopTimerFn fn, 
     }
     if (out) *out = t;
     return CX_OK;
-}
-
-Status loop_timer_start(Loop *l, u64 delay_ms, u64 repeat_ms, LoopTimerFn fn, void *user,
-                        LoopTimer **out, Err *err) {
-    return timer_start(l, delay_ms, repeat_ms, fn, user, false, out, err);
-}
-
-Status loop_defer(Loop *l, LoopTimerFn fn, void *user, Err *err) {
-    return timer_start(l, 0, 0, fn, user, true, NULL, err);
 }
 
 isize loop_live_timers(const Loop *l) {

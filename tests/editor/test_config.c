@@ -2,17 +2,12 @@
 // wrong.
 #include "editor/config.h"
 
+#include "core/str.h"
 #include "platform/file.h"
 
 #include "editor_fixture.h"
 
 #define CONFIG_FILE "celix_test_config.toml"
-
-static bool load(Fixture *f, const char *toml) {
-    Err err = {0};
-    return editor_load_config_text(&f->ed, S("test.toml"), (Str){(const u8 *)toml, (isize)strlen(toml)},
-                                   &err) == CX_OK;
-}
 
 // True if problem `index` is on `line` and mentions `part`.
 static bool problem_is(Fixture *f, isize index, i32 line, const char *part) {
@@ -37,9 +32,7 @@ static bool problem_is(Fixture *f, isize index, i32 line, const char *part) {
 
 static void test_config_bindings(void) {
     static Fixture f; // too big for the stack
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
     press(&f, "i");
     type(&f, "one two\nthree\n");
     press(&f, "esc g g");
@@ -49,7 +42,7 @@ static void test_config_bindings(void) {
     press(&f, "w");
     CHECK(sel_is(&f, "0-4"));
 
-    CHECK(load(&f, "[editor]\n"
+    CHECK(load_config(&f, "[editor]\n"
                    "tab-width = 8\n"
                    "\n"
                    "[keys.normal]\n"
@@ -107,7 +100,7 @@ static void test_config_bindings(void) {
     CHECK(f.ed.mode == MODE_NORMAL && text_is(&f, "one two\nthree\n"));
 
     // Loading again starts from the defaults: what the last file set is gone.
-    CHECK(load(&f, ""));
+    CHECK(load_config(&f, ""));
     CHECK(f.ed.tab_width == 4 && f.ed.config.total == 0);
     press(&f, "g g w");
     CHECK(sel_is(&f, "0-4"));
@@ -118,12 +111,10 @@ static void test_config_bindings(void) {
 
 static void test_config_problems(void) {
     static Fixture f; // too big for the stack
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
 
     // Each mistake is reported with its line, and everything else applies.
-    CHECK(load(&f, "[editor]\n"                               // 1
+    CHECK(load_config(&f, "[editor]\n"                               // 1
                    "tab-width = 99\n"                         // 2: out of range
                    "tab-wdith = 2\n"                          // 3: misspelt
                    "\n"
@@ -169,22 +160,22 @@ static void test_config_problems(void) {
     press(&f, "esc");
 
     // A file that is not TOML at all: one problem, nothing applied.
-    CHECK(load(&f, "[keys.normal\nw = \n"));
+    CHECK(load_config(&f, "[keys.normal\nw = \n"));
     CHECK(f.ed.config.total == 1 && f.ed.config.len == 1);
     CHECK(f.ed.message_is_error && message_text(&f, "config"));
     press(&f, "g g w");
     CHECK(sel_is(&f, "0-4"));
 
     // Sections of the wrong shape.
-    CHECK(load(&f, "editor = 3\nkeys = \"no\"\n"));
+    CHECK(load_config(&f, "editor = 3\nkeys = \"no\"\n"));
     CHECK(f.ed.config.total == 2);
     CHECK(problem_is(&f, 0, 1, "[editor] must be a table"));
     CHECK(problem_is(&f, 1, 2, "[keys] must be a table"));
-    CHECK(load(&f, "[keys]\nnormal = 5\n"));
+    CHECK(load_config(&f, "[keys]\nnormal = 5\n"));
     CHECK(f.ed.config.total == 1 && problem_is(&f, 0, 2, "must be a table of key bindings"));
 
     // A sequence longer than a keymap can hold.
-    CHECK(load(&f, "[keys.normal]\n"
+    CHECK(load_config(&f, "[keys.normal]\n"
                    "a = { b = { c = { d = { e = { f = { g = { h = { i = \"undo\" } } } } } } } }\n"));
     CHECK(f.ed.config.total == 1 && problem_is(&f, 0, 2, "at most 8 keys"));
 
@@ -207,9 +198,7 @@ static void test_config_problems(void) {
 static void test_config_files(void) {
     static Fixture f; // too big for the stack
     Err err = {0};
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
     test_remove_file(&f.check, S(CONFIG_FILE));
 
     // A named file that does not exist: said so, defaults kept.
@@ -266,12 +255,10 @@ static void test_config_theme(void) {
     Grid g;
     ViewCursor cursor = {0, 0, false};
 
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
     t = &f.ed.theme;
 
-    CHECK(load(&f, "[theme]\n"
+    CHECK(load_config(&f, "[theme]\n"
                    "keyword = \"red\"\n"                                           // a colour
                    "comment = { fg = \"faint\", modifiers = [\"italic\", \"dim\"] }\n"
                    "\"function.builtin\" = \"#ffB454\"\n"                          // a quoted name
@@ -317,7 +304,7 @@ static void test_config_theme(void) {
 
     // A background reaches every part of the screen that has none of its
     // own, not just the text.
-    CHECK(load(&f, "[theme]\n"
+    CHECK(load_config(&f, "[theme]\n"
                    "\"ui.background\" = { bg = \"#101418\" }\n"
                    "\"ui.text\" = \"#d0d0d0\"\n"
                    "\"ui.statusline\" = { fg = \"black\", bg = \"white\" }\n"));
@@ -333,7 +320,7 @@ static void test_config_theme(void) {
     CHECK(grid_cell_const(&g, 10, 6)->style.bg == color_indexed(15)); // the status line
 
     // Mistakes are reported by line; the rest of the theme applies.
-    CHECK(load(&f, "[theme]\n"                                     // 1
+    CHECK(load_config(&f, "[theme]\n"                                     // 1
                    "keyword = \"redd\"\n"                          // 2: no such colour
                    "comment = true\n"                              // 3: not a style
                    "\"ui.nonsense\" = \"red\"\n"                   // 4: no such style
@@ -395,29 +382,30 @@ static void test_config_theme(void) {
     CHECK(style_eq(t->syntax[SCOPE_FUNCTION], built_in.syntax[SCOPE_FUNCTION]));
 
     // [theme] and [theme.palette] of the wrong shape.
-    CHECK(load(&f, "theme = \"dark\"\n"));
+    CHECK(load_config(&f, "theme = \"dark\"\n"));
     CHECK(f.ed.config.total == 1 && problem_is(&f, 0, 1, "[theme] must be a table"));
-    CHECK(load(&f, "[theme]\npalette = \"dark\"\nkeyword = \"red\"\n"));
+    CHECK(load_config(&f, "[theme]\npalette = \"dark\"\nkeyword = \"red\"\n"));
     CHECK(f.ed.config.total == 1 && problem_is(&f, 0, 2, "[theme.palette] must be a table"));
     CHECK(t->syntax[SCOPE_KEYWORD].fg == color_indexed(1));
     // The other built-in theme to start from, and a name that is not one.
-    CHECK(load(&f, "[theme]\nkeyword = \"red\"\ninherits = \"terminal\"\n"));
+    CHECK(load_config(&f, "[theme]\nkeyword = \"red\"\ninherits = \"terminal\"\n"));
     CHECK(f.ed.config.total == 0 && t->text.bg == COLOR_DEFAULT && t->text.fg == COLOR_DEFAULT);
     CHECK(t->syntax[SCOPE_KEYWORD].fg == color_indexed(1));
     CHECK(t->syntax[SCOPE_STRING].fg == color_indexed(2) && t->status.attrs == ATTR_REVERSE);
-    CHECK(load(&f, "[theme]\ninherits = \"solarized\"\nkeyword = \"red\"\n"));
+    CHECK(load_config(&f, "[theme]\ninherits = \"solarized\"\nkeyword = \"red\"\n"));
     CHECK(f.ed.config.total == 1 && problem_is(&f, 0, 2, "inherits must be the name of a built-in theme"));
     CHECK(t->text.bg == built_in.text.bg && t->syntax[SCOPE_KEYWORD].fg == color_indexed(1));
-    CHECK(load(&f, "[theme]\ninherits = 3\n") && f.ed.config.total == 1);
+    CHECK(load_config(&f, "[theme]\ninherits = 3\n") && f.ed.config.total == 1);
     // The default's colours over the terminal's own background.
-    CHECK(load(&f, "[theme]\n\"ui.background\" = { bg = \"default\" }\n") && f.ed.config.total == 0);
+    CHECK(load_config(&f, "[theme]\n\"ui.background\" = { bg = \"default\" }\n") &&
+          f.ed.config.total == 0);
     CHECK(t->text.bg == COLOR_DEFAULT && t->text.fg == built_in.text.fg);
     CHECK(t->line_number.bg == COLOR_DEFAULT && t->message.bg == COLOR_DEFAULT);
     CHECK(t->selection.bg == built_in.selection.bg && t->status.bg == built_in.status.bg);
     // With no configuration at all, the default.
-    CHECK(load(&f, "") && memcmp(t, &built_in, sizeof built_in) == 0);
+    CHECK(load_config(&f, "") && memcmp(t, &built_in, sizeof built_in) == 0);
     // An empty theme is the built-in one.
-    CHECK(load(&f, "[theme]\n") && f.ed.config.total == 0);
+    CHECK(load_config(&f, "[theme]\n") && f.ed.config.total == 0);
     CHECK(memcmp(t, &built_in, sizeof built_in) == 0);
     fixture_end(&f);
 }

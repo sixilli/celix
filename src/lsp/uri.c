@@ -1,6 +1,7 @@
 #include "lsp/uri.h"
 
 #include "core/path.h"
+#include "core/str.h"
 #include "core/strbuf.h"
 
 // The characters that may stand as they are in the path of a name.
@@ -8,13 +9,6 @@
 static bool is_plain(u8 c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' ||
            c == '.' || c == '_' || c == '~' || c == '/';
-}
-
-static int hex_value(u8 c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
 }
 
 Status lsp_uri_from_path(Arena *a, Str path, Str *out) {
@@ -52,14 +46,11 @@ Status lsp_uri_to_path(Arena *a, Str uri, Str *out) {
     isize i, n = 0;
 
     *out = (Str){0};
-    if (uri.len < scheme.len || memcmp(uri.ptr, scheme.ptr, (usize)scheme.len) != 0) {
-        return CX_ERR_UNSUPPORTED;
-    }
+    if (!str_starts_with(uri, scheme)) return CX_ERR_UNSUPPORTED;
     rest = (Str){uri.ptr + scheme.len, uri.len - scheme.len};
     // "file://host/path" is a file on another machine; "file:///path" and
     // "file://localhost/path" are on this one.
-    if (rest.len >= 9 && memcmp(rest.ptr, "localhost", 9) == 0)
-        rest = (Str){rest.ptr + 9, rest.len - 9};
+    if (str_starts_with(rest, S("localhost"))) rest = (Str){rest.ptr + 9, rest.len - 9};
     if (rest.len == 0 || rest.ptr[0] != '/') return CX_ERR_UNSUPPORTED;
 
     path = arena_push(a, (usize)rest.len + 1, 1);
@@ -67,8 +58,8 @@ Status lsp_uri_to_path(Arena *a, Str uri, Str *out) {
     for (i = 0; i < rest.len; i++) {
         u8 c = rest.ptr[i];
         if (c == '%') {
-            int high = i + 2 < rest.len ? hex_value(rest.ptr[i + 1]) : -1;
-            int low = i + 2 < rest.len ? hex_value(rest.ptr[i + 2]) : -1;
+            int high = i + 2 < rest.len ? str_hex_digit(rest.ptr[i + 1]) : -1;
+            int low = i + 2 < rest.len ? str_hex_digit(rest.ptr[i + 2]) : -1;
             if (high < 0 || low < 0 || (high == 0 && low == 0)) return CX_ERR_INVALID_ARG;
             c = (u8)(high * 16 + low);
             i += 2;

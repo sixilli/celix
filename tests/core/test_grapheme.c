@@ -30,17 +30,16 @@ static bool splits_as(Str s, const isize *lens) {
     }
     if (at != s.len) return false;
     for (i = count - 1; i >= 0; i--) {
-        if (grapheme_prev(s, at) != at - lens[i]) return false;
+        bool certain;
+        if (grapheme_prev_checked(s, at, &certain) != at - lens[i]) return false;
         at -= lens[i];
     }
-    return at == 0 && grapheme_count(s) == count;
+    return at == 0;
 }
 
 #define SPLITS(s, ...) splits_as(S(s), (const isize[]){__VA_ARGS__, 0})
 
 void test_grapheme(void) {
-    CHECK(grapheme_unicode_version() != NULL);
-
     // ASCII and line endings.
     CHECK(SPLITS("abc", 1, 1, 1));
     CHECK(SPLITS("a", 1));

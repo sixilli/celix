@@ -291,6 +291,13 @@ MUST_CHECK Status editor_replay_keys(Editor *ed, const Key *keys, isize len, isi
 // Records where the cursor is as a place to come back to. Commands that
 // move far call this first.
 MUST_CHECK Status editor_record_jump(Editor *ed);
+// Makes the `count` ranges the selection of the current document, `primary`
+// being the main one. They are put in order and merged as
+// selection_from_ranges does.
+MUST_CHECK Status editor_select(Editor *ed, const Range *ranges, isize count, isize primary);
+// Records a jump and opens `path` as editor_open does. If that fails, the
+// reason is put in the message line and the status is returned.
+MUST_CHECK Status editor_go_to_file(Editor *ed, Str path);
 // Goes `count` recorded places back, or forward again. At the end of the
 // record it says so in the message line and stays put.
 MUST_CHECK Status editor_jump(Editor *ed, bool forward, isize count);

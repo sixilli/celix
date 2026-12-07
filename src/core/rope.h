@@ -85,6 +85,9 @@ Str rope_chunk_at(Rope r, isize at, isize *out_chunk_start);
 // Copies bytes [start, end) to `out`, which must have room for them.
 // Requires 0 <= start <= end <= r.len.
 void rope_copy(Rope r, isize start, isize end, u8 *out);
+// The bytes [from, to) as one string in `a`; empty if to <= from. Requires
+// 0 <= from and to <= r.len.
+MUST_CHECK Status rope_slice(Arena *a, Rope r, isize from, isize to, Str *out);
 // The whole text as one string in `a`. For tests and small documents.
 MUST_CHECK Status rope_to_str(Arena *a, Rope r, Str *out);
 

@@ -107,7 +107,7 @@ Status file_read(File *f, u8 *buf, isize cap, isize *out_len) {
     DWORD want = cap > 0x40000000 ? 0x40000000U : (DWORD)cap;
     DWORD got = 0;
     *out_len = 0;
-    if (!f->open || cap < 0) return CX_ERR_INVALID_ARG;
+    ASSERT(f->open && cap >= 0);
     if (!ReadFile((HANDLE)(intptr_t)f->handle, buf, want, &got, NULL)) {
         return win32_status(GetLastError());
     }
@@ -116,7 +116,7 @@ Status file_read(File *f, u8 *buf, isize cap, isize *out_len) {
 }
 
 Status file_write(File *f, Str bytes) {
-    if (!f->open || bytes.len < 0) return CX_ERR_INVALID_ARG;
+    ASSERT(f->open && bytes.len >= 0);
     while (bytes.len > 0) {
         DWORD chunk = bytes.len > 0x40000000 ? 0x40000000U : (DWORD)bytes.len;
         DWORD written = 0;
@@ -131,7 +131,7 @@ Status file_write(File *f, Str bytes) {
 }
 
 Status file_flush(File *f) {
-    if (!f->open) return CX_ERR_INVALID_ARG;
+    ASSERT(f->open);
     return FlushFileBuffers((HANDLE)(intptr_t)f->handle) ? CX_OK : win32_status(GetLastError());
 }
 
@@ -175,28 +175,25 @@ Status file_remove(Arena *scratch, Str path) {
     return st != CX_OK ? st : win32_status(error);
 }
 
-bool dir_exists(Arena *scratch, Str path) {
+// Whether `path` exists and is a directory (`want_dir`) or something else.
+static bool exists_as(Arena *scratch, Str path, bool want_dir) {
     ArenaMark mark = arena_mark(scratch);
     wchar_t *wide;
     bool exists = false;
     if (win32_wide_path(scratch, path, &wide) == CX_OK) {
         DWORD attr = GetFileAttributesW(wide);
-        exists = attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
+        exists = attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY) == !want_dir;
     }
     arena_rewind(mark);
     return exists;
 }
 
+bool dir_exists(Arena *scratch, Str path) {
+    return exists_as(scratch, path, true);
+}
+
 bool file_exists(Arena *scratch, Str path) {
-    ArenaMark mark = arena_mark(scratch);
-    wchar_t *wide;
-    bool exists = false;
-    if (win32_wide_path(scratch, path, &wide) == CX_OK) {
-        DWORD attr = GetFileAttributesW(wide);
-        exists = attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
-    }
-    arena_rewind(mark);
-    return exists;
+    return exists_as(scratch, path, false);
 }
 
 // What Windows identifies a file by: the volume it is on and its number

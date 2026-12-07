@@ -56,6 +56,7 @@ void test_loop(void) {
     LoopTestState s = {0};
     LoopTestCall first = {&s, 1}, second = {&s, 2}, slow = {&s, 3}, never = {&s, 4};
     LoopTimer *slow_timer = NULL, *never_timer = NULL, *cancelled = NULL;
+    LoopTimer *first_timer = NULL, *second_timer = NULL, *stop_timer = NULL;
 
     CHECK(arena_init(&perm, MB(4)) == CX_OK);
     CHECK(loop_create(&perm, &loop, &err) == CX_OK);
@@ -66,13 +67,13 @@ void test_loop(void) {
     // A loop with nothing to wait for returns at once.
     CHECK(loop_run(loop) == CX_OK);
 
-    // Deferred calls run in the order they were made, before timers that
-    // have a delay; a cancelled timer never runs.
+    // Timers with no delay run in the order they were made, before timers
+    // that have one; a cancelled timer never runs.
     s.started_ms = loop_now_ms(loop);
     CHECK(loop_timer_start(loop, 30, 0, on_slow, &slow, &slow_timer, &err) == CX_OK);
     CHECK(loop_timer_start(loop, 5, 0, on_call, &never, &cancelled, &err) == CX_OK);
-    CHECK(loop_defer(loop, on_call, &first, &err) == CX_OK);
-    CHECK(loop_defer(loop, on_call, &second, &err) == CX_OK);
+    CHECK(loop_timer_start(loop, 0, 0, on_call, &first, &first_timer, &err) == CX_OK);
+    CHECK(loop_timer_start(loop, 0, 0, on_call, &second, &second_timer, &err) == CX_OK);
     CHECK(loop_live_timers(loop) == 4);
     loop_timer_cancel(cancelled);
     loop_timer_cancel(cancelled); // cancelling twice is harmless until it is freed
@@ -81,10 +82,14 @@ void test_loop(void) {
     CHECK(s.count == 3);
     CHECK(s.order[0] == 1 && s.order[1] == 2 && s.order[2] == 3);
     CHECK(s.slow_fired_after_ms >= 30 && s.slow_fired_after_ms < 2000);
-    // Deferred calls and the cancelled timer have cleaned up after
-    // themselves; the one-shot timer stays until it is cancelled.
-    CHECK(loop_live_timers(loop) == 1);
+    // The cancelled timer has been freed; fired one-shot timers stay until
+    // they are cancelled.
+    CHECK(loop_live_timers(loop) == 3);
+    loop_timer_cancel(first_timer);
+    loop_timer_cancel(second_timer);
     loop_timer_cancel(slow_timer);
+    CHECK(loop_run(loop) == CX_OK);
+    CHECK(loop_live_timers(loop) == 0);
 
     // A repeating timer keeps the loop alive until it is cancelled.
     CHECK(loop_timer_start(loop, 1, 1, on_repeat, &s, &s.repeating, &err) == CX_OK);
@@ -96,13 +101,10 @@ void test_loop(void) {
     // loop can be run again afterwards.
     s.count = 0;
     CHECK(loop_timer_start(loop, 60000, 0, on_call, &never, &never_timer, &err) == CX_OK);
-    CHECK(loop_defer(loop, on_stop, &s, &err) == CX_OK);
+    CHECK(loop_timer_start(loop, 0, 0, on_stop, &s, &stop_timer, &err) == CX_OK);
     CHECK(loop_run(loop) == CX_OK);
     CHECK(s.count == 1 && s.order[0] == 99);
-    // The 60-second timer is still pending. The deferred call may or may
-    // not have been freed yet: closing a handle finishes on a later turn of
-    // the loop, and the loop was stopped.
-    CHECK(loop_live_timers(loop) >= 1 && loop_live_timers(loop) <= 2);
+    CHECK(loop_live_timers(loop) == 2); // the 60-second timer is still pending
 
     // Destroying the loop cancels what is left.
     loop_destroy(loop);

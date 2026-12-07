@@ -190,11 +190,7 @@ static void exit_cb(uv_process_t *proc, int64_t exit_status, int term_signal) {
 // command interpreter has to be given.
 static bool is_batch_file(Str file) {
     Str ext = path_extension(file);
-    char lower[4] = {0};
-    isize i;
-    if (ext.len != 3) return false;
-    for (i = 0; i < 3; i++) lower[i] = (char)(ext.ptr[i] | 0x20);
-    return memcmp(lower, "cmd", 3) == 0 || memcmp(lower, "bat", 3) == 0;
+    return str_eq_ascii_case(ext, S("cmd")) || str_eq_ascii_case(ext, S("bat"));
 }
 
 // The arguments that run a batch file: the command interpreter, told to
@@ -245,7 +241,7 @@ static Status batch_arguments(Arena *scratch, const ProcessOptions *o, char ***o
 
     TRY(str_to_cstr(scratch, interpreter, &argv[0]));
     for (f = 0; f < ARRAY_COUNT(FIXED); f++) {
-        TRY(str_to_cstr(scratch, (Str){(const u8 *)FIXED[f], (isize)strlen(FIXED[f])},
+        TRY(str_to_cstr(scratch, str_from_cstr(FIXED[f]),
                         &argv[f + 1]));
     }
     TRY(str_to_cstr(scratch, line, &argv[ARRAY_COUNT(FIXED) + 1]));
@@ -313,11 +309,9 @@ Status process_spawn(Loop *l, Arena *scratch, const ProcessOptions *o, Process *
         return st; // said already
     }
     if (st == CX_OK && o->cwd.len > 0) st = str_to_cstr(scratch, o->cwd, &cwd);
-    if (st == CX_OK) {
-        p = pool_alloc_zero(&l->processes);
-        if (!p) st = CX_ERR_OOM;
-    }
-    if (st != CX_OK || !p) {
+    if (st == CX_OK) p = pool_alloc_zero(&l->processes);
+    if (!p) {
+        if (st == CX_OK) st = CX_ERR_OOM;
         arena_rewind(mark);
         return ERR(err, st, "cannot run '%.*s': %s", (int)o->args[0].len,
                    (const char *)o->args[0].ptr, status_name(st));
@@ -346,7 +340,7 @@ Status process_spawn(Loop *l, Arena *scratch, const ProcessOptions *o, Process *
             if (p->in.pending.base) arena_destroy(&p->in.pending);
             pool_free(&l->processes, p);
         } else {
-            if (p->open_handles >= 1) close_pipe(&p->out);
+            close_pipe(&p->out);
             if (p->open_handles >= 2) close_pipe(&p->err);
         }
         arena_rewind(mark);
@@ -413,10 +407,6 @@ void process_kill(Process *p) {
 void process_abandon(Process *p) {
     p->silent = true;
     process_kill(p);
-}
-
-void process_abandon_handle(uv_handle_t *handle) {
-    process_abandon((Process *)handle);
 }
 
 isize process_live_count(const Loop *l) {

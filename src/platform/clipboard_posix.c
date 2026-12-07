@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -12,6 +13,8 @@
 #include "core/str.h"
 #include "platform/os.h"
 #include "port/clock.h"
+
+extern char **environ;
 
 // A helper program and how to call it.
 #define TOOL_MAX_ARGS 3
@@ -59,10 +62,6 @@ static const Tool GET_PRIMARY[] = {
 #define INSTALL_HINT "install wl-clipboard (Wayland), or xclip or xsel (X11)"
 #endif
 
-static Str cstr(const char *s) {
-    return (Str){(const u8 *)s, (isize)strlen(s)};
-}
-
 // The first tool of `tools` that can be used here, and where it is.
 // CX_ERR_UNSUPPORTED if none can.
 static Status choose(Arena *a, const Tool *tools, isize count, const Tool **out_tool,
@@ -74,10 +73,11 @@ static Status choose(Arena *a, const Tool *tools, isize count, const Tool **out_
         Str ignored;
         Status st;
         if (!tools[i].exe) continue;
-        if (tools[i].needs_env && os_env_get(a, cstr(tools[i].needs_env), &ignored) != CX_OK) {
+        if (tools[i].needs_env &&
+            os_env_get(a, str_from_cstr(tools[i].needs_env), &ignored) != CX_OK) {
             continue;
         }
-        st = os_find_program(a, cstr(tools[i].exe), out_path);
+        st = os_find_program(a, str_from_cstr(tools[i].exe), out_path);
         if (st == CX_OK) {
             *out_tool = &tools[i];
             return CX_OK;
@@ -174,7 +174,9 @@ static void reap(pid_t pid, u64 deadline_ns, int *out_code) {
 }
 
 // Runs the tool at `path`, feeding it `input`. With `out`, collects what it
-// prints, in `a`. `*out_code` is the tool's exit code.
+// prints, in `a`. `*out_code` is the tool's exit code. The tool is started
+// with posix_spawn, which is safe while other threads run, and waited for
+// here: a paste needs the text at once.
 static Status run(Arena *a, const Tool *tool, Str path, Str input, Str *out, int *out_code) {
     u64 deadline_ns = clock_now_ns() + (u64)CLIPBOARD_TIMEOUT_MS * 1000000U;
     int to_child[2] = {-1, -1}, from_child[2] = {-1, -1};
@@ -183,16 +185,15 @@ static Status run(Arena *a, const Tool *tool, Str path, Str input, Str *out, int
     const char *const *args = input.len == 0 && tool->clear_args[0] ? tool->clear_args : tool->args;
     char *argv[TOOL_MAX_ARGS + 2];
     Status st = CX_OK;
-    pid_t pid;
-    int i, argc = 0;
+    posix_spawn_file_actions_t actions;
+    pid_t pid = 0;
+    int i, argc = 0, rc;
 
     *out_code = -1;
     if (out) *out = (Str){0};
-    // Everything the child needs is prepared before it exists: between
-    // fork and exec it may do nothing but make system calls.
     TRY(str_to_cstr(a, path, &argv[argc++]));
     for (i = 0; i < TOOL_MAX_ARGS && args[i]; i++) {
-        TRY(str_to_cstr(a, cstr(args[i]), &argv[argc++]));
+        TRY(str_to_cstr(a, str_from_cstr(args[i]), &argv[argc++]));
     }
     argv[argc] = NULL;
 
@@ -202,33 +203,31 @@ static Status run(Arena *a, const Tool *tool, Str path, Str input, Str *out, int
         close_fd(&to_child[1]);
         return CX_ERR_IO;
     }
-    pid = fork();
-    if (pid < 0) {
-        st = CX_ERR_IO;
-    } else if (pid == 0) {
-        // Where nothing is wanted, nowhere; if even /dev/null cannot be
-        // opened, the tool writes into the editor's own streams instead.
-        int null_fd = open("/dev/null", O_WRONLY);
-        dup2(to_child[0], STDIN_FILENO);
-        if (out) {
-            dup2(from_child[1], STDOUT_FILENO);
-        } else if (null_fd >= 0) {
-            dup2(null_fd, STDOUT_FILENO);
+    // Where nothing is wanted, nowhere.
+    rc = posix_spawn_file_actions_init(&actions);
+    if (rc == 0) {
+        rc = posix_spawn_file_actions_adddup2(&actions, to_child[0], STDIN_FILENO);
+        if (rc == 0 && out) {
+            rc = posix_spawn_file_actions_adddup2(&actions, from_child[1], STDOUT_FILENO);
+        } else if (rc == 0) {
+            rc = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY,
+                                                  0);
         }
-        if (null_fd >= 0) dup2(null_fd, STDERR_FILENO);
-        close(to_child[0]);
-        close(to_child[1]);
-        if (out) {
-            close(from_child[0]);
-            close(from_child[1]);
+        if (rc == 0) {
+            rc = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY,
+                                                  0);
         }
-        if (null_fd >= 0) close(null_fd);
-        execv(argv[0], argv);
-        _exit(127);
+        if (rc == 0) rc = posix_spawn_file_actions_addclose(&actions, to_child[0]);
+        if (rc == 0) rc = posix_spawn_file_actions_addclose(&actions, to_child[1]);
+        if (rc == 0 && out) rc = posix_spawn_file_actions_addclose(&actions, from_child[0]);
+        if (rc == 0 && out) rc = posix_spawn_file_actions_addclose(&actions, from_child[1]);
+        if (rc == 0) rc = posix_spawn(&pid, argv[0], &actions, NULL, argv, environ);
+        posix_spawn_file_actions_destroy(&actions);
     }
+    if (rc != 0) st = CX_ERR_IO;
     close_fd(&to_child[0]);
     close_fd(&from_child[1]);
-    if (pid > 0) {
+    if (st == CX_OK) {
         // Never block on a full pipe: the deadline has to hold.
         int flags = fcntl(to_child[1], F_GETFL);
         if (flags >= 0) fcntl(to_child[1], F_SETFL, flags | O_NONBLOCK);

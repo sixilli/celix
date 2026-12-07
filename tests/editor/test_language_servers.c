@@ -15,7 +15,6 @@
 typedef struct Waiting {
     Loop *loop;
     int wakes;
-    bool gave_up;
 } Waiting;
 
 static void on_wake(void *user) {
@@ -24,29 +23,21 @@ static void on_wake(void *user) {
     loop_stop(w->loop);
 }
 
-static void give_up(void *user) {
-    Waiting *w = user;
-    w->gave_up = true;
-    loop_stop(w->loop);
-}
-
 typedef bool (*Condition)(Fixture *f);
 
 // Runs the loop, drawing a frame after each wake as the application does,
 // until `done` holds. False if it never did.
 static bool await(Fixture *f, Waiting *w, Condition done) {
-    LoopTimer *timer = NULL;
-    Err err = {0};
+    TestTimeout limit;
     Grid g;
     ViewCursor cursor = {0, 0, false};
-    w->gave_up = false;
-    if (loop_timer_start(w->loop, PATIENCE_MS, 0, give_up, w, &timer, &err) != CX_OK) return false;
+    if (!test_timeout_start(&limit, w->loop, PATIENCE_MS)) return false;
     // A frame first, as after any key: that is when servers are told.
     if (!draw(f, &g, &cursor)) return false;
-    while (!done(f) && !w->gave_up) {
+    while (!done(f) && !limit.expired) {
         if (loop_run(w->loop) != CX_OK || !draw(f, &g, &cursor)) break;
     }
-    if (timer) loop_timer_cancel(timer);
+    test_timeout_cancel(&limit);
     return done(f);
 }
 
@@ -94,56 +85,36 @@ static bool write_runtime(Fixture *f, const char *server_line) {
     return test_write_file(&f->check, S(RUNTIME "/languages.toml"), strbuf_str(&toml));
 }
 
-static void remove_files(Fixture *f) {
-    Status st = file_remove(&f->check, S(RUNTIME "/languages.toml"));
-    CHECK(st == CX_OK || st == CX_ERR_NOT_FOUND);
-    st = dir_remove(&f->check, S(RUNTIME));
-    CHECK(st == CX_OK || st == CX_ERR_NOT_FOUND);
-    st = file_remove(&f->check, S(PROBE));
-    CHECK(st == CX_OK || st == CX_ERR_NOT_FOUND);
-}
+static const char *const FILES[] = {RUNTIME "/", RUNTIME "/languages.toml=", PROBE "="};
 
 // Opens the probe file in an editor with a loop and the made-up language.
-static bool open_probe(Fixture *f, Waiting *w, Arena *loop_arena, Loop **loop,
-                       const char *server_line) {
-    Err err = {0};
-    fixture_start(f);
-    if (!f->ready) return false;
+static bool open_probe(Fixture *f, Waiting *w, const char *server_line) {
+    if (!fixture_start(f)) return false;
     editor_resize(&f->ed, 90, 10);
     CHECK(write_runtime(f, server_line));
     CHECK(test_write_file(&f->check, S(PROBE), S("int a;\nint b;\nint c;\n4\n5\n6\n7 seven\n8\n")));
-    CHECK(arena_init(loop_arena, MB(4)) == CX_OK);
-    CHECK(loop_create(loop_arena, loop, &err) == CX_OK);
-    if (!*loop) return false;
-    w->loop = *loop;
-    editor_attach_loop(&f->ed, *loop, on_wake, w);
+    if (!fixture_attach_loop(f, on_wake, w)) return false;
+    w->loop = f->loop;
     CHECK(editor_add_runtime_dir(&f->ed, S(RUNTIME)) == CX_OK);
     command(f, "o " PROBE);
     return true;
 }
 
-static void close_probe(Fixture *f, Arena *loop_arena, Loop *loop) {
-    remove_files(f);
+static void close_probe(Fixture *f) {
+    CHECK(test_remove_tree(&f->check, FILES, ARRAY_COUNT(FILES)));
     fixture_end(f); // ends the server
-    if (loop) {
-        CHECK(loop_run(loop) == CX_OK && process_live_count(loop) == 0);
-        loop_destroy(loop);
-    }
-    arena_destroy(loop_arena);
 }
 
 static void test_language_servers_conversation(void) {
     static Fixture f; // too big for the stack
     Waiting w = {0};
-    Arena loop_arena;
-    Loop *loop = NULL;
     Grid g;
     ViewCursor cursor = {0, 0, false};
     const Diagnostics *d;
     char server[600];
 
     snprintf(server, sizeof server, "language-server = ['%s', 'good']", TEST_LSP_SERVER_PATH);
-    if (!open_probe(&f, &w, &loop_arena, &loop, server)) return;
+    if (!open_probe(&f, &w, server)) return;
     // Off unless the application turns them on: nothing is started.
     CHECK(draw(&f, &g, &cursor) && f.ed.buffer->server.server == NULL && f.ed.doc->syntax.language);
     f.ed.use_language_servers = true;
@@ -258,19 +229,16 @@ static void test_language_servers_conversation(void) {
     CHECK(f.ed.buffer_count == 1 && f.ed.buffer->server.server == NULL);
     CHECK(draw(&f, &g, &cursor) && f.ed.doc->diagnostics.count == 0);
 
-    close_probe(&f, &loop_arena, loop);
+    close_probe(&f);
 }
 
 static void test_language_servers_missing(void) {
     static Fixture f;
     Waiting w = {0};
-    Arena loop_arena;
-    Loop *loop = NULL;
     Grid g;
     ViewCursor cursor = {0, 0, false};
 
-    if (!open_probe(&f, &w, &loop_arena, &loop, "language-server = ['celix-no-such-server']"))
-        return;
+    if (!open_probe(&f, &w, "language-server = ['celix-no-such-server']")) return;
     f.ed.use_language_servers = true;
     // Not there: said once, and not tried again at every frame.
     f.ed.message[0] = 0;
@@ -284,14 +252,13 @@ static void test_language_servers_missing(void) {
     f.ed.message[0] = 0;
     command(&f, "lsp-restart");
     CHECK(message_text(&f, "not installed"));
-    close_probe(&f, &loop_arena, loop);
+    close_probe(&f);
 }
 
 static void test_language_servers_none(void) {
     static Fixture f;
     // A file of no language, and no loop: the commands say why not.
-    CHECK(start_with(&f, "plain\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "plain\n")) return;
     press(&f, "g d");
     CHECK(message_text(&f, "not available"));
     press(&f, "] d");

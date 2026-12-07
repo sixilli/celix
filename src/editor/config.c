@@ -134,25 +134,13 @@ typedef struct KeyPath {
     isize depth;
 } KeyPath;
 
-// "g q" for a path of two keys.
-static Status format_path(Editor *ed, const KeyPath *path, Str *out) {
-    StrBuf buf;
-    isize i;
-    strbuf_init(&buf, ed->scratch);
-    for (i = 0; i < path->depth; i++) {
-        if (i > 0) TRY(strbuf_append_byte(&buf, ' '));
-        TRY(key_format(path->keys[i], &buf));
-    }
-    *out = strbuf_str(&buf);
-    return CX_OK;
-}
-
 // Works out what one string in a binding means: a command by name, or a
-// typed command line if it begins with ":". Reports a problem and returns
-// false if it names nothing.
-static bool resolve_step(Editor *ed, toml_datum_t value, ActionStep *out) {
+// typed command line if it begins with ":". If it names nothing, reports a
+// problem and sets `*out_ok` to false; only running out of memory fails.
+static Status resolve_step(Editor *ed, toml_datum_t value, ActionStep *out, bool *out_ok) {
     Str text = {(const u8 *)value.u.str.ptr, value.u.str.len};
     isize command;
+    *out_ok = false;
     if (text.len > 0 && text.ptr[0] == ':') {
         Str line = {text.ptr + 1, text.len - 1}, name = line;
         isize split = 0;
@@ -161,21 +149,23 @@ static bool resolve_step(Editor *ed, toml_datum_t value, ActionStep *out) {
         if (typed_command_find(name) < 0) {
             problem(ed, value.lineno, "there is no typed command ':%.*s'", (int)name.len,
                     (const char *)name.ptr);
-            return false;
+            return CX_OK;
         }
         out->command = -1;
-        if (str_copy(&ed->config_arena, line, &out->typed) != CX_OK) return false;
-        return true;
+        TRY(str_copy(&ed->config_arena, line, &out->typed));
+        *out_ok = true;
+        return CX_OK;
     }
     command = command_find(text);
     if (command < 0) {
         problem(ed, value.lineno, "there is no command called '%.*s'", (int)text.len,
                 (const char *)text.ptr);
-        return false;
+        return CX_OK;
     }
     out->command = (i32)command;
     out->typed = (Str){0};
-    return true;
+    *out_ok = true;
+    return CX_OK;
 }
 
 // Binds the key sequence in `path` to the steps given.
@@ -223,13 +213,15 @@ static Status apply_key_table(Editor *ed, KeyPath *path, toml_datum_t table) {
 
 static Status apply_binding(Editor *ed, KeyPath *path, toml_datum_t value) {
     ActionStep one;
-    Str shown = {0};
+    bool resolved;
+    StrBuf shown;
 
     switch (value.type) {
     case TOML_TABLE: return apply_key_table(ed, path, value);
 
     case TOML_STRING:
-        if (resolve_step(ed, value, &one)) TRY(bind_steps(ed, path, &one, 1));
+        TRY(resolve_step(ed, value, &one, &resolved));
+        if (resolved) TRY(bind_steps(ed, path, &one, 1));
         return CX_OK;
 
     case TOML_ARRAY: {
@@ -245,8 +237,9 @@ static Status apply_binding(Editor *ed, KeyPath *path, toml_datum_t value) {
                         "a list of commands can only hold command names, not %s",
                         type_name(item.type));
                 ok = false;
-            } else if (!resolve_step(ed, item, &steps[i])) {
-                ok = false;
+            } else {
+                TRY(resolve_step(ed, item, &steps[i], &resolved));
+                if (!resolved) ok = false;
             }
         }
         // A list with anything wrong in it is not bound at all: running
@@ -264,7 +257,8 @@ static Status apply_binding(Editor *ed, KeyPath *path, toml_datum_t value) {
     case TOML_DATETIMETZ:
     case TOML_UNKNOWN: break;
     }
-    TRY(format_path(ed, path, &shown));
+    strbuf_init(&shown, ed->scratch);
+    TRY(key_format_sequence(path->keys, path->depth, &shown));
     problem(ed, value.lineno,
             "[keys.%s] %.*s: a binding is a command name, a list of them, or a table of further keys; not %s",
             path->mode_name, (int)shown.len, (const char *)shown.ptr, type_name(value.type));

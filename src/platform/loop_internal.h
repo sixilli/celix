@@ -24,14 +24,8 @@ struct Loop {
     bool closing;
 };
 
-uv_loop_t *loop_uv(Loop *l);
-
 // Each sets up its pool in a new loop (job.c, process.c).
 void job_pool_init(Loop *l, Arena *perm);
 void process_pool_init(Loop *l, Arena *perm);
-
-// process_abandon for a process known only by its libuv handle: for
-// shutting the loop down (process.c).
-void process_abandon_handle(uv_handle_t *handle);
 
 #endif

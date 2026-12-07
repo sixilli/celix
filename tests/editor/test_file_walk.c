@@ -43,30 +43,6 @@ static Str cs(const char *text, isize len) {
     return (Str){(const u8 *)text, len};
 }
 
-static void build_tree(Arena *a) {
-    usize i;
-    for (i = 0; i < ARRAY_COUNT(TREE); i++) {
-        const char *entry = TREE[i], *eq = strchr(entry, '=');
-        if (eq) {
-            CHECK(test_write_file(a, cs(entry, eq - entry), cs(eq + 1, (isize)strlen(eq + 1))));
-        } else {
-            Status st = dir_create(a, cs(entry, (isize)strlen(entry) - 1));
-            CHECK(st == CX_OK || st == CX_ERR_EXISTS);
-        }
-    }
-}
-
-// Children before parents.
-static void remove_tree(Arena *a) {
-    isize i;
-    for (i = (isize)ARRAY_COUNT(TREE) - 1; i >= 0; i--) {
-        const char *entry = TREE[i], *eq = strchr(entry, '=');
-        Status st = eq ? file_remove(a, cs(entry, eq - entry))
-                       : dir_remove(a, cs(entry, (isize)strlen(entry) - 1));
-        (void)st;
-    }
-}
-
 static bool has_entry(const DirList *list, const char *name, bool is_dir) {
     isize i;
     for (i = 0; i < list->len; i++) {
@@ -158,13 +134,13 @@ static void test_walk(Arena *a, Arena *scratch) {
 void test_file_walk(void) {
     Arena a, scratch;
     CHECK(arena_init(&a, MB(16)) == CX_OK && arena_init(&scratch, MB(16)) == CX_OK);
-    remove_tree(&scratch); // whatever an earlier run left
-    build_tree(&scratch);
+    test_remove_tree(&scratch, TREE, ARRAY_COUNT(TREE)); // whatever an earlier run left
+    CHECK(test_make_tree(&scratch, TREE, ARRAY_COUNT(TREE)));
     arena_reset(&scratch);
     test_dir_read(&a);
     arena_reset(&a);
     test_walk(&a, &scratch);
-    remove_tree(&scratch);
+    CHECK(test_remove_tree(&scratch, TREE, ARRAY_COUNT(TREE)));
     {
         DirList gone;
         CHECK(dir_read(&a, S(ROOT), &gone, NULL) == CX_ERR_NOT_FOUND); // the tests tidy up after themselves

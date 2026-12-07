@@ -1,5 +1,7 @@
 #include "syntax/scope.h"
 
+#include "core/str.h"
+
 #include "test.h"
 
 void test_scope(void) {
@@ -37,7 +39,7 @@ void test_scope(void) {
     for (scope = SCOPE_NONE + 1; scope < SCOPE_COUNT; scope++) {
         const char *name = scope_name((Scope)scope);
         CHECK(name[0] != 0);
-        CHECK(scope_from_name((Str){(const u8 *)name, (isize)strlen(name)}) == (Scope)scope);
+        CHECK(scope_from_name(str_from_cstr(name)) == (Scope)scope);
     }
     CHECK(strcmp(scope_name(SCOPE_FUNCTION_SPECIAL), "function.special") == 0);
 }

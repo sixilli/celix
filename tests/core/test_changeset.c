@@ -4,20 +4,12 @@
 
 // --- Helpers ---------------------------------------------------------------
 
-static bool rope_is(Arena *scratch, Rope r, Str expected) {
-    ArenaMark mark = arena_mark(scratch);
-    Str flat;
-    bool ok = rope_to_str(scratch, r, &flat) == CX_OK && str_eq(flat, expected);
-    arena_rewind(mark);
-    return ok;
-}
-
 // Applies `cs` to the text `before` and checks the result is `after`.
 static bool applies(Arena *scratch, RopePool *pool, const ChangeSet *cs, Str before, Str after) {
     Rope in, out;
     bool ok;
     if (rope_from_str(pool, before, &in) != CX_OK) return false;
-    ok = changeset_apply(cs, in, &out) == CX_OK && rope_is(scratch, out, after) &&
+    ok = changeset_apply(cs, in, &out) == CX_OK && test_rope_is(scratch, out, after) &&
          cs->len_before == before.len && cs->len_after == after.len;
     rope_release(&in);
     rope_release(&out);
@@ -107,7 +99,6 @@ static void test_changeset_basics(Arena *a, RopePool *pool) {
     CHECK(cs.len == 1 && cs.items[0].len == 5);
     CHECK(changeset_is_identity(&cs));
     CHECK(applies(a, pool, &cs, S("hello"), S("hello")));
-    CHECK(changeset_retain(a, &cs, -1) == CX_ERR_INVALID_ARG);
 
     // From a list of replacements: replace, delete, insert at the end.
     edits[0] = (TextEdit){0, 5, S("goodbye")};
@@ -279,7 +270,9 @@ static void test_changeset_properties(Arena *a, RopePool *pool) {
         // Invert.
         if (!bad && changeset_invert(a, &c1, text, &inverse) != CX_OK) bad = 4;
         if (!bad && changeset_apply(&inverse, t1, &back) != CX_OK) bad = 5;
-        if (!bad && (rope_to_str(a, text, &s_text) != CX_OK || !rope_is(a, back, s_text))) bad = 6;
+        if (!bad && (rope_to_str(a, text, &s_text) != CX_OK || !test_rope_is(a, back, s_text))) {
+            bad = 6;
+        }
 
         // Compose.
         if (!bad && random_changeset(a, &seed, t1.len, &c2) != CX_OK) bad = 7;
@@ -288,7 +281,9 @@ static void test_changeset_properties(Arena *a, RopePool *pool) {
         if (!bad && (both.len_before != text.len || both.len_after != t2.len)) bad = 10;
         if (!bad && (!is_canonical(&both) || !is_canonical(&inverse))) bad = 19;
         if (!bad && changeset_apply(&both, text, &direct) != CX_OK) bad = 11;
-        if (!bad && (rope_to_str(a, t2, &s_t2) != CX_OK || !rope_is(a, direct, s_t2))) bad = 12;
+        if (!bad && (rope_to_str(a, t2, &s_t2) != CX_OK || !test_rope_is(a, direct, s_t2))) {
+            bad = 12;
+        }
 
         // Map.
         if (!bad && rope_to_str(a, t1, &s_t1) != CX_OK) bad = 13;
@@ -362,7 +357,7 @@ static void test_changeset_compose_typing(Arena *a, RopePool *pool) {
     CHECK(current.len == start.len + 180 - 60);
     CHECK(changeset_apply(&total, start, &composed_result) == CX_OK);
     CHECK(rope_to_str(a, current, &expected) == CX_OK);
-    CHECK(rope_is(a, composed_result, expected));
+    CHECK(test_rope_is(a, composed_result, expected));
     // 200 keystrokes amount to "keep 11, insert 120, keep 2".
     CHECK(total.len == 3);
 

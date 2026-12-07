@@ -110,7 +110,7 @@ void test_grid(void) {
     grid_cell(&h, 9, 0)->style = red;
     CHECK(!grid_cell_eq(&g, grid_cell(&g, 9, 2), &h, grid_cell(&h, 9, 0)));
 
-    // Fill and restyle, clipped; fill also splits wide characters cleanly.
+    // Fill, clipped; fill also splits wide characters cleanly.
     grid_clear(&g, plain);
     CHECK(grid_put_text(&g, 0, 0, S(CJK CJK CJK), plain, NULL) == CX_OK);
     grid_fill(&g, 1, 0, 2, 1, blue);
@@ -120,9 +120,6 @@ void test_grid(void) {
     grid_fill(&g, 8, 1, 50, 50, red);
     CHECK(style_eq(grid_cell(&g, 9, 2)->style, red) && style_eq(grid_cell(&g, 7, 2)->style, plain));
     grid_fill(&g, -5, -5, 2, 2, red); // wholly outside
-    grid_restyle(&g, 4, 0, 2, 1, red);
-    CHECK(row_is(&scratch, &g, 0, S("    " CJK ".    ")));
-    CHECK(style_eq(grid_cell(&g, 4, 0)->style, red));
 
     // Invalid clusters are refused.
     CHECK(grid_put_cluster(&g, 0, 0, S("a"), 0, plain) == CX_ERR_INVALID_ARG);

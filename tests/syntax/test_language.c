@@ -4,6 +4,7 @@
 #include "syntax/language.h"
 
 #include "core/path.h"
+#include "core/str.h"
 #include "platform/file.h"
 #include "syntax/scope.h"
 
@@ -135,27 +136,14 @@ static bool write_runtime_file(Arena *a, Str dir, Str sub, Str name, Str content
     return path_join(a, path, name, &path) == CX_OK && test_write_file(a, path, content);
 }
 
-static void remove_runtime(Arena *a) {
-    static const char *const FILES[] = {
-        BAD_RUNTIME "/queries/c/highlights.scm",
-        BAD_RUNTIME "/grammars/rust" CX_DYLIB_SUFFIX,
-    };
-    static const char *const DIRS[] = {
-        BAD_RUNTIME "/queries/c",
-        BAD_RUNTIME "/queries",
-        BAD_RUNTIME "/grammars",
-        BAD_RUNTIME,
-    };
-    usize i;
-    for (i = 0; i < ARRAY_COUNT(FILES); i++) {
-        Status st = file_remove(a, (Str){(const u8 *)FILES[i], (isize)strlen(FILES[i])});
-        CHECK(st == CX_OK || st == CX_ERR_NOT_FOUND);
-    }
-    for (i = 0; i < ARRAY_COUNT(DIRS); i++) {
-        Status st = dir_remove(a, (Str){(const u8 *)DIRS[i], (isize)strlen(DIRS[i])});
-        CHECK(st == CX_OK || st == CX_ERR_NOT_FOUND);
-    }
-}
+static const char *const RUNTIME_FILES[] = {
+    BAD_RUNTIME "/",
+    BAD_RUNTIME "/queries/",
+    BAD_RUNTIME "/queries/c/",
+    BAD_RUNTIME "/queries/c/highlights.scm=",
+    BAD_RUNTIME "/grammars/",
+    BAD_RUNTIME "/grammars/rust" CX_DYLIB_SUFFIX "=",
+};
 
 // A runtime directory ahead of the real one may replace a single file.
 // Here it replaces the C highlight query, with one that `query` gives, and
@@ -192,7 +180,7 @@ static void test_language_overrides(void) {
     Language *c, *rust;
 
     CHECK(arena_init(&a, MB(8)) == CX_OK);
-    remove_runtime(&a); // whatever an earlier run left
+    test_remove_tree(&a, RUNTIME_FILES, ARRAY_COUNT(RUNTIME_FILES)); // whatever an earlier run left
 
     // The user's query is the one used: it has a single pattern.
     load_with_query(&a, S("(comment) @comment\n"), LANGUAGE_READY, NULL);
@@ -213,7 +201,7 @@ static void test_language_overrides(void) {
     load_with_query(&a, S("((identifier) @a (#eq? @a))\n"), LANGUAGE_BROKEN, "eq?");
     load_with_query(&a, S("((identifier) @a (#match? @a \"x\" \"y\"))\n"), LANGUAGE_BROKEN,
                     "match?");
-    remove_runtime(&a);
+    CHECK(test_remove_tree(&a, RUNTIME_FILES, ARRAY_COUNT(RUNTIME_FILES)));
 
     // A grammar file that is not a library.
     CHECK(write_runtime_file(&a, S("grammars"), (Str){0}, S("rust" CX_DYLIB_SUFFIX),
@@ -228,7 +216,7 @@ static void test_language_overrides(void) {
     c = languages_by_name(&l, S("c"));
     CHECK(language_load(&l, c, &a, &err) == CX_OK && c->state == LANGUAGE_MISSING);
     languages_destroy(&l);
-    remove_runtime(&a);
+    CHECK(test_remove_tree(&a, RUNTIME_FILES, ARRAY_COUNT(RUNTIME_FILES)));
     arena_destroy(&a);
 }
 

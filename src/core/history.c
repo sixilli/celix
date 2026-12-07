@@ -5,7 +5,6 @@
 Status history_init(History *h, Arena *a, isize doc_len, i64 time_ms) {
     Revision root = {0};
     *h = (History){0};
-    if (doc_len < 0) return CX_ERR_INVALID_ARG;
     h->arena = a;
     root.parent = -1;
     root.last_child = -1;
@@ -152,11 +151,4 @@ void history_move_to(History *h, isize target) {
         h->items[h->items[r].parent].last_child = r;
     }
     h->current = target;
-}
-
-Status history_jump(History *h, isize target, Arena *a, ChangeSet *out_changes,
-                    const Selection **out_selection) {
-    TRY(history_changes_to(h, target, a, out_changes, out_selection));
-    history_move_to(h, target);
-    return CX_OK;
 }

@@ -1,5 +1,7 @@
 #include "lsp/frame.h"
 
+#include "core/str.h"
+
 #include "test.h"
 
 // The next message, as a string compared with `want`; with want NULL,
@@ -9,11 +11,11 @@ static bool next_is(LspFrame *f, const char *want) {
     Str body;
     if (lsp_frame_next(f, &found, &body) != CX_OK) return false;
     if (!want) return !found;
-    return found && str_eq(body, (Str){(const u8 *)want, (isize)strlen(want)});
+    return found && str_eq(body, str_from_cstr(want));
 }
 
 static bool feed(LspFrame *f, const char *text) {
-    return lsp_frame_feed(f, (Str){(const u8 *)text, (isize)strlen(text)}) == CX_OK;
+    return lsp_frame_feed(f, str_from_cstr(text)) == CX_OK;
 }
 
 void test_frame(void) {

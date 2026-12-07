@@ -79,13 +79,6 @@ void tty_platform_restore(const TtyState *state) {
     SetConsoleOutputCP(saved.output_codepage);
 }
 
-void tty_raw_leave(TtyState *state) {
-    if (!state->saved) return;
-    tty_guard_disarm();
-    tty_platform_restore(state);
-    state->saved = false;
-}
-
 Status tty_size(TtySize *out) {
     CONSOLE_SCREEN_BUFFER_INFO info;
     *out = (TtySize){0};
@@ -140,10 +133,7 @@ static void on_abort(int signal_number) {
 void tty_platform_install_handlers(void) {
     SetUnhandledExceptionFilter(on_unhandled_exception);
     SetConsoleCtrlHandler(on_console_event, TRUE);
-    if (signal(SIGABRT, on_abort) == SIG_ERR) {
-        // Then a failed assertion leaves the terminal as it was; nothing
-        // else can be done about that here.
-    }
+    signal(SIGABRT, on_abort);
     // No "abort() has been called" dialog box, and no error-reporting
     // pop-up: this is a terminal program.
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);

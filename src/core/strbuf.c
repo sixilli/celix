@@ -14,14 +14,12 @@ void strbuf_clear(StrBuf *b) {
     b->len = 0;
 }
 
-Status strbuf_reserve(StrBuf *b, isize extra) {
-    if (extra < 0) return CX_ERR_INVALID_ARG;
+static Status strbuf_reserve(StrBuf *b, isize extra) {
     if (extra > PTRDIFF_MAX - b->len) return CX_ERR_OVERFLOW;
     return array_reserve_raw(b->arena, &b->ptr, b->len, &b->cap, b->len + extra, 1);
 }
 
 Status strbuf_append(StrBuf *b, Str s) {
-    if (s.len < 0) return CX_ERR_INVALID_ARG;
     if (s.len == 0) return CX_OK;
     TRY(strbuf_reserve(b, s.len));
     memcpy(b->ptr + b->len, s.ptr, (usize)s.len);

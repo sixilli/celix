@@ -9,7 +9,9 @@
 
 #define GUTTER_MIN_DIGITS 3
 
-i32 view_gutter_width(Rope text) {
+// Columns taken by the gutter for this text: a column for a diagnostic's
+// mark, the line numbers, and a space before the text.
+static i32 view_gutter_width(Rope text) {
     isize lines = rope_line_count(text);
     i32 digits = 1;
     while (lines >= 10) {
@@ -114,8 +116,8 @@ static u8 *visible_diagnostics(const Document *d, Arena *a, isize from, isize to
             if (!marks) return NULL; // drawn without them
             memset(marks, NO_DIAGNOSTIC, (usize)(to - from));
         }
-        if (start < from) start = from;
-        if (end > to) end = to;
+        start = num_max(start, from);
+        end = num_min(end, to);
         for (k = start; k < end; k++) {
             if ((u8)item->severity < marks[k - from]) marks[k - from] = (u8)item->severity;
         }

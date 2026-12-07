@@ -29,6 +29,13 @@ void tty_guard_disarm(void) {
     g_guard.exit_len = 0;
 }
 
+void tty_raw_leave(TtyState *state) {
+    if (!state->saved) return;
+    tty_guard_disarm();
+    tty_platform_restore(state);
+    state->saved = false;
+}
+
 Status tty_set_exit_sequence(Str bytes) {
     i32 was_armed;
     if (bytes.len < 0 || bytes.len > TTY_EXIT_SEQUENCE_MAX) return CX_ERR_OVERFLOW;

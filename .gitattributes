@@ -1,0 +1,6 @@
+# Line endings in the working tree, whatever core.autocrlf says.
+# Shell scripts run under bash (Linux, macOS, WSL), which rejects CR.
+*.sh text eol=lf
+# Batch files run under cmd.exe, which expects CRLF.
+*.cmd text eol=crlf
+*.bat text eol=crlf

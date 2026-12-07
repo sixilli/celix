@@ -286,6 +286,7 @@ set(CELIX_CORE_SOURCES
   src/core/ignore.c
   src/core/input.c
   src/core/key.c
+  src/core/last_line.c
   src/core/motion.c
   src/core/path.c
   src/core/regex.c
@@ -416,6 +417,7 @@ add_executable(celix_tests
   tests/core/test_ignore.c
   tests/core/test_input.c
   tests/core/test_key.c
+  tests/core/test_last_line.c
   tests/core/test_motion.c
   tests/core/test_num.c
   tests/core/test_path.c

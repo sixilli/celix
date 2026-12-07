@@ -33,14 +33,8 @@ static void json_free(void *ctx, void *ptr) {
     (void)ptr;
 }
 
-// For what is sent, and for what is read.
-static yyjson_alc json_alc(LspClient *c) {
-    yyjson_alc alc = {json_malloc, json_realloc, json_free, &c->message};
-    return alc;
-}
-
-static yyjson_alc json_alc_incoming(LspClient *c) {
-    yyjson_alc alc = {json_malloc, json_realloc, json_free, &c->incoming};
+static yyjson_alc json_alc(Arena *a) {
+    yyjson_alc alc = {json_malloc, json_realloc, json_free, a};
     return alc;
 }
 
@@ -89,7 +83,7 @@ static void fail(LspClient *c, const char *fmt, ...) {
 
 // Writes a message whose JSON is `doc` to the server.
 static Status send_doc(LspClient *c, yyjson_mut_doc *doc) {
-    yyjson_alc alc = json_alc(c);
+    yyjson_alc alc = json_alc(&c->message);
     StrBuf out;
     size_t len = 0;
     char *text;
@@ -109,18 +103,25 @@ typedef struct Outgoing {
     yyjson_mut_val *params;
 } Outgoing;
 
-static Status begin(LspClient *c, const char *method, i64 id, Outgoing *out) {
-    yyjson_alc alc = json_alc(c);
+// Starts a message in the message arena, which this resets: a document
+// whose root holds only "jsonrpc".
+static Status start_message(LspClient *c, yyjson_mut_doc **doc, yyjson_mut_val **root) {
+    yyjson_alc alc = json_alc(&c->message);
     arena_reset(&c->message);
-    out->doc = yyjson_mut_doc_new(&alc);
-    if (!out->doc) return CX_ERR_OOM;
-    out->root = yyjson_mut_obj(out->doc);
-    out->params = yyjson_mut_obj(out->doc);
-    if (!out->root || !out->params) return CX_ERR_OOM;
-    yyjson_mut_doc_set_root(out->doc, out->root);
+    *doc = yyjson_mut_doc_new(&alc);
+    *root = *doc ? yyjson_mut_obj(*doc) : NULL;
+    if (!*root) return CX_ERR_OOM;
+    yyjson_mut_doc_set_root(*doc, *root);
     // The adders return false only for want of memory, which the final
     // write would find too; one check at the end stands for all.
-    yyjson_mut_obj_add_str(out->doc, out->root, "jsonrpc", "2.0");
+    yyjson_mut_obj_add_str(*doc, *root, "jsonrpc", "2.0");
+    return CX_OK;
+}
+
+static Status begin(LspClient *c, const char *method, i64 id, Outgoing *out) {
+    TRY(start_message(c, &out->doc, &out->root));
+    out->params = yyjson_mut_obj(out->doc);
+    if (!out->params) return CX_ERR_OOM;
     if (id != 0) yyjson_mut_obj_add_sint(out->doc, out->root, "id", id);
     yyjson_mut_obj_add_str(out->doc, out->root, "method", method);
     return yyjson_mut_obj_add_val(out->doc, out->root, "params", out->params) ? CX_OK : CX_ERR_OOM;
@@ -162,10 +163,11 @@ static Status send_initialize(LspClient *c) {
     yyjson_mut_val *capabilities, *general, *encodings, *document, *sync, *folders, *folder, *info;
     Str root_name;
     LspPending *pending = free_pending(c);
+    i64 id;
 
     if (!pending) return CX_ERR_BUSY;
-    c->initialize_id = ++c->next_id;
-    TRY(begin(c, "initialize", c->initialize_id, &out));
+    id = ++c->next_id;
+    TRY(begin(c, "initialize", id, &out));
     yyjson_mut_obj_add_sint(out.doc, out.params, "processId", os_process_id());
     info = yyjson_mut_obj(out.doc);
     yyjson_mut_obj_add_str(out.doc, info, "name", "celix");
@@ -202,7 +204,7 @@ static Status send_initialize(LspClient *c) {
     yyjson_mut_arr_add_val(folders, folder);
     yyjson_mut_obj_add_val(out.doc, out.params, "workspaceFolders", folders);
 
-    *pending = (LspPending){c->initialize_id, PENDING_INITIALIZE, NULL, NULL};
+    *pending = (LspPending){id, PENDING_INITIALIZE, NULL, NULL};
     return send_doc(c, out.doc);
 }
 
@@ -352,18 +354,12 @@ static void on_diagnostics(LspClient *c, yyjson_val *params) {
 // The server asks something of the editor. It is owed an answer, even
 // when the answer is that the editor does not do that.
 static void on_request(LspClient *c, yyjson_val *message, Str method) {
-    yyjson_alc alc = json_alc(c);
     yyjson_mut_doc *doc;
     yyjson_mut_val *root;
     yyjson_val *params = yyjson_obj_get(message, "params");
     Status st;
 
-    arena_reset(&c->message);
-    doc = yyjson_mut_doc_new(&alc);
-    root = doc ? yyjson_mut_obj(doc) : NULL;
-    if (!root) return;
-    yyjson_mut_doc_set_root(doc, root);
-    yyjson_mut_obj_add_str(doc, root, "jsonrpc", "2.0");
+    if (start_message(c, &doc, &root) != CX_OK) return;
     yyjson_mut_obj_add_val(doc, root, "id",
                            yyjson_val_mut_copy(doc, yyjson_obj_get(message, "id")));
     if (str_eq(method, S("workspace/configuration"))) {
@@ -403,7 +399,7 @@ static void on_notification(LspClient *c, yyjson_val *message, Str method) {
 
 // One whole message from the server.
 static void on_message(LspClient *c, Str body) {
-    yyjson_alc alc = json_alc_incoming(c);
+    yyjson_alc alc = json_alc(&c->incoming);
     yyjson_doc *doc;
     yyjson_val *root;
     Str method;
@@ -450,25 +446,12 @@ static void on_stdout(void *user, Str bytes) {
 // Keeps the last line the program wrote to its error stream.
 static void on_stderr(void *user, Str bytes) {
     LspClient *c = user;
-    isize i;
-    for (i = 0; i < bytes.len; i++) {
-        u8 b = bytes.ptr[i];
-        if (b == '\n') {
-            c->last_error_ended = true;
-            continue;
-        }
-        if (b < ' ') continue;
-        if (c->last_error_ended) {
-            c->last_error_len = 0;
-            c->last_error_ended = false;
-        }
-        if (c->last_error_len < (isize)sizeof c->last_error - 1)
-            c->last_error[c->last_error_len++] = b;
-    }
+    last_line_feed(&c->last_error, bytes);
 }
 
 static void on_exit(void *user, i64 exit_code, bool killed) {
     LspClient *c = user;
+    const char *why;
     c->process = NULL;
     if (c->state == LSP_STOPPING) {
         cancel_pending(c);
@@ -476,9 +459,8 @@ static void on_exit(void *user, i64 exit_code, bool killed) {
         return;
     }
     (void)killed;
-    c->last_error[c->last_error_len] = 0;
-    fail(c, "%s stopped (exit code %d)%s%s", c->name, (int)exit_code,
-         c->last_error_len > 0 ? ": " : "", (const char *)c->last_error);
+    why = last_line_text(&c->last_error);
+    fail(c, "%s stopped (exit code %d)%s%s", c->name, (int)exit_code, why[0] ? ": " : "", why);
 }
 
 Status lsp_client_start(LspClient *c, Loop *loop, const Str *command, isize command_count, Str root,
@@ -491,7 +473,6 @@ Status lsp_client_start(LspClient *c, Loop *loop, const Str *command, isize comm
     if (c->process) return ERR(err, CX_ERR_BUSY, "the language server is already running");
     if (command_count <= 0) return ERR(err, CX_ERR_INVALID_ARG, "no language server to start");
     lsp_client_destroy(c);
-    c->loop = loop;
     if (events) c->events = *events;
     st = arena_init(&c->arena, MB(4));
     if (st == CX_OK) st = arena_init(&c->message, GB(1));
@@ -499,8 +480,8 @@ Status lsp_client_start(LspClient *c, Loop *loop, const Str *command, isize comm
     if (st == CX_OK) st = lsp_frame_init(&c->frame);
     if (st == CX_OK) st = lsp_uri_from_path(&c->arena, root, &c->root_uri);
     if (st != CX_OK) {
-        lsp_client_destroy(c);
-        return ERR(err, st, "cannot get ready to start a language server: %s", status_name(st));
+        st = ERR(err, st, "cannot get ready to start a language server: %s", status_name(st));
+        goto fail;
     }
     // The name it goes by in messages: the program's, without its directory.
     base = path_base(command[0]);
@@ -511,14 +492,14 @@ Status lsp_client_start(LspClient *c, Loop *loop, const Str *command, isize comm
     // Found as a shell would find it, so that a server installed as a
     // script is found too.
     if (os_find_command(&c->message, command[0], &program) != CX_OK) {
-        lsp_client_destroy(c);
-        return ERR(err, CX_ERR_NOT_FOUND, "%.*s is not installed (or not on PATH)",
-                   (int)command[0].len, (const char *)command[0].ptr);
+        st = ERR(err, CX_ERR_NOT_FOUND, "%.*s is not installed (or not on PATH)",
+                 (int)command[0].len, (const char *)command[0].ptr);
+        goto fail;
     }
     args = ARENA_ARRAY(&c->message, Str, command_count);
     if (!args) {
-        lsp_client_destroy(c);
-        return ERR(err, CX_ERR_OOM, "out of memory");
+        st = ERR(err, CX_ERR_OOM, "out of memory");
+        goto fail;
     }
     args[0] = program;
     for (i = 1; i < command_count; i++) args[i] = command[i];
@@ -531,45 +512,38 @@ Status lsp_client_start(LspClient *c, Loop *loop, const Str *command, isize comm
     options.on_exit = on_exit;
     options.user = c;
     st = process_spawn(loop, &c->message, &options, &c->process, err);
-    if (st != CX_OK) {
-        lsp_client_destroy(c);
-        return st;
-    }
+    if (st != CX_OK) goto fail;
     c->state = LSP_STARTING;
     st = send_initialize(c);
     if (st != CX_OK) {
-        lsp_client_destroy(c);
-        return ERR(err, st, "cannot greet the language server: %s", status_name(st));
+        st = ERR(err, st, "cannot greet the language server: %s", status_name(st));
+        goto fail;
     }
     return CX_OK;
+
+fail:
+    lsp_client_destroy(c);
+    return st;
 }
 
 void lsp_client_stop(LspClient *c) {
     Outgoing out;
-    LspPending *pending;
+    i64 id;
     if (!c->process) return;
-    if (c->state != LSP_READY) {
-        // Nothing to put in order: just ended.
-        process_abandon(c->process);
-        c->process = NULL;
+    if (c->state == LSP_READY) {
         cancel_pending(c);
-        set_state(c, LSP_STOPPED);
-        return;
-    }
-    cancel_pending(c);
-    c->state = LSP_STOPPING;
-    pending = free_pending(c);
-    c->shutdown_id = ++c->next_id;
-    if (pending && begin(c, "shutdown", c->shutdown_id, &out) == CX_OK) {
-        // "shutdown" takes no parameters at all.
-        yyjson_mut_obj_remove_key(out.root, "params");
-        *pending = (LspPending){c->shutdown_id, PENDING_SHUTDOWN, NULL, NULL};
-        if (send_doc(c, out.doc) == CX_OK) {
-            if (c->events.state_changed) c->events.state_changed(c->events.user, c);
-            return;
+        c->state = LSP_STOPPING;
+        id = ++c->next_id;
+        if (begin(c, "shutdown", id, &out) == CX_OK) {
+            // "shutdown" takes no parameters at all.
+            yyjson_mut_obj_remove_key(out.root, "params");
+            *free_pending(c) = (LspPending){id, PENDING_SHUTDOWN, NULL, NULL};
+            if (send_doc(c, out.doc) == CX_OK) {
+                if (c->events.state_changed) c->events.state_changed(c->events.user, c);
+                return;
+            }
         }
     }
-    // It could not even be asked: ended.
     process_abandon(c->process);
     c->process = NULL;
     cancel_pending(c);

@@ -16,26 +16,12 @@ static bool frame_has(const Fixture *f, const Grid *g, const char *part) {
     return false;
 }
 
-static bool load(Fixture *f, const char *toml) {
-    Err err = {0};
-    return editor_load_config_text(&f->ed, S("test.toml"),
-                                   (Str){(const u8 *)toml, (isize)strlen(toml)}, &err) == CX_OK;
-}
-
-static void stop_loop(void *user) {
-    loop_stop(user);
-}
-
 void test_which_key(void) {
     static Fixture f; // too big for the stack
     Grid g;
     ViewCursor cursor = {0, 0, false};
-    Arena loop_arena;
-    Loop *loop = NULL;
-    Err err = {0};
 
-    CHECK(start_with(&f, "some text\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "some text\n")) return;
     editor_resize(&f.ed, 100, 30);
 
     // Nothing half typed: no box.
@@ -70,7 +56,7 @@ void test_which_key(void) {
     CHECK(draw(&f, &g, &cursor) && !f.ed.which_key.shown);
 
     // A key that leads to more keys says how many; going on shows those.
-    CHECK(load(&f, "[keys.normal]\n"
+    CHECK(load_config(&f, "[keys.normal]\n"
                    "\"C-k\" = { a = \"move_left\", b = { c = \"move_right\", d = [\"move_up\", "
                    "\":w\"] } }\n"));
     press(&f, "C-k");
@@ -89,22 +75,19 @@ void test_which_key(void) {
     editor_resize(&f.ed, 100, 30);
 
     // Turned off: never.
-    CHECK(load(&f, "[editor]\nwhich-key = false\n"));
+    CHECK(load_config(&f, "[editor]\nwhich-key = false\n"));
     press(&f, "g");
     CHECK(!f.ed.which_key.shown && draw(&f, &g, &cursor) && !frame_has(&f, &g, "Go to the first"));
     press(&f, "esc");
 
     // Put off: not at once, but once the delay is up, with a frame asked for.
-    CHECK(load(&f, "[editor]\nwhich-key-delay = 30\n"));
+    CHECK(load_config(&f, "[editor]\nwhich-key-delay = 30\n"));
     CHECK(f.ed.which_key.enabled && f.ed.which_key.delay_ms == 30);
-    CHECK(arena_init(&loop_arena, MB(4)) == CX_OK);
-    CHECK(loop_create(&loop_arena, &loop, &err) == CX_OK);
-    if (loop) {
-        editor_attach_loop(&f.ed, loop, stop_loop, loop);
+    if (fixture_attach_loop(&f, NULL, NULL)) {
         press(&f, "g");
         CHECK(!f.ed.which_key.shown && f.ed.which_key.timer != NULL);
         CHECK(draw(&f, &g, &cursor) && !frame_has(&f, &g, "Go to the first"));
-        CHECK(loop_run(loop) == CX_OK && f.ed.which_key.shown && f.ed.which_key.timer == NULL);
+        CHECK(loop_run(f.loop) == CX_OK && f.ed.which_key.shown && f.ed.which_key.timer == NULL);
         CHECK(draw(&f, &g, &cursor) && frame_has(&f, &g, "Go to the first"));
         press(&f, "esc");
         // Typed through before the delay is up: never shown.
@@ -112,26 +95,21 @@ void test_which_key(void) {
         CHECK(f.ed.which_key.timer != NULL);
         press(&f, "g");
         CHECK(f.ed.which_key.timer == NULL && !f.ed.which_key.shown);
-        CHECK(loop_run(loop) == CX_OK && !f.ed.which_key.shown);
+        CHECK(loop_run(f.loop) == CX_OK && !f.ed.which_key.shown);
         // Reloading the configuration puts it back as it ships, and drops
         // any wait under way.
         press(&f, "g");
         CHECK(f.ed.which_key.timer != NULL);
-        CHECK(load(&f, ""));
+        CHECK(load_config(&f, ""));
         CHECK(f.ed.which_key.timer == NULL && f.ed.which_key.delay_ms == 0);
-        CHECK(loop_run(loop) == CX_OK && loop_live_timers(loop) == 0);
+        CHECK(loop_run(f.loop) == CX_OK && loop_live_timers(f.loop) == 0);
     }
 
     // What is wrong with the settings is said, and the rest still applies.
-    CHECK(load(&f, "[editor]\nwhich-key = 1\nwhich-key-delay = 99999\ntab-width = 8\n"));
+    CHECK(load_config(&f, "[editor]\nwhich-key = 1\nwhich-key-delay = 99999\ntab-width = 8\n"));
     CHECK(f.ed.config.total == 2 && f.ed.tab_width == 8 && f.ed.which_key.enabled);
     CHECK(f.ed.config.len >= 1 &&
           str_starts_with(f.ed.config.items[0].text, S("which-key must be true or false")));
 
     fixture_end(&f);
-    if (loop) {
-        CHECK(loop_run(loop) == CX_OK);
-        loop_destroy(loop);
-    }
-    arena_destroy(&loop_arena);
 }

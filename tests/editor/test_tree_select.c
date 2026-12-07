@@ -16,13 +16,15 @@ static const char SOURCE[] = "int add(int a, int b) {\n"   //  0..23
                              "}\n"                         // 46..47
                              "int z;\n";                   // 48..54
 
-// Opens the probe file in an editor that can load grammars.
-static bool open_probe(Fixture *f) {
-    fixture_start(f);
-    if (!f->ready) return false;
-    if (!test_write_file(&f->check, S(PROBE), str_from_cstr(SOURCE))) return false;
+// Writes `text` to the file `path` and opens it in an editor that can load
+// grammars.
+static bool open_source(Fixture *f, const char *path, const char *text) {
+    char line[128];
+    if (!fixture_start(f)) return false;
+    if (!test_write_file(&f->check, str_from_cstr(path), str_from_cstr(text))) return false;
     if (editor_add_runtime_dir(&f->ed, S(TEST_RUNTIME_DIR)) != CX_OK) return false;
-    command(f, "o " PROBE);
+    snprintf(line, sizeof line, "o %s", path);
+    command(f, line);
     f->ed.message[0] = 0;
     return true;
 }
@@ -33,17 +35,9 @@ static void close_probe(Fixture *f) {
     fixture_end(f);
 }
 
-// Puts the cursor on the character at `pos`.
-static void cursor_at(Fixture *f, isize pos) {
-    Selection sel;
-    Range r = range_new(pos, pos + 1);
-    CHECK(selection_from_ranges(&f->check, &r, 1, 0, &sel) == CX_OK);
-    CHECK(document_set_selection(f->ed.doc, &sel) == CX_OK);
-}
-
 static void test_tree_expand_shrink(void) {
     static Fixture f; // too big for the stack
-    CHECK(open_probe(&f));
+    CHECK(open_source(&f, PROBE, SOURCE));
     if (!f.ready) return;
 
     // From the "b" of "a + b * 2": the name, the product, the sum, the
@@ -105,7 +99,7 @@ static void test_tree_expand_shrink(void) {
 
 static void test_tree_siblings(void) {
     static Fixture f; // too big for the stack
-    CHECK(open_probe(&f));
+    CHECK(open_source(&f, PROBE, SOURCE));
     if (!f.ready) return;
 
     // Parameters, one after the other; punctuation is passed over.
@@ -170,8 +164,7 @@ static void test_tree_without(void) {
     usize i;
     // A file with no language, or no grammars to be had: each key says
     // so and changes nothing.
-    CHECK(start_with(&f, "some words here\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "some words here\n")) return;
     for (i = 0; i < ARRAY_COUNT(KEYS); i++) {
         f.ed.message[0] = 0;
         press(&f, KEYS[i]);
@@ -219,69 +212,55 @@ static bool selects(Fixture *f, const char *part) {
     return sel_is(f, want);
 }
 
-static bool open_objects(Fixture *f) {
-    fixture_start(f);
-    if (!f->ready) return false;
-    if (!test_write_file(&f->check, S(OBJECTS), str_from_cstr(OBJECT_SOURCE))) return false;
-    if (editor_add_runtime_dir(&f->ed, S(TEST_RUNTIME_DIR)) != CX_OK) return false;
-    command(f, "o " OBJECTS);
-    f->ed.message[0] = 0;
-    return true;
-}
+// From where `at` is in the source, the keys select `want`.
+typedef struct SelectCase {
+    const char *at;
+    const char *keys;
+    const char *want;
+} SelectCase;
 
 static void test_text_objects_select(void) {
     static Fixture f; // too big for the stack
+    static const SelectCase CASES[] = {
+        // A function, from anywhere in it: all of it, or its body; the
+        // smallest that holds the cursor is the one-line function.
+        {"return mul", "m a f", "static int sum(int a, int b) {\n    return mul(a, b + 1);\n}"},
+        {"sum(int a", "m i f", "{\n    return mul(a, b + 1);\n}"},
+        {"sum(n, n)", "m a f", "int twice(int n) { return sum(n, n); }"},
+        // A type: all of it (the semicolon is the declaration's, not its), or
+        // what is in the braces.
+        {"int y", "m a t", "struct P { int x; int y; }"},
+        {"int y", "m i t", "{ int x; int y; }"},
+        // A parameter: itself, or with the comma that follows it. The last
+        // has none to take.
+        {"a, int b", "m i a", "int a"},
+        {"a, int b", "m a a", "int a,"},
+        {"b) {", "m a a", "int b"},
+        {"1);", "m i a", "b + 1"},
+        // A comment; around, the comments that follow one another.
+        {"one", "m i c", "/* one */"},
+        {"one", "m a c", "/* one */\n// two"},
+    };
+    usize i;
     Status st;
-    CHECK(open_objects(&f));
+    CHECK(open_source(&f, OBJECTS, OBJECT_SOURCE));
     if (!f.ready) return;
 
-    // A function, from anywhere in it: all of it, or its body.
-    cursor_at(&f, where("return mul"));
-    press(&f, "m a f");
-    CHECK(selects(&f, "static int sum(int a, int b) {\n    return mul(a, b + 1);\n}"));
-    cursor_at(&f, where("sum(int a"));
-    press(&f, "m i f");
-    CHECK(selects(&f, "{\n    return mul(a, b + 1);\n}"));
-    // The smallest that holds the cursor: here the one-line function.
-    cursor_at(&f, where("sum(n, n)"));
-    press(&f, "m a f");
-    CHECK(selects(&f, "int twice(int n) { return sum(n, n); }"));
-
-    // A type: all of it (the semicolon is the declaration's, not its), or
-    // what is in the braces.
-    cursor_at(&f, where("int y"));
-    press(&f, "m a t");
-    CHECK(selects(&f, "struct P { int x; int y; }"));
-    cursor_at(&f, where("int y"));
-    press(&f, "m i t");
-    CHECK(selects(&f, "{ int x; int y; }"));
-
-    // A parameter: itself, or with the comma that follows it. The last
-    // has none to take.
-    cursor_at(&f, where("a, int b"));
-    press(&f, "m i a");
-    CHECK(selects(&f, "int a"));
-    cursor_at(&f, where("a, int b"));
-    press(&f, "m a a");
-    CHECK(selects(&f, "int a,"));
-    cursor_at(&f, where("b) {"));
-    press(&f, "m a a");
-    CHECK(selects(&f, "int b"));
-    // An argument of a call is the same kind of thing.
-    cursor_at(&f, where("1);"));
-    press(&f, "m i a");
-    CHECK(selects(&f, "b + 1"));
+    for (i = 0; i < ARRAY_COUNT(CASES); i++) {
+        bool ok;
+        cursor_at(&f, where(CASES[i].at));
+        press(&f, CASES[i].keys);
+        ok = selects(&f, CASES[i].want);
+        if (!ok) {
+            fprintf(stderr, "  case %d: \"%s\" at \"%s\"\n", (int)i, CASES[i].keys, CASES[i].at);
+        }
+        CHECK(ok);
+    }
+    // The last parameter's comma is not there to take; an argument is the
+    // same kind of thing, and its comma is taken where it follows.
     cursor_at(&f, where("a, b + 1"));
     press(&f, "m a a");
     CHECK(selects_in(&f, "mul(a, b + 1)", "a,"));
-
-    // A comment; around, the comments that follow one another.
-    cursor_at(&f, where("one"));
-    press(&f, "m i c");
-    CHECK(selects(&f, "/* one */"));
-    cursor_at(&f, where("one"));
-    press(&f, "m a c");
-    CHECK(selects(&f, "/* one */\n// two"));
 
     // Where there is no such thing around the cursor, nothing changes:
     // no function at the struct, no test anywhere in C.
@@ -326,7 +305,7 @@ static void test_text_objects_select(void) {
 static void test_text_objects_go(void) {
     static Fixture f; // too big for the stack
     Status st;
-    CHECK(open_objects(&f));
+    CHECK(open_source(&f, OBJECTS, OBJECT_SOURCE));
     if (!f.ready) return;
 
     // From the top: the first function, the next, and no further.
@@ -388,8 +367,7 @@ static void test_text_objects_go(void) {
 static void test_text_objects_without(void) {
     static Fixture f; // too big for the stack
     // No tree: each says so and changes nothing.
-    CHECK(start_with(&f, "some words here\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "some words here\n")) return;
     press(&f, "m a f");
     CHECK(f.ed.message_is_error && message_text(&f, "no syntax tree") && sel_is(&f, "0-1"));
     f.ed.message[0] = 0;

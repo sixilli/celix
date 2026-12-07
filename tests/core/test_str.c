@@ -38,6 +38,21 @@ void test_str(void) {
     CHECK(!str_starts_with(S("edit"), S("edit 42")) && !str_starts_with(S("edit"), S("eda")));
     CHECK(str_eq_ascii_case(S("Content-Length"), S("content-LENGTH")) && str_eq_ascii_case(S(""), S("")));
     CHECK(!str_eq_ascii_case(S(".exe"), S(".ex")) && !str_eq_ascii_case(S("a["), S("a{")));
+    CHECK(str_ascii_lower('Q') == 'q' && str_ascii_lower('q') == 'q');
+    CHECK(str_ascii_lower('[') == '[');
+    CHECK(str_ascii_lower(0xC3) == 0xC3);
+    CHECK(str_hex_digit('0') == 0 && str_hex_digit('a') == 10 && str_hex_digit('F') == 15);
+    CHECK(str_hex_digit('g') == -1 && str_hex_digit('/') == -1 && str_hex_digit(0xE9) == -1);
+    {
+        Str list = S("  ab c  d ");
+        isize at = 0;
+        CHECK(str_eq(str_next_word(list, &at), S("ab")) && at == 4);
+        CHECK(str_eq(str_next_word(list, &at), S("c")));
+        CHECK(str_eq(str_next_word(list, &at), S("d")));
+        CHECK(str_next_word(list, &at).len == 0 && at == list.len);
+        CHECK(str_has_word(list, S("c")) && !str_has_word(list, S("a")));
+        CHECK(!str_has_word(list, S("")) && !str_has_word(S(""), S("a")));
+    }
     CHECK(!str_eq_ascii_case(S("caf\xC3\xA9"), S("CAF\xC3\x89"))); // only ASCII letters
     CHECK(!str_starts_with(S(""), S("e")));
 

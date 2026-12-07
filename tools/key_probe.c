@@ -168,7 +168,9 @@ static Status start_reporting(Probe *p, bool on) {
                                   "\x1B[?1004h"      // focus
                                   "\x1B[?1000h\x1B[?1002h\x1B[?1006h" // mouse
                                   "\x1B[>5u")));     // kitty keyboard, where understood
-        TRY(term_encode_queries(&seq));
+        TRY(strbuf_append(&seq, S("\x1B[?u"          // kitty keyboard flags
+                                  "\x1B[?2026$p"     // is synchronised output supported?
+                                  "\x1B[c")));       // device attributes: always answered
     } else {
         TRY(strbuf_append(&seq, S("\x1B[<u"
                                   "\x1B[?1006l\x1B[?1002l\x1B[?1000l"

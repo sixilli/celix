@@ -5,14 +5,6 @@
 
 #include "editor_fixture.h"
 
-// Puts the cursor on the character at `pos`.
-static void cursor_at(Fixture *f, isize pos) {
-    Selection sel;
-    Range r = range_new(pos, pos + 1);
-    CHECK(selection_from_ranges(&f->check, &r, 1, 0, &sel) == CX_OK);
-    CHECK(document_set_selection(f->ed.doc, &sel) == CX_OK);
-}
-
 // The text selected, each range's in turn, with '|' between: "foo|bar".
 static bool selected_is(Fixture *f, const char *want) {
     const Selection *s = &f->ed.doc->selection;
@@ -38,50 +30,45 @@ static const char TEXT[] = "call(one, [two, three], \"four five\");\n"
                            "second paragraph here\n"
                            "and its second line\n";
 
+// From the character at `at`, the keys select `want`.
+typedef struct ObjectCase {
+    isize at;
+    const char *keys;
+    const char *want;
+} ObjectCase;
+
 static void test_plain_objects(void) {
     static Fixture f; // too big for the stack
-    CHECK(start_with(&f, TEXT));
-    if (!f.ready) return;
+    static const ObjectCase CASES[] = {
+        // Words: the "w" of two, and in "three" (no blank after it: the one before).
+        {12, "m i w", "two"},
+        {17, "m a w", " three"},
+        {12, "m i W", "[two,"},
+        // Brackets: by either of the two, and the nearest whatever its kind.
+        {12, "m i [", "two, three"},
+        {12, "m a ]", "[two, three]"},
+        {12, "m i (", "one, [two, three], \"four five\""},
+        // Quotes.
+        {27, "m i \"", "four five"},
+        {27, "m a \"", "\"four five\""},
+        // Paragraphs.
+        {45, "m i p", "second paragraph here\nand its second line\n"},
+        {2, "m a p", "call(one, [two, three], \"four five\");\n\n"},
+        {12, "m a m", "[two, three]"},
+    };
+    usize i;
+    if (!start_with(&f, TEXT)) return;
 
-    // Words.
-    cursor_at(&f, 12); // the "w" of two
-    press(&f, "m i w");
-    CHECK(selected_is(&f, "two"));
-    cursor_at(&f, 17); // in "three"
-    press(&f, "m a w");
-    CHECK(selected_is(&f, " three")); // no blank after it: the one before
-    cursor_at(&f, 12);
-    press(&f, "m i W");
-    CHECK(selected_is(&f, "[two,"));
-    // Brackets: by either of the two, and the nearest whatever its kind.
-    cursor_at(&f, 12);
-    press(&f, "m i [");
-    CHECK(selected_is(&f, "two, three"));
-    cursor_at(&f, 12);
-    press(&f, "m a ]");
-    CHECK(selected_is(&f, "[two, three]"));
-    cursor_at(&f, 12);
-    press(&f, "m i (");
-    CHECK(selected_is(&f, "one, [two, three], \"four five\""));
-    cursor_at(&f, 12);
-    press(&f, "m a m");
-    CHECK(selected_is(&f, "[two, three]"));
+    for (i = 0; i < ARRAY_COUNT(CASES); i++) {
+        bool ok;
+        cursor_at(&f, CASES[i].at);
+        press(&f, CASES[i].keys);
+        ok = selected_is(&f, CASES[i].want);
+        if (!ok) fprintf(stderr, "  case %d: \"%s\"\n", (int)i, CASES[i].keys);
+        CHECK(ok);
+    }
     press(&f, "m a m"); // and out again from there
     CHECK(selected_is(&f, "(one, [two, three], \"four five\")"));
-    // Quotes.
-    cursor_at(&f, 27);
-    press(&f, "m i \"");
-    CHECK(selected_is(&f, "four five"));
-    cursor_at(&f, 27);
-    press(&f, "m a \"");
-    CHECK(selected_is(&f, "\"four five\""));
-    // Paragraphs.
-    cursor_at(&f, 45);
-    press(&f, "m i p");
-    CHECK(selected_is(&f, "second paragraph here\nand its second line\n"));
-    cursor_at(&f, 2);
-    press(&f, "m a p");
-    CHECK(selected_is(&f, "call(one, [two, three], \"four five\");\n\n"));
 
     // Where there is no such thing, nothing changes and nothing is said.
     cursor_at(&f, 39); // the "s" of "second"
@@ -115,8 +102,7 @@ static void test_plain_objects(void) {
 
 static void test_surround_add(void) {
     static Fixture f; // too big for the stack
-    CHECK(start_with(&f, "one two three\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "one two three\n")) return;
 
     // Round a word: the pair goes on, and the selection takes it in.
     cursor_at(&f, 4);
@@ -174,8 +160,7 @@ static void test_surround_add(void) {
 
 static void test_surround_change(void) {
     static Fixture f; // too big for the stack
-    CHECK(start_with(&f, "f(a, [b, c], \"d\")\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "f(a, [b, c], \"d\")\n")) return;
 
     // Taking a pair off, from anywhere inside it.
     cursor_at(&f, 7); // the "b"

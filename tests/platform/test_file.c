@@ -53,8 +53,6 @@ void test_file(void) {
     file_close(&f);
     CHECK(!f.open);
     file_close(&f); // closing twice is harmless
-    CHECK(file_read(&f, &byte, 1, &n) == CX_ERR_INVALID_ARG);
-    CHECK(file_write(&f, S("x")) == CX_ERR_INVALID_ARG);
 
     // Replace: the target takes on the source's content and the source goes.
     CHECK(test_write_file(&a, S(TEST_FILE), S("old")));

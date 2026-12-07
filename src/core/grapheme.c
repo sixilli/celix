@@ -34,16 +34,6 @@ isize grapheme_next(Str s, isize at) {
     return i;
 }
 
-// Start of the code point (or ill-formed sequence) that ends at `at`.
-// Prefers the longest sequence that ends exactly there.
-static isize codepoint_start_before(Str s, isize at) {
-    isize k;
-    for (k = at < UTF8_MAX_BYTES ? at : UTF8_MAX_BYTES; k > 1; k--) {
-        if (utf8_decode(s, at - k).len == k) return at - k;
-    }
-    return at - 1;
-}
-
 // True if the boundary between adjacent code points `before` and `after` is
 // a cluster boundary whatever precedes `before`.
 //
@@ -61,11 +51,6 @@ static bool is_certain_boundary(u32 before, u32 after) {
                                             NULL);
 }
 
-isize grapheme_prev(Str s, isize at) {
-    bool certain;
-    return grapheme_prev_checked(s, at, &certain);
-}
-
 isize grapheme_prev_checked(Str s, isize at, bool *out_certain) {
     isize start, next;
 
@@ -81,9 +66,9 @@ isize grapheme_prev_checked(Str s, isize at, bool *out_certain) {
     // certain regardless of context, then segment forwards from it; the last
     // cluster that ends at `at` is the answer. The walk is usually one or
     // two code points.
-    start = codepoint_start_before(s, at);
+    start = utf8_prev(s, at);
     while (start > 0) {
-        isize before = codepoint_start_before(s, start);
+        isize before = utf8_prev(s, start);
         if (is_certain_boundary(utf8_decode(s, before).codepoint,
                                 utf8_decode(s, start).codepoint)) {
             *out_certain = true;
@@ -126,15 +111,6 @@ i32 grapheme_width(Str cluster) {
     return width > 2 ? 2 : width;
 }
 
-isize grapheme_count(Str s) {
-    isize i = 0, count = 0;
-    while (i < s.len) {
-        i = grapheme_next(s, i);
-        count++;
-    }
-    return count;
-}
-
 isize grapheme_str_width(Str s) {
     isize i = 0, width = 0;
     while (i < s.len) {
@@ -149,8 +125,4 @@ isize grapheme_str_width(Str s) {
         i = next;
     }
     return width;
-}
-
-const char *grapheme_unicode_version(void) {
-    return utf8proc_unicode_version();
 }

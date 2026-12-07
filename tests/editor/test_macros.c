@@ -1,11 +1,13 @@
 // Keys kept and pressed again: macros, and repeating the last insertion.
 #include "editor/registers.h"
 
+#include "core/str.h"
+
 #include "editor_fixture.h"
 
 static bool register_is(Fixture *f, u32 name, const char *want) {
     Str got = registers_first(&f->ed.registers, name);
-    bool ok = str_eq(got, (Str){(const u8 *)want, (isize)strlen(want)});
+    bool ok = str_eq(got, str_from_cstr(want));
     if (!ok) fprintf(stderr, "  register holds \"%.*s\"\n", (int)got.len, (const char *)got.ptr);
     return ok;
 }
@@ -19,8 +21,7 @@ static void test_macro_record_and_replay(void) {
     static Fixture f; // too big for the stack
     Grid g;
     ViewCursor cursor = {0, 0, false};
-    CHECK(start_with(&f, "a\nb\nc\nd\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "a\nb\nc\nd\n")) return;
 
     press(&f, "q");
     CHECK(f.ed.message_is_error && message_text(&f, "Nothing in register @"));
@@ -71,8 +72,7 @@ static void test_macro_record_and_replay(void) {
 
 static void test_macro_as_text(void) {
     static Fixture f; // too big for the stack
-    CHECK(start_with(&f, "foo bar foo\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "foo bar foo\n")) return;
 
     // A macro can be written by hand: it is only text. Modifiers, named
     // keys, the command line and searches all go through.
@@ -122,8 +122,7 @@ static void test_macro_as_text(void) {
 
 static void test_repeat_insert(void) {
     static Fixture f; // too big for the stack
-    CHECK(start_with(&f, "aa bb cc\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "aa bb cc\n")) return;
     // The text was typed in, which is itself an insertion; forget it.
     f.ed.insert.len = 0;
 
@@ -173,8 +172,7 @@ static void test_repeat_insert(void) {
 // A macro may use ".", and recording goes on across buffers.
 static void test_macro_with_repeat(void) {
     static Fixture f; // too big for the stack
-    CHECK(start_with(&f, "a\nb\nc\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "a\nb\nc\n")) return;
     press(&f, "A ; esc");
     press(&f, "Q j . Q");
     CHECK(text_is(&f, "a;\nb;\nc\n") && register_is(&f, '@', "j ."));

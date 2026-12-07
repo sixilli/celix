@@ -2,6 +2,7 @@
 #include "editor/workspace.h"
 
 #include "core/path.h"
+#include "core/str.h"
 #include "platform/file.h"
 #include "platform/os.h"
 
@@ -10,19 +11,21 @@
 #define TOP "celix_workspace_test"
 
 static void make_dir(Arena *a, const char *path) {
-    Status st = dir_create(a, (Str){(const u8 *)path, (isize)strlen(path)});
+    Status st = dir_create(a, str_from_cstr(path));
     CHECK(st == CX_OK || st == CX_ERR_EXISTS);
 }
 
 static void remove_dir(Arena *a, const char *path) {
-    Status st = dir_remove(a, (Str){(const u8 *)path, (isize)strlen(path)});
+    Status st = dir_remove(a, str_from_cstr(path));
     CHECK(st == CX_OK || st == CX_ERR_NOT_FOUND);
 }
+
+static const char *const DIRS[] = {TOP "/", TOP "/a/", TOP "/a/b/", TOP "/a/b/c/"};
 
 // The full path of `relative`, which is given from the current directory.
 static Str full(Arena *a, Str cwd, const char *relative) {
     Str out = {0};
-    CHECK(path_join(a, cwd, (Str){(const u8 *)relative, (isize)strlen(relative)}, &out) == CX_OK);
+    CHECK(path_join(a, cwd, str_from_cstr(relative), &out) == CX_OK);
     return out;
 }
 
@@ -40,10 +43,7 @@ void test_workspace(void) {
     // A tree four deep, with nothing yet to mark any of it as a project.
     // (What is above the test's directory is not ours to arrange: the
     // answers are compared with each other, not with a fixed path.)
-    make_dir(&a, TOP);
-    make_dir(&a, TOP "/a");
-    make_dir(&a, TOP "/a/b");
-    make_dir(&a, TOP "/a/b/c");
+    CHECK(test_make_tree(&a, DIRS, ARRAY_COUNT(DIRS)));
     top = full(&a, cwd, TOP);
     inner = full(&a, cwd, TOP "/a/b");
     deep = full(&a, cwd, TOP "/a/b/c");
@@ -82,10 +82,7 @@ void test_workspace(void) {
     CHECK(root.len > 0);
     CHECK(workspace_root(&a, &scratch, (Str){0}, &root) == CX_OK && root.len == 0);
 
-    remove_dir(&a, TOP "/a/b/c");
-    remove_dir(&a, TOP "/a/b");
-    remove_dir(&a, TOP "/a");
-    remove_dir(&a, TOP);
+    CHECK(test_remove_tree(&a, DIRS, ARRAY_COUNT(DIRS)));
     arena_destroy(&scratch);
     arena_destroy(&a);
 }

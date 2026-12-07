@@ -44,7 +44,7 @@ Status file_open(Arena *scratch, Str path, FileMode mode, File *out, Err *err) {
     Status st;
 
     *out = (File){0};
-    st = path.len > 0 ? str_to_cstr(scratch, path, &cpath) : CX_ERR_INVALID_ARG;
+    st = str_to_cstr(scratch, path, &cpath);
     if (st != CX_OK) {
         arena_rewind(mark);
         return ERR(err, st, "cannot open '%.*s': the path is not usable", (int)path.len,
@@ -71,7 +71,7 @@ void file_close(File *f) {
 Status file_read(File *f, u8 *buf, isize cap, isize *out_len) {
     ssize_t got;
     *out_len = 0;
-    if (!f->open || cap < 0) return CX_ERR_INVALID_ARG;
+    ASSERT(f->open && cap >= 0);
     do {
         got = read((int)f->handle, buf, (size_t)cap);
     } while (got < 0 && errno == EINTR);
@@ -81,7 +81,7 @@ Status file_read(File *f, u8 *buf, isize cap, isize *out_len) {
 }
 
 Status file_write(File *f, Str bytes) {
-    if (!f->open || bytes.len < 0) return CX_ERR_INVALID_ARG;
+    ASSERT(f->open && bytes.len >= 0);
     while (bytes.len > 0) {
         ssize_t written = write((int)f->handle, bytes.ptr, (size_t)bytes.len);
         if (written < 0) {
@@ -95,7 +95,7 @@ Status file_write(File *f, Str bytes) {
 }
 
 Status file_flush(File *f) {
-    if (!f->open) return CX_ERR_INVALID_ARG;
+    ASSERT(f->open);
     return fsync((int)f->handle) == 0 ? CX_OK : errno_status(errno);
 }
 
@@ -126,24 +126,23 @@ Status file_remove(Arena *scratch, Str path) {
     return st != CX_OK ? st : errno_status(error);
 }
 
-bool dir_exists(Arena *scratch, Str path) {
+// Whether `path` exists and is a directory (`want_dir`) or a regular file.
+static bool exists_as(Arena *scratch, Str path, bool want_dir) {
     ArenaMark mark = arena_mark(scratch);
     char *cpath;
     struct stat sb;
     bool exists = str_to_cstr(scratch, path, &cpath) == CX_OK && stat(cpath, &sb) == 0 &&
-                  S_ISDIR(sb.st_mode);
+                  (want_dir ? S_ISDIR(sb.st_mode) : S_ISREG(sb.st_mode));
     arena_rewind(mark);
     return exists;
 }
 
+bool dir_exists(Arena *scratch, Str path) {
+    return exists_as(scratch, path, true);
+}
+
 bool file_exists(Arena *scratch, Str path) {
-    ArenaMark mark = arena_mark(scratch);
-    char *cpath;
-    struct stat sb;
-    bool exists = str_to_cstr(scratch, path, &cpath) == CX_OK && stat(cpath, &sb) == 0 &&
-                  S_ISREG(sb.st_mode);
-    arena_rewind(mark);
-    return exists;
+    return exists_as(scratch, path, false);
 }
 
 bool file_same(Arena *scratch, Str a, Str b) {
@@ -164,7 +163,7 @@ Status dir_read(Arena *a, Str path, DirList *out, Err *err) {
     Status st;
 
     *out = (DirList){0};
-    st = path.len > 0 ? str_to_cstr(a, path, &cpath) : CX_ERR_INVALID_ARG;
+    st = str_to_cstr(a, path, &cpath);
     if (st != CX_OK) return fail(err, EINVAL, "list", path);
     dir = opendir(cpath);
     if (!dir) return fail(err, errno, "list", path);

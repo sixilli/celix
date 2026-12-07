@@ -46,18 +46,11 @@ static Str server_name(const Language *language) {
     return language->server_count > 0 ? path_base(language->server[0]) : S("language server");
 }
 
-// The text the server knows a document by, and whether the document's
-// own has moved on from it by changes that can be followed.
-static Rope known_text(const Document *d, bool *out_mapped) {
-    *out_mapped = d->has_untold && !d->untold_lost;
-    return *out_mapped ? d->untold_base : d->text;
-}
-
 // The byte offset in the document as it now is of a place the server gave
 // in the text as it knows it.
 static isize offset_now(const Document *d, LspPosition p, LspEncoding encoding, Assoc assoc) {
-    bool mapped;
-    Rope known = known_text(d, &mapped);
+    bool mapped = d->has_untold && !d->untold_lost;
+    Rope known = mapped ? d->untold_base : d->text;
     isize at = lsp_position_offset(known, p, encoding);
     if (mapped) at = changeset_map_pos(&d->untold, at, assoc);
     return at > d->text.len ? d->text.len : at;
@@ -100,7 +93,11 @@ static void on_diagnostics(void *user, LspClient *c, Str uri, const LspDiagnosti
     // About a file that is not open: there is nowhere to show it yet.
     if (!b) return;
     list = ARENA_ARRAY(ed->scratch, Diagnostic, count > 0 ? count : 1);
-    if (!list) return;
+    if (!list) {
+        diagnostics_clear(&b->doc.diagnostics);
+        editor_wake(ed);
+        return;
+    }
     for (i = 0; i < count; i++) {
         list[i].from = offset_now(&b->doc, items[i].range.start, c->encoding, ASSOC_AFTER);
         list[i].to = offset_now(&b->doc, items[i].range.end, c->encoding, ASSOC_BEFORE);
@@ -144,6 +141,7 @@ static Status start(Editor *ed, LanguageServer *s) {
 static LanguageServer *server_for(Editor *ed, Language *language, Str root) {
     LanguageServers *all = &ed->language_servers;
     LanguageServer *free_slot = NULL;
+    Status st;
     isize i;
     for (i = 0; i < LANGUAGE_SERVERS_MAX; i++) {
         LanguageServer *s = &all->items[i];
@@ -161,9 +159,18 @@ static LanguageServer *server_for(Editor *ed, Language *language, Str root) {
         }
         return NULL;
     }
-    if (!free_slot->arena.base && arena_init(&free_slot->arena, KB(64)) != CX_OK) return NULL;
-    arena_reset(&free_slot->arena);
-    if (str_copy(&free_slot->arena, root, &free_slot->root) != CX_OK) return NULL;
+    st = free_slot->arena.base ? CX_OK : arena_init(&free_slot->arena, KB(64));
+    if (st == CX_OK) {
+        arena_reset(&free_slot->arena);
+        st = str_copy(&free_slot->arena, root, &free_slot->root);
+    }
+    if (st != CX_OK) {
+        if (!all->memory_said) {
+            editor_message(ed, true, "Out of memory: no language server can be started");
+            all->memory_said = true;
+        }
+        return NULL;
+    }
     free_slot->ed = ed;
     free_slot->language = language;
     // A failure to start is kept in the slot, so that it is not tried at
@@ -273,26 +280,19 @@ static void sync_buffer(Editor *ed, Buffer *b) {
     BufferServer *bs = &b->server;
     Document *d = &b->doc;
     LanguageServer *s;
-    ArenaMark mark = arena_mark(ed->scratch);
+    ArenaMark mark;
     Str uri;
 
     if (bs->language != d->syntax.language) {
         // A new language, or a first one: whatever it was open in is not
         // its server any more.
-        if (bs->server && bs->opened == bs->server->generation &&
-            bs->server->client.state == LSP_READY && document_uri(ed->scratch, d, &uri) == CX_OK) {
-            Status ignored = lsp_did_close(&bs->server->client, uri); // a server gone is no matter
-            (void)ignored;
-        }
+        language_servers_closing(ed, b);
         document_untrack_changes(d);
         diagnostics_clear(&d->diagnostics);
         find_server(ed, b);
     }
     s = bs->server;
-    if (!s) {
-        arena_rewind(mark);
-        return;
-    }
+    if (!s) return;
     if (s->client.state != LSP_READY) {
         // Gone, or not there yet: what it said no longer holds, and the
         // document will be opened afresh when it is back.
@@ -301,9 +301,9 @@ static void sync_buffer(Editor *ed, Buffer *b) {
             document_untrack_changes(d);
             diagnostics_clear(&d->diagnostics);
         }
-        arena_rewind(mark);
         return;
     }
+    mark = arena_mark(ed->scratch);
     if (document_uri(ed->scratch, d, &uri) != CX_OK) {
         arena_rewind(mark);
         return;
@@ -434,24 +434,15 @@ Status language_servers_stop(Editor *ed) {
 
 // Goes to a place a server pointed to.
 static Status go_to_place(Editor *ed, const ServerPlace *place) {
-    Err err = {0};
-    Selection cursor;
     Range where;
     isize at;
-    Status st;
 
-    TRY(editor_record_jump(ed));
-    st = editor_open(ed, place->path, &err);
-    if (st != CX_OK) {
-        editor_message(ed, true, "%s", err.msg[0] ? err.msg : status_name(st));
-        return CX_OK;
-    }
+    if (editor_go_to_file(ed, place->path) != CX_OK) return CX_OK;
     // If the document is open in its server, the place is in the text the
     // server knows; otherwise it is in the file, which is what was read.
     at = offset_now(ed->doc, place->position, place->encoding, ASSOC_AFTER);
     where = cursor_widen(ed->doc->text, range_point(at));
-    TRY(selection_from_ranges(ed->scratch, &where, 1, 0, &cursor));
-    return document_set_selection(ed->doc, &cursor);
+    return editor_select(ed, &where, 1, 0);
 }
 
 static Status accept_place(Editor *ed, const PickerItem *item) {
@@ -476,7 +467,7 @@ static Status pick_place(Editor *ed, const char *title) {
         const ServerPlace *place = &all->places[i];
         Str shown = place->path;
         if (cwd.len > 0 && shown.len > cwd.len + 1 &&
-            memcmp(shown.ptr, cwd.ptr, (usize)cwd.len) == 0 && path_is_sep(shown.ptr[cwd.len])) {
+            str_starts_with(shown, cwd) && path_is_sep(shown.ptr[cwd.len])) {
             shown = (Str){shown.ptr + cwd.len + 1, shown.len - cwd.len - 1};
         }
         strbuf_clear(&line);
@@ -506,11 +497,20 @@ static void on_definition(void *user, Status st, const LspLocation *items, isize
         return;
     }
     // Kept until the next answer: the picker refers to them.
-    if (!all->places_arena.base && arena_init(&all->places_arena, MB(16)) != CX_OK) return;
+    if (!all->places_arena.base && arena_init(&all->places_arena, MB(16)) != CX_OK) {
+        editor_message(ed, true, "No definition: out of memory");
+        editor_wake(ed);
+        return;
+    }
     arena_reset(&all->places_arena);
     all->place_count = 0;
     all->places = ARENA_ARRAY(&all->places_arena, ServerPlace, count > 0 ? count : 1);
-    for (i = 0; i < count && all->places; i++) {
+    if (!all->places) {
+        editor_message(ed, true, "No definition: out of memory");
+        editor_wake(ed);
+        return;
+    }
+    for (i = 0; i < count; i++) {
         ServerPlace *place = &all->places[all->place_count];
         // A place that is not a file on this machine is passed over.
         if (lsp_uri_to_path(&all->places_arena, items[i].uri, &place->path) != CX_OK) continue;

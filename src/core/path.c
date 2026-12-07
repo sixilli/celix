@@ -1,21 +1,12 @@
 #include "core/path.h"
 
+#include "core/str.h"
+
 Status path_join(Arena *a, Str dir, Str name, Str *out) {
-    bool need_sep;
-    isize len;
-    u8 *p;
-    *out = (Str){0};
-    if (dir.len < 0 || name.len < 0) return CX_ERR_INVALID_ARG;
-    need_sep = dir.len > 0 && !path_is_sep(dir.ptr[dir.len - 1]);
-    len = dir.len + (need_sep ? 1 : 0) + name.len;
-    if (len == 0) return CX_OK;
-    p = arena_push(a, (usize)len, 1);
-    if (!p) return CX_ERR_OOM;
-    if (dir.len > 0) memcpy(p, dir.ptr, (usize)dir.len);
-    if (need_sep) p[dir.len] = CX_DIR_SEP;
-    if (name.len > 0) memcpy(p + len - name.len, name.ptr, (usize)name.len);
-    *out = (Str){p, len};
-    return CX_OK;
+    Str parts[2] = {dir, name};
+    const u8 sep = CX_DIR_SEP;
+    bool need_sep = dir.len > 0 && !path_is_sep(dir.ptr[dir.len - 1]);
+    return str_join(a, parts, 2, need_sep ? (Str){&sep, 1} : (Str){0}, out);
 }
 
 Status path_normalize(Arena *a, Str path, Str *out) {

@@ -1,6 +1,7 @@
 #include "editor/keymap.h"
 
 #include "core/array.h"
+#include "core/str.h"
 
 Status keymap_init(Keymap *km, Arena *a) {
     KeymapNode root = {{0, 0}, KEYMAP_NO_COMMAND, 0, 0};
@@ -42,16 +43,13 @@ Status keymap_bind(Keymap *km, Arena *a, const Key *keys, isize count, i32 comma
 
 Status keymap_bind_text(Keymap *km, Arena *a, Str keys, i32 command) {
     Key sequence[KEYMAP_MAX_SEQUENCE];
-    isize count = 0, i = 0;
+    isize count = 0, at = 0;
 
-    while (i < keys.len) {
-        isize start;
-        while (i < keys.len && keys.ptr[i] == ' ') i++;
-        start = i;
-        while (i < keys.len && keys.ptr[i] != ' ') i++;
-        if (i == start) break;
+    for (;;) {
+        Str word = str_next_word(keys, &at);
+        if (word.len == 0) break;
         if (count == KEYMAP_MAX_SEQUENCE) return CX_ERR_INVALID_ARG;
-        TRY(key_parse((Str){keys.ptr + start, i - start}, &sequence[count]));
+        TRY(key_parse(word, &sequence[count]));
         count++;
     }
     return keymap_bind(km, a, sequence, count, command);

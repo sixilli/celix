@@ -1,26 +1,28 @@
 #include "lsp/uri.h"
 
+#include "core/str.h"
+
 #include "test.h"
 
 static bool to_uri(Arena *a, const char *path, const char *want) {
     Str out;
-    Status st = lsp_uri_from_path(a, (Str){(const u8 *)path, (isize)strlen(path)}, &out);
-    bool ok = st == CX_OK && str_eq(out, (Str){(const u8 *)want, (isize)strlen(want)});
+    Status st = lsp_uri_from_path(a, str_from_cstr(path), &out);
+    bool ok = st == CX_OK && str_eq(out, str_from_cstr(want));
     if (!ok) fprintf(stderr, "  '%s' gave '%.*s'\n", path, (int)out.len, (const char *)out.ptr);
     return ok;
 }
 
 static bool to_path(Arena *a, const char *uri, const char *want) {
     Str out;
-    Status st = lsp_uri_to_path(a, (Str){(const u8 *)uri, (isize)strlen(uri)}, &out);
-    bool ok = st == CX_OK && str_eq(out, (Str){(const u8 *)want, (isize)strlen(want)});
+    Status st = lsp_uri_to_path(a, str_from_cstr(uri), &out);
+    bool ok = st == CX_OK && str_eq(out, str_from_cstr(want));
     if (!ok) fprintf(stderr, "  '%s' gave '%.*s'\n", uri, (int)out.len, (const char *)out.ptr);
     return ok;
 }
 
 static Status path_status(Arena *a, const char *uri) {
     Str out = S("stale");
-    Status st = lsp_uri_to_path(a, (Str){(const u8 *)uri, (isize)strlen(uri)}, &out);
+    Status st = lsp_uri_to_path(a, str_from_cstr(uri), &out);
     if (st != CX_OK && out.len != 0) return CX_OK; // out must be emptied on failure
     return st;
 }

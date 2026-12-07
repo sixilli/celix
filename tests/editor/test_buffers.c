@@ -1,4 +1,5 @@
 // Several documents open at once.
+#include "core/str.h"
 #include "platform/file.h"
 
 #include "editor_fixture.h"
@@ -14,10 +15,7 @@ static void remove_files(Fixture *f) {
 }
 
 static bool on_disk(Fixture *f, const char *path, const char *want) {
-    Str got;
-    arena_reset(&f->check);
-    return test_read_file(&f->check, (Str){(const u8 *)path, (isize)strlen(path)}, &got) &&
-           str_eq(got, (Str){(const u8 *)want, (isize)strlen(want)});
+    return test_file_is(&f->check, str_from_cstr(path), str_from_cstr(want));
 }
 
 static bool showing(Fixture *f, const char *path, isize count) {
@@ -35,9 +33,7 @@ static void test_open_and_switch(void) {
     static Fixture f; // too big for the stack
     Grid g;
     ViewCursor cursor = {0, 0, false};
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
     remove_files(&f);
     editor_resize(&f.ed, 80, 8); // room for the whole status line
     CHECK(test_write_file(&f.check, S(FILE_A), S("alpha\nline two\n")));
@@ -113,9 +109,7 @@ static void test_open_and_switch(void) {
 
 static void test_close_and_quit(void) {
     static Fixture f; // too big for the stack
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
     remove_files(&f);
     CHECK(test_write_file(&f.check, S(FILE_A), S("alpha\n")));
     CHECK(test_write_file(&f.check, S(FILE_B), S("beta\n")));
@@ -194,9 +188,7 @@ static void test_close_and_quit(void) {
 // other buffer.
 static void test_switch_while_inserting(void) {
     static Fixture f; // too big for the stack
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
     CHECK(editor_load_config_text(&f.ed, S("t"), S("[keys.insert]\nC-n = \"goto_next_buffer\"\n"),
                                   &(Err){0}) == CX_OK);
     press(&f, "i a b");

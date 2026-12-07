@@ -389,10 +389,6 @@ static void test_encode_session(Arena *a) {
     CHECK(str_eq(strbuf_str(&out),
                  S("\x1B[<u\x1B[?1006l\x1B[?1002l\x1B[?1000l\x1B[?1004l\x1B[?2004l"
                    "\x1B[0m\x1B[0 q\x1B[?7h\x1B[?25h\x1B[?1049l")));
-
-    strbuf_clear(&out);
-    CHECK(term_encode_queries(&out) == CX_OK);
-    CHECK(str_eq(strbuf_str(&out), S("\x1B[?u\x1B[?2026$p\x1B[c")));
 }
 
 // The terminal's own background: what lies behind and around the cells.

@@ -1,5 +1,6 @@
 #include "lsp/client.h"
 
+#include "core/str.h"
 #include "lsp/uri.h"
 #include "platform/os.h"
 
@@ -13,7 +14,6 @@
 // Everything a client told the test, kept for looking at afterwards.
 typedef struct Seen {
     Loop *loop;
-    bool gave_up;
     // Events.
     int states;
     LspState state_log[8];
@@ -90,22 +90,14 @@ static void on_locations(void *user, Status st, const LspLocation *items, isize 
     if (s->loop) loop_stop(s->loop);
 }
 
-static void give_up(void *user) {
-    Seen *s = user;
-    s->gave_up = true;
-    loop_stop(s->loop);
-}
-
 // Runs the loop until `*counter` has reached `want`. False if it never did.
 static bool await(Seen *s, const int *counter, int want) {
-    LoopTimer *timer = NULL;
-    Err err = {0};
-    s->gave_up = false;
-    if (loop_timer_start(s->loop, PATIENCE_MS, 0, give_up, s, &timer, &err) != CX_OK) return false;
-    while (*counter < want && !s->gave_up) {
+    TestTimeout limit;
+    if (!test_timeout_start(&limit, s->loop, PATIENCE_MS)) return false;
+    while (*counter < want && !limit.expired) {
         if (loop_run(s->loop) != CX_OK) break;
     }
-    if (timer) loop_timer_cancel(timer);
+    test_timeout_cancel(&limit);
     return *counter >= want;
 }
 
@@ -122,7 +114,7 @@ static bool start(LspClient *c, Seen *s, Loop *loop, Str root, const char *manne
     *s = (Seen){0};
     s->loop = loop;
     command[0] = SERVER;
-    command[1] = (Str){(const u8 *)manner, (isize)strlen(manner)};
+    command[1] = str_from_cstr(manner);
     if (lsp_client_start(c, loop, command, 2, root, &events, &err) != CX_OK) {
         fprintf(stderr, "  %s\n", err.msg);
         return false;
@@ -181,7 +173,7 @@ void test_client(void) {
         // Opening a document: the server says what is wrong with it.
         CHECK(lsp_did_open(&c, uri, S("c"), 1, text) == CX_OK);
         CHECK(await(s, &s->diagnostics, 1));
-        CHECK(str_eq((Str){(const u8 *)s->diag_uri, (isize)strlen(s->diag_uri)}, uri));
+        CHECK(str_eq(str_from_cstr(s->diag_uri), uri));
         CHECK(s->diag_count == 2); // the one with no range is not one
         CHECK(s->diag[0].severity == LSP_WARNING && strcmp(s->diag_message[0], "opened as c") == 0);
         CHECK(strcmp(s->diag_source[0], "stand-in") == 0);
@@ -213,7 +205,7 @@ void test_client(void) {
         CHECK(lsp_definition(&c, uri, (LspPosition){1, 4}, on_locations, s) == CX_OK);
         CHECK(await(s, &s->answers, 2) && s->answer_status == CX_OK && s->location_count == 1);
         CHECK(
-            str_eq((Str){(const u8 *)s->location_uri[0], (isize)strlen(s->location_uri[0])}, uri));
+            str_eq(str_from_cstr(s->location_uri[0]), uri));
         CHECK(s->locations[0].range.start.line == 7 && s->locations[0].range.start.character == 4);
         CHECK(s->locations[0].range.end.character == 9);
         // Two asked at once are each answered.

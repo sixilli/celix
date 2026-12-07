@@ -292,7 +292,7 @@ static double bench_fuzzy_score(BenchCtx *ctx) {
 }
 
 // A picker holding `items` paths, a tenth of which match "edit".
-static bool bench_picker_fill_n(Picker *picker, int items) {
+static bool bench_picker_fill(Picker *picker, int items) {
     int i;
     if (picker_begin(picker, "bench", NULL) != CX_OK) return false;
     for (i = 0; i < items; i++) {
@@ -302,10 +302,6 @@ static bool bench_picker_fill_n(Picker *picker, int items) {
         if (picker_add(picker, (Str){(const u8 *)path, len}, i) != CX_OK) return false;
     }
     return true;
-}
-
-static bool bench_picker_fill(Picker *picker) {
-    return bench_picker_fill_n(picker, 50000);
 }
 
 static bool bench_picker_query(Picker *picker, const char *text, isize len) {
@@ -322,7 +318,7 @@ static double bench_picker_filter(BenchCtx *ctx) {
     u64 start, end;
     int i;
     (void)ctx;
-    if (!bench_picker_fill(&picker)) return -1.0;
+    if (!bench_picker_fill(&picker, 50000)) return -1.0;
     start = clock_now_ns();
     for (i = 0; i < N; i++) {
         // Neither begins with the other, so each starts from every item.
@@ -343,7 +339,7 @@ static double bench_picker_worst(BenchCtx *ctx) {
     u64 start, end;
     int i;
     (void)ctx;
-    if (!bench_picker_fill_n(&picker, 200000)) return -1.0;
+    if (!bench_picker_fill(&picker, 200000)) return -1.0;
     start = clock_now_ns();
     for (i = 0; i < N; i++) {
         if (!bench_picker_query(&picker, (i % 2) ? "e" : "s", 1)) return -1.0;
@@ -363,7 +359,7 @@ static double bench_picker_typing(BenchCtx *ctx) {
     int i;
     isize k;
     (void)ctx;
-    if (!bench_picker_fill(&picker)) return -1.0;
+    if (!bench_picker_fill(&picker, 50000)) return -1.0;
     start = clock_now_ns();
     for (i = 0; i < N; i++) {
         for (k = 0; k <= KEYS; k++) {
@@ -792,11 +788,8 @@ int main(void) {
     static BenchCtx ctx;
     usize i;
     int failed = 0;
-    if (arena_init(&ctx.perm, MB(64)) != CX_OK || arena_init(&ctx.scratch, GB(1)) != CX_OK) {
-        fprintf(stderr, "micro_bench: cannot reserve arenas\n");
-        return 1;
-    }
-    if (arena_init(&ctx.rope_nodes, GB(1)) != CX_OK) {
+    if (arena_init(&ctx.perm, MB(64)) != CX_OK || arena_init(&ctx.scratch, GB(1)) != CX_OK ||
+        arena_init(&ctx.rope_nodes, GB(1)) != CX_OK) {
         fprintf(stderr, "micro_bench: cannot reserve arenas\n");
         return 1;
     }

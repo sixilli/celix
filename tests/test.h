@@ -8,7 +8,9 @@
 #include <stdio.h>
 
 #include "base/base.h"
+#include "core/rope.h"
 #include "mem/arena.h"
+#include "platform/loop.h"
 
 // Deterministic pseudo-random numbers, so a failing test fails the same way
 // every time. Advances `*state`; seed it with any value.
@@ -39,6 +41,29 @@ bool test_write_file(Arena *a, Str path, Str content);
 // that is not there, or cannot be removed, is no matter to a test that is
 // only tidying up.
 void test_remove_file(Arena *a, Str path);
+// True if the rope holds exactly `expected`. `scratch` is left as found.
+bool test_rope_is(Arena *scratch, Rope r, Str expected);
+// True if the file at `path` holds exactly `want`. `scratch` is left as found.
+bool test_file_is(Arena *scratch, Str path, Str want);
+// A limit on waiting for a child process that may never answer: after `ms`
+// the loop is stopped and `expired` is set. Cancel it when the wait is over.
+typedef struct TestTimeout {
+    Loop *loop;
+    LoopTimer *timer;
+    bool expired;
+} TestTimeout;
+// Starts the timeout on `loop`. False if the timer cannot be made.
+bool test_timeout_start(TestTimeout *t, Loop *loop, u64 ms);
+void test_timeout_cancel(TestTimeout *t);
+
+// A tree of directories and files, given as `n` entries in an order that
+// creates parents first: "path/" is a directory, "path=content" a file.
+// `test_make_tree` makes it, directories that already exist being fine.
+// `test_remove_tree` removes it, children first, and treats what is
+// already gone as removed; it is false if anything else fails, such as a
+// directory that still holds a file the entries do not list.
+bool test_make_tree(Arena *a, const char *const *entries, usize n);
+bool test_remove_tree(Arena *a, const char *const *entries, usize n);
 
 // The languages most tests want: C, whose grammar is built with celix, and
 // Rust, which is known and has no grammar. False if memory runs out.
@@ -72,6 +97,7 @@ void test_textobject(void);
 void test_macros(void);
 void test_motion(void);
 void test_key(void);
+void test_last_line(void);
 void test_input(void);
 void test_grid(void);
 void test_clipboard(void);

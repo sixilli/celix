@@ -22,6 +22,7 @@
 #define CELIX_EDITOR_GRAMMAR_INSTALL_H
 
 #include "base/base.h"
+#include "core/last_line.h"
 #include "mem/arena.h"
 #include "platform/loop.h"
 #include "platform/process.h"
@@ -54,11 +55,10 @@ typedef struct GrammarInstall {
     Str source_dir;    // <sources>/<name>
     Str grammar_dir;   // source_dir, or the directory inside it that `path` names
     Str library;       // the file to build
+    Str git;           // the git program, found when a fetch is begun
     // The last line the program now running has printed, which is what
     // there is to show if it fails.
-    u8 last_line[240];
-    isize last_len;
-    bool line_ended;
+    LastLine last_line;
     char message[400];
 } GrammarInstall;
 

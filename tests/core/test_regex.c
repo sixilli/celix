@@ -1,5 +1,7 @@
 #include "core/regex.h"
 
+#include "core/str.h"
+
 #include "test.h"
 
 // Compiles `pattern`, searches `text` from `from`, and says whether the
@@ -10,7 +12,7 @@ static bool finds(const char *pattern, u32 flags, const char *text, isize from, 
     Str t = {(const u8 *)text, (isize)strlen(text)};
     bool found = false, ok;
     isize got_from = 0, got_to = 0;
-    if (regex_compile((Str){(const u8 *)pattern, (isize)strlen(pattern)}, flags, &re, NULL) != CX_OK) {
+    if (regex_compile(str_from_cstr(pattern), flags, &re, NULL) != CX_OK) {
         fprintf(stderr, "  pattern '%s' does not compile\n", pattern);
         return false;
     }

@@ -220,6 +220,8 @@ static void test_rope_edges(Arena *scratch, RopePool *pool) {
     CHECK(rope_line_count(a) == 2);
     CHECK(rope_line_to_byte(a, 1) == 6 && rope_byte_to_line(a, 6) == 1);
     CHECK(rope_byte_to_line(a, 5) == 0);
+    CHECK(rope_slice(scratch, a, 3, 8, &chunk) == CX_OK && str_eq(chunk, S("lo\nwo")));
+    CHECK(rope_slice(scratch, a, 4, 4, &chunk) == CX_OK && chunk.len == 0);
     CHECK(rope_delete(a, 0, a.len, &b) == CX_OK);
     CHECK(b.len == 0 && b.root == NULL && rope_validate(b));
 

@@ -27,6 +27,7 @@
 #define CELIX_LSP_CLIENT_H
 
 #include "base/base.h"
+#include "core/last_line.h"
 #include "core/rope.h"
 #include "lsp/frame.h"
 #include "lsp/position.h"
@@ -113,7 +114,6 @@ struct LspClient {
     bool sync_none;        // it does not want to be told of documents at all
     bool has_definition;
 
-    Loop *loop;
     Process *process;
     LspEvents events;
     LspFrame frame;
@@ -125,13 +125,9 @@ struct LspClient {
     Arena incoming;
     Str root_uri;
     i64 next_id;
-    i64 initialize_id;
-    i64 shutdown_id;
     LspPending pending[LSP_PENDING_MAX];
     // The last line the program wrote to its error stream, to show if it dies.
-    u8 last_error[160];
-    isize last_error_len;
-    bool last_error_ended;
+    LastLine last_error;
 };
 
 // Starts the program `command` (its name or path, then its arguments) and

@@ -46,7 +46,7 @@ static void resize_cb(uv_signal_t *handle, int signum) {
 
 Status tty_input_start(Loop *l, Arena *perm, TtyInputFn on_input, TtyResizeFn on_resize,
                        void *user, TtyInput **out, Err *err) {
-    uv_loop_t *uv = loop_uv(l);
+    uv_loop_t *uv = &l->uv;
     TtyInput *t;
     int rc;
 

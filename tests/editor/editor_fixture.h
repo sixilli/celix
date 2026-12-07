@@ -4,10 +4,14 @@
 #ifndef CELIX_TESTS_EDITOR_FIXTURE_H
 #define CELIX_TESTS_EDITOR_FIXTURE_H
 
+#include "core/str.h"
 #include "core/strbuf.h"
 #include "core/utf8.h"
 #include "editor/command.h"
 #include "editor/editor.h"
+#include "platform/job.h"
+#include "platform/loop.h"
+#include "platform/process.h"
 
 #include "test.h"
 
@@ -17,19 +21,51 @@ typedef struct Fixture {
     Arena check; // for the test's own strings, so it never disturbs scratch
     Editor ed;
     bool ready;
+    Arena loop_arena; // the loop outlives the editor, so it is not in `perm`
+    Loop *loop;       // NULL until fixture_attach_loop
+    int wakes;        // frames the editor asked for through the default wake
 } Fixture;
 
-static inline void fixture_start(Fixture *f) {
+// Sets up the editor, 30 by 8, and records a failed check if it cannot. The
+// test returns when this is false; `fixture_end` is safe either way.
+static inline bool fixture_start(Fixture *f) {
     Err err = {0};
     memset(f, 0, sizeof *f);
     f->ready = arena_init(&f->perm, MB(64)) == CX_OK && arena_init(&f->scratch, MB(64)) == CX_OK &&
                arena_init(&f->check, MB(64)) == CX_OK &&
                editor_init(&f->ed, &f->perm, &f->scratch, &err) == CX_OK;
     if (f->ready) editor_resize(&f->ed, 30, 8);
+    CHECK(f->ready);
+    return f->ready;
 }
 
+static inline void fixture_count_wake(void *user) {
+    Fixture *f = user;
+    f->wakes++;
+}
+
+// Gives the editor an event loop, kept in an arena of its own. `wake` is
+// called when the editor asks for a frame; NULL counts them in `f->wakes`.
+// False, with the failure recorded, if the loop cannot be made.
+static inline bool fixture_attach_loop(Fixture *f, void (*wake)(void *), void *user) {
+    Err err = {0};
+    bool ok = arena_init(&f->loop_arena, MB(4)) == CX_OK &&
+              loop_create(&f->loop_arena, &f->loop, &err) == CX_OK;
+    CHECK(ok);
+    if (ok) editor_attach_loop(&f->ed, f->loop, wake ? wake : fixture_count_wake, wake ? user : f);
+    return ok;
+}
+
+// Ends the editor first, as a job or process may still be running, then
+// lets the loop finish and checks that nothing of the editor's is left in it.
 static inline void fixture_end(Fixture *f) {
     if (f->ready) editor_destroy(&f->ed);
+    if (f->loop) {
+        CHECK(loop_run(f->loop) == CX_OK && job_live_count(f->loop) == 0 &&
+              process_live_count(f->loop) == 0 && loop_live_timers(f->loop) == 0);
+        loop_destroy(f->loop);
+        arena_destroy(&f->loop_arena);
+    }
     arena_destroy(&f->check);
     arena_destroy(&f->scratch);
     arena_destroy(&f->perm);
@@ -71,10 +107,9 @@ static inline void type(Fixture *f, const char *text) {
 }
 
 // Starts an editor holding `text`, in normal mode with the cursor at the
-// top.
+// top. False, with the failure recorded, if the editor cannot start.
 static inline bool start_with(Fixture *f, const char *text) {
-    fixture_start(f);
-    if (!f->ready) return false;
+    if (!fixture_start(f)) return false;
     press(f, "i");
     type(f, text);
     press(f, "esc g g");
@@ -86,7 +121,7 @@ static inline bool text_is(Fixture *f, const char *want) {
     bool ok;
     arena_reset(&f->check);
     ok = rope_to_str(&f->check, f->ed.doc->text, &flat) == CX_OK &&
-         str_eq(flat, (Str){(const u8 *)want, (isize)strlen(want)});
+         str_eq(flat, str_from_cstr(want));
     if (!ok) fprintf(stderr, "  text is \"%.*s\"\n", (int)flat.len, (const char *)flat.ptr);
     return ok;
 }
@@ -104,7 +139,7 @@ static inline bool sel_is(Fixture *f, const char *want) {
         ok = strbuf_appendf(&buf, "%s%d-%d%s", i ? " " : "", (int)s->items[i].anchor,
                             (int)s->items[i].head, s->len > 1 && i == s->primary ? "*" : "") == CX_OK;
     }
-    ok = ok && str_eq(strbuf_str(&buf), (Str){(const u8 *)want, (isize)strlen(want)});
+    ok = ok && str_eq(strbuf_str(&buf), str_from_cstr(want));
     if (!ok) fprintf(stderr, "  selection is \"%.*s\"\n", (int)buf.len, (const char *)buf.ptr);
     return ok;
 }
@@ -167,6 +202,21 @@ static inline bool row_is(const Grid *g, i32 y, const char *want) {
         return false;
     }
     return true;
+}
+
+// Puts the cursor on the character at `pos`.
+static inline void cursor_at(Fixture *f, isize pos) {
+    Selection sel;
+    Range r = range_new(pos, pos + 1);
+    CHECK(selection_from_ranges(&f->check, &r, 1, 0, &sel) == CX_OK);
+    CHECK(document_set_selection(f->ed.doc, &sel) == CX_OK);
+}
+
+// Loads configuration text as if from a file called test.toml, which
+// records its problems in `f->ed.config`. False if it could not be read.
+static inline bool load_config(Fixture *f, const char *toml) {
+    Err err = {0};
+    return editor_load_config_text(&f->ed, S("test.toml"), str_from_cstr(toml), &err) == CX_OK;
 }
 
 // True if the message line contains `part`.

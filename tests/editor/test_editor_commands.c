@@ -12,8 +12,7 @@ static void test_yank_and_paste(void) {
     Range two[2] = {{0, 2}, {3, 5}};
     Selection sel;
 
-    CHECK(start_with(&f, "one two\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "one two\n")) return;
 
     // Nothing yanked yet.
     press(&f, "p");
@@ -59,8 +58,7 @@ static void test_yank_and_paste(void) {
     fixture_end(&f);
 
     // Several selections: each is yanked, and each gets its own text back.
-    CHECK(start_with(&f, "ab cd\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "ab cd\n")) return;
     CHECK(selection_from_ranges(&f.check, two, 2, 0, &sel) == CX_OK);
     CHECK(document_set_selection(f.ed.doc, &sel) == CX_OK);
     press(&f, "y");
@@ -72,8 +70,7 @@ static void test_yank_and_paste(void) {
 
 static void test_find_character(void) {
     static Fixture f; // too big for the stack
-    CHECK(start_with(&f, "hello world, hello\nnext line\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "hello world, hello\nnext line\n")) return;
 
     // To a character, and to just short of it.
     press(&f, "f o");
@@ -132,8 +129,7 @@ static void test_find_character(void) {
 
 static void test_case_and_lines(void) {
     static Fixture f; // too big for the stack
-    CHECK(start_with(&f, "Hello World\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "Hello World\n")) return;
 
     press(&f, "w ~");
     CHECK(text_is(&f, "hELLO World\n") && sel_is(&f, "0-6"));
@@ -144,8 +140,7 @@ static void test_case_and_lines(void) {
     fixture_end(&f);
 
     // Case of letters outside ASCII.
-    CHECK(start_with(&f, "\xC3\xA9t\xC3\xA9")); // e-acute t e-acute
-    if (!f.ready) return;
+    if (!start_with(&f, "\xC3\xA9t\xC3\xA9")) return; // e-acute t e-acute
     press(&f, "% A-`");
     CHECK(text_is(&f, "\xC3\x89T\xC3\x89"));
     press(&f, "~");
@@ -154,8 +149,7 @@ static void test_case_and_lines(void) {
 
     // Indenting works on whole lines, whatever part of them is selected,
     // and leaves empty lines alone.
-    CHECK(start_with(&f, "a\n  b\n\nc\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "a\n  b\n\nc\n")) return;
     press(&f, "% >");
     CHECK(text_is(&f, "\ta\n\t  b\n\n\tc\n"));
     press(&f, "<");
@@ -179,8 +173,7 @@ static void test_case_and_lines(void) {
 
 static void test_selection_shapes(void) {
     static Fixture f; // too big for the stack
-    CHECK(start_with(&f, "ab\ncd\nef\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "ab\ncd\nef\n")) return;
 
     // Whole lines.
     press(&f, "l X");
@@ -234,15 +227,13 @@ static void test_selection_shapes(void) {
     fixture_end(&f);
 
     // A copy skips lines too short to hold it.
-    CHECK(start_with(&f, "long line\nx\n\nlong line\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "long line\nx\n\nlong line\n")) return;
     press(&f, "g l C");
     CHECK(sel_is(&f, "8-9 21-22*"));
     fixture_end(&f);
 
     // Trimming blank space from the ends.
-    CHECK(start_with(&f, "  word  \n\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "  word  \n\n")) return;
     press(&f, "% _");
     CHECK(sel_is(&f, "2-6"));
     press(&f, "g g v l esc _"); // nothing but blanks: falls back to the cursor
@@ -255,9 +246,7 @@ static void test_goto_and_scrolling(void) {
     Grid g;
     ViewCursor cursor = {0, 0, false};
     int i;
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
     press(&f, "i");
     for (i = 0; i < 40; i++) type(&f, "line of text\n");
     press(&f, "esc g g");
@@ -319,8 +308,7 @@ static void test_goto_and_scrolling(void) {
 
 static void test_brackets(void) {
     static Fixture f; // too big for the stack
-    CHECK(start_with(&f, "a(b[c]d)e <x> {\n}\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "a(b[c]d)e <x> {\n}\n")) return;
     press(&f, "l m m");
     CHECK(sel_is(&f, "7-8"));
     press(&f, "m m");
@@ -336,8 +324,7 @@ static void test_brackets(void) {
     fixture_end(&f);
 
     // A bracket with no partner.
-    CHECK(start_with(&f, "(((\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "(((\n")) return;
     press(&f, "m m");
     CHECK(sel_is(&f, "0-1"));
     fixture_end(&f);
@@ -345,8 +332,7 @@ static void test_brackets(void) {
 
 static void test_insert_mode_keys(void) {
     static Fixture f; // too big for the stack
-    CHECK(start_with(&f, "foo bar baz\nsecond\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "foo bar baz\nsecond\n")) return;
 
     press(&f, "A C-w");
     CHECK(text_is(&f, "foo bar \nsecond\n") && sel_is(&f, "8-8"));
@@ -397,8 +383,7 @@ static void test_insert_mode_keys(void) {
 
 static void test_history_keys(void) {
     static Fixture f; // too big for the stack
-    CHECK(start_with(&f, "a"));
-    if (!f.ready) return;
+    if (!start_with(&f, "a")) return;
     // Two branches: "ab" then, after undoing, "ac".
     press(&f, "A b esc u A c esc");
     CHECK(text_is(&f, "ac"));
@@ -430,8 +415,7 @@ static void test_keys_to_come(void) {
                                        "C-x", "A-(", "$", "|", "C-a"};
     static Fixture f; // too big for the stack
     usize i;
-    CHECK(start_with(&f, "text\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "text\n")) return;
     for (i = 0; i < ARRAY_COUNT(KEYS); i++) {
         char want[64];
         press(&f, KEYS[i]);
@@ -451,8 +435,7 @@ static void test_keys_to_come(void) {
 // Escape steps back towards a bare cursor, one stage per press.
 static void test_escape(void) {
     static Fixture f; // too big for the stack
-    CHECK(start_with(&f, "one two three\nfour\n"));
-    if (!f.ready) return;
+    if (!start_with(&f, "one two three\nfour\n")) return;
 
     // In normal mode it drops the selection, leaving the cursor where it was.
     press(&f, "w w");

@@ -53,13 +53,11 @@ Status jumps_record(Jumps *j, Arena *scratch, i32 buffer_id, const Selection *se
     Jump *slot;
     isize i;
 
+    // What lay ahead is discarded: something new is happening from here.
+    j->len = j->current;
     if (j->current > 0 && same_place(&j->items[j->current - 1], buffer_id, selection)) {
-        // Already the place before the position. What lay ahead is still
-        // discarded: something new is happening from here.
-        j->len = j->current;
         return CX_OK;
     }
-    j->len = j->current;
     if (j->len == JUMPS_MAX) {
         for (i = 0; i + 1 < j->len; i++) j->items[i] = j->items[i + 1];
         j->len--;
@@ -78,7 +76,6 @@ Status jumps_backward(Jumps *j, Arena *scratch, i32 here_buffer, const Selection
                       isize count, Jump *out, bool *out_moved) {
     *out_moved = false;
     *out = (Jump){0};
-    if (count < 1) return CX_OK;
     if (j->current == j->len) {
         // From the head: make "here" the newest jump (it may be already)
         // and stand on it.
@@ -96,7 +93,7 @@ Status jumps_backward(Jumps *j, Arena *scratch, i32 here_buffer, const Selection
 
 bool jumps_forward(Jumps *j, isize count, Jump *out) {
     *out = (Jump){0};
-    if (count < 1 || j->current + 1 >= j->len) return false;
+    if (j->current + 1 >= j->len) return false;
     j->current = j->current + count < j->len ? j->current + count : j->len - 1;
     *out = j->items[j->current];
     return true;

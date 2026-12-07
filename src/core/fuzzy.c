@@ -5,6 +5,8 @@
 // there. Written afresh for this project.
 #include "core/fuzzy.h"
 
+#include "core/str.h"
+
 // All in thousandths, so that everything is integers.
 #define SCORE_GAP_LEADING (-5)
 #define SCORE_GAP_TRAILING (-5)
@@ -24,10 +26,6 @@ static bool is_score(i32 s) {
     return s > SCORE_NONE / 2;
 }
 
-static u8 lower(u8 c) {
-    return c >= 'A' && c <= 'Z' ? (u8)(c + ('a' - 'A')) : c;
-}
-
 static bool is_lower(u8 c) {
     return c >= 'a' && c <= 'z';
 }
@@ -45,7 +43,8 @@ static bool has_capital(Str s) {
 }
 
 static bool same(u8 pattern_byte, u8 text_byte, bool fold) {
-    return fold ? lower(pattern_byte) == lower(text_byte) : pattern_byte == text_byte;
+    if (!fold) return pattern_byte == text_byte;
+    return str_ascii_lower(pattern_byte) == str_ascii_lower(text_byte);
 }
 
 // The plain test: do the pattern's bytes appear in the text, in order?

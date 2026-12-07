@@ -2,14 +2,6 @@
 
 #include "test.h"
 
-static bool rope_is(Arena *scratch, Rope r, Str expected) {
-    ArenaMark mark = arena_mark(scratch);
-    Str flat;
-    bool ok = rope_to_str(scratch, r, &flat) == CX_OK && str_eq(flat, expected);
-    arena_rewind(mark);
-    return ok;
-}
-
 void test_transaction(void) {
     Arena a, nodes;
     RopePool pool;
@@ -32,11 +24,11 @@ void test_transaction(void) {
     edit = (TextEdit){5, 5, S(",")};
     CHECK(changeset_from_edits(&a, text.len, &edit, 1, &t.changes) == CX_OK);
     CHECK(transaction_apply(&a, &t, text, &sel, &out, &out_sel) == CX_OK);
-    CHECK(rope_is(&a, out, S("hello, world")));
+    CHECK(test_rope_is(&a, out, S("hello, world")));
     CHECK(out_sel.len == 2 && out_sel.primary == 0);
     CHECK(range_eq(out_sel.items[0], range_point(6)));
     CHECK(range_eq(out_sel.items[1], range_new(7, 12)));
-    CHECK(rope_is(&a, text, S("hello world"))); // the input is untouched
+    CHECK(test_rope_is(&a, text, S("hello world"))); // the input is untouched
     rope_release(&out);
 
     // An explicit selection replaces it.

@@ -18,6 +18,18 @@ bool str_starts_with(Str s, Str prefix);
 // names that are defined in ASCII to be compared so (protocol headers,
 // file-name endings on Windows). Other bytes must be equal.
 bool str_eq_ascii_case(Str x, Str y);
+// `c` with ASCII capitals turned into lower case; every other byte, including
+// those of 0x80 and above, is returned unchanged.
+u8 str_ascii_lower(u8 c);
+// The value 0-15 of the hexadecimal digit `c` (either case), or -1 if it is not one.
+int str_hex_digit(u8 c);
+// The next word of `s` at or after byte `*at`, where words are runs of bytes
+// other than the space; `*at` moves past it. At the end of the text the result
+// is empty and `*at` is `s.len`. The result views `s`.
+Str str_next_word(Str s, isize *at);
+// True if `word` is one of the words of `list` (see str_next_word). An empty
+// `word` is never one.
+bool str_has_word(Str list, Str word);
 
 MUST_CHECK Status str_copy(Arena *a, Str s, Str *out);
 // NUL-terminated copy, for OS and library boundaries that require one.

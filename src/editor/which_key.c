@@ -23,7 +23,6 @@ static void on_delay_over(void *user) {
 
 void which_key_after_key(Editor *ed) {
     WhichKey *w = &ed->which_key;
-    Err err = {0};
     if (!w->enabled || ed->key_state == 0) {
         // Nothing half typed (or no hints wanted): nothing to show, and
         // nothing to wait for.
@@ -37,9 +36,8 @@ void which_key_after_key(Editor *ed) {
         w->shown = true;
         return;
     }
-    if (loop_timer_start(ed->loop, (u64)w->delay_ms, 0, on_delay_over, ed, &w->timer, &err) !=
+    if (loop_timer_start(ed->loop, (u64)w->delay_ms, 0, on_delay_over, ed, &w->timer, NULL) !=
         CX_OK) {
-        w->timer = NULL;
         w->shown = true; // better at once than never
     }
 }
@@ -105,10 +103,7 @@ Status which_key_render(Editor *ed, Grid *g) {
     }
     // The keys typed so far, as the title.
     strbuf_init(&title, ed->scratch);
-    for (i = 0; i < ed->pending_count; i++) {
-        if (i > 0) TRY(strbuf_append_byte(&title, ' '));
-        TRY(key_format(ed->pending_keys[i], &title));
-    }
+    TRY(key_format_sequence(ed->pending_keys, ed->pending_count, &title));
     return info_box_render(strbuf_str(&title), rows, shown, &ed->theme, ed->scratch, g, 0, 0,
                            ed->width, height);
 }

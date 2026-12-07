@@ -43,10 +43,6 @@ static Status write_document(Editor *ed, Str path) {
     return CX_OK;
 }
 
-static Status typed_write(Editor *ed, Str argument) {
-    return write_document(ed, argument);
-}
-
 // Says which buffers have unsaved changes, and how to go ahead regardless.
 static void report_unsaved(Editor *ed, const char *what) {
     StrBuf names;
@@ -100,16 +96,11 @@ static Status typed_write_quit_force(Editor *ed, Str argument) {
 // --- Buffers ---------------------------------------------------------------------
 
 static Status typed_open(Editor *ed, Str argument) {
-    Err err = {0};
-    Status st;
     if (argument.len == 0) {
         editor_message(ed, true, "open needs a file name");
         return CX_ERR_INVALID_ARG;
     }
-    TRY(editor_record_jump(ed));
-    st = editor_open(ed, argument, &err);
-    if (st != CX_OK) editor_message(ed, true, "%s", err.msg[0] ? err.msg : status_name(st));
-    return st;
+    return editor_go_to_file(ed, argument);
 }
 
 static Status typed_new(Editor *ed, Str argument) {
@@ -146,9 +137,10 @@ static Status typed_buffer_close_force(Editor *ed, Str argument) {
 
 // Saves every buffer that has changes and a file to save them to. Fails,
 // having saved what it could, if any could not be saved.
-static Status write_all(Editor *ed) {
+static Status write_all(Editor *ed, Str argument) {
     isize i, written = 0, nameless = 0;
     Err err = {0};
+    (void)argument;
     for (i = 0; i < ed->buffer_count; i++) {
         Document *d = &ed->buffers[i]->doc;
         if (!document_is_modified(d)) continue;
@@ -156,9 +148,10 @@ static Status write_all(Editor *ed) {
             nameless++;
             continue;
         }
-        if (document_save(d, ed->scratch, ed->now_ms, &err) != CX_OK) {
+        Status saved = document_save(d, ed->scratch, ed->now_ms, &err);
+        if (saved != CX_OK) {
             editor_message(ed, true, "%s", err.msg);
-            return CX_ERR_IO;
+            return saved;
         }
         language_servers_saved(ed, ed->buffers[i]);
         written++;
@@ -173,14 +166,8 @@ static Status write_all(Editor *ed) {
     return CX_OK;
 }
 
-static Status typed_write_all(Editor *ed, Str argument) {
-    (void)argument;
-    return write_all(ed);
-}
-
 static Status typed_write_quit_all(Editor *ed, Str argument) {
-    (void)argument;
-    TRY(write_all(ed));
+    TRY(write_all(ed, argument));
     ed->quit = true;
     return CX_OK;
 }
@@ -238,10 +225,10 @@ static Status typed_debug_crash(Editor *ed, Str argument) {
 #endif
 
 static const TypedCommand TYPED_COMMANDS[] = {
-    {"write", "w", typed_write, "Save the document, to the given file if one is named"},
+    {"write", "w", write_document, "Save the document, to the given file if one is named"},
     {"quit", "q quit-all qa", typed_quit, "Quit, unless a buffer has unsaved changes"},
     {"quit!", "q! quit-all! qa!", typed_quit_force, "Quit, discarding unsaved changes"},
-    {"write-all", "wa", typed_write_all, "Save every buffer that has changes"},
+    {"write-all", "wa", write_all, "Save every buffer that has changes"},
     {"write-quit-all", "wqa xa", typed_write_quit_all, "Save every buffer and quit"},
     {"open", "o edit e", typed_open, "Open a file, or show it if it is already open"},
     {"new", "n", typed_new, "Open a new, empty buffer"},
@@ -282,24 +269,14 @@ static Str trim(Str s) {
     return s;
 }
 
-// True if `name` is one of the space-separated words in `list`.
-static bool word_in(Str name, const char *list) {
-    const char *p = list;
-    while (*p) {
-        const char *start;
-        while (*p == ' ') p++;
-        start = p;
-        while (*p && *p != ' ') p++;
-        if (p > start && str_eq(name, (Str){(const u8 *)start, p - start})) return true;
-    }
-    return false;
-}
-
 isize typed_command_find(Str name) {
     isize i;
     for (i = 0; i < typed_command_count(); i++) {
         const TypedCommand *c = &TYPED_COMMANDS[i];
-        if (word_in(name, c->name) || word_in(name, c->aliases)) return i;
+        if (str_has_word(str_from_cstr(c->name), name) ||
+            str_has_word(str_from_cstr(c->aliases), name)) {
+            return i;
+        }
     }
     return -1;
 }
@@ -310,8 +287,7 @@ Status typed_command_run(Editor *ed, Str line) {
 
     line = trim(line);
     if (line.len == 0) return CX_OK;
-    while (split < line.len && line.ptr[split] != ' ') split++;
-    name = (Str){line.ptr, split};
+    name = str_next_word(line, &split);
     argument = trim((Str){line.ptr + split, line.len - split});
 
     found = typed_command_find(name);

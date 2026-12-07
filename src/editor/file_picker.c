@@ -8,13 +8,8 @@
 
 static Status open_picked_file(Editor *ed, const PickerItem *item) {
     Str path = item->text;
-    Err err = {0};
-    Status st;
-    TRY(editor_record_jump(ed));
     if (ed->file_picker.root.len > 0) TRY(path_join(ed->scratch, ed->file_picker.root, path, &path));
-    st = editor_open(ed, path, &err);
-    if (st != CX_OK) editor_message(ed, true, "%s", err.msg[0] ? err.msg : status_name(st));
-    return st;
+    return editor_go_to_file(ed, path);
 }
 
 static bool picker_is_ours(const Editor *ed) {
@@ -49,7 +44,7 @@ static void walk_done(void *user, bool cancelled) {
     l->running = false;
     l->job = NULL;
     if (awaited) ed->file_picker.current = NULL;
-    if (cancelled || !l->wanted || !awaited || !picker_is_ours(ed)) return;
+    if (cancelled || !awaited || !picker_is_ours(ed)) return;
     if (st == CX_OK) st = fill(ed, &l->walk);
     if (st != CX_OK) {
         editor_close_picker(ed);
@@ -83,7 +78,6 @@ static Status start_walk(Editor *ed, Str root) {
     arena_reset(&l->arena);
     arena_reset(&l->scratch);
     l->editor = ed;
-    l->wanted = true;
     l->max_files = FILE_PICKER_MAX_FILES;
     l->walk = (FileWalk){0};
     l->status = CX_OK;
@@ -101,7 +95,6 @@ static Status start_walk(Editor *ed, Str root) {
 void file_picker_stop(Editor *ed) {
     FileListing *l = ed->file_picker.current;
     if (!l) return;
-    l->wanted = false;
     job_cancel(l->job);
     ed->file_picker.current = NULL;
 }

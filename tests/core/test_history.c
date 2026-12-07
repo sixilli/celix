@@ -11,11 +11,7 @@ typedef struct HistoryDoc {
 } HistoryDoc;
 
 static bool doc_is(HistoryDoc *d, Str expected) {
-    ArenaMark mark = arena_mark(d->scratch);
-    Str flat;
-    bool ok = rope_to_str(d->scratch, d->text, &flat) == CX_OK && str_eq(flat, expected);
-    arena_rewind(mark);
-    return ok;
+    return test_rope_is(d->scratch, d->text, expected);
 }
 
 // Applies one replacement and commits it.
@@ -49,10 +45,11 @@ static Status doc_jump(HistoryDoc *d, isize target, isize *out_cursor) {
     ChangeSet cs;
     const Selection *sel = NULL;
     Rope next = rope_empty(d->pool);
-    Status st = history_jump(&d->history, target, d->scratch, &cs, &sel);
+    Status st = history_changes_to(&d->history, target, d->scratch, &cs, &sel);
     if (out_cursor) *out_cursor = -1;
     if (st == CX_OK) st = changeset_apply(&cs, d->text, &next);
     if (st == CX_OK) {
+        history_move_to(&d->history, target);
         rope_release(&d->text);
         d->text = next;
         if (out_cursor && sel) *out_cursor = selection_primary(sel).head;

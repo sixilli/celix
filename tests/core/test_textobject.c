@@ -1,5 +1,7 @@
 #include "core/textobject.h"
 
+#include "core/str.h"
+
 #include "test.h"
 
 typedef struct Ctx {
@@ -41,7 +43,7 @@ static bool gives(Ctx *ctx, ObjectFn fn, const char *text, const char *at, isize
     isize pos = where ? where - text : 0, from = 0, to = 0;
     char got[256];
     bool found, ok;
-    if (rope_from_str(&ctx->pool, (Str){(const u8 *)text, (isize)strlen(text)}, &r) != CX_OK) {
+    if (rope_from_str(&ctx->pool, str_from_cstr(text), &r) != CX_OK) {
         return false;
     }
     found = fn(r, pos, pos + len, around, &from, &to);
@@ -181,7 +183,7 @@ static void test_pairs(Ctx *ctx) {
         Rope r;
         isize a = 0, b = 0;
         const char *at = strstr(code, "1]");
-        CHECK(rope_from_str(&ctx->pool, (Str){(const u8 *)code, (isize)strlen(code)}, &r) == CX_OK);
+        CHECK(rope_from_str(&ctx->pool, str_from_cstr(code), &r) == CX_OK);
         CHECK(textobject_any_pair(r, at - code, at - code + 1, true, &a, &b));
         CHECK(b - a == 3 && rope_byte_at(r, a) == '[');
         at = strstr(code, "c)");

@@ -18,8 +18,6 @@ void strbuf_init(StrBuf *b, Arena *a);
 // Forgets the contents and keeps the capacity.
 void strbuf_clear(StrBuf *b);
 
-// Ensures room for `extra` more bytes.
-MUST_CHECK Status strbuf_reserve(StrBuf *b, isize extra);
 MUST_CHECK Status strbuf_append(StrBuf *b, Str s);
 MUST_CHECK Status strbuf_append_byte(StrBuf *b, u8 byte);
 // printf-style. Use %.*s with (int)len for a Str.

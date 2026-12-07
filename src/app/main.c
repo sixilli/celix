@@ -3,7 +3,7 @@
 #include "base/base.h"
 #include "core/input.h"
 #include "core/path.h"
-#include "core/strbuf.h"
+#include "core/str.h"
 #include "editor/editor.h"
 #include "editor/health.h"
 #include "mem/arena.h"
@@ -77,13 +77,13 @@ static Status parse_args(int argc, char **argv, Options *out, Err *err) {
         } else if (strcmp(arg, "--grammar") == 0) {
             if (i + 1 >= argc) return ERR(err, CX_ERR_INVALID_ARG, "%s needs fetch, build or install", arg);
             i++;
-            out->grammar = (Str){(const u8 *)argv[i], (isize)strlen(argv[i])};
+            out->grammar = str_from_cstr(argv[i]);
         } else if (strcmp(arg, "--exit-when-ready") == 0) {
             out->exit_when_ready = true;
         } else if (strcmp(arg, "--config") == 0 || strcmp(arg, "-c") == 0) {
             if (i + 1 >= argc) return ERR(err, CX_ERR_INVALID_ARG, "%s needs a file name", arg);
             i++;
-            out->config = (Str){(const u8 *)argv[i], (isize)strlen(argv[i])};
+            out->config = str_from_cstr(argv[i]);
         } else if (arg[0] == '-' && arg[1] != 0) {
             return ERR(err, CX_ERR_INVALID_ARG, "unknown option '%s' (try --help)", arg);
         } else {
@@ -141,12 +141,27 @@ static void print_config_report(const ConfigReport *report) {
     }
 }
 
+// Prints `head`, the names of the languages in `state` separated by commas
+// (or `none` if there are none), and a newline. Returns how many there were.
+static isize print_language_names(const Languages *languages, LanguageState state,
+                                  const char *head, const char *none) {
+    isize i, n = 0;
+    printf("%s", head);
+    for (i = 0; i < languages->count; i++) {
+        if (languages->items[i].state != state) continue;
+        printf("%s%s", n > 0 ? ", " : "", languages->items[i].name);
+        n++;
+    }
+    printf("%s\n", n > 0 ? "" : none);
+    return n;
+}
+
 // The syntax half of --health: where grammars are looked for, and which
 // of the languages celix knows have one that loads.
 static void print_syntax_report(App *app) {
     Languages *languages = &app->editor.languages;
     Err *problems;
-    isize i, ready = 0;
+    isize i, ready;
 
     printf("syntax\n");
     if (editor_find_runtime(&app->editor) != CX_OK || languages->runtime_dir_count == 0) {
@@ -162,31 +177,24 @@ static void print_syntax_report(App *app) {
     // Every language is loaded, as opening a file of it would: the ones
     // that work on one line, then the ones that are there and do not.
     problems = ARENA_ARRAY(&app->perm, Err, languages->count + 1);
-    if (!problems) return;
-    printf("  grammars ");
-    for (i = 0; i < languages->count; i++) {
-        Language *language = &languages->items[i];
-        problems[i] = (Err){0};
-        if (language_load(languages, language, &app->scratch, &problems[i]) != CX_OK) continue;
-        if (language->state != LANGUAGE_READY) continue;
-        printf("%s%s", ready > 0 ? ", " : "", language->name);
-        ready++;
+    if (!problems) {
+        printf("  out of memory; the grammars were not checked\n");
+        return;
     }
-    printf("%s\n", ready > 0 ? "" : "none installed");
+    for (i = 0; i < languages->count; i++) {
+        Status loaded;
+        problems[i] = (Err){0};
+        loaded = language_load(languages, &languages->items[i], &app->scratch, &problems[i]);
+        (void)loaded; // a failure is shown below, from the language's state and `problems`
+    }
+    ready = print_language_names(languages, LANGUAGE_READY, "  grammars ", "none installed");
     for (i = 0; i < languages->count; i++) {
         if (languages->items[i].state != LANGUAGE_BROKEN) continue;
         printf("  broken   %s: %s\n", languages->items[i].name, problems[i].msg);
     }
     // The languages known that have no grammar yet, and how to get one.
     if (ready < languages->count) {
-        isize missing = 0;
-        printf("  missing  ");
-        for (i = 0; i < languages->count; i++) {
-            if (languages->items[i].state != LANGUAGE_MISSING) continue;
-            printf("%s%s", missing > 0 ? ", " : "", languages->items[i].name);
-            missing++;
-        }
-        printf("%s\n", missing > 0 ? "" : "none");
+        isize missing = print_language_names(languages, LANGUAGE_MISSING, "  missing  ", "none");
         if (missing > 0) printf("           (celix --grammar install <language> gets one)\n");
     }
     if (app->editor.languages_report.problems > 0) {
@@ -209,23 +217,18 @@ static void print_syntax_report(App *app) {
 // languages.toml, whether that program is there to be started.
 static void print_server_report(App *app) {
     Languages *languages = &app->editor.languages;
-    isize i, k, found = 0, named = 0;
+    isize i, found = 0, named = 0;
 
     printf("language servers\n");
     for (i = 0; i < languages->count; i++) {
         Language *language = &languages->items[i];
         ArenaMark mark = arena_mark(&app->scratch);
-        Str path;
-        StrBuf command;
-        Status st = CX_OK;
+        Str path, command;
+        Status st;
         if (language->server_count == 0) continue;
         named++;
-        // The program and its arguments.
-        strbuf_init(&command, &app->scratch);
-        for (k = 0; k < language->server_count && st == CX_OK; k++) {
-            if (k > 0) st = strbuf_append_byte(&command, ' ');
-            if (st == CX_OK) st = strbuf_append(&command, language->server[k]);
-        }
+        st = str_join(&app->scratch, language->server, language->server_count, S(" "), &command);
+        if (st != CX_OK) printf("  %-12s command line: out of memory\n", language->name);
         if (os_find_command(&app->scratch, language->server[0], &path) == CX_OK) {
             printf("  %-12s %-36.*s %.*s\n", language->name, (int)command.len,
                    (const char *)command.ptr, (int)path.len, (const char *)path.ptr);
@@ -284,7 +287,7 @@ static void fail(App *app, Status st) {
 }
 
 static Status fit_to_terminal(App *app) {
-    TtySize size = {80, 24};
+    TtySize size;
     // With no terminal (a dry run) the default size stands.
     if (tty_size(&size) != CX_OK) size = (TtySize){80, 24};
     editor_resize(&app->editor, size.columns, size.rows);
@@ -373,7 +376,7 @@ static void on_resize(void *user) {
 // ---------------------------------------------------------------------------
 
 static TermCaps detect_caps(App *app) {
-    Str colorterm = {0}, term = {0}, wt = {0};
+    Str colorterm, term, wt;
     // Each of these is simply absent on many systems.
     if (os_env_get(&app->perm, S("COLORTERM"), &colorterm) != CX_OK) colorterm = (Str){0};
     if (os_env_get(&app->perm, S("TERM"), &term) != CX_OK) term = (Str){0};
@@ -409,7 +412,7 @@ static Status start_editor(App *app, Err *err) {
         int i;
         for (i = 0; i < app->opt.file_count; i++) {
             const char *name = app->opt.files[i];
-            TRY(editor_open(&app->editor, (Str){(const u8 *)name, (isize)strlen(name)}, err));
+            TRY(editor_open(&app->editor, str_from_cstr(name), err));
         }
         // Each was shown as it opened; the first is the one to start on.
         if (app->opt.file_count > 1) {
@@ -539,7 +542,7 @@ static Status run_grammar_command(App *app, Err *err) {
     TRY(path_join(&app->perm, run.runtime, S("grammars/sources"), &sources));
     for (i = 0; i < app->opt.file_count; i++) {
         const char *name = app->opt.files[i];
-        Language *language = languages_by_name(languages, (Str){(const u8 *)name, (isize)strlen(name)});
+        Language *language = languages_by_name(languages, str_from_cstr(name));
         if (!language) return ERR(err, CX_ERR_NOT_FOUND, "celix knows no language called '%s'", name);
         run.todo[run.count++] = language;
     }
@@ -550,7 +553,7 @@ static Status run_grammar_command(App *app, Err *err) {
             if (!language->source[0]) continue;
         } else {
             TRY(path_join(&app->scratch, sources,
-                          (Str){(const u8 *)language->name, (isize)strlen(language->name)},
+                          str_from_cstr(language->name),
                           &source_dir));
             if (!dir_exists(&app->scratch, source_dir)) continue;
         }

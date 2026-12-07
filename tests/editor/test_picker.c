@@ -2,6 +2,7 @@
 #include "editor/picker.h"
 
 #include "core/sort.h"
+#include "core/str.h"
 
 #include "platform/file.h"
 #include "platform/job.h"
@@ -19,7 +20,7 @@ static const char *const NAMES[] = {
 
 static bool selected_is(const Picker *p, const char *want) {
     const PickerItem *item = picker_selected(p);
-    bool ok = item && str_eq(item->text, (Str){(const u8 *)want, (isize)strlen(want)});
+    bool ok = item && str_eq(item->text, str_from_cstr(want));
     if (!ok) {
         fprintf(stderr, "  selected is \"%.*s\"\n", item ? (int)item->text.len : 0,
                 item ? (const char *)item->text.ptr : "");
@@ -48,7 +49,7 @@ static void test_picker_list(void) {
     CHECK(picker_filter(&p) == CX_OK && p.match_count == 0 && picker_selected(&p) == NULL);
     picker_move(&p, 1); // nothing to move among
     for (i = 0; i < ARRAY_COUNT(NAMES); i++) {
-        CHECK(picker_add(&p, (Str){(const u8 *)NAMES[i], (isize)strlen(NAMES[i])}, (i64)i * 10) == CX_OK);
+        CHECK(picker_add(&p, str_from_cstr(NAMES[i]), (i64)i * 10) == CX_OK);
     }
 
     // Nothing typed: everything, in the order given.
@@ -308,7 +309,7 @@ static void test_picker_drawing(void) {
     CHECK(arena_init(&a, MB(8)) == CX_OK);
     CHECK(picker_begin(&p, "Things", never_called) == CX_OK);
     for (i = 0; i < ARRAY_COUNT(NAMES); i++) {
-        CHECK(picker_add(&p, (Str){(const u8 *)NAMES[i], (isize)strlen(NAMES[i])}, 0) == CX_OK);
+        CHECK(picker_add(&p, str_from_cstr(NAMES[i]), 0) == CX_OK);
     }
     CHECK(picker_set_note(&p, S("(note)")) == CX_OK);
     CHECK(query(&p, "rope"));
@@ -355,7 +356,7 @@ static void test_picker_drawing(void) {
     for (n = 0; n < 50; n++) {
         char name[32];
         snprintf(name, sizeof name, "item-%02d", n);
-        CHECK(picker_add(&p, (Str){(const u8 *)name, (isize)strlen(name)}, n) == CX_OK);
+        CHECK(picker_add(&p, str_from_cstr(name), n) == CX_OK);
     }
     CHECK(picker_filter(&p) == CX_OK && picker_list_rows(9) == 5);
     grid_clear(&g, theme.text);
@@ -387,9 +388,7 @@ static void test_buffer_picker(void) {
     static Fixture f; // too big for the stack
     Grid g;
     ViewCursor cursor = {0, 0, false};
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
     editor_resize(&f.ed, 60, 16);
     // Three buffers; none of the files exists, which is fine.
     command(&f, "o celix_pick_alpha.txt");
@@ -497,9 +496,7 @@ static void test_buffer_picker(void) {
 
 static void test_file_picker(void) {
     static Fixture f; // too big for the stack
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
+    if (!fixture_start(&f)) return;
     CHECK(test_write_file(&f.check, S(PROBE), S("found me\n")));
 
     // (The current directory, not the project: where the project's top is
@@ -532,32 +529,15 @@ static void test_file_picker(void) {
 
 #define TREE "celix_picker_tree"
 
-static void make_tree(Fixture *f) {
-    static const char *const DIRS[] = {TREE, TREE "/.celix", TREE "/src", TREE "/src/deep"};
-    usize i;
-    for (i = 0; i < ARRAY_COUNT(DIRS); i++) {
-        Status st = dir_create(&f->check, (Str){(const u8 *)DIRS[i], (isize)strlen(DIRS[i])});
-        CHECK(st == CX_OK || st == CX_ERR_EXISTS);
-    }
-    CHECK(test_write_file(&f->check, S(TREE "/top.txt"), S("top\n")));
-    CHECK(test_write_file(&f->check, S(TREE "/src/mid.txt"), S("mid\n")));
-    CHECK(test_write_file(&f->check, S(TREE "/src/deep/low.txt"), S("low\n")));
-}
-
-static void remove_tree(Fixture *f) {
-    static const char *const FILES[] = {TREE "/top.txt", TREE "/src/mid.txt",
-                                        TREE "/src/deep/low.txt"};
-    static const char *const DIRS[] = {TREE "/src/deep", TREE "/src", TREE "/.celix", TREE};
-    usize i;
-    for (i = 0; i < ARRAY_COUNT(FILES); i++) {
-        Status st = file_remove(&f->check, (Str){(const u8 *)FILES[i], (isize)strlen(FILES[i])});
-        CHECK(st == CX_OK || st == CX_ERR_NOT_FOUND);
-    }
-    for (i = 0; i < ARRAY_COUNT(DIRS); i++) {
-        Status st = dir_remove(&f->check, (Str){(const u8 *)DIRS[i], (isize)strlen(DIRS[i])});
-        CHECK(st == CX_OK);
-    }
-}
+static const char *const TREE_ENTRIES[] = {
+    TREE "/",
+    TREE "/.celix/",
+    TREE "/src/",
+    TREE "/src/deep/",
+    TREE "/top.txt=top\n",
+    TREE "/src/mid.txt=mid\n",
+    TREE "/src/deep/low.txt=low\n",
+};
 
 static bool has_item(const Fixture *f, const char *want) {
     Str text = {(const u8 *)want, (isize)strlen(want)};
@@ -571,10 +551,8 @@ static bool has_item(const Fixture *f, const char *want) {
 // From a directory inside a project: its files alone, or the project's.
 static void test_file_picker_roots(void) {
     static Fixture f; // too big for the stack
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
-    make_tree(&f);
+    if (!fixture_start(&f)) return;
+    CHECK(test_make_tree(&f.check, TREE_ENTRIES, ARRAY_COUNT(TREE_ENTRIES)));
 
     // Below the directory itself: paths are given from it.
     CHECK(file_picker_open(&f.ed, S(TREE "/src"), false) == CX_OK);
@@ -598,7 +576,7 @@ static void test_file_picker_roots(void) {
     CHECK(file_picker_open(&f.ed, S("celix_no_such_dir"), false) != CX_OK || f.ed.message[0] != 0);
     CHECK(f.ed.mode == MODE_NORMAL && f.ed.message[0] != 0);
 
-    remove_tree(&f);
+    CHECK(test_remove_tree(&f.check, TREE_ENTRIES, ARRAY_COUNT(TREE_ENTRIES)));
     fixture_end(&f);
 }
 
@@ -612,52 +590,39 @@ static Status remember_choice(Editor *ed, const PickerItem *item) {
     return CX_OK;
 }
 
-static void count_wake(void *user) {
-    int *wakes = user;
-    (*wakes)++;
-}
-
 // With an event loop the files are listed on another thread.
 static void test_file_picker_background(void) {
     static Fixture f; // too big for the stack
-    Arena loop_arena; // the loop outlives the editor, so it is not in the fixture's
-    Loop *loop = NULL;
-    Err err = {0};
     Grid g;
     ViewCursor cursor = {0, 0, false};
-    int wakes = 0, i;
+    int i;
 
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
-    CHECK(arena_init(&loop_arena, MB(4)) == CX_OK);
-    CHECK(loop_create(&loop_arena, &loop, &err) == CX_OK);
-    if (!loop) return;
-    editor_attach_loop(&f.ed, loop, count_wake, &wakes);
+    if (!fixture_start(&f)) return;
+    if (!fixture_attach_loop(&f, NULL, NULL)) return;
     editor_resize(&f.ed, 60, 14);
-    make_tree(&f);
+    CHECK(test_make_tree(&f.check, TREE_ENTRIES, ARRAY_COUNT(TREE_ENTRIES)));
 
     // The picker opens at once, empty, and says what it is waiting for.
     CHECK(file_picker_open(&f.ed, S(TREE), false) == CX_OK);
     CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 0 && file_picker_running(&f.ed) == 1);
     CHECK(draw(&f, &g, &cursor) && row_has(&g, 1, "(listing)"));
     type(&f, "mid"); // typing ahead is fine
-    CHECK(loop_run(loop) == CX_OK);
-    CHECK(wakes == 1 && file_picker_running(&f.ed) == 0 && f.ed.picker.count == 3);
+    CHECK(loop_run(f.loop) == CX_OK);
+    CHECK(f.wakes == 1 && file_picker_running(&f.ed) == 0 && f.ed.picker.count == 3);
     CHECK(draw(&f, &g, &cursor) && row_has(&g, 1, "1/3") && row_has(&g, 4, "src/mid.txt"));
     press(&f, "enter");
     CHECK(f.ed.mode == MODE_NORMAL && text_is(&f, "mid\n"));
 
     // Left before the list has come: nothing turns up later, in this
     // picker or the next.
-    wakes = 0;
+    f.wakes = 0;
     CHECK(file_picker_open(&f.ed, S(TREE), false) == CX_OK);
     press(&f, "esc");
     CHECK(f.ed.mode == MODE_NORMAL && f.ed.file_picker.current == NULL);
     press(&f, "space b");
     CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 1);
-    CHECK(loop_run(loop) == CX_OK);
-    CHECK(f.ed.picker.count == 1 && wakes == 0 && file_picker_running(&f.ed) == 0);
+    CHECK(loop_run(f.loop) == CX_OK);
+    CHECK(f.ed.picker.count == 1 && f.wakes == 0 && file_picker_running(&f.ed) == 0);
     press(&f, "esc");
 
     // Opened again and again without waiting: each takes the place of
@@ -667,7 +632,7 @@ static void test_file_picker_background(void) {
         if (i % 2) dir = S(TREE "/src");
         CHECK(file_picker_open(&f.ed, dir, false) == CX_OK);
     }
-    CHECK(loop_run(loop) == CX_OK && file_picker_running(&f.ed) == 0);
+    CHECK(loop_run(f.loop) == CX_OK && file_picker_running(&f.ed) == 0);
     if (f.ed.mode == MODE_PICKER) {
         CHECK(f.ed.picker.count == 2 && has_item(&f, "deep/low.txt"));
         press(&f, "esc");
@@ -679,16 +644,13 @@ static void test_file_picker_background(void) {
     // An empty directory closes the picker and says so.
     CHECK(file_picker_open(&f.ed, S(TREE "/.celix"), false) == CX_OK);
     CHECK(f.ed.mode == MODE_PICKER);
-    CHECK(loop_run(loop) == CX_OK);
+    CHECK(loop_run(f.loop) == CX_OK);
     CHECK(f.ed.mode == MODE_NORMAL && message_text(&f, "No files here"));
 
     // The editor closed while a walk is going waits for the walk.
     CHECK(file_picker_open(&f.ed, S(TREE), false) == CX_OK);
-    remove_tree(&f);
+    CHECK(test_remove_tree(&f.check, TREE_ENTRIES, ARRAY_COUNT(TREE_ENTRIES)));
     fixture_end(&f);
-    CHECK(job_live_count(loop) == 0);
-    loop_destroy(loop);
-    arena_destroy(&loop_arena);
 }
 
 // In the editor, with an event loop: a list too long to match in a frame
@@ -696,21 +658,13 @@ static void test_file_picker_background(void) {
 // says that the list is not final yet.
 static void test_picker_between_frames(void) {
     static Fixture f; // too big for the stack
-    Arena loop_arena; // the loop outlives the editor, so it is not in the fixture's
-    Loop *loop = NULL;
-    Err err = {0};
     Grid g;
     ViewCursor cursor = {0, 0, false};
     char row[512];
-    int wakes = 0, frames = 0;
+    int frames = 0;
 
-    fixture_start(&f);
-    CHECK(f.ready);
-    if (!f.ready) return;
-    CHECK(arena_init(&loop_arena, MB(4)) == CX_OK);
-    CHECK(loop_create(&loop_arena, &loop, &err) == CX_OK);
-    if (!loop) return;
-    editor_attach_loop(&f.ed, loop, count_wake, &wakes);
+    if (!fixture_start(&f)) return;
+    if (!fixture_attach_loop(&f, NULL, NULL)) return;
     editor_resize(&f.ed, 70, 14);
 
     // The buffer picker, with a great many items put in behind its back.
@@ -722,11 +676,11 @@ static void test_picker_between_frames(void) {
     CHECK(f.ed.picker.match_count == 1); // still the list from before the typing
     // Each turn of the loop asks for a frame, and each frame does a piece.
     while (picker_is_matching(&f.ed.picker) && frames < 10000) {
-        CHECK(loop_run(loop) == CX_OK);
+        CHECK(loop_run(f.loop) == CX_OK);
         CHECK(draw(&f, &g, &cursor));
         frames++;
     }
-    CHECK(frames > 1 && wakes == frames && f.ed.picker_timer == NULL);
+    CHECK(frames > 1 && f.wakes == frames && f.ed.picker_timer == NULL);
     CHECK(f.ed.picker.match_count == 400000);
     CHECK(row_text(&g, 1, row) && strstr(row, "...") == NULL && strstr(row, "400000/400001"));
 
@@ -736,7 +690,7 @@ static void test_picker_between_frames(void) {
     type(&f, " 777");
     frames = 0;
     while (picker_is_matching(&f.ed.picker) && frames < 10000) {
-        CHECK(loop_run(loop) == CX_OK && draw(&f, &g, &cursor));
+        CHECK(loop_run(f.loop) == CX_OK && draw(&f, &g, &cursor));
         frames++;
     }
     CHECK(f.ed.picker.match_count > 0 && f.ed.picker.match_count < 40000);
@@ -757,21 +711,19 @@ static void test_picker_between_frames(void) {
     CHECK(draw(&f, &g, &cursor) && f.ed.picker_timer != NULL);
     press(&f, "esc");
     CHECK(f.ed.mode == MODE_NORMAL && f.ed.picker_timer == NULL);
-    wakes = 0;
-    CHECK(loop_run(loop) == CX_OK && wakes == 0);
+    f.wakes = 0;
+    CHECK(loop_run(f.loop) == CX_OK && f.wakes == 0);
 
     // Closed in the middle of matching, too.
     press(&f, "space b");
     CHECK(add_many(&f.ed.picker, 400000));
     type(&f, "it");
     CHECK(draw(&f, &g, &cursor) && f.ed.picker_timer != NULL);
-    wakes = 0;
+    f.wakes = 0;
     fixture_end(&f);
-    // The timer was cancelled with the editor: it never fires, and is
-    // gone once the loop has had a turn to let go of it.
-    CHECK(loop_run(loop) == CX_OK && wakes == 0 && loop_live_timers(loop) == 0);
-    loop_destroy(loop);
-    arena_destroy(&loop_arena);
+    // The timer was cancelled with the editor: it never fired, and fixture_end
+    // found none left once the loop had had a turn to let go of it.
+    CHECK(f.wakes == 0);
 }
 
 void test_picker(void) {
