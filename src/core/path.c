@@ -104,6 +104,13 @@ Str path_extension(Str path) {
     return (Str){base.ptr + i, base.len - i};
 }
 
+Str path_tail(Str path, isize count) {
+    isize start = path.len;
+    ASSERT(count > 0);
+    while (start > 0 && !(path_is_sep(path.ptr[start - 1]) && --count == 0)) start--;
+    return (Str){path.ptr + start, path.len - start};
+}
+
 bool path_list_next(Str list, isize *cursor, Str *out) {
     isize i = *cursor;
     while (i < list.len) {

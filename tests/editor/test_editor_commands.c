@@ -263,7 +263,9 @@ static void test_goto_and_scrolling(void) {
     CHECK(sel_is(&f, "16-17"));
     press(&f, "g g");
 
-    // Pages and half pages move the view and the cursor together.
+    // Pages and half pages move the view and the cursor together. (With
+    // no lines kept between the cursor and the edges; with some, below.)
+    f.ed.scrolloff = 0;
     CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 0);
     press(&f, "C-f");
     CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 6 && sel_is(&f, "78-79"));
@@ -303,6 +305,36 @@ static void test_goto_and_scrolling(void) {
     CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 15 && sel_is(&f, "247-248"));
     press(&f, "z k z k z k");
     CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 12 && sel_is(&f, "221-222"));
+
+    // Lines kept between the cursor and the top and bottom rows: the view
+    // scrolls before the cursor reaches them, except at the text's ends.
+    f.ed.scrolloff = 2;
+    press(&f, "g g");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 0);
+    press(&f, "3 j");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 0);
+    press(&f, "j");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 1 && sel_is(&f, "52-53"));
+    press(&f, "1 0 j");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 11);
+    press(&f, "3 k");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 9);
+    press(&f, "k");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 8);
+    // The top and bottom of the screen are then where the cursor may go.
+    press(&f, "g t");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 8 && sel_is(&f, "130-131"));
+    press(&f, "g b");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 8 && sel_is(&f, "143-144"));
+    // Scrolling the view takes the cursor along once it is that near an edge.
+    press(&f, "z j");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 9 && sel_is(&f, "143-144"));
+    press(&f, "z k z k");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 7 && sel_is(&f, "130-131"));
+    // More than half the screen is as much as leaves the cursor a line.
+    f.ed.scrolloff = 100;
+    press(&f, "j");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 8 && sel_is(&f, "143-144"));
     fixture_end(&f);
 }
 
@@ -408,10 +440,106 @@ static void test_history_keys(void) {
     fixture_end(&f);
 }
 
+// A word of one character (a bracket, a lone letter) does not hold a
+// repeated word step: once it is what is selected, the next step goes on.
+static void test_one_character_words(void) {
+    static Fixture f; // too big for the stack
+    if (!start_with(&f, "foo(bar) a\n(\nend\n")) return;
+    press(&f, "w");
+    CHECK(sel_is(&f, "0-3"));
+    press(&f, "w");
+    CHECK(sel_is(&f, "3-4"));
+    press(&f, "w");
+    CHECK(sel_is(&f, "4-7"));
+    press(&f, "w");
+    CHECK(sel_is(&f, "7-9"));
+    press(&f, "w");
+    CHECK(sel_is(&f, "9-10"));
+    // Alone on its line, and then over the line break after it.
+    press(&f, "w");
+    CHECK(sel_is(&f, "11-12"));
+    press(&f, "w");
+    CHECK(sel_is(&f, "13-16"));
+    // And back the same way.
+    press(&f, "b b b b");
+    CHECK(sel_is(&f, "9-7"));
+    press(&f, "b b b");
+    CHECK(sel_is(&f, "3-0"));
+    // Long words do not stop at the brackets.
+    press(&f, "g g W");
+    CHECK(sel_is(&f, "0-9"));
+    press(&f, "W W");
+    CHECK(sel_is(&f, "11-12"));
+    fixture_end(&f);
+
+    // The same for any punctuation, wherever it stands.
+    if (!start_with(&f, "a-b - c -\n-d\n")) return;
+    press(&f, "w w w");
+    CHECK(sel_is(&f, "4-6"));
+    press(&f, "w w");
+    CHECK(sel_is(&f, "8-9"));
+    press(&f, "w");
+    CHECK(sel_is(&f, "10-11"));
+    press(&f, "w");
+    CHECK(sel_is(&f, "11-12"));
+    fixture_end(&f);
+}
+
+// Whatever the text, repeating a word step gets to the other end of it:
+// no press leaves the selection where it was before the last thing that
+// is not a line break (forwards) or the first (backwards).
+static void test_word_steps_arrive(void) {
+    static const char *const KEYS[] = {"w", "W", "e", "E", "b", "B"};
+    static const char ALPHABET[] = "ab  \t\n\n-(.\xC3\xA9";
+    static Fixture f; // too big for the stack
+    uint64_t seed = 7;
+    char text[48];
+    usize k;
+    int round, stuck = 0;
+    for (round = 0; round < 300; round++) {
+        isize len = 1 + (isize)(test_rand(&seed) % (sizeof text - 2)), first = 0, last, i;
+        for (i = 0; i < len; i++) {
+            // The two bytes of the accented letter are kept together.
+            usize pick = test_rand(&seed) % (sizeof ALPHABET - 2);
+            text[i] = ALPHABET[pick];
+            if (pick == sizeof ALPHABET - 3 && i + 1 < len) text[++i] = ALPHABET[pick + 1];
+            if (pick == sizeof ALPHABET - 3 && i + 1 >= len) text[i] = 'a';
+        }
+        text[len] = 0;
+        last = len;
+        while (last > 0 && text[last - 1] == '\n') last--;
+        while (first < len && text[first] == '\n') first++;
+        for (k = 0; k < ARRAY_COUNT(KEYS); k++) {
+            bool forward = k < 4;
+            int presses;
+            if (!start_with(&f, text)) return;
+            if (!forward) press(&f, "g e g l");
+            for (presses = 0; presses < 100; presses++) {
+                Range before = selection_primary(&f.ed.doc->selection), after;
+                press(&f, KEYS[k]);
+                after = selection_primary(&f.ed.doc->selection);
+                if (!range_eq(before, after)) continue;
+                if (forward ? range_to(after) < last : range_from(after) > first) {
+                    stuck++;
+                    if (stuck <= 5) {
+                        fprintf(stderr, "  %s stuck at %d-%d in:\n", KEYS[k], (int)after.anchor,
+                                (int)after.head);
+                        for (i = 0; i < len; i++) fprintf(stderr, "%02x ", (unsigned char)text[i]);
+                        fprintf(stderr, "\n");
+                    }
+                }
+                break;
+            }
+            fixture_end(&f);
+        }
+    }
+    CHECK(stuck == 0);
+}
+
 // Keys that belong to features not built yet say so, rather than doing
 // nothing or, worse, something else.
 static void test_keys_to_come(void) {
-    static const char *const KEYS[] = {"space '", "A-J", "&", "space j", "g y", "space k", "C-w", "] p",
+    static const char *const KEYS[] = {"space '", "A-J", "&", "space j", "g m", "space k", "C-w", "] p",
                                        "C-x", "A-(", "$", "|", "C-a"};
     static Fixture f; // too big for the stack
     usize i;
@@ -489,5 +617,7 @@ void test_editor_commands(void) {
     test_brackets();
     test_insert_mode_keys();
     test_history_keys();
+    test_one_character_words();
+    test_word_steps_arrive();
     test_keys_to_come();
 }

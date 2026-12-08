@@ -410,7 +410,37 @@ static void test_config_theme(void) {
     fixture_end(&f);
 }
 
+// How the view scrolls and what it numbers lines by.
+static void test_config_view(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    if (!start_with(&f, "a\nb\nc\nd\n")) return;
+
+    CHECK(f.ed.scrolloff == 5 && f.ed.line_numbers == VIEW_NUMBERS_ABSOLUTE);
+    press(&f, "j j");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1 a") && row_is(&g, 2, "   3 c"));
+    // From the cursor's line, which is 0.
+    CHECK(load_config(&f, "[editor]\nscrolloff = 0\nline-number = \"relative\"\n"));
+    CHECK(f.ed.config.total == 0 && f.ed.scrolloff == 0);
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   2 a") && row_is(&g, 2, "   0 c"));
+    CHECK(row_is(&g, 3, "   1 d"));
+    // The same, but the cursor's line has its own number.
+    CHECK(load_config(&f, "[editor]\nline-number = \"both\"\n"));
+    CHECK(f.ed.config.total == 0 && f.ed.scrolloff == 5);
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   2 a") && row_is(&g, 2, "   3 c"));
+
+    CHECK(load_config(&f, "[editor]\nline-number = \"hybrid\"\nscrolloff = -1\n"));
+    CHECK(f.ed.config.total == 2 && f.ed.line_numbers == VIEW_NUMBERS_ABSOLUTE);
+    CHECK(problem_is(&f, 0, 2, "line-number must be one of these, in quotes: absolute relative both"));
+    CHECK(problem_is(&f, 1, 3, "scrolloff must be between 0 and 1000"));
+    CHECK(load_config(&f, "[editor]\nline-number = 2\n"));
+    CHECK(problem_is(&f, 0, 2, "line-number must be one of these"));
+    fixture_end(&f);
+}
+
 void test_config(void) {
+    test_config_view();
     test_config_bindings();
     test_config_problems();
     test_config_files();

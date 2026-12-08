@@ -168,6 +168,20 @@ static void test_jump_commands(void) {
     CHECK(text_is(&f, ""));
     press(&f, "C-o");
     CHECK(sel_is(&f, "0-0") && text_is(&f, ""));
+
+    // A place that now falls inside a character is brought to where the
+    // character starts, so that deleting there leaves whole characters.
+    press(&f, "i");
+    type(&f, "aa\xC3\xA9");
+    press(&f, "esc g h l l");
+    CHECK(sel_is(&f, "2-4"));
+    press(&f, "C-s g h d C-o d");
+    {
+        Str flat = {0};
+        arena_reset(&f.check);
+        CHECK(rope_to_str(&f.check, f.ed.doc->text, &flat) == CX_OK && utf8_is_valid(flat));
+        CHECK(text_is(&f, "a"));
+    }
     fixture_end(&f);
 }
 

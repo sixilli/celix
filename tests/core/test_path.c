@@ -47,6 +47,17 @@ void test_path(void) {
         CHECK(str_eq(path_base(S("src\\rope.c")), S("src\\rope.c"))); // an ordinary character
     }
 
+    // The last steps of a path.
+    CHECK(str_eq(path_tail(S("src/core/rope.c"), 1), S("rope.c")));
+    CHECK(str_eq(path_tail(S("src/core/rope.c"), 2), S("core/rope.c")));
+    CHECK(str_eq(path_tail(S("src/core/rope.c"), 3), S("src/core/rope.c")));
+    CHECK(str_eq(path_tail(S("src/core/rope.c"), 9), S("src/core/rope.c")));
+    CHECK(str_eq(path_tail(S("/a/b.c"), 2), S("a/b.c")));
+    CHECK(str_eq(path_tail(S("/a/b.c"), 3), S("/a/b.c")));
+    CHECK(str_eq(path_tail(S("rope.c"), 1), S("rope.c")) && path_tail(S("src/"), 1).len == 0);
+    CHECK(path_tail((Str){0}, 1).len == 0);
+    if (CX_BACKSLASH_IS_SEP) CHECK(str_eq(path_tail(S("C:\\src\\rope.c"), 2), S("src\\rope.c")));
+
     // No doubled separator, and '/' counts as one on every platform.
     CHECK(path_join(&a, S("dir/"), S("file"), &out) == CX_OK);
     CHECK(str_eq(out, S("dir/file")));

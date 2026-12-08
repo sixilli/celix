@@ -353,7 +353,7 @@ Terminal. Runs headless, so it is testable without a terminal.
 - [x] View struct: document, scroll offset, size, per-view selection
 - [x] Scrolling that follows the cursor; pages and half pages; centre / top /
       bottom alignment; line-by-line view scrolling
-- [ ] Scroll-off margin
+- [x] Scroll-off margin (`scrolloff`, 5 by default)
 - [ ] Soft wrap, with wrap indicator and indent-aware continuation
 - [x] Horizontal scroll when wrap is off
 
@@ -369,10 +369,11 @@ Terminal. Runs headless, so it is testable without a terminal.
 
 **Chrome**
 - [x] Gutter: absolute line numbers
-- [ ] Gutters: relative numbers, diagnostics, diff, spacer
+- [x] Line numbers: absolute, relative, or both (`line-number`)
+- [ ] Gutters: diff, spacer, and which are shown
 - [x] Status line: mode, file, modified, pending keys, position
 - [ ] Status line with configurable segments
-- [ ] Buffer line *(later)*
+- [x] Buffer line (`bufferline`); a click on a name is still to come
 
 **Themes**
 - [x] Theme model: scope names to styles, set from `[theme]` in the
@@ -509,7 +510,8 @@ Documents, UI components (popup, menu, picker).
 - [ ] Completion, with resolve, documentation and auto-import edits
 - [ ] Hover, signature help
 - [x] Go to definition (`g d`)
-- [ ] Go to declaration, type definition, implementation, references
+- [x] Go to declaration, type definition, implementation, references
+      (`g D`, `g y`, `g i`, `g r`)
 - [ ] Document and workspace symbols
 - [ ] Rename, code actions, workspace edits (multi-file)
 - [ ] Formatting, range formatting, format on save
@@ -737,8 +739,8 @@ movement keys.
 - [x] Surround: `m s`, `m r`, `m d`
 - [ ] Pairs found from the syntax tree, so that brackets and quotes in
       strings and comments are not counted
-- [x] Language server: `g d`, `space d`, `] d D` and `[ d D`
-- [ ] Language server: `g D y r i`, `=`, `space k s S D r a h`,
+- [x] Language server: `g d D y r i`, `space d`, `] d D` and `[ d D`
+- [ ] Language server: `=`, `space k s S D r a h`,
       insert-mode `C-x`
 - [ ] Files and pickers: `g f m .`, `space j ' ?`
 - [ ] Comments: `C-c`, `space c C A-c`

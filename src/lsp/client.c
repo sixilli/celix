@@ -12,6 +12,21 @@
 // What a waiting question was, which says how to read its answer.
 enum { PENDING_FREE, PENDING_INITIALIZE, PENDING_SHUTDOWN, PENDING_LOCATIONS };
 
+// Each question about places, by LspLocationKind: what it is called on the
+// wire, the name the editor says it can ask it under, and the name the
+// server says it can answer it under.
+static const struct {
+    const char *method;
+    const char *client_capability;
+    const char *server_capability;
+} LOCATIONS[LSP_LOCATION_KIND_COUNT] = {
+    {"textDocument/definition", "definition", "definitionProvider"},
+    {"textDocument/declaration", "declaration", "declarationProvider"},
+    {"textDocument/typeDefinition", "typeDefinition", "typeDefinitionProvider"},
+    {"textDocument/implementation", "implementation", "implementationProvider"},
+    {"textDocument/references", "references", "referencesProvider"},
+};
+
 // --- JSON in the message arena -----------------------------------------------------
 //
 // yyjson asks for memory through three functions. Here they hand out the
@@ -164,6 +179,7 @@ static Status send_initialize(LspClient *c) {
     Str root_name;
     LspPending *pending = free_pending(c);
     i64 id;
+    int kind;
 
     if (!pending) return CX_ERR_BUSY;
     id = ++c->next_id;
@@ -190,7 +206,15 @@ static Status send_initialize(LspClient *c) {
     yyjson_mut_obj_add_bool(out.doc, sync, "didSave", true);
     yyjson_mut_obj_add_val(out.doc, document, "synchronization", sync);
     yyjson_mut_obj_add_val(out.doc, document, "publishDiagnostics", yyjson_mut_obj(out.doc));
-    yyjson_mut_obj_add_val(out.doc, document, "definition", yyjson_mut_obj(out.doc));
+    for (kind = 0; kind < LSP_LOCATION_KIND_COUNT; kind++) {
+        yyjson_mut_val *can = yyjson_mut_obj(out.doc);
+        // Places may be said either way (see location_from_json); a use
+        // is only ever said the plain way.
+        if (kind != LSP_LOCATION_REFERENCES) {
+            yyjson_mut_obj_add_bool(out.doc, can, "linkSupport", true);
+        }
+        yyjson_mut_obj_add_val(out.doc, document, LOCATIONS[kind].client_capability, can);
+    }
     yyjson_mut_obj_add_val(out.doc, capabilities, "textDocument", document);
     yyjson_mut_obj_add_val(out.doc, out.params, "capabilities", capabilities);
 
@@ -212,10 +236,10 @@ static Status send_initialize(LspClient *c) {
 static void on_initialized(LspClient *c, yyjson_val *result) {
     yyjson_val *capabilities = yyjson_obj_get(result, "capabilities");
     yyjson_val *sync = yyjson_obj_get(capabilities, "textDocumentSync");
-    yyjson_val *definition = yyjson_obj_get(capabilities, "definitionProvider");
     Str encoding = json_str(capabilities, "positionEncoding");
     Outgoing out;
     i64 change = 0;
+    int kind;
 
     c->encoding = str_eq(encoding, S("utf-8")) ? LSP_ENCODING_UTF8 : LSP_ENCODING_UTF16;
     // How it wants to hear of changes: a number, or an object with the
@@ -225,7 +249,10 @@ static void on_initialized(LspClient *c, yyjson_val *result) {
     c->sync_none = change == 0;
     c->sync_incremental = change == 2;
     // Either `true` or an object of options means yes.
-    c->has_definition = yyjson_is_obj(definition) || yyjson_get_bool(definition);
+    for (kind = 0; kind < LSP_LOCATION_KIND_COUNT; kind++) {
+        yyjson_val *can = yyjson_obj_get(capabilities, LOCATIONS[kind].server_capability);
+        c->can_locate[kind] = yyjson_is_obj(can) || yyjson_get_bool(can);
+    }
 
     if (begin(c, "initialized", 0, &out) != CX_OK || send_doc(c, out.doc) != CX_OK) {
         fail(c, "%s: could not finish greeting it", c->name);
@@ -658,17 +685,24 @@ Status lsp_did_close(LspClient *c, Str uri) {
 
 // --- Questions -----------------------------------------------------------------
 
-Status lsp_definition(LspClient *c, Str uri, LspPosition position, LspLocationsFn fn, void *user) {
+Status lsp_locations(LspClient *c, LspLocationKind kind, Str uri, LspPosition position,
+                     LspLocationsFn fn, void *user) {
     Outgoing out;
     LspPending *pending = free_pending(c);
     i64 id;
     Status st;
+    ASSERT(kind >= 0 && kind < LSP_LOCATION_KIND_COUNT);
     if (c->state != LSP_READY || !pending) return CX_ERR_BUSY;
-    if (!c->has_definition) return CX_ERR_UNSUPPORTED;
+    if (!c->can_locate[kind]) return CX_ERR_UNSUPPORTED;
     id = ++c->next_id;
-    TRY(begin(c, "textDocument/definition", id, &out));
+    TRY(begin(c, LOCATIONS[kind].method, id, &out));
     add_document(&out, out.params, "textDocument", uri);
     yyjson_mut_obj_add_val(out.doc, out.params, "position", position_json(&out, position));
+    if (kind == LSP_LOCATION_REFERENCES) {
+        yyjson_mut_val *context = yyjson_mut_obj(out.doc);
+        yyjson_mut_obj_add_bool(out.doc, context, "includeDeclaration", true);
+        yyjson_mut_obj_add_val(out.doc, out.params, "context", context);
+    }
     st = send_doc(c, out.doc);
     if (st == CX_OK) *pending = (LspPending){id, PENDING_LOCATIONS, fn, user};
     return st;

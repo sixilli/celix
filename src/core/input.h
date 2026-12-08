@@ -89,11 +89,15 @@ bool input_parser_next(InputParser *p, Str *input, InputEvent *out);
 // waiting: if nothing further arrives within a few milliseconds, call this
 // to have whatever is pending treated as typed keys. Returns true with an
 // event while there is one; call until it returns false.
+//
+// Inside a paste there is nothing to decide: no key can be part of it, and
+// the end marker always comes. What may be the start of that marker is
+// kept until the bytes after it show whether it is.
 bool input_parser_flush(InputParser *p, InputEvent *out);
 
-// True if bytes are being held, waiting for the rest of a sequence.
+// True if bytes are being held that a flush would turn into keys.
 static inline bool input_parser_has_pending(const InputParser *p) {
-    return p->pending_len > 0;
+    return p->pending_len > 0 && !p->in_paste;
 }
 
 #endif

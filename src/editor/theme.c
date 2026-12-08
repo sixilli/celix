@@ -120,13 +120,15 @@ static Theme one_dark_theme(void) {
 }
 
 // The text of a diagnostic keeps its colour in both themes; the underline
-// says something is said of it.
+// says something is said of it. The buffer line looks like the status line.
 Theme theme_base(ThemeBase base) {
     Theme t = base == THEME_TERMINAL ? terminal_theme() : one_dark_theme();
     int i;
     for (i = 0; i < DIAGNOSTIC_SEVERITY_COUNT; i++) {
         t.diagnostic_text[i] = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_UNDERLINE};
     }
+    t.bufferline = t.status;
+    t.bufferline_active = t.status_mode;
     return t;
 }
 
@@ -156,7 +158,7 @@ typedef struct UiKey {
 // is what theme_finish gives the background to.
 #define THEME_FINISH_END offsetof(Theme, diagnostic_text)
 _Static_assert(offsetof(Theme, text) == 0 &&
-                   THEME_FINISH_END == (16 + DIAGNOSTIC_SEVERITY_COUNT) * sizeof(Style),
+                   THEME_FINISH_END == (18 + DIAGNOSTIC_SEVERITY_COUNT) * sizeof(Style),
                "theme_finish walks the styles from text to diagnostic as one run");
 
 // A general name before the particular ones it covers.
@@ -178,6 +180,8 @@ static const UiKey UI_KEYS[] = {
     {"ui.picker.match", offsetof(Theme, picker_match), 0},
     {"ui.popup.info", offsetof(Theme, info), offsetof(Theme, info_key)},
     {"ui.popup.info.key", offsetof(Theme, info_key), 0},
+    {"ui.bufferline", offsetof(Theme, bufferline), offsetof(Theme, bufferline_active)},
+    {"ui.bufferline.active", offsetof(Theme, bufferline_active), 0},
     {"error", offsetof(Theme, diagnostic[DIAGNOSTIC_ERROR]), 0},
     {"warning", offsetof(Theme, diagnostic[DIAGNOSTIC_WARNING]), 0},
     {"info", offsetof(Theme, diagnostic[DIAGNOSTIC_INFO]), 0},
@@ -210,6 +214,8 @@ ThemeKey theme_set(Theme *t, Str key, Style style) {
         if (!str_eq(key, str_from_cstr(UI_KEYS[i].name))) continue;
         memcpy((u8 *)t + UI_KEYS[i].first, &style, sizeof style);
         if (UI_KEYS[i].second != 0) memcpy((u8 *)t + UI_KEYS[i].second, &style, sizeof style);
+        if (UI_KEYS[i].first == offsetof(Theme, bufferline)) t->bufferline_given = 3;
+        if (UI_KEYS[i].first == offsetof(Theme, bufferline_active)) t->bufferline_given |= 2;
         return THEME_KEY_SET;
     }
     return scope_from_name(key) != SCOPE_NONE ? THEME_KEY_FINER : THEME_KEY_UNKNOWN;
@@ -217,6 +223,8 @@ ThemeKey theme_set(Theme *t, Str key, Style style) {
 
 void theme_finish(Theme *t) {
     usize at;
+    if (!(t->bufferline_given & 1)) t->bufferline = t->status;
+    if (!(t->bufferline_given & 2)) t->bufferline_active = t->status_mode;
     if (t->text.bg == COLOR_DEFAULT) return;
     for (at = 0; at < THEME_FINISH_END; at += sizeof(Style)) {
         Style style;

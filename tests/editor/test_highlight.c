@@ -9,6 +9,7 @@
 
 #define PROBE "celix_highlight_probe.c"
 #define PROBE_TXT "celix_highlight_probe.txt"
+#define PROBE_C2 "celix_highlight_probe_2.c"
 #define BAD_RUNTIME "celix_highlight_runtime"
 
 static const char SOURCE[] = "// note\n"
@@ -105,26 +106,28 @@ static void test_highlight_frames(void) {
     press(&f, "esc g g");
 
     // A buffer with no file, or a file that is not source, is plain; and a
-    // document follows its name.
+    // document follows its name. With two buffers open the text starts
+    // below the buffer line.
     command(&f, "new");
     press(&f, "i");
     type(&f, "return 42;");
     press(&f, "esc");
-    CHECK(draw(&f, &g, &cursor) && cells_are(&f, &g, TEXT_X, 0, 6, SCOPE_NONE));
+    CHECK(draw(&f, &g, &cursor) && cells_are(&f, &g, TEXT_X, 1, 6, SCOPE_NONE));
     CHECK(f.ed.doc->syntax.language == NULL);
     command(&f, "w " PROBE_TXT);
-    CHECK(draw(&f, &g, &cursor) && cells_are(&f, &g, TEXT_X, 0, 6, SCOPE_NONE));
-    command(&f, "w " PROBE);
+    CHECK(draw(&f, &g, &cursor) && cells_are(&f, &g, TEXT_X, 1, 6, SCOPE_NONE));
+    command(&f, "w " PROBE_C2);
     f.ed.message[0] = 0;
     CHECK(draw(&f, &g, &cursor) && f.ed.message[0] == 0);
-    CHECK(cells_are(&f, &g, TEXT_X, 0, 5, SCOPE_KEYWORD) || !row_has(&g, 0, "return 42;"));
+    CHECK(cells_are(&f, &g, TEXT_X, 1, 5, SCOPE_KEYWORD) || !row_has(&g, 1, "return 42;"));
     CHECK(f.ed.doc->syntax.language != NULL);
-    command(&f, "w " PROBE_TXT);
+    command(&f, "w! " PROBE_TXT);
     CHECK(draw(&f, &g, &cursor) && f.ed.doc->syntax.language == NULL);
-    CHECK(cells_are(&f, &g, TEXT_X, 0, 6, SCOPE_NONE));
+    CHECK(cells_are(&f, &g, TEXT_X, 1, 6, SCOPE_NONE));
 
     remove_file(&f, PROBE);
     remove_file(&f, PROBE_TXT);
+    remove_file(&f, PROBE_C2);
     fixture_end(&f);
 }
 
@@ -147,6 +150,7 @@ static void test_highlight_scrolled(void) {
     CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
     command(&f, "o " PROBE);
 
+    f.ed.scrolloff = 0; // rows are counted from the cursor's below
     press(&f, "g e"); // the last line
     CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line > 400);
     CHECK(row_has(&g, 0, "int value_4"));
@@ -209,6 +213,38 @@ static void test_highlight_broken(void) {
 
     remove_file(&f, PROBE);
     CHECK(test_remove_tree(&f.check, BAD_RUNTIME_TREE, ARRAY_COUNT(BAD_RUNTIME_TREE)));
+    fixture_end(&f);
+}
+
+// A frame whose colours cannot be worked out is drawn plain, and says why.
+static void test_highlight_out_of_memory(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    Arena small = {0};
+    StrBuf text;
+    int i;
+    bool ok = true;
+
+    if (!fixture_start(&f)) return;
+    editor_resize(&f.ed, 60, 10);
+    // One line whose colours take more memory than `small` holds.
+    strbuf_init(&text, &f.perm);
+    for (i = 0; i < 2000 && ok; i++) ok = strbuf_append(&text, S("int a; ")) == CX_OK;
+    CHECK(ok && test_write_file(&f.check, S(PROBE), strbuf_str(&text)));
+    CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
+    command(&f, "o " PROBE);
+    CHECK(draw(&f, &g, &cursor) && cells_are(&f, &g, TEXT_X + 1, 0, 2, SCOPE_TYPE));
+
+    CHECK(arena_init(&small, KB(64)) == CX_OK);
+    f.ed.scratch = &small;
+    f.ed.message[0] = 0;
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "int a; int a;"));
+    CHECK(cells_are(&f, &g, TEXT_X + 1, 0, 2, SCOPE_NONE) && message_text(&f, "colour"));
+    f.ed.scratch = &f.scratch;
+    arena_destroy(&small);
+
+    remove_file(&f, PROBE);
     fixture_end(&f);
 }
 
@@ -280,4 +316,5 @@ void test_highlight(void) {
     test_highlight_frames();
     test_highlight_scrolled();
     test_highlight_broken();
+    test_highlight_out_of_memory();
 }

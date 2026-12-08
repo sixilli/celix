@@ -104,6 +104,6 @@ Status which_key_render(Editor *ed, Grid *g) {
     // The keys typed so far, as the title.
     strbuf_init(&title, ed->scratch);
     TRY(key_format_sequence(ed->pending_keys, ed->pending_count, &title));
-    return info_box_render(strbuf_str(&title), rows, shown, &ed->theme, ed->scratch, g, 0, 0,
-                           ed->width, height);
+    return info_box_render(strbuf_str(&title), rows, shown, &ed->theme, ed->scratch, g, 0,
+                           editor_view_top(ed), ed->width, height);
 }

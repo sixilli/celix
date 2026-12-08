@@ -40,6 +40,12 @@ Str path_dir(Str path);
 Str path_base(Str path);
 Str path_extension(Str path);
 
+// The last `count` steps of a path (`count` > 0), as a view into it:
+// "src/core/rope.c" is "rope.c" for 1 and "core/rope.c" for 2. A path with
+// no more steps than that is returned whole. The step after a trailing
+// separator is empty, as with path_base.
+Str path_tail(Str path, isize count);
+
 // Iterates the entries of a PATH-style list (separated by CX_PATH_LIST_SEP),
 // skipping empty entries. Start with *cursor = 0. Returns false when there
 // are no more entries. `out` is a view into `list`.

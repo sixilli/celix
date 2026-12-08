@@ -223,7 +223,9 @@ static isize window_line_start(Editor *ed, Rope text, isize offset) {
 static isize target_window_top(Editor *ed, Rope text, isize c, bool primary) {
     (void)c;
     (void)primary;
-    return window_line_start(ed, text, 0);
+    // As near the top as the cursor may be without the view scrolling.
+    if (ed->view->top_line == 0) return window_line_start(ed, text, 0);
+    return window_line_start(ed, text, view_margin(editor_view_height(ed), ed->scrolloff));
 }
 
 static isize target_window_center(Editor *ed, Rope text, isize c, bool primary) {
@@ -235,7 +237,11 @@ static isize target_window_center(Editor *ed, Rope text, isize c, bool primary) 
 static isize target_window_bottom(Editor *ed, Rope text, isize c, bool primary) {
     (void)c;
     (void)primary;
-    return window_line_start(ed, text, -1);
+    // As near the bottom as the cursor may be without the view scrolling.
+    if (ed->view->top_line + editor_view_height(ed) > text.newlines) {
+        return window_line_start(ed, text, -1);
+    }
+    return window_line_start(ed, text, -1 - view_margin(editor_view_height(ed), ed->scrolloff));
 }
 
 static Status cmd_move_left(Editor *ed) { return move_cursors(ed, target_left); }
@@ -294,6 +300,13 @@ static Range word_step(Rope text, Range r, const WordMove *w) {
     if (w->kind == 0) {
         start = motion_skip_line_breaks(text, onward ? r.head : c, true);
         target = motion_next_word_start(text, start, w->big);
+        // A word of one character under a bare cursor is already all that
+        // is selected: the step goes on from past it, or repeating the key
+        // would never leave it.
+        if (!onward && target == after) {
+            start = motion_skip_line_breaks(text, after, true);
+            target = motion_next_word_start(text, start, w->big);
+        }
     } else if (w->kind == 2) {
         // From a bare cursor, look past its character, so that a cursor on
         // the last letter of a word goes on to the next word.
@@ -527,13 +540,18 @@ static Status cmd_align_view_bottom(Editor *ed) {
 }
 
 // Scrolls the view without moving the cursor, unless that would leave the
-// cursor off screen, in which case it is brought to the nearest edge.
+// cursor nearer the top or bottom row than it is kept (view_scroll_to),
+// in which case it is brought back to that distance.
 static Status scroll_view(Editor *ed, isize lines) {
     isize line = cursor_line(ed), height = editor_view_height(ed), top;
+    isize margin = view_margin(editor_view_height(ed), ed->scrolloff);
+    isize last = ed->doc->text.newlines;
     LinesArg by = {0};
     ed->view->top_line = top = clamp_top(ed, ed->view->top_line + lines);
-    if (line < top) by.lines = top - line;
-    if (line > top + height - 1) by.lines = top + height - 1 - line;
+    if (top > num_max(line - margin, 0)) by.lines = top + margin - line;
+    if (line + num_min(margin, last - line) > top + height - 1) {
+        by.lines = top + height - 1 - margin - line;
+    }
     if (by.lines == 0) return CX_OK;
     return map_ranges(ed, lines_range, &by);
 }
@@ -1908,7 +1926,19 @@ static Status cmd_goto_first_diagnostic(Editor *ed) { return goto_diagnostic_end
 static Status cmd_goto_last_diagnostic(Editor *ed) { return goto_diagnostic_end(ed, true); }
 
 static Status cmd_goto_definition(Editor *ed) {
-    return language_servers_goto_definition(ed);
+    return language_servers_goto(ed, LSP_LOCATION_DEFINITION);
+}
+static Status cmd_goto_declaration(Editor *ed) {
+    return language_servers_goto(ed, LSP_LOCATION_DECLARATION);
+}
+static Status cmd_goto_type_definition(Editor *ed) {
+    return language_servers_goto(ed, LSP_LOCATION_TYPE_DEFINITION);
+}
+static Status cmd_goto_implementation(Editor *ed) {
+    return language_servers_goto(ed, LSP_LOCATION_IMPLEMENTATION);
+}
+static Status cmd_goto_reference(Editor *ed) {
+    return language_servers_goto(ed, LSP_LOCATION_REFERENCES);
 }
 
 static Status accept_diagnostic(Editor *ed, const PickerItem *item) {
@@ -2289,6 +2319,14 @@ static const Command COMMANDS[] = {
      "Choose from what the language server says is wrong with this file"},
     {"goto_definition", cmd_goto_definition,
      "Go to where the thing under the cursor is defined (asks the language server)"},
+    {"goto_declaration", cmd_goto_declaration,
+     "Go to where the thing under the cursor is declared (asks the language server)"},
+    {"goto_type_definition", cmd_goto_type_definition,
+     "Go to where the type of the thing under the cursor is defined (asks the language server)"},
+    {"goto_implementation", cmd_goto_implementation,
+     "Go to what implements the thing under the cursor (asks the language server)"},
+    {"goto_reference", cmd_goto_reference,
+     "Go to where the thing under the cursor is used (asks the language server)"},
     {"expand_selection", cmd_expand_selection, "Grow each selection to the syntax node around it"},
     {"shrink_selection", cmd_shrink_selection,
      "Shrink each selection to the first syntax node inside it"},
@@ -2610,6 +2648,10 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     {N | V, "[ D", "goto_first_diagnostic"},
     {N | V, "] D", "goto_last_diagnostic"},
     {N | V, "g d", "goto_definition"},
+    {N | V, "g D", "goto_declaration"},
+    {N | V, "g y", "goto_type_definition"},
+    {N | V, "g i", "goto_implementation"},
+    {N | V, "g r", "goto_reference"},
     {N | V, "space d", "diagnostics_picker"},
 
     {K, "down", "picker_next"},
@@ -2668,10 +2710,6 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     {N | V, "$", "not_implemented"},
     // Goto mode: files, buffers, language server
     {N | V, "g f", "not_implemented"},
-    {N | V, "g D", "not_implemented"},
-    {N | V, "g y", "not_implemented"},
-    {N | V, "g r", "not_implemented"},
-    {N | V, "g i", "not_implemented"},
     {N | V, "g m", "not_implemented"},
     {N | V, "g .", "not_implemented"},
     {N | V, "g w", "not_implemented"},

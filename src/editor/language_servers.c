@@ -5,6 +5,7 @@
 #include "core/path.h"
 #include "core/str.h"
 #include "core/strbuf.h"
+#include "core/text.h"
 #include "editor/cursor.h"
 #include "editor/editor.h"
 #include "editor/workspace.h"
@@ -14,6 +15,22 @@
 // More separate changes than this since the server was last told, and it
 // is sent the whole text instead: one message, however many places.
 #define CHANGES_MAX 256
+
+// How much of a line is shown beside a place in a picker, in bytes.
+#define PLACE_TEXT_MAX 300
+
+// What each question about places is called, by LspLocationKind: the
+// picker's title, and the thing asked for, in the message line.
+static const struct {
+    const char *title;
+    const char *thing;
+} PLACES[LSP_LOCATION_KIND_COUNT] = {
+    {"Definitions", "definition"},
+    {"Declarations", "declaration"},
+    {"Type definitions", "type definition"},
+    {"Implementations", "implementation"},
+    {"References", "reference"},
+};
 
 // --- Finding things --------------------------------------------------------------
 
@@ -453,12 +470,15 @@ static Status accept_place(Editor *ed, const PickerItem *item) {
 }
 
 // Offers the places in a picker: "path:line:column", relative to the
-// directory the editor is working in where they are inside it.
+// directory the editor is working in where they are inside it, and for a
+// file that is open, the text of the line after it.
 static Status pick_place(Editor *ed, const char *title) {
     LanguageServers *all = &ed->language_servers;
+    const Buffer *open = NULL;
     Str cwd = {0};
     StrBuf line;
-    isize i;
+    u8 text[PLACE_TEXT_MAX];
+    isize i, k;
     Status ignored = os_cwd(ed->scratch, &cwd); // without it, paths are shown whole
     (void)ignored;
     TRY(picker_begin(&ed->picker, title, accept_place));
@@ -474,84 +494,119 @@ static Status pick_place(Editor *ed, const char *title) {
         TRY(strbuf_append(&line, shown));
         TRY(strbuf_appendf(&line, ":%d:%d", (int)place->position.line + 1,
                            (int)place->position.character + 1));
+        // Places in one file come together: it is looked for once.
+        if (i == 0 || !str_eq(place->path, all->places[i - 1].path)) {
+            open = editor_buffer_for_path(ed, place->path);
+        }
+        if (open) {
+            Rope rope = open->doc.text;
+            isize at = offset_now(&open->doc, place->position, place->encoding, ASSOC_AFTER);
+            isize from = text_line_start(rope, at), to = text_line_end(rope, at);
+            Str shown_text;
+            // Without its indentation, and cut to a length worth showing.
+            while (from < to) {
+                u8 c = rope_byte_at(rope, from);
+                if (c != ' ' && c != '\t') break;
+                from++;
+            }
+            if (to - from > PLACE_TEXT_MAX) to = text_cluster_start(rope, from + PLACE_TEXT_MAX);
+            shown_text = text_slice(rope, from, to, text, (isize)sizeof text);
+            TRY(strbuf_append(&line, S(": ")));
+            // Tabs and other control characters have no place in a one-line list.
+            for (k = 0; k < shown_text.len; k++) {
+                TRY(strbuf_append_byte(&line, shown_text.ptr[k] < ' ' ? ' ' : shown_text.ptr[k]));
+            }
+        }
         TRY(picker_add(&ed->picker, strbuf_str(&line), (i64)i));
     }
     return editor_open_picker(ed, "No places to go to");
 }
 
-static void on_definition(void *user, Status st, const LspLocation *items, isize count, Str error) {
-    Editor *ed = user;
+static void on_places(void *user, Status st, const LspLocation *items, isize count, Str error) {
+    ServerQuestion *slot = user;
+    ServerQuestion q = *slot;
+    Editor *ed = q.ed;
     LanguageServers *all = &ed->language_servers;
-    ArenaMark mark = arena_mark(ed->scratch);
+    const char *thing = PLACES[q.kind].thing;
+    ArenaMark mark;
     isize i;
     Status done = CX_OK;
 
-    if (all->waiting > 0) all->waiting--;
+    *slot = (ServerQuestion){0};
     // The client is going away (it was stopped, or the editor is closing):
     // nobody is waiting any more. And an answer to a question asked
     // before the last one is not what the user is waiting for.
-    if (st == CX_ERR_CANCELLED || all->waiting > 0) return;
+    if (st == CX_ERR_CANCELLED || q.sequence != all->asked) return;
+    // Nor is one that comes after they have gone on to something else:
+    // another buffer, a change to the text, typing, a prompt or a picker.
+    if (ed->buffer->id != q.buffer || ed->doc->has_pending ||
+        ed->doc->history.current != q.revision || ed->doc->history_drops != q.history_drops ||
+        (ed->mode != MODE_NORMAL && ed->mode != MODE_SELECT)) {
+        return;
+    }
     if (st != CX_OK) {
-        editor_message(ed, true, "No definition: %.*s", (int)error.len, (const char *)error.ptr);
+        editor_message(ed, true, "No %s: %.*s", thing, (int)error.len, (const char *)error.ptr);
         editor_wake(ed);
         return;
     }
+    mark = arena_mark(ed->scratch);
     // Kept until the next answer: the picker refers to them.
-    if (!all->places_arena.base && arena_init(&all->places_arena, MB(16)) != CX_OK) {
-        editor_message(ed, true, "No definition: out of memory");
-        editor_wake(ed);
-        return;
+    if (!all->places_arena.base) done = arena_init(&all->places_arena, MB(16));
+    if (done == CX_OK) {
+        arena_reset(&all->places_arena);
+        all->place_count = 0;
+        all->places = ARENA_ARRAY(&all->places_arena, ServerPlace, count > 0 ? count : 1);
+        if (!all->places) done = CX_ERR_OOM;
     }
-    arena_reset(&all->places_arena);
-    all->place_count = 0;
-    all->places = ARENA_ARRAY(&all->places_arena, ServerPlace, count > 0 ? count : 1);
-    if (!all->places) {
-        editor_message(ed, true, "No definition: out of memory");
-        editor_wake(ed);
-        return;
-    }
-    for (i = 0; i < count; i++) {
+    for (i = 0; done == CX_OK && i < count; i++) {
         ServerPlace *place = &all->places[all->place_count];
         // A place that is not a file on this machine is passed over.
         if (lsp_uri_to_path(&all->places_arena, items[i].uri, &place->path) != CX_OK) continue;
         place->position = items[i].range.start;
-        place->encoding = all->waiting_encoding;
+        place->encoding = q.encoding;
         all->place_count++;
     }
-    if (all->place_count == 0) {
-        editor_message(ed, false, "No definition found");
+    if (done != CX_OK) {
+        all->place_count = 0;
+    } else if (all->place_count == 0) {
+        editor_message(ed, false, "No %s found", thing);
     } else if (all->place_count == 1) {
         done = go_to_place(ed, &all->places[0]);
     } else {
-        done = pick_place(ed, "Definitions");
+        done = pick_place(ed, PLACES[q.kind].title);
     }
-    if (done != CX_OK) editor_message(ed, true, "go to definition: %s", status_name(done));
+    if (done != CX_OK) editor_message(ed, true, "Go to %s: %s", thing, status_name(done));
     arena_rewind(mark);
     editor_wake(ed);
 }
 
-Status language_servers_goto_definition(Editor *ed) {
+Status language_servers_goto(Editor *ed, LspLocationKind kind) {
     LanguageServer *s = current_server(ed, true);
     LanguageServers *all = &ed->language_servers;
+    ServerQuestion *q = NULL;
     Buffer *b = ed->buffer;
     Range primary = selection_primary(&ed->doc->selection);
     LspPosition position;
     Str uri;
     Status st;
+    isize i;
 
     if (!s) return CX_OK;
     if (b->server.opened != s->generation) {
         editor_message(ed, false, "%s has not been told of this file yet", s->client.name);
         return CX_OK;
     }
+    for (i = 0; i < LANGUAGE_SERVERS_QUESTIONS_MAX && !q; i++) {
+        if (!all->questions[i].ed) q = &all->questions[i];
+    }
     TRY(document_uri(ed->scratch, ed->doc, &uri));
     // The server must know the text the cursor is in.
     TRY(send_changes(ed, b, uri));
     position =
         lsp_position_at(ed->doc->text, cursor_pos(ed->doc->text, primary), s->client.encoding);
-    st = lsp_definition(&s->client, uri, position, on_definition, ed);
+    st = q ? lsp_locations(&s->client, kind, uri, position, on_places, q) : CX_ERR_BUSY;
     if (st == CX_ERR_UNSUPPORTED) {
-        editor_message(ed, true, "%s cannot find definitions", s->client.name);
+        editor_message(ed, true, "%s cannot find %ss", s->client.name, PLACES[kind].thing);
         return CX_OK;
     }
     if (st == CX_ERR_BUSY) {
@@ -559,8 +614,8 @@ Status language_servers_goto_definition(Editor *ed) {
         return CX_OK;
     }
     TRY(st);
-    all->waiting++;
-    all->waiting_encoding = s->client.encoding;
+    *q = (ServerQuestion){ed, kind, s->client.encoding, ++all->asked, b->id,
+                          ed->doc->history.current, ed->doc->history_drops};
     return CX_OK;
 }
 

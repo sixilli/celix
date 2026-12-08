@@ -498,13 +498,7 @@ bool input_parser_flush(InputParser *p, InputEvent *out) {
     ParseResult r;
     isize consumed;
 
-    while (p->pending_len > 0) {
-        if (p->in_paste) {
-            // A partial end marker that never completed was text.
-            emit_paste(out, p->pending, p->pending_len, false);
-            p->pending_len = 0;
-            return true;
-        }
+    while (input_parser_has_pending(p)) {
         r = parse_one(p, p->pending, p->pending_len, true, &consumed, out);
         ASSERT(r != PARSE_NEED_MORE && consumed > 0);
         if (consumed < p->pending_len) out->text = (Str){0};

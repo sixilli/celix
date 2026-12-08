@@ -63,6 +63,7 @@ static Status bind_defaults(Editor *ed, Err *err) {
 }
 
 #define DEFAULT_TAB_WIDTH 4
+#define DEFAULT_SCROLLOFF 5
 #define CONFIG_FILE_MAX_BYTES MB(4)
 // How long a frame spends matching a picker's list before it is drawn
 // with the list as it was and the matching carried on afterwards.
@@ -82,6 +83,9 @@ static Status reset_config(Editor *ed, Err *err) {
     ed->actions.len = 0;
     ed->actions.cap = 0;
     ed->tab_width = DEFAULT_TAB_WIDTH;
+    ed->scrolloff = DEFAULT_SCROLLOFF;
+    ed->line_numbers = VIEW_NUMBERS_ABSOLUTE;
+    ed->bufferline = EDITOR_BUFFERLINE_MULTIPLE;
     ed->theme = theme_default();
     which_key_stop(ed);
     ed->which_key = (WhichKey){true, 0, false, NULL};
@@ -230,7 +234,7 @@ static Status buffer_create(Editor *ed, Buffer **out) {
     if (ed->buffer_count == EDITOR_BUFFERS_MAX) return CX_ERR_OVERFLOW;
     b = pool_alloc_zero(&ed->buffer_pool);
     if (!b) return CX_ERR_OOM;
-    st = document_init(&b->doc, &ed->ropes, ed->now_ms);
+    st = document_init(&b->doc, &ed->ropes, DOCUMENT_HISTORY_SIZE, ed->now_ms);
     if (st != CX_OK) {
         pool_free(&ed->buffer_pool, b);
         return st;
@@ -261,6 +265,8 @@ Status editor_init(Editor *ed, Arena *perm, Arena *scratch, Err *err) {
     ed->scratch = scratch;
     ed->theme = theme_default();
     ed->tab_width = DEFAULT_TAB_WIDTH;
+    ed->scrolloff = DEFAULT_SCROLLOFF;
+    ed->line_numbers = VIEW_NUMBERS_ABSOLUTE;
     ed->goal_column = -1;
     ed->width = 80;
     ed->height = 24;
@@ -322,6 +328,8 @@ void editor_destroy(Editor *ed) {
     tape_destroy(&ed->macro);
     tape_destroy(&ed->insert);
     tape_destroy(&ed->replay);
+    arena_destroy(&ed->paste_arena);
+    ed->paste = (StrBuf){0};
     ed->prompt_selection = (Selection){0};
     ed->ropes = (RopePool){0};
 }
@@ -375,7 +383,7 @@ Status editor_close_buffer(Editor *ed, Buffer *b) {
 }
 
 // The buffer whose file is `path`, or NULL.
-static Buffer *buffer_for_path(Editor *ed, Str path) {
+Buffer *editor_buffer_for_path(Editor *ed, Str path) {
     isize i;
     for (i = 0; i < ed->buffer_count; i++) {
         Str have = ed->buffers[i]->doc.path;
@@ -392,7 +400,7 @@ static bool buffer_is_untouched(const Buffer *b) {
 }
 
 Status editor_open(Editor *ed, Str path, Err *err) {
-    Buffer *b = buffer_for_path(ed, path);
+    Buffer *b = editor_buffer_for_path(ed, path);
     Buffer *replaced = ed->buffer && buffer_is_untouched(ed->buffer) ? ed->buffer : NULL;
     Buffer *last_before = ed->last_buffer;
     Status st;
@@ -495,13 +503,14 @@ Status editor_jump(Editor *ed, bool forward, isize count) {
     }
     ASSERT(target); // jumps into a buffer go when the buffer does
     TRY(editor_show_buffer(ed, target));
-    // The text may have changed since: keep the selection inside it.
+    // The text may have changed since: keep each end of the selection
+    // inside it, and at the start of the character it now falls in.
     ranges = ARENA_ARRAY(ed->scratch, Range, jump.selection.len);
     if (!ranges) return CX_ERR_OOM;
     for (i = 0; i < jump.selection.len; i++) {
         Range r = jump.selection.items[i];
-        isize len = ed->doc->text.len;
-        ranges[i] = range_new(r.anchor < len ? r.anchor : len, r.head < len ? r.head : len);
+        ranges[i] = range_new(text_cluster_start(ed->doc->text, r.anchor),
+                              text_cluster_start(ed->doc->text, r.head));
     }
     return editor_select(ed, ranges, jump.selection.len, jump.selection.primary);
 }
@@ -519,9 +528,16 @@ void editor_resize(Editor *ed, i32 width, i32 height) {
     ed->height = height > 0 ? height : 1;
 }
 
+// The buffer line is left out where it would leave no row for the text.
+i32 editor_view_top(const Editor *ed) {
+    bool wanted = ed->bufferline == EDITOR_BUFFERLINE_ALWAYS ||
+                  (ed->bufferline == EDITOR_BUFFERLINE_MULTIPLE && ed->buffer_count > 1);
+    return wanted && ed->height > 3 ? 1 : 0;
+}
+
 i32 editor_view_height(const Editor *ed) {
     // The bottom two rows are the status line and the message line.
-    return ed->height > 2 ? ed->height - 2 : ed->height;
+    return (ed->height > 2 ? ed->height - 2 : ed->height) - editor_view_top(ed);
 }
 
 // True in the modes where selections cover characters, as opposed to insert
@@ -533,17 +549,25 @@ static bool mode_has_block_cursor(const Editor *ed) {
     return mode != MODE_INSERT;
 }
 
-// Housekeeping after anything that may have changed the document or mode.
-// Reports a failure in the message line unless one is already there.
+// Housekeeping after anything that may have changed the document or mode,
+// whether it succeeded or failed part of the way through. Reports a failure
+// in the message line unless one is already there; failing that, that the
+// undo history had to drop its older steps since the user was last told,
+// which waits for a free message line.
 static void settle(Editor *ed, Status st, const char *what) {
-    if (st == CX_OK && mode_has_block_cursor(ed)) {
+    if (mode_has_block_cursor(ed)) {
         // Outside insert mode every range covers a character, and each
         // command is its own undo step.
-        st = command_normalize_selection(ed);
-        if (st == CX_OK) st = document_commit(ed->doc, ed->now_ms);
+        Status tidy = command_normalize_selection(ed);
+        if (tidy == CX_OK) tidy = document_commit(ed->doc, ed->now_ms);
+        if (st == CX_OK) st = tidy;
     }
     if (st != CX_OK && ed->message[0] == 0) {
         editor_message(ed, true, "%s: %s", what, status_name(st));
+    }
+    if (ed->doc->history_drops != ed->buffer->history_drops_told && ed->message[0] == 0) {
+        editor_message(ed, false, "Undo history full: older undo steps were discarded");
+        ed->buffer->history_drops_told = ed->doc->history_drops;
     }
 }
 
@@ -599,12 +623,15 @@ static void run_command(Editor *ed, isize index) {
     forget_arguments(ed);
 }
 
-// Adds a typed character to the command line.
+// Adds a typed character to the command line. Once it is full, further
+// typing is refused, and the message line says so.
 static void prompt_insert(Editor *ed, u32 codepoint) {
     isize len = ed->prompt_len;
-    // Full: further typing is ignored.
-    if (utf8_append(ed->prompt, (isize)sizeof ed->prompt, &len, codepoint))
+    if (utf8_append(ed->prompt, (isize)sizeof ed->prompt, &len, codepoint)) {
         ed->prompt_len = (i32)len;
+    } else {
+        editor_message(ed, true, "Line full: %d bytes", EDITOR_PROMPT_MAX);
+    }
 }
 
 // After a key or a paste that left the command line open: if the line is a
@@ -728,19 +755,39 @@ void editor_handle_key(Editor *ed, Key key) {
 }
 
 void editor_handle_paste(Editor *ed, Str text) {
-    Status st;
+    StrBuf clean;
+    Status st = CX_OK;
     isize at = 0;
     arena_reset(ed->scratch);
     ed->message[0] = 0;
     ed->next_key = NULL;
     if (text.len == 0) return;
 
+    // Terminals send a line break in a paste as a carriage return.
+    strbuf_init(&clean, ed->scratch);
+    while (st == CX_OK && at < text.len) {
+        const u8 *cr = memchr(text.ptr + at, '\r', (usize)(text.len - at));
+        isize end = cr ? (isize)(cr - text.ptr) : text.len;
+        st = strbuf_append(&clean, (Str){text.ptr + at, end - at});
+        at = end;
+        if (st == CX_OK && at < text.len) {
+            st = strbuf_append_byte(&clean, '\n');
+            at += at + 1 < text.len && text.ptr[at + 1] == '\n' ? 2 : 1;
+        }
+    }
+    if (st != CX_OK) {
+        editor_message(ed, true, "paste: %s", status_name(st));
+        return;
+    }
+    text = strbuf_str(&clean);
+    at = 0;
+
     if (ed->mode == MODE_PROMPT || ed->mode == MODE_PICKER) {
         // Both are one line: stop at the first line break. What does not fit
         // in the picker's query ends the paste.
         while (at < text.len) {
             Utf8Decoded d = utf8_decode(text, at);
-            if (d.codepoint == '\n' || d.codepoint == '\r') break;
+            if (d.codepoint == '\n') break;
             if (d.valid && d.codepoint >= ' ') {
                 if (ed->mode == MODE_PROMPT) {
                     prompt_insert(ed, d.codepoint);
@@ -757,6 +804,30 @@ void editor_handle_paste(Editor *ed, Str text) {
     st = command_insert_text(ed, text);
     settle(ed, st, "paste");
     ed->goal_column = -1;
+}
+
+void editor_paste_piece(Editor *ed, Str piece, bool last) {
+    Status st = ed->paste_status;
+    if (st == CX_OK && !ed->paste_arena.base) {
+        // Room for the longest paste however the buffer happens to grow.
+        st = arena_init(&ed->paste_arena, 2 * EDITOR_PASTE_MAX);
+        strbuf_init(&ed->paste, &ed->paste_arena);
+    }
+    if (st == CX_OK && piece.len > (isize)EDITOR_PASTE_MAX - ed->paste.len) st = CX_ERR_OVERFLOW;
+    if (st == CX_OK) st = strbuf_append(&ed->paste, piece);
+    ed->paste_status = st;
+    if (!last) return;
+
+    if (st == CX_OK) {
+        editor_handle_paste(ed, strbuf_str(&ed->paste));
+    } else if (st == CX_ERR_OVERFLOW) {
+        editor_message(ed, true, "Paste not inserted: it is over %d MB",
+                       (int)(EDITOR_PASTE_MAX / MB(1)));
+    } else {
+        editor_message(ed, true, "Paste not inserted: %s", status_name(st));
+    }
+    strbuf_clear(&ed->paste);
+    ed->paste_status = CX_OK;
 }
 
 // " NOR  path [+]            12:5  g " and the like.
@@ -832,6 +903,64 @@ static Status render_status(Editor *ed, Grid *g, i32 y) {
     return grid_put_text(g, ed->width - right_width, y, strbuf_str(&right), ed->theme.status, NULL);
 }
 
+// " a.c  src/b.c[+]  tests/b.c " and the like: the open buffers in the order
+// opened, each named by as few of the last steps of its path as tell it from
+// the others, "[+]" after those with unsaved changes, and the current one in
+// a style of its own. When they do not all fit the row is scrolled so that
+// the current one is whole, with "<" or ">" at an edge where names are cut.
+static Status render_bufferline(Editor *ed, Grid *g, i32 y) {
+    Str *labels = ARENA_ARRAY(ed->scratch, Str, ed->buffer_count);
+    i32 total = 0, current_start = 0, current_end = 0, left = 0, x;
+    isize i, j;
+
+    if (!labels) return CX_ERR_OOM;
+    for (i = 0; i < ed->buffer_count; i++) {
+        const Buffer *b = ed->buffers[i];
+        Str name = editor_buffer_name(b);
+        isize steps = 1;
+        Str shown = path_tail(name, steps);
+        StrBuf label;
+        for (j = 0; j < ed->buffer_count; j++) {
+            Str other = editor_buffer_name(ed->buffers[j]);
+            while (j != i && shown.len < name.len && str_eq(shown, path_tail(other, steps))) {
+                shown = path_tail(name, ++steps);
+            }
+        }
+        strbuf_init(&label, ed->scratch);
+        TRY(strbuf_append_byte(&label, ' '));
+        TRY(strbuf_append(&label, shown));
+        if (document_is_modified(&b->doc)) TRY(strbuf_append(&label, S("[+]")));
+        TRY(strbuf_append_byte(&label, ' '));
+        labels[i] = strbuf_str(&label);
+        if (b == ed->buffer) current_start = total;
+        total += (i32)grapheme_str_width(labels[i]);
+        if (b == ed->buffer) current_end = total;
+    }
+    if (total > ed->width) {
+        // The current name ends a column before ">", or as far right as the
+        // names go; and starts at least a column after "<", or at the start
+        // of the row if it is wider than the row.
+        left = current_end + 1 - ed->width;
+        if (left > total - ed->width) left = total - ed->width;
+        if (left > current_start - 1) left = current_start - 1;
+        if (left < 0) left = 0;
+    }
+    grid_fill(g, 0, y, ed->width, 1, ed->theme.bufferline);
+    x = -left;
+    for (i = 0; i < ed->buffer_count; i++) {
+        bool current = ed->buffers[i] == ed->buffer;
+        i32 used;
+        TRY(grid_put_text(g, x, y, labels[i],
+                          current ? ed->theme.bufferline_active : ed->theme.bufferline, &used));
+        x += used;
+    }
+    if (left > 0) TRY(grid_put_text(g, 0, y, S("<"), ed->theme.bufferline, NULL));
+    if (left + ed->width < total) {
+        TRY(grid_put_text(g, ed->width - 1, y, S(">"), ed->theme.bufferline, NULL));
+    }
+    return CX_OK;
+}
+
 // What is shown in front of the command line, saying what it is for.
 static Str prompt_label(PromptKind kind) {
     switch (kind) {
@@ -883,6 +1012,14 @@ static Status render_bottom(Editor *ed, Grid *g, i32 y, ViewCursor *out_cursor) 
     TRY(grid_put_text(g, 0, y, prompt_label(ed->prompt_kind), ed->theme.message, &label));
     TRY(grid_put_text(g, label, y, (Str){ed->prompt, ed->prompt_len}, ed->theme.message, &used));
     *out_cursor = (ViewCursor){label + used < ed->width ? label + used : ed->width - 1, y, true};
+    if (message.len > 0) {
+        // Something said while the line is being typed (that it is full):
+        // at the right end, over whatever of the line reaches there.
+        i32 width = (i32)grapheme_str_width(message);
+        return grid_put_text(g, width < ed->width ? ed->width - width : 0, y, message,
+                             ed->message_is_error ? ed->theme.message_error : ed->theme.message,
+                             NULL);
+    }
     return CX_OK;
 }
 
@@ -1044,12 +1181,13 @@ bool editor_syntax_ready(Editor *ed) {
 }
 
 Status editor_render(Editor *ed, Grid *g, ViewCursor *out_cursor) {
-    i32 view_height = editor_view_height(ed);
+    i32 view_top = editor_view_top(ed), view_height = editor_view_height(ed);
     bool block = mode_has_block_cursor(ed);
-    ViewOptions options = {ed->tab_width, !block};
+    ViewOptions options = {ed->tab_width, ed->line_numbers, !block};
     Range primary = selection_primary(&ed->doc->selection);
     isize focus = block ? cursor_pos(ed->doc->text, primary) : primary.head;
     ViewCursor text_cursor;
+    Status highlight;
 
     arena_reset(ed->scratch);
     *out_cursor = (ViewCursor){0, 0, false};
@@ -1058,16 +1196,21 @@ Status editor_render(Editor *ed, Grid *g, ViewCursor *out_cursor) {
     // which would otherwise grow from frame to frame.
     grid_clear(g, ed->theme.text);
 
-    view_scroll_to(ed->view, ed->doc->text, focus, ed->width, view_height, ed->tab_width);
+    view_scroll_to(ed->view, ed->doc->text, focus, ed->width, view_height, ed->tab_width,
+                   ed->scrolloff);
     refresh_syntax(ed);
     // Before drawing: the server hears of the latest change as soon as
     // it is on screen, and a document just shown is opened in it.
     language_servers_sync(ed);
-    TRY(view_render(ed->view, ed->doc, &ed->theme, ed->scratch, options, g, 0, 0, ed->width,
-                    view_height, &text_cursor));
+    TRY(view_render(ed->view, ed->doc, &ed->theme, ed->scratch, options, g, 0, view_top,
+                    ed->width, view_height, &text_cursor, &highlight));
+    if (highlight != CX_OK && ed->message[0] == 0) {
+        editor_message(ed, true, "Text shown without colour: %s", status_name(highlight));
+    }
     // The terminal's own cursor is the bar: in the text in insert mode, on
     // the command line while typing there, and nowhere otherwise.
     if (ed->mode == MODE_INSERT) *out_cursor = text_cursor;
+    if (view_top > 0) TRY(render_bufferline(ed, g, 0));
     if (ed->height > 2) {
         TRY(render_status(ed, g, ed->height - 2));
         TRY(render_bottom(ed, g, ed->height - 1, out_cursor));
@@ -1077,7 +1220,7 @@ Status editor_render(Editor *ed, Grid *g, ViewCursor *out_cursor) {
         refresh_picker(ed);
         // Over the text, leaving a margin where there is room for one.
         i32 margin_x = ed->width >= 60 ? 4 : 0, margin_y = view_height >= 12 ? 1 : 0;
-        TRY(picker_render(&ed->picker, &ed->theme, ed->scratch, g, margin_x, margin_y,
+        TRY(picker_render(&ed->picker, &ed->theme, ed->scratch, g, margin_x, view_top + margin_y,
                           ed->width - 2 * margin_x, view_height - 2 * margin_y, out_cursor));
     }
     return CX_OK;

@@ -9,7 +9,8 @@
 // "garbage" (answers with what is no message), "badjson" (a message that
 // is no JSON), "silent" (never answers a question), "link" (answers a
 // question with LocationLinks), "error" (answers a question with an error),
-// "ask" (asks the editor things once greeted).
+// "ask" (asks the editor things once greeted), "slow" (keeps the answer to
+// a question back until the editor next says anything).
 //
 // What it reads it searches as text. That is enough because the editor
 // writes its JSON without spaces, and nothing here needs more.
@@ -34,6 +35,19 @@ typedef struct Message {
 static void send(const char *body) {
     printf("Content-Length: %d\r\n\r\n%s", (int)strlen(body), body);
     fflush(stdout);
+}
+
+// The answer a "slow" server is keeping back; empty if none.
+static char held[4096];
+
+// Sends the answer to a question: now, or for a "slow" server, when the
+// next message comes.
+static void answer(const Message *m, const char *reply) {
+    if (strcmp(m->manner, "slow") == 0) {
+        snprintf(held, sizeof held, "%s", reply);
+    } else {
+        send(reply);
+    }
 }
 
 // The whole number at the start of `text`, after any blanks; -1 if there
@@ -122,7 +136,9 @@ static int on_initialize(const Message *m) {
                  "{ \"jsonrpc\": \"2.0\", \"id\": %ld, \"result\": { \"capabilities\": {"
                  "\"positionEncoding\":\"utf-8\","
                  "\"textDocumentSync\":{\"openClose\":true,\"change\":2},"
-                 "\"definitionProvider\":%s},"
+                 "\"definitionProvider\":%s,\"declarationProvider\":true,"
+                 "\"typeDefinitionProvider\":{},\"implementationProvider\":true,"
+                 "\"referencesProvider\":true},"
                  "\"serverInfo\":{\"name\":\"stand-in\"} } }",
                  m->id, is(m->manner, "link") ? "{\"workDoneProgress\":false}" : "true");
         send(reply);
@@ -249,7 +265,42 @@ static void on_definition(const Message *m) {
                  "\"character\":1},\"end\":{\"line\":3,\"character\":2}}}]}",
                  m->id, m->uri, line * 2, line * 2);
     }
-    send(reply);
+    answer(m, reply);
+}
+
+// The other questions about one place: each is answered with a line of
+// its own, at the column asked from.
+static void on_other_place(const Message *m) {
+    long line = 4;
+    char reply[4096];
+    if (is(m->method, "textDocument/declaration")) line = 2;
+    if (is(m->method, "textDocument/typeDefinition")) line = 3;
+    snprintf(reply, sizeof reply,
+             "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"result\":[{\"uri\":\"%s\","
+             "\"range\":{\"start\":{\"line\":%ld,\"character\":%ld},"
+             "\"end\":{\"line\":%ld,\"character\":9}}}]}",
+             m->id, m->uri, line, number_after(m->body, "\"character\":"), line);
+    answer(m, reply);
+}
+
+// Uses: the first three lines of the file asked about; and, if the
+// declaration was asked for too, one elsewhere.
+static void on_references(const Message *m) {
+    char reply[4096];
+    snprintf(reply, sizeof reply,
+             "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"result\":["
+             "{\"uri\":\"%s\",\"range\":{\"start\":{\"line\":0,\"character\":4},"
+             "\"end\":{\"line\":0,\"character\":5}}},"
+             "{\"uri\":\"%s\",\"range\":{\"start\":{\"line\":1,\"character\":4},"
+             "\"end\":{\"line\":1,\"character\":5}}},"
+             "{\"uri\":\"%s\",\"range\":{\"start\":{\"line\":2,\"character\":4},"
+             "\"end\":{\"line\":2,\"character\":5}}}%s]}",
+             m->id, m->uri, m->uri, m->uri,
+             strstr(m->body, "\"includeDeclaration\":true")
+                 ? ",{\"uri\":\"file:///other.c\",\"range\":{\"start\":{\"line\":3,"
+                   "\"character\":1},\"end\":{\"line\":3,\"character\":2}}}"
+                 : "");
+    answer(m, reply);
 }
 
 static void on_shutdown(const Message *m) {
@@ -270,6 +321,10 @@ static const Handler HANDLERS[] = {
     {"textDocument/didSave", on_did_save},
     {"textDocument/didClose", on_did_close},
     {"textDocument/definition", on_definition},
+    {"textDocument/declaration", on_other_place},
+    {"textDocument/typeDefinition", on_other_place},
+    {"textDocument/implementation", on_other_place},
+    {"textDocument/references", on_references},
     {"shutdown", on_shutdown},
 };
 
@@ -288,6 +343,10 @@ int main(int argc, char **argv) {
         m.id = number_after(body, "\"id\":");
         string_after(body, "\"method\":\"", m.method, sizeof m.method);
         string_after(body, "\"uri\":\"", m.uri, sizeof m.uri);
+        if (held[0]) {
+            send(held);
+            held[0] = 0;
+        }
 
         if (is(m.method, "initialize")) {
             ends = on_initialize(&m);

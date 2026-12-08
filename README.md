@@ -276,8 +276,13 @@ Threads and shared text:
 
 Undo history:
 
-- History is kept in memory up to a configurable limit; past it, the oldest
-  revisions are dropped.
+- History is kept in memory up to a limit (1 GB per document, not yet
+  configurable). When a new step does not fit, the whole tree is dropped
+  and started again from the text before that step, with the step as its
+  one revision; the message line says once that older undo steps were
+  discarded. The edit itself always succeeds. Dropping only the oldest
+  revisions of a tree would need renumbering and re-rooting its branches,
+  which was judged not worth it for a limit this large.
 - Later: instead of dropping, spill old revisions to an append-only log on
   disk. The same log gives persistent undo and crash recovery.
 
@@ -453,6 +458,45 @@ again, exactly as if typed.
 - A macro may use `.`. A macro may not replay a macro: one that replayed
   itself would never end.
 - Pasted text is not part of what is recorded.
+
+### Scrolling and line numbers
+
+```toml
+[editor]
+scrolloff = 5             # the default: lines kept between the cursor and the top and bottom rows
+line-number = "absolute"  # the default; or "relative", or "both"
+```
+
+- `scrolloff`: the view scrolls before the cursor reaches its top or
+  bottom row, keeping this many lines of text beyond it. `0` scrolls only
+  when the cursor would leave the screen. At the first and last lines of
+  the text there is nothing more to show, and the cursor goes to the edge.
+  A number larger than half the screen keeps the cursor's line in the
+  middle. `g t` and `g b` go to the highest and lowest lines the cursor
+  may be on without scrolling; `z j` and `z k` take the cursor along once
+  it is that near an edge.
+- `line-number`: `"absolute"` numbers each line from the top of the file;
+  `"relative"` numbers each by its distance from the cursor's line, which
+  is `0`; `"both"` does the same but gives the cursor's line its own
+  number.
+
+### Buffer line
+
+```toml
+[editor]
+bufferline = "multiple"   # the default: shown while more than one buffer is open; or "always", or "never"
+```
+
+The top row lists the open buffers in the order they were opened, the one
+being edited in a style of its own, each followed by `[+]` while it has
+unsaved changes. The text starts a row lower while it is shown. A file is
+named by its base name; files with the same base name get as much of their
+directories as tells them apart (`src/a.c`, `tests/a.c`). When the names do
+not all fit, the row scrolls so that the current one is whole, and a `<` or
+`>` marks an edge where names are cut off. Its look is `ui.bufferline` (the
+row) and `ui.bufferline.active` (the current name); whichever a theme does
+not set is the status line's (`ui.statusline`, `ui.statusline.mode`).
+It is not shown on a screen of three rows or fewer.
 
 ### Which-key hints
 
@@ -789,7 +833,8 @@ Every language in the shipped list names the server most used for it.
 given) and which are not; [docs/INSTALL.md](docs/INSTALL.md) says how
 to get them.
 
-- **What it gives today**: diagnostics, and go to definition.
+- **What it gives today**: diagnostics, and going to the places a server
+  knows of (definition, declaration, type, implementations, uses).
   - What the server says is wrong is marked in the gutter (`●`, in the
     colour of the worst on that line), underlined in the text, counted in
     the status line (`E2 W1`), and, when the cursor is on one and nothing
@@ -798,7 +843,13 @@ to get them.
     `[ D` / `] D` the first / last; `space d` lists them all in a picker.
   - `g d` goes to where the thing under the cursor is defined: straight
     there if the server names one place, through a picker if several.
-    `C-o` comes back.
+    `C-o` comes back. `g D` goes to its declaration, `g y` to the
+    definition of its type, `g i` to what implements it, and `g r` to
+    where it is used, each in the same way. The picker shows each place
+    as `path:line:column`, with the line's text for files that are open.
+  - An answer is acted on only if nothing has happened since the
+    question: one that comes after the text changed, another buffer was
+    shown, typing began, or another such question was asked is dropped.
   - `:lsp-restart` starts the file's server again (or tries again to
     start one that could not be); `:lsp-stop` stops it.
 - **When**: a server starts the first time a file of its language is
@@ -825,8 +876,8 @@ to get them.
 
 **Known limits:**
 
-- **Only diagnostics and go to definition.** No completion, hover,
-  signature help, references, rename, code actions, formatting, symbols,
+- **Only diagnostics and going to places.** No completion, hover,
+  signature help, rename, code actions, formatting, symbols,
   inlay hints or semantic tokens yet. Hover and completion need the popup
   and menu components, which do not exist yet.
 - **One server per language.** Helix can run several for one language
@@ -843,8 +894,8 @@ to get them.
   something else or ignore it.
 - **A server that never answers is waited for without end.** There is
   no timeout and no cancelling: `g d` to such a server does nothing, and
-  only the answer to the latest `g d` is acted on. `:lsp-restart` is the
-  way out.
+  after eight unanswered questions the next is refused ("too many
+  questions waiting"). `:lsp-restart` is the way out.
 - **A file is opened in its server when it is first shown**, not when
   it is loaded: a file opened on the command line but never looked at
   is not known to the server.
@@ -891,6 +942,20 @@ to get them.
 - `:q` refuses while any buffer has unsaved changes and names them. `:wa`
   saves every changed buffer that has a file, and fails (having saved the
   rest) if one has none.
+- `:w` refuses a file another program has changed since it was read, one
+  that is not the buffer's own, and one the user may not write (the
+  read-only attribute on Windows, the permission bits elsewhere); `:w!`
+  writes it anyway. `:update` (`:u`) is `:w` when the buffer has unsaved
+  changes and nothing otherwise.
+- Saving writes a new file beside the old one and swaps it in. If that is
+  refused (the directory takes no new files, or on Windows another program
+  holds the file) but the file itself may be written, it is written in
+  place, and the message says so. A failure of the write itself never
+  leads to that.
+- `:reload` (`:rl`) reads the file again in place of the buffer's text, as
+  one undo step, keeping the cursor at its line and column where the new
+  text has them. It refuses a buffer with unsaved changes; `:reload!`
+  discards them (undo brings them back).
 - Several files on the command line are all opened; the first is shown.
 
 ### Configuration and plugins
@@ -988,7 +1053,9 @@ selection = "#33415e"
   `ui.past-end`, `ui.statusline`, `ui.statusline.mode`, `ui.message`,
   `ui.message.error`, `ui.picker.border`, `ui.picker.selected`,
   `ui.picker.match`, `ui.popup.info` (the which-key box, and its keys
-  with `ui.popup.info.key`). What a language server says: `error`, `warning`,
+  with `ui.popup.info.key`), `ui.bufferline` (the buffer line, and its
+  current name with `ui.bufferline.active`; those not set are the status
+  line's). What a language server says: `error`, `warning`,
   `info`, `hint` for the mark in the gutter and the message, and
   `diagnostic.error` (and `.warning`, `.info`, `.hint`) laid over the
   text it is about, of which only the colour and modifiers are used

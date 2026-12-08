@@ -57,16 +57,32 @@ typedef struct ServerPlace {
     LspEncoding encoding;
 } ServerPlace;
 
+// A question about places sent to a server and not yet answered: what
+// was asked, and what must still hold for the answer to be acted on.
+typedef struct ServerQuestion {
+    Editor *ed; // NULL while the slot is free
+    LspLocationKind kind;
+    LspEncoding encoding; // how the server asked counts along a line
+    u64 sequence;         // which of all the questions asked this one was
+    i32 buffer;           // the id of the buffer asked from
+    isize revision;       // the revision of its text then
+    isize history_drops;  // and the document's `history_drops`, which give it meaning
+} ServerQuestion;
+
+// Questions about places that may wait at once, over all servers. A
+// person asks one at a time; more than this waiting means a server has
+// stopped answering.
+#define LANGUAGE_SERVERS_QUESTIONS_MAX 8
+
 typedef struct LanguageServers {
     LanguageServer items[LANGUAGE_SERVERS_MAX];
     bool full_said; // that there is no room for another has been said
     bool memory_said; // that a server could not be set up for lack of memory has been said
-    // Questions about places sent and not yet answered. Servers answer in
-    // the order asked, and only the answer to the last is acted on: the
-    // one that leaves none waiting. `waiting_encoding` is how its server
-    // counts along a line.
-    isize waiting;
-    LspEncoding waiting_encoding;
+    // Only the answer to the question asked last is acted on, whichever
+    // server it was put to, and only if the text asked about is still
+    // the text being edited: `asked` is that question's sequence.
+    ServerQuestion questions[LANGUAGE_SERVERS_QUESTIONS_MAX];
+    u64 asked;
     Arena places_arena; // `places`; reserved when first needed
     ServerPlace *places;
     isize place_count;
@@ -92,10 +108,13 @@ MUST_CHECK Status language_servers_restart(Editor *ed);
 // Stops the server of the document being edited, politely.
 MUST_CHECK Status language_servers_stop(Editor *ed);
 
-// Asks the server where the thing under the cursor is defined, and goes
-// there when it answers: straight there if it is one place, through a
-// picker if several. Says in the message line why not, if it cannot ask.
-MUST_CHECK Status language_servers_goto_definition(Editor *ed);
+// Asks the server for the places of `kind` for the thing under the cursor
+// (where it is defined, where it is used), and goes there when it
+// answers: straight there if it is one place, through a picker if
+// several. The answer is dropped if by then the text has changed, another
+// buffer is shown, or another such question has been asked. Says in the
+// message line why not, if it cannot ask.
+MUST_CHECK Status language_servers_goto(Editor *ed, LspLocationKind kind);
 
 // The name of the server of the document being edited and how it is
 // doing ("clangd: starting"), for the status line; empty if it has none,

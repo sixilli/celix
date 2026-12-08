@@ -177,8 +177,33 @@ void test_input(void) {
     // Text that looks like the start of the end marker, and an ESC right
     // before the real one.
     CHECK(PARSES("\x1B[200~a\x1B[20b\x1B\x1B[201~", "<paste:a\x1B[20b\x1B> <paste-end>"));
-    // A paste that is never closed still delivers its text.
-    CHECK(PARSES("\x1B[200~abc\x1B[2", "<paste:abc\x1B[2>"));
+    // A paste that is never closed still delivers its text, up to what may
+    // be the start of the end marker.
+    CHECK(PARSES("\x1B[200~abc\x1B[2", "<paste:abc>"));
+    // The wait for the rest of an escape sequence can run out part of the
+    // way through the end marker; the paste still ends when the rest comes.
+    {
+        InputParser p;
+        InputEvent e;
+        StrBuf buf;
+        bool paste_open = false;
+        bool ok = true;
+        Str first = S("\x1B[200~abc\x1B[20"), rest = S("1~x");
+        strbuf_init(&buf, &a);
+        input_parser_init(&p);
+        while (ok && input_parser_next(&p, &first, &e)) {
+            ok = describe(&e, &buf, &paste_open) == CX_OK;
+        }
+        while (ok && input_parser_flush(&p, &e)) ok = describe(&e, &buf, &paste_open) == CX_OK;
+        while (ok && input_parser_next(&p, &rest, &e)) {
+            ok = describe(&e, &buf, &paste_open) == CX_OK;
+        }
+        if (!str_eq(strbuf_str(&buf), S("<paste:abc> <paste-end> x"))) {
+            fprintf(stderr, "  got \"%.*s\"\n", (int)buf.len, (const char *)buf.ptr);
+            ok = false;
+        }
+        CHECK(ok && !p.in_paste);
+    }
 
     // --- Mouse (SGR) ---
     CHECK(PARSES("\x1B[<0;10;5M", "<left press 9,4>"));

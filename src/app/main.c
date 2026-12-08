@@ -301,9 +301,7 @@ static Status fit_to_terminal(App *app) {
 static void handle_event(App *app, const InputEvent *e) {
     switch (e->kind) {
     case INPUT_KEY: editor_handle_key(&app->editor, e->key); break;
-    case INPUT_PASTE:
-        if (!e->paste_end) editor_handle_paste(&app->editor, e->text);
-        break;
+    case INPUT_PASTE: editor_paste_piece(&app->editor, e->text, e->paste_end); break;
     case INPUT_MOUSE:
     case INPUT_FOCUS_IN:
     case INPUT_FOCUS_OUT:
@@ -360,7 +358,8 @@ static void on_input(void *user, Str bytes) {
     app->editor.now_ms = (i64)app->last_input_ms;
     while (input_parser_next(&app->parser, &bytes, &e)) handle_event(app, &e);
     arm_escape_timer(app);
-    after_input(app);
+    // A paste changes nothing on screen until its last piece is in.
+    if (!app->parser.in_paste) after_input(app);
     PROF_ZONE_END();
 }
 

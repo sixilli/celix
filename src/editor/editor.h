@@ -11,6 +11,7 @@
 #include "core/grid.h"
 #include "core/key.h"
 #include "core/rope.h"
+#include "core/strbuf.h"
 #include "editor/document.h"
 #include "editor/file_picker.h"
 #include "editor/global_search.h"
@@ -115,9 +116,20 @@ typedef struct Buffer {
     View view;
     i32 id; // 1, 2, 3... in the order opened; not reused within a session
     BufferServer server;
+    isize history_drops_told; // the document's `history_drops` the user has been told of
 } Buffer;
 
 #define EDITOR_BUFFERS_MAX 1024
+
+// When the row of open buffers' names is shown at the top of the screen.
+typedef enum EditorBufferline {
+    EDITOR_BUFFERLINE_MULTIPLE, // while more than one buffer is open
+    EDITOR_BUFFERLINE_ALWAYS,
+    EDITOR_BUFFERLINE_NEVER
+} EditorBufferline;
+
+// The longest paste taken in.
+#define EDITOR_PASTE_MAX MB(64)
 
 struct Editor {
     Arena *perm;    // lives as long as the editor
@@ -146,6 +158,9 @@ struct Editor {
 
     Theme theme;
     i32 tab_width;
+    i32 scrolloff;            // lines kept between the cursor and the view's edges
+    ViewNumbers line_numbers; // what the gutter numbers lines by
+    EditorBufferline bufferline;
 
     // Everything that comes from configuration lives in one arena, so that
     // reloading is: reset it, bind the defaults, apply the file again.
@@ -233,6 +248,12 @@ struct Editor {
     isize replay_at;    // while replaying: the one being pressed
     bool replaying;
 
+    // A paste arriving in pieces, kept until its last (editor_paste_piece).
+    // The arena is reserved with the first piece ever pasted.
+    Arena paste_arena;
+    StrBuf paste;
+    Status paste_status; // the first thing that went wrong with this paste
+
     i32 width;
     i32 height;
 
@@ -269,6 +290,8 @@ MUST_CHECK Status editor_close_buffer(Editor *ed, Buffer *b);
 isize editor_buffer_index(const Editor *ed, const Buffer *b);
 // The name to show for a buffer: its path, or "[scratch]".
 Str editor_buffer_name(const Buffer *b);
+// The buffer whose file is `path` (however it is written), or NULL.
+Buffer *editor_buffer_for_path(Editor *ed, Str path);
 // How many buffers have changes that are not saved.
 isize editor_modified_count(const Editor *ed);
 
@@ -312,14 +335,23 @@ MUST_CHECK Status editor_load_config(Editor *ed, Str path, Err *err);
 MUST_CHECK Status editor_load_config_text(Editor *ed, Str name, Str toml, Err *err);
 
 void editor_resize(Editor *ed, i32 width, i32 height);
+// The first row of the screen that shows text: 1 while the buffer line is
+// shown above it, 0 otherwise.
+i32 editor_view_top(const Editor *ed);
 // Rows of the screen that show text.
 i32 editor_view_height(const Editor *ed);
 
 // A key press. Never fails: whatever goes wrong is reported in the message
 // line and the editor carries on.
 void editor_handle_key(Editor *ed, Key key);
-// Pasted text.
+// Pasted text, the whole of one paste: one edit and one undo step. Line
+// breaks sent as "\r\n" or a lone "\r" become "\n".
 void editor_handle_paste(Editor *ed, Str text);
+// One piece of a paste as the terminal delivers it; `last` marks the end
+// (its piece may be empty). The pieces are kept, and at the end handed to
+// editor_handle_paste as one text. A paste longer than EDITOR_PASTE_MAX
+// bytes is not inserted at all, and the message line says so.
+void editor_paste_piece(Editor *ed, Str piece, bool last);
 
 // Draws the whole screen into `g`, which must be the editor's size.
 // `*out_cursor` is where the terminal's own cursor belongs, if it should be

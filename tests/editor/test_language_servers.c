@@ -67,6 +67,22 @@ static bool on_line_seven(Fixture *f) {
     Range r = selection_primary(&f->ed.doc->selection);
     return rope_byte_to_line(f->ed.doc->text, range_from(r)) == 7;
 }
+// The line the next wait is for the cursor to reach.
+static isize wanted_line;
+static bool on_wanted_line(Fixture *f) {
+    Range r = selection_primary(&f->ed.doc->selection);
+    return rope_byte_to_line(f->ed.doc->text, range_from(r)) == wanted_line;
+}
+static isize questions_waiting(Fixture *f) {
+    isize i, n = 0;
+    for (i = 0; i < LANGUAGE_SERVERS_QUESTIONS_MAX; i++) {
+        n += f->ed.language_servers.questions[i].ed != NULL;
+    }
+    return n;
+}
+static bool one_question_waits(Fixture *f) {
+    return questions_waiting(f) == 1;
+}
 static bool in_picker(Fixture *f) {
     return f->ed.mode == MODE_PICKER;
 }
@@ -200,11 +216,34 @@ static void test_language_servers_conversation(void) {
     // editor works when they are inside it.
     press(&f, "j g d");
     CHECK(await(&f, &w, in_picker) && f.ed.picker.count == 2);
-    CHECK(f.ed.picker.count == 2 && str_eq(f.ed.picker.items[0].text, S(PROBE ":5:1")));
+    // A place in a file that is open is shown with its line.
+    CHECK(f.ed.picker.count == 2 && str_eq(f.ed.picker.items[0].text, S(PROBE ":5:1: 5")));
+    CHECK(f.ed.picker.items[1].text.ptr[f.ed.picker.items[1].text.len - 1] == '2');
     press(&f, "enter");
     CHECK(f.ed.mode == MODE_NORMAL &&
           rope_byte_to_line(f.ed.doc->text, range_from(selection_primary(&f.ed.doc->selection))) ==
               4);
+
+    // The other questions about places, each on its own key. The stand-in
+    // answers each with a line of its own: where it is declared, its
+    // type, what implements it.
+    press(&f, "g g g D");
+    wanted_line = 2;
+    CHECK(await(&f, &w, on_wanted_line));
+    press(&f, "g y");
+    wanted_line = 3;
+    CHECK(await(&f, &w, on_wanted_line));
+    press(&f, "g i");
+    wanted_line = 4;
+    CHECK(await(&f, &w, on_wanted_line) && questions_waiting(&f) == 0);
+    // Where it is used: several places, so a picker.
+    press(&f, "g r");
+    CHECK(await(&f, &w, in_picker) && f.ed.picker.count == 4);
+    CHECK(str_eq(str_from_cstr(f.ed.picker.title), S("References")));
+    CHECK(str_eq(f.ed.picker.items[0].text, S(PROBE ":1:5: YXint a;")));
+    CHECK(str_eq(f.ed.picker.items[1].text, S(PROBE ":2:5: Yint b;")));
+    press(&f, "down enter");
+    CHECK(f.ed.mode == MODE_NORMAL && sel_is(&f, "13-14"));
 
     // Saving tells it; the stand-in has something to say about that.
     command(&f, "w");
@@ -229,6 +268,41 @@ static void test_language_servers_conversation(void) {
     CHECK(f.ed.buffer_count == 1 && f.ed.buffer->server.server == NULL);
     CHECK(draw(&f, &g, &cursor) && f.ed.doc->diagnostics.count == 0);
 
+    close_probe(&f);
+}
+
+// Answers that come late: the stand-in keeps each back until the editor
+// next says something to it.
+static void test_language_servers_late(void) {
+    static Fixture f;
+    Waiting w = {0};
+    char server[600];
+
+    snprintf(server, sizeof server, "language-server = ['%s', 'slow']", TEST_LSP_SERVER_PATH);
+    if (!open_probe(&f, &w, server)) return;
+    f.ed.use_language_servers = true;
+    CHECK(await(&f, &w, is_ready) && await(&f, &w, has_two_diagnostics));
+
+    // Asked from the second line, where the answer is "line 8"; then
+    // typed on. Telling the server of the change brings the answer, which
+    // is about text that is no more: the cursor stays.
+    press(&f, "j g d");
+    CHECK(questions_waiting(&f) == 1);
+    press(&f, "i");
+    type(&f, "X");
+    press(&f, "esc");
+    CHECK(await(&f, &w, has_changed_diagnostic));
+    CHECK(questions_waiting(&f) == 0 && !on_line_seven(&f) && f.ed.mode == MODE_NORMAL);
+
+    // Asked twice: the second question brings the first answer, which
+    // nobody is waiting for any more. The second answer is acted on.
+    press(&f, "g d");
+    press(&f, "g D");
+    CHECK(questions_waiting(&f) == 2);
+    CHECK(await(&f, &w, one_question_waits) && !on_line_seven(&f));
+    command(&f, "w");
+    wanted_line = 2;
+    CHECK(await(&f, &w, on_wanted_line) && questions_waiting(&f) == 0);
     close_probe(&f);
 }
 
@@ -272,4 +346,5 @@ void test_language_servers(void) {
     test_language_servers_none();
     test_language_servers_missing();
     test_language_servers_conversation();
+    test_language_servers_late();
 }

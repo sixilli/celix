@@ -39,6 +39,8 @@ typedef struct Theme {
     Style picker_match;    // added to the letters that matched what was typed
     Style info;            // a box of hints (which keys do what): its frame and text
     Style info_key;        // the keys in it
+    Style bufferline;        // the row of open buffers' names
+    Style bufferline_active; // the name of the buffer being edited, in that row
     // A diagnostic, by severity: its mark in the gutter and its message.
     Style diagnostic[DIAGNOSTIC_SEVERITY_COUNT];
     // Laid over the text a diagnostic is about, as syntax styles are: only
@@ -48,6 +50,10 @@ typedef struct Theme {
     // the attributes are used, laid over the text's own style; a default
     // foreground leaves the colour alone.
     Style syntax[SCOPE_COUNT];
+    // Which of the buffer line's two styles theme_set has been given (bit 0
+    // the row, bit 1 the current name): theme_finish gives the others the
+    // status line's.
+    u32 bufferline_given;
 } Theme;
 
 // The themes that are built in.
@@ -84,9 +90,11 @@ typedef enum ThemeKey {
 // that everything is drawn over, and "ui.text" leaves it alone.
 ThemeKey theme_set(Theme *t, Str key, Style style);
 
-// Call after the last theme_set: gives the theme's background to every
-// style that has none of its own, so that a theme with a background is
-// drawn over all of the screen and not just under the text.
+// Call after the last theme_set: gives the buffer line the status line's
+// styles where it was given none of its own ("ui.statusline" for the row,
+// "ui.statusline.mode" for the current name), then gives the theme's
+// background to every style that has none of its own, so that a theme with
+// a background is drawn over all of the screen and not just under the text.
 void theme_finish(Theme *t);
 
 // A colour from how a theme writes one: a name ("red", "light-blue",

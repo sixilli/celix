@@ -22,14 +22,24 @@ static i32 view_gutter_width(Rope text) {
     return 1 + digits + 1; // the mark, the number, a space before the text
 }
 
-void view_scroll_to(View *v, Rope text, isize pos, i32 width, i32 height, i32 tab_width) {
+i32 view_margin(i32 height, i32 scrolloff) {
+    i32 most = height > 0 ? (height - 1) / 2 : 0;
+    return scrolloff < most ? scrolloff : most;
+}
+
+void view_scroll_to(View *v, Rope text, isize pos, i32 width, i32 height, i32 tab_width,
+                    i32 scrolloff) {
     isize line = rope_byte_to_line(text, pos);
     isize column = text_column_at(text, pos, tab_width);
     i32 text_width = width - view_gutter_width(text);
 
     if (height > 0) {
-        if (line < v->top_line) v->top_line = line;
-        if (line >= v->top_line + height) v->top_line = line - height + 1;
+        // Above, the text's first line stops the view; below, nothing is
+        // scrolled into view for the sake of lines the text does not have.
+        isize above = num_min(view_margin(height, scrolloff), line);
+        isize below = num_min(view_margin(height, scrolloff), text.newlines - line);
+        if (line - above < v->top_line) v->top_line = line - above;
+        if (line + below >= v->top_line + height) v->top_line = line + below - height + 1;
     }
     if (text_width > 0) {
         if (column < v->left_column) v->left_column = column;
@@ -169,13 +179,20 @@ typedef struct ViewFrame {
 // The gutter of a line: the mark of the worst thing said of it, in the
 // first column, and its number, right-aligned against the space before
 // the text.
-static Status draw_gutter(ViewFrame *f, i32 y, isize line, bool current) {
+static Status draw_gutter(ViewFrame *f, i32 y, isize line, isize cursor_line) {
     Rope text = f->d->text;
     isize start = rope_line_to_byte(text, line);
     isize next = line < text.newlines ? rope_line_to_byte(text, line + 1) : text.len + 1;
     DiagnosticSeverity worst = diagnostics_worst_in(&f->d->diagnostics, start, next);
+    bool current = line == cursor_line;
+    isize shown = line + 1;
     char number[24];
-    int number_len = snprintf(number, sizeof number, "%d", (int)(line + 1));
+    int number_len;
+    if (f->options.numbers != VIEW_NUMBERS_ABSOLUTE &&
+        !(current && f->options.numbers == VIEW_NUMBERS_BOTH)) {
+        shown = line > cursor_line ? line - cursor_line : cursor_line - line;
+    }
+    number_len = snprintf(number, sizeof number, "%d", (int)shown);
     TRY(grid_put_text(f->g, f->x + f->gutter - 1 - number_len, y,
                       (Str){(const u8 *)number, number_len},
                       current ? f->theme->line_number_current : f->theme->line_number, NULL));
@@ -250,7 +267,7 @@ static Status draw_line(ViewFrame *f, i32 y, isize line) {
 
 Status view_render(const View *v, Document *d, const Theme *theme, Arena *scratch,
                    ViewOptions options, Grid *g, i32 x, i32 y, i32 width, i32 height,
-                   ViewCursor *out_cursor) {
+                   ViewCursor *out_cursor, Status *out_highlight) {
     Rope text = d->text;
     i32 gutter = view_gutter_width(text);
     i32 text_width = width - gutter;
@@ -264,10 +281,12 @@ Status view_render(const View *v, Document *d, const Theme *theme, Arena *scratc
     i32 row;
 
     *out_cursor = (ViewCursor){0, 0, false};
+    *out_highlight = CX_OK;
     grid_fill(g, x, y, width, height, theme->text);
     if (text_width <= 0) return CX_OK;
     walk_load(&frame.walk);
-    st = visible_scopes(v, d, scratch, height, &frame.scopes_from, &frame.scopes_to, &frame.scopes);
+    *out_highlight =
+        visible_scopes(v, d, scratch, height, &frame.scopes_from, &frame.scopes_to, &frame.scopes);
     frame.marks = visible_diagnostics(d, scratch, frame.scopes_from, frame.scopes_to);
 
     for (row = 0; row < height && st == CX_OK; row++) {
@@ -277,7 +296,7 @@ Status view_render(const View *v, Document *d, const Theme *theme, Arena *scratc
             st = grid_put_cluster(g, x, y + row, S("~"), 1, theme->past_end);
             continue;
         }
-        st = draw_gutter(&frame, y + row, line, line == primary_line);
+        st = draw_gutter(&frame, y + row, line, primary_line);
         if (st == CX_OK) st = draw_line(&frame, y + row, line);
     }
     arena_rewind(mark);

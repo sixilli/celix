@@ -27,6 +27,10 @@ isize text_prev_codepoint(Rope r, isize at);
 isize text_next_grapheme(Rope r, isize at);
 // Start of the cluster ending at `at`; 0 if `at` is at the start.
 isize text_prev_grapheme(Rope r, isize at);
+// Start of the cluster that holds the byte at `at`, which may be any byte
+// of the text: for a position kept from before the text changed, which need
+// no longer lie on a boundary. Past the end of the text, its end.
+isize text_cluster_start(Rope r, isize at);
 
 // Clusters longer than this many bytes are split, so that no input can make
 // a single step unbounded. Real text is nowhere near it.

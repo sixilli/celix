@@ -22,6 +22,7 @@ void test_theme(void) {
         "ui.linenr", "ui.linenr.selected", "ui.past-end", "ui.statusline",
         "ui.statusline.mode", "ui.message", "ui.message.error", "ui.picker.border",
         "ui.picker.selected", "ui.picker.match", "ui.popup.info", "ui.popup.info.key",
+        "ui.bufferline", "ui.bufferline.active",
         "error", "warning", "info", "hint", "diagnostic.error", "diagnostic.warning",
         "diagnostic.info", "diagnostic.hint"};
     static const char *const ATTRS[] = {"bold", "dim", "italic", "underlined", "reversed", "crossed_out"};
@@ -79,6 +80,7 @@ void test_theme(void) {
     CHECK(style_eq(t.message, marker) && style_eq(t.message_error, marker));
     CHECK(style_eq(t.picker_border, marker) && style_eq(t.picker_selected, marker));
     CHECK(style_eq(t.picker_match, marker));
+    CHECK(style_eq(t.bufferline, marker) && style_eq(t.bufferline_active, marker));
 
     // A general name sets the particular ones; a particular one only itself.
     t = theme_base(THEME_TERMINAL);
@@ -86,6 +88,18 @@ void test_theme(void) {
     CHECK(style_eq(t.status, marker) && style_eq(t.status_mode, marker));
     CHECK(theme_set(&t, S("ui.statusline.mode"), (Style){0}) == THEME_KEY_SET);
     CHECK(style_eq(t.status, marker) && style_eq(t.status_mode, (Style){0}));
+    // The buffer line, not given styles of its own, has the status line's,
+    // wherever in the file those were set; each of its own replaces one.
+    theme_finish(&t);
+    CHECK(style_eq(t.bufferline, marker) && style_eq(t.bufferline_active, (Style){0}));
+    CHECK(theme_set(&t, S("ui.bufferline.active"), marker) == THEME_KEY_SET);
+    CHECK(theme_set(&t, S("ui.statusline"), (Style){0}) == THEME_KEY_SET);
+    theme_finish(&t);
+    CHECK(style_eq(t.bufferline, (Style){0}) && style_eq(t.bufferline_active, marker));
+    CHECK(theme_set(&t, S("ui.bufferline"), marker) == THEME_KEY_SET);
+    CHECK(theme_set(&t, S("ui.statusline"), (Style){0}) == THEME_KEY_SET);
+    theme_finish(&t);
+    CHECK(style_eq(t.bufferline, marker) && style_eq(t.bufferline_active, marker));
     // The text and what is behind it are set apart.
     t = theme_base(THEME_TERMINAL);
     CHECK(theme_set(&t, S("ui.background"), marker) == THEME_KEY_SET);

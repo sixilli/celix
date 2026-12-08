@@ -45,6 +45,43 @@ void test_file(void) {
     CHECK(test_write_file(&a, S(TEST_FILE), S("a\r\nb\n\0c")));
     CHECK(test_read_file(&a, S(TEST_FILE), &content) && str_eq(content, S("a\r\nb\n\0c")));
 
+    // Creating a new file leaves one that is already there as it was.
+    CHECK(file_open(&a, S(TEST_FILE), FILE_CREATE_NEW, &f, &err) == CX_ERR_EXISTS && !f.open);
+    CHECK(test_read_file(&a, S(TEST_FILE), &content) && str_eq(content, S("a\r\nb\n\0c")));
+    CHECK(file_open(&a, S(TEST_FILE_2), FILE_CREATE_NEW, &f, &err) == CX_OK);
+    CHECK(file_write(&f, S("new")) == CX_OK);
+    file_close(&f);
+    CHECK(test_read_file(&a, S(TEST_FILE_2), &content) && str_eq(content, S("new")));
+    CHECK(file_remove(&a, S(TEST_FILE_2)) == CX_OK);
+
+    // What says whether a file has changed.
+    {
+        FileStat stat = {1, 1, true};
+        CHECK(file_stat(&a, S(TEST_FILE), &stat) == CX_OK && stat.size == 7 && stat.mtime_ns > 0);
+        CHECK(stat.writable);
+        CHECK(file_stat(&a, S(TEST_FILE_2), &stat) == CX_ERR_NOT_FOUND);
+        CHECK(stat.size == 0 && stat.mtime_ns == 0 && !stat.writable);
+    }
+
+    // A file that may not be written says so; it cannot be opened for
+    // writing, but another file can still be put in its place.
+    {
+        FileStat stat;
+        CHECK(test_set_writable(&a, S(TEST_FILE), false));
+        CHECK(file_stat(&a, S(TEST_FILE), &stat) == CX_OK);
+        if (stat.writable) {
+            fprintf(stderr, "  (this user or file system may write a read-only file: "
+                            "refusing to is not tested)\n");
+        } else {
+            CHECK(file_open(&a, S(TEST_FILE), FILE_CREATE, &f, &err) == CX_ERR_ACCESS && !f.open);
+        }
+        CHECK(test_write_file(&a, S(TEST_FILE_2), S("new")));
+        CHECK(file_replace(&a, S(TEST_FILE_2), S(TEST_FILE), &err) == CX_OK);
+        CHECK(test_file_is(&a, S(TEST_FILE), S("new")));
+        CHECK(test_set_writable(&a, S(TEST_FILE), true));
+        CHECK(file_stat(&a, S(TEST_FILE), &stat) == CX_OK && stat.writable);
+    }
+
     // Reading at the end gives nothing, repeatedly.
     CHECK(file_open(&a, S(TEST_FILE), FILE_READ, &f, &err) == CX_OK);
     while (file_read(&f, &byte, 1, &n) == CX_OK && n == 1) {}
@@ -85,8 +122,10 @@ void test_file(void) {
     // The file functions give back the scratch memory they use.
     {
         usize used = a.used;
+        FileStat stat;
         CHECK(file_open(&a, S(TEST_FILE_2), FILE_READ, &f, &err) == CX_OK);
         file_close(&f);
+        CHECK(file_stat(&a, S(TEST_FILE_2), &stat) == CX_OK);
         CHECK(file_exists(&a, S(TEST_FILE_2)));
         CHECK(file_replace(&a, S(TEST_FILE_2), S(TEST_FILE), &err) == CX_OK);
         CHECK(file_remove(&a, S(TEST_FILE)) == CX_OK);

@@ -86,7 +86,10 @@ Status file_open(Arena *scratch, Str path, FileMode mode, File *out, Err *err) {
         h = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                         NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     } else {
-        h = CreateFileW(wide, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
+        // FILE_CREATE is not named here: <windows.h> defines a macro of
+        // that name (an NtCreateFile disposition), and it would be that.
+        h = CreateFileW(wide, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                        mode == FILE_CREATE_NEW ? CREATE_NEW : CREATE_ALWAYS,
                         FILE_ATTRIBUTE_NORMAL, NULL);
     }
     error = GetLastError();
@@ -135,6 +138,9 @@ Status file_flush(File *f) {
     return FlushFileBuffers((HANDLE)(intptr_t)f->handle) ? CX_OK : win32_status(GetLastError());
 }
 
+// MOVEFILE_WRITE_THROUGH returns only once the move is on the disk, the
+// directory's part of it included: unlike POSIX, there is no directory to
+// sync afterwards.
 Status file_replace(Arena *scratch, Str from, Str to, Err *err) {
     ArenaMark mark = arena_mark(scratch);
     wchar_t *wide_from = NULL, *wide_to = NULL;
@@ -149,8 +155,84 @@ Status file_replace(Arena *scratch, Str from, Str to, Err *err) {
     if (!MoveFileExW(wide_from, wide_to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         error = GetLastError();
     }
+    if (error == ERROR_ACCESS_DENIED) {
+        // Windows will not replace a file marked read-only; the caller has
+        // already decided that this one is to be. Take the mark off for the
+        // move, and put it back if the move fails.
+        DWORD attr = GetFileAttributesW(wide_to);
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY) &&
+            !(attr & FILE_ATTRIBUTE_DIRECTORY) &&
+            SetFileAttributesW(wide_to, attr & ~(DWORD)FILE_ATTRIBUTE_READONLY)) {
+            if (MoveFileExW(wide_from, wide_to,
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                error = ERROR_SUCCESS;
+            } else {
+                error = GetLastError();
+                if (!SetFileAttributesW(wide_to, attr)) error = GetLastError();
+            }
+        }
+    }
     arena_rewind(mark);
     if (error != ERROR_SUCCESS) return fail(err, error, "replace", to);
+    return CX_OK;
+}
+
+// Windows has no permission bits. What a file carries of the kind, besides
+// its access-control list, are the attributes read-only, hidden, system and
+// not-content-indexed, and those are what is copied. The access-control list
+// and the owner are not: the new file has those that the directory gives new
+// files, which is what a file usually has anyway. A file given a list of its
+// own loses it on saving, where on POSIX its mode and owner are kept.
+Status file_copy_permissions(Arena *scratch, Str from, File *to, Err *err) {
+    ArenaMark mark = arena_mark(scratch);
+    wchar_t *wide;
+    FILE_BASIC_INFO info = {0};
+    DWORD attr = INVALID_FILE_ATTRIBUTES, error = ERROR_SUCCESS;
+    Status st = win32_wide_path(scratch, from, &wide);
+    ASSERT(to->open);
+    if (st == CX_OK) {
+        attr = GetFileAttributesW(wide);
+        if (attr == INVALID_FILE_ATTRIBUTES) error = GetLastError();
+    }
+    arena_rewind(mark);
+    if (st != CX_OK) {
+        return ERR(err, st, "cannot copy the permissions of '%.*s': the path is not usable",
+                   (int)from.len, (const char *)from.ptr);
+    }
+    if (error != ERROR_SUCCESS) return fail(err, error, "copy the permissions of", from);
+    // Zero leaves the attributes, and the times, as they are.
+    info.FileAttributes = attr & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN |
+                                  FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED);
+    if (info.FileAttributes != 0 &&
+        !SetFileInformationByHandle((HANDLE)(intptr_t)to->handle, FileBasicInfo, &info,
+                                    sizeof info)) {
+        return fail(err, GetLastError(), "copy the permissions of", from);
+    }
+    return CX_OK;
+}
+
+Status file_stat(Arena *scratch, Str path, FileStat *out) {
+    // FILETIME counts 100 ns steps from 1601; this many of them to 1970.
+    enum { FILETIME_STEP_NS = 100 };
+    const i64 filetime_1970 = 116444736000000000;
+    ArenaMark mark = arena_mark(scratch);
+    wchar_t *wide;
+    WIN32_FILE_ATTRIBUTE_DATA data = {0};
+    DWORD error = ERROR_SUCCESS;
+    Status st = win32_wide_path(scratch, path, &wide);
+    *out = (FileStat){0};
+    if (st == CX_OK && !GetFileAttributesExW(wide, GetFileExInfoStandard, &data)) {
+        error = GetLastError();
+    }
+    arena_rewind(mark);
+    if (st != CX_OK) return st;
+    if (error != ERROR_SUCCESS) return win32_status(error);
+    out->size = (i64)(((u64)data.nFileSizeHigh << 32) | data.nFileSizeLow);
+    out->writable = !(data.dwFileAttributes & FILE_ATTRIBUTE_READONLY);
+    out->mtime_ns = ((i64)(((u64)data.ftLastWriteTime.dwHighDateTime << 32) |
+                           data.ftLastWriteTime.dwLowDateTime) -
+                     filetime_1970) *
+                    FILETIME_STEP_NS;
     return CX_OK;
 }
 

@@ -143,6 +143,16 @@ static void test_text_codepoints(RopePool *pool) {
     CHECK(text_prev_codepoint(r, 6) == 5);
     rope_release(&r);
 
+    // Any byte of a cluster leads back to its start: inside a code point,
+    // and at a later code point of the same cluster.
+    CHECK(rope_from_str(pool, S("a" E_ACUTE FAMILY "z"), &r) == CX_OK);
+    CHECK(text_cluster_start(r, 0) == 0 && text_cluster_start(r, 1) == 1);
+    CHECK(text_cluster_start(r, 2) == 1 && text_cluster_start(r, 3) == 1);
+    CHECK(text_cluster_start(r, 4) == 4 && text_cluster_start(r, 9) == 4);
+    CHECK(text_cluster_start(r, 21) == 4 && text_cluster_start(r, 22) == 22);
+    CHECK(text_cluster_start(r, 23) == 23 && text_cluster_start(r, 99) == 23);
+    rope_release(&r);
+
     CHECK(text_char_class('a') == CHAR_WORD);
     CHECK(text_char_class('Z') == CHAR_WORD);
     CHECK(text_char_class('7') == CHAR_WORD);

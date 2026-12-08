@@ -402,8 +402,9 @@ static void test_buffer_picker(void) {
     // The buffer shown before this one is first, this one last.
     CHECK(selected_is(&f.ed.picker, "celix_pick_beta.txt"));
     CHECK(str_eq(f.ed.picker.items[2].text, S("celix_pick_gamma.txt [+]")));
-    CHECK(draw(&f, &g, &cursor) && row_has(&g, 1, "Buffers") && row_has(&g, 1, "3/3"));
-    CHECK(row_has(&g, 4, "celix_pick_beta.txt") && cursor.visible && cursor.y == 2);
+    // Over the text, which starts below the buffer line.
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 2, "Buffers") && row_has(&g, 2, "3/3"));
+    CHECK(row_has(&g, 5, "celix_pick_beta.txt") && cursor.visible && cursor.y == 3);
     CHECK(row_has(&g, 14, "PICK")); // the status line says what mode this is
 
     // Keys go to the picker: letters are typed, not run as commands.
@@ -411,7 +412,7 @@ static void test_buffer_picker(void) {
     // list is next needed, here by drawing it.
     type(&f, "alq");
     CHECK(f.ed.mode == MODE_PICKER && !f.ed.quit && f.ed.picker.match_count == 3);
-    CHECK(draw(&f, &g, &cursor) && f.ed.picker.match_count == 0 && row_has(&g, 1, "0/3"));
+    CHECK(draw(&f, &g, &cursor) && f.ed.picker.match_count == 0 && row_has(&g, 2, "0/3"));
     press(&f, "backspace");
     CHECK(draw(&f, &g, &cursor) && f.ed.picker.match_count == 1);
     CHECK(selected_is(&f.ed.picker, "celix_pick_alpha.txt"));

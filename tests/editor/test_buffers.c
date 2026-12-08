@@ -183,6 +183,163 @@ static void test_close_and_quit(void) {
     fixture_end(&f);
 }
 
+#define NO_DIR_FILE "celix_test_no_such_dir/file.txt"
+
+// Writing refuses to lose or leave behind anything: quitting with other
+// buffers unsaved, a failing buffer in "wa", a failed "w name", and a name
+// that is already a file.
+static void test_write_guards(void) {
+    static Fixture f; // too big for the stack
+    if (!fixture_start(&f)) return;
+    remove_files(&f);
+    CHECK(test_write_file(&f.check, S(FILE_A), S("alpha\n")));
+    CHECK(test_write_file(&f.check, S(FILE_B), S("beta\n")));
+
+    command(&f, "o " FILE_A);
+    press(&f, "i 1 esc");
+    command(&f, "o " FILE_B);
+    press(&f, "i 2 esc");
+    command(&f, "wq");
+    CHECK(!f.ed.quit && message_text(&f, FILE_A));
+    CHECK(on_disk(&f, FILE_B, "2beta\n") && on_disk(&f, FILE_A, "alpha\n"));
+    command(&f, "bn");
+    command(&f, "x");
+    CHECK(f.ed.quit);
+    f.ed.quit = false;
+    CHECK(on_disk(&f, FILE_A, "1alpha\n"));
+
+    // "wa" goes on past a buffer that cannot be written.
+    command(&f, "o " NO_DIR_FILE);
+    press(&f, "i q esc");
+    command(&f, "o " FILE_A);
+    press(&f, "i 3 esc");
+    command(&f, "wa");
+    CHECK(f.ed.message_is_error && message_text(&f, "Wrote 1 buffer; 1 failed"));
+    CHECK(on_disk(&f, FILE_A, "13alpha\n"));
+    command(&f, "wqa");
+    CHECK(!f.ed.quit);
+    command(&f, "bc!");
+    command(&f, "bc!");
+    command(&f, "bc!");
+
+    // A failed "w name" leaves a nameless buffer nameless.
+    command(&f, "new");
+    press(&f, "i x esc");
+    command(&f, "w " NO_DIR_FILE);
+    CHECK(f.ed.message_is_error && f.ed.doc->path.len == 0 && document_is_modified(f.ed.doc));
+
+    // A name that is a file already, or another buffer's, is not taken.
+    command(&f, "w " FILE_B);
+    CHECK(f.ed.message_is_error && message_text(&f, "exists") && f.ed.doc->path.len == 0);
+    CHECK(on_disk(&f, FILE_B, "2beta\n"));
+    command(&f, "o " FILE_NEW);
+    command(&f, "new");
+    press(&f, "i y esc");
+    command(&f, "w " FILE_NEW);
+    CHECK(f.ed.message_is_error && message_text(&f, "another buffer") && f.ed.doc->path.len == 0);
+    CHECK(!file_exists(f.ed.scratch, S(FILE_NEW)));
+    command(&f, "o " FILE_B);
+    command(&f, "w " FILE_B);
+    CHECK(!f.ed.message_is_error);
+
+    // Nor is a file that another program has written since; "!" overrides
+    // both refusals.
+    CHECK(test_write_file(&f.check, S(FILE_B), S("written elsewhere\n")));
+    press(&f, "i 4 esc");
+    command(&f, "w");
+    CHECK(f.ed.message_is_error && message_text(&f, "changed on disk"));
+    CHECK(on_disk(&f, FILE_B, "written elsewhere\n") && document_is_modified(f.ed.doc));
+    command(&f, "w!");
+    CHECK(!f.ed.message_is_error && on_disk(&f, FILE_B, "42beta\n"));
+    command(&f, "w! " FILE_A);
+    CHECK(!f.ed.message_is_error && on_disk(&f, FILE_A, "42beta\n"));
+
+    remove_files(&f);
+    fixture_end(&f);
+}
+
+// ":update" saves only what has changed; ":reload" takes the file's text
+// back, as one undo step, and a file that may not be written is not.
+static void test_update_reload_read_only(void) {
+    static Fixture f; // too big for the stack
+    FileStat stat;
+    if (!fixture_start(&f)) return;
+    remove_files(&f);
+    CHECK(test_write_file(&f.check, S(FILE_A), S("one\ntwo\nthree\n")));
+    CHECK(test_write_file(&f.check, S(FILE_B), S("beta\n")));
+
+    command(&f, "o " FILE_A);
+    command(&f, "u");
+    CHECK(!f.ed.message_is_error && message_text(&f, "No unsaved changes"));
+    press(&f, "i X esc");
+    command(&f, "update");
+    CHECK(!f.ed.message_is_error && message_text(&f, "Wrote"));
+    CHECK(on_disk(&f, FILE_A, "Xone\ntwo\nthree\n") && !document_is_modified(f.ed.doc));
+    CHECK(test_write_file(&f.check, S(FILE_A), S("elsewhere\n")));
+    press(&f, "i Y esc");
+    command(&f, "u");
+    CHECK(f.ed.message_is_error && message_text(&f, "changed on disk"));
+    CHECK(on_disk(&f, FILE_A, "elsewhere\n"));
+
+    // Unsaved changes are not thrown away without "!", and can be got back
+    // after it.
+    command(&f, "reload");
+    CHECK(f.ed.message_is_error && message_text(&f, "unsaved changes (add ! to discard them)"));
+    CHECK(text_is(&f, "XYone\ntwo\nthree\n"));
+    command(&f, "rl!");
+    CHECK(!f.ed.message_is_error && message_text(&f, "Reloaded") && text_is(&f, "elsewhere\n"));
+    CHECK(!document_is_modified(f.ed.doc));
+    press(&f, "u");
+    CHECK(text_is(&f, "XYone\ntwo\nthree\n") && document_is_modified(f.ed.doc));
+    press(&f, "U");
+    CHECK(text_is(&f, "elsewhere\n") && !document_is_modified(f.ed.doc));
+
+    // The cursor stays at its line and column; the file is the buffer's
+    // own again, so saving it is not refused as changed on disk.
+    CHECK(test_write_file(&f.check, S(FILE_A), S("one\ntwo\nthree\n")));
+    command(&f, "rl");
+    cursor_at(&f, 6);
+    CHECK(test_write_file(&f.check, S(FILE_A), S("uno\ndos\ntres\ncuatro\n")));
+    command(&f, "rl");
+    CHECK(!f.ed.message_is_error && text_is(&f, "uno\ndos\ntres\ncuatro\n") && sel_is(&f, "6-7"));
+    press(&f, "i 1 esc");
+    command(&f, "w");
+    CHECK(!f.ed.message_is_error && on_disk(&f, FILE_A, "uno\ndo1s\ntres\ncuatro\n"));
+
+    // A buffer with no file, or whose file has gone, has nothing to reload.
+    CHECK(file_remove(&f.check, S(FILE_A)) == CX_OK);
+    command(&f, "rl");
+    CHECK(f.ed.message_is_error && message_text(&f, FILE_A));
+    CHECK(text_is(&f, "uno\ndo1s\ntres\ncuatro\n"));
+    command(&f, "new");
+    command(&f, "rl");
+    CHECK(f.ed.message_is_error && message_text(&f, "no file"));
+
+    // A file that may not be written is refused unless forced; where the
+    // user or the file system cannot refuse, this cannot be seen.
+    command(&f, "o " FILE_B);
+    press(&f, "i 1 esc");
+    if (test_set_writable(&f.check, S(FILE_B), false) &&
+        file_stat(&f.check, S(FILE_B), &stat) == CX_OK && !stat.writable) {
+        command(&f, "w");
+        CHECK(f.ed.message_is_error && message_text(&f, "is read-only (add ! to write anyway)"));
+        CHECK(on_disk(&f, FILE_B, "beta\n") && document_is_modified(f.ed.doc));
+        command(&f, "u");
+        CHECK(f.ed.message_is_error && message_text(&f, "is read-only"));
+        command(&f, "wa");
+        CHECK(f.ed.message_is_error && message_text(&f, "1 failed"));
+        CHECK(message_text(&f, "read-only"));
+        command(&f, "w!");
+        CHECK(!f.ed.message_is_error && on_disk(&f, FILE_B, "1beta\n"));
+    } else {
+        fprintf(stderr, "  (cannot make a file read-only here: refusing to write one not tested)\n");
+    }
+    CHECK(test_set_writable(&f.check, S(FILE_B), true));
+
+    remove_files(&f);
+    fixture_end(&f);
+}
+
 // Leaving a buffer in the middle of typing (only a binding of the user's
 // can do it) ends the undo step there, and the typing carries on in the
 // other buffer.
@@ -209,8 +366,87 @@ static void test_switch_while_inserting(void) {
     fixture_end(&f);
 }
 
+// The row of buffers' names at the top: when it is shown, what it says, and
+// that the text and its cursor move down a row under it.
+static void test_bufferline(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    i32 x = (i32)strlen(" " FILE_A "  ") + 1;
+    if (!fixture_start(&f)) return;
+    remove_files(&f);
+    editor_resize(&f.ed, 80, 8);
+    CHECK(test_write_file(&f.check, S(FILE_A), S("alpha\n")));
+    CHECK(test_write_file(&f.check, S(FILE_B), S("beta\n")));
+
+    // One buffer: none, and the text starts at the top.
+    command(&f, "o " FILE_A);
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1 alpha") && editor_view_height(&f.ed) == 6);
+    // Two: both names, the current one in its own style, and the text a row lower.
+    command(&f, "o " FILE_B);
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, " " FILE_A "  " FILE_B));
+    CHECK(row_is(&g, 1, "   1 beta") && editor_view_height(&f.ed) == 5);
+    CHECK(style_eq(grid_cell_const(&g, x, 0)->style, f.ed.theme.bufferline_active));
+    CHECK(style_eq(grid_cell_const(&g, 1, 0)->style, f.ed.theme.bufferline));
+    press(&f, "i");
+    CHECK(draw(&f, &g, &cursor) && cursor.visible && cursor.y == 1);
+    press(&f, "esc");
+    // Unsaved changes are marked until written.
+    press(&f, "g a i 1 esc");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, " " FILE_A "[+]  " FILE_B));
+    command(&f, "w");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, " " FILE_A "  " FILE_B));
+    // Back to one buffer, back to text at the top.
+    command(&f, "bc");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1 beta"));
+
+    // Shown always, never, and by default again once the setting goes.
+    CHECK(load_config(&f, "[editor]\nbufferline = \"always\"\n") && f.ed.config.total == 0);
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, " " FILE_B) && row_is(&g, 1, "   1 beta"));
+    CHECK(load_config(&f, "[editor]\nbufferline = \"never\"\n") && f.ed.config.total == 0);
+    command(&f, "o " FILE_A);
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1 1alpha"));
+    CHECK(load_config(&f, "") && f.ed.bufferline == EDITOR_BUFFERLINE_MULTIPLE);
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, " " FILE_B "  " FILE_A));
+    command(&f, "bc");
+    command(&f, "bc");
+
+    // More than fit: the current name is always whole, with "<" and ">"
+    // where names are cut off. None of these files is written.
+    editor_resize(&f.ed, 20, 8);
+    command(&f, "o b1.txt");
+    command(&f, "o b2.txt");
+    command(&f, "o b3.txt");
+    command(&f, "o b4.txt");
+    command(&f, "o b5.txt");
+    command(&f, "o b6.txt");
+    CHECK(f.ed.buffer_count == 6);
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "<xt  b5.txt  b6.txt"));
+    press(&f, "g n");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, " b1.txt  b2.txt  b3>"));
+    press(&f, "g n g n");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "<t  b2.txt  b3.txt >"));
+    while (f.ed.doc->path.len > 0) command(&f, "bc!");
+
+    // Files of the same name are told apart by as much of their
+    // directories as it takes.
+    editor_resize(&f.ed, 80, 8);
+    command(&f, "o celix_bl/one/a.c");
+    command(&f, "o celix_bl/two/a.c");
+    command(&f, "o celix_bl_b.c");
+    command(&f, "o celix_bl/x/one/a.c");
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(row_is(&g, 0, " celix_bl/one/a.c  two/a.c  celix_bl_b.c  x/one/a.c"));
+
+    remove_files(&f);
+    fixture_end(&f);
+}
+
 void test_buffers(void) {
     test_open_and_switch();
     test_close_and_quit();
+    test_write_guards();
+    test_update_reload_read_only();
     test_switch_while_inserting();
+    test_bufferline();
 }

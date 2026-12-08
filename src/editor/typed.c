@@ -3,6 +3,7 @@
 
 #include "core/str.h"
 #include "core/strbuf.h"
+#include "platform/file.h"
 #include "platform/os.h"
 
 // ---------------------------------------------------------------------------
@@ -10,13 +11,28 @@
 // ---------------------------------------------------------------------------
 
 // Saves the document, to `path` if one is given. Reports the outcome in the
-// message line either way.
-static Status write_document(Editor *ed, Str path) {
+// message line either way. Without `force`, a file that is not this
+// document's own, or that another program has changed since it was read, is
+// not written over. A file another buffer holds is never taken.
+static Status save_document(Editor *ed, Str path, bool force) {
     Err err = {0};
     Str old_path = {0};
-    isize old_saved = ed->doc->saved_revision;
+    isize old_saved = ed->doc->saved_revision, old_drops = ed->doc->history_drops;
+    bool old_known = ed->doc->disk_known, old_exists = ed->doc->disk_exists;
+    FileStat old_disk = ed->doc->disk;
     Status st = CX_OK;
     if (path.len > 0) {
+        Buffer *holder = editor_buffer_for_path(ed, path);
+        if (holder && holder != ed->buffer) {
+            editor_message(ed, true, "%.*s is already open in another buffer", (int)path.len,
+                           (const char *)path.ptr);
+            return CX_ERR_EXISTS;
+        }
+        if (!holder && !force && file_exists(ed->scratch, path)) {
+            editor_message(ed, true, "%.*s already exists (add ! to write over it)",
+                           (int)path.len, (const char *)path.ptr);
+            return CX_ERR_EXISTS;
+        }
         // Under another name it is another document to its language
         // server: closed there now, and opened again under the new one.
         language_servers_closing(ed, ed->buffer);
@@ -27,20 +43,81 @@ static Status write_document(Editor *ed, Str path) {
         editor_message(ed, true, "cannot use that file name: %s", status_name(st));
         return st;
     }
-    st = document_save(ed->doc, ed->scratch, ed->now_ms, &err);
+    st = document_save(ed->doc, ed->scratch, ed->now_ms, force, &err);
     if (st != CX_OK) {
-        editor_message(ed, true, "%s", err.msg);
+        editor_message(ed, true, "%s%s", err.msg,
+                       st == CX_ERR_CHANGED     ? " (add ! to write over it)"
+                       : st == CX_ERR_READ_ONLY ? " (add ! to write anyway)"
+                                                : "");
         // A write that failed does not change which file the document
-        // belongs to.
-        if (path.len > 0 && old_path.len > 0 && document_set_path(ed->doc, old_path) == CX_OK) {
-            ed->doc->saved_revision = old_saved;
+        // belongs to, nor what is known of that file. The saved revision
+        // is forgotten if the history was dropped on the way.
+        if (path.len > 0 && document_set_path(ed->doc, old_path) == CX_OK) {
+            ed->doc->saved_revision = ed->doc->history_drops == old_drops ? old_saved : -1;
+            ed->doc->disk_known = old_known;
+            ed->doc->disk_exists = old_exists;
+            ed->doc->disk = old_disk;
         }
         return st;
     }
     language_servers_saved(ed, ed->buffer);
-    editor_message(ed, false, "Wrote %d bytes to %.*s", (int)ed->doc->text.len,
-                   (int)ed->doc->path.len, (const char *)ed->doc->path.ptr);
+    editor_message(ed, false, "Wrote %d bytes to %.*s%s", (int)ed->doc->text.len,
+                   (int)ed->doc->path.len, (const char *)ed->doc->path.ptr,
+                   ed->doc->saved_in_place ? " in place (a new file could not replace it)" : "");
     return CX_OK;
+}
+
+static Status write_document(Editor *ed, Str path) {
+    return save_document(ed, path, false);
+}
+
+static Status write_document_force(Editor *ed, Str path) {
+    return save_document(ed, path, true);
+}
+
+// Saves the document only if it has unsaved changes, on the same terms as
+// `:write`.
+static Status typed_update(Editor *ed, Str argument) {
+    if (!document_is_modified(ed->doc)) {
+        editor_message(ed, false, "No unsaved changes");
+        return CX_OK;
+    }
+    return write_document(ed, argument);
+}
+
+// Reads the buffer's file again in place of its text. Unsaved changes are
+// refused unless `force`; with it they are discarded, though undo can still
+// bring them back.
+static Status reload_document(Editor *ed, bool force) {
+    Err err = {0};
+    Str name = editor_buffer_name(ed->buffer);
+    Status st;
+    if (ed->doc->path.len == 0) {
+        editor_message(ed, true, "This buffer has no file to reload");
+        return CX_ERR_INVALID_ARG;
+    }
+    if (!force && document_is_modified(ed->doc)) {
+        editor_message(ed, true, "%.*s has unsaved changes (add ! to discard them)",
+                       (int)name.len, (const char *)name.ptr);
+        return CX_ERR_BUSY;
+    }
+    st = document_reload(ed->doc, ed->scratch, ed->now_ms, &err);
+    if (st != CX_OK) {
+        editor_message(ed, true, "%s", err.msg);
+        return st;
+    }
+    editor_message(ed, false, "Reloaded %.*s", (int)name.len, (const char *)name.ptr);
+    return CX_OK;
+}
+
+static Status typed_reload(Editor *ed, Str argument) {
+    (void)argument;
+    return reload_document(ed, false);
+}
+
+static Status typed_reload_force(Editor *ed, Str argument) {
+    (void)argument;
+    return reload_document(ed, true);
 }
 
 // Says which buffers have unsaved changes, and how to go ahead regardless.
@@ -81,6 +158,10 @@ static Status typed_quit_force(Editor *ed, Str argument) {
 
 static Status typed_write_quit(Editor *ed, Str argument) {
     TRY(write_document(ed, argument));
+    if (editor_modified_count(ed) > 0) {
+        report_unsaved(ed, "quit");
+        return CX_ERR_BUSY;
+    }
     ed->quit = true;
     return CX_OK;
 }
@@ -136,10 +217,11 @@ static Status typed_buffer_close_force(Editor *ed, Str argument) {
 }
 
 // Saves every buffer that has changes and a file to save them to. Fails,
-// having saved what it could, if any could not be saved.
+// having tried every buffer, if any could not be saved; the message gives
+// the first failure.
 static Status write_all(Editor *ed, Str argument) {
-    isize i, written = 0, nameless = 0;
-    Err err = {0};
+    isize i, written = 0, nameless = 0, failed = 0;
+    Err err = {0}, first = {0};
     (void)argument;
     for (i = 0; i < ed->buffer_count; i++) {
         Document *d = &ed->buffers[i]->doc;
@@ -148,13 +230,17 @@ static Status write_all(Editor *ed, Str argument) {
             nameless++;
             continue;
         }
-        Status saved = document_save(d, ed->scratch, ed->now_ms, &err);
-        if (saved != CX_OK) {
-            editor_message(ed, true, "%s", err.msg);
-            return saved;
+        if (document_save(d, ed->scratch, ed->now_ms, false, &err) != CX_OK) {
+            if (failed++ == 0) first = err;
+            continue;
         }
         language_servers_saved(ed, ed->buffers[i]);
         written++;
+    }
+    if (failed > 0) {
+        editor_message(ed, true, "Wrote %d buffer%s; %d failed: %s", (int)written,
+                       written == 1 ? "" : "s", (int)failed, first.msg);
+        return first.code;
     }
     if (nameless > 0) {
         editor_message(ed, true, "Wrote %d buffer%s; %d with no file name %s not saved",
@@ -226,6 +312,11 @@ static Status typed_debug_crash(Editor *ed, Str argument) {
 
 static const TypedCommand TYPED_COMMANDS[] = {
     {"write", "w", write_document, "Save the document, to the given file if one is named"},
+    {"write!", "w!", write_document_force,
+     "Save the document, over a file that exists or has changed on disk"},
+    {"update", "u", typed_update, "Save the document if it has unsaved changes"},
+    {"reload", "rl", typed_reload, "Read the file again, unless the buffer has unsaved changes"},
+    {"reload!", "rl!", typed_reload_force, "Read the file again, discarding unsaved changes"},
     {"quit", "q quit-all qa", typed_quit, "Quit, unless a buffer has unsaved changes"},
     {"quit!", "q! quit-all! qa!", typed_quit_force, "Quit, discarding unsaved changes"},
     {"write-all", "wa", write_all, "Save every buffer that has changes"},

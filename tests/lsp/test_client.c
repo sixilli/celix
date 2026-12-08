@@ -90,6 +90,11 @@ static void on_locations(void *user, Status st, const LspLocation *items, isize 
     if (s->loop) loop_stop(s->loop);
 }
 
+// Asks where the thing at `at` is defined.
+static Status define(LspClient *c, Str uri, LspPosition at, Seen *s) {
+    return lsp_locations(c, LSP_LOCATION_DEFINITION, uri, at, on_locations, s);
+}
+
 // Runs the loop until `*counter` has reached `want`. False if it never did.
 static bool await(Seen *s, const int *counter, int want) {
     TestTimeout limit;
@@ -163,12 +168,12 @@ void test_client(void) {
         CHECK(c.state == LSP_STARTING && contains(c.name, "test_lsp_server"));
         // Not greeted yet: nothing may be said.
         CHECK(lsp_did_open(&c, uri, S("c"), 1, text) == CX_ERR_BUSY);
-        CHECK(lsp_definition(&c, uri, (LspPosition){0, 0}, on_locations, s) == CX_ERR_BUSY);
+        CHECK(define(&c, uri, (LspPosition){0, 0}, s) == CX_ERR_BUSY);
         CHECK(lsp_client_start(&c, loop, command, 2, root, &events, &err) == CX_ERR_BUSY);
 
         CHECK(await(s, &s->states, 1) && c.state == LSP_READY && s->state_log[0] == LSP_READY);
         CHECK(c.encoding == LSP_ENCODING_UTF8 && c.sync_incremental && !c.sync_none);
-        CHECK(c.has_definition && lsp_client_pending(&c) == 0);
+        CHECK(c.can_locate[LSP_LOCATION_DEFINITION] && lsp_client_pending(&c) == 0);
 
         // Opening a document: the server says what is wrong with it.
         CHECK(lsp_did_open(&c, uri, S("c"), 1, text) == CX_OK);
@@ -198,24 +203,44 @@ void test_client(void) {
         CHECK(strcmp(s->message_log[0], "saved badly") == 0);
 
         // Questions. Nowhere; one place; several.
-        CHECK(lsp_definition(&c, uri, (LspPosition){0, 2}, on_locations, s) == CX_OK);
+        CHECK(define(&c, uri, (LspPosition){0, 2}, s) == CX_OK);
         CHECK(lsp_client_pending(&c) == 1);
         CHECK(await(s, &s->answers, 1) && s->answer_status == CX_OK && s->location_count == 0);
         CHECK(lsp_client_pending(&c) == 0);
-        CHECK(lsp_definition(&c, uri, (LspPosition){1, 4}, on_locations, s) == CX_OK);
+        CHECK(define(&c, uri, (LspPosition){1, 4}, s) == CX_OK);
         CHECK(await(s, &s->answers, 2) && s->answer_status == CX_OK && s->location_count == 1);
         CHECK(
             str_eq(str_from_cstr(s->location_uri[0]), uri));
         CHECK(s->locations[0].range.start.line == 7 && s->locations[0].range.start.character == 4);
         CHECK(s->locations[0].range.end.character == 9);
         // Two asked at once are each answered.
-        CHECK(lsp_definition(&c, uri, (LspPosition){5, 0}, on_locations, s) == CX_OK);
-        CHECK(lsp_definition(&c, uri, (LspPosition){6, 0}, on_locations, s) == CX_OK);
+        CHECK(define(&c, uri, (LspPosition){5, 0}, s) == CX_OK);
+        CHECK(define(&c, uri, (LspPosition){6, 0}, s) == CX_OK);
         CHECK(lsp_client_pending(&c) == 2);
         CHECK(await(s, &s->answers, 4) && s->location_count == 2);
         CHECK(s->locations[0].range.start.line == 12 && s->locations[1].range.start.line == 3);
         CHECK(strcmp(s->location_uri[1], "file:///other.c") == 0);
         CHECK(lsp_client_pending(&c) == 0);
+        // The other questions about places, each by its own name: the
+        // stand-in answers each with a line of its own.
+        CHECK(c.can_locate[LSP_LOCATION_DECLARATION] && c.can_locate[LSP_LOCATION_REFERENCES]);
+        CHECK(c.can_locate[LSP_LOCATION_TYPE_DEFINITION] &&
+              c.can_locate[LSP_LOCATION_IMPLEMENTATION]);
+        CHECK(lsp_locations(&c, LSP_LOCATION_DECLARATION, uri, (LspPosition){5, 1}, on_locations,
+                            s) == CX_OK);
+        CHECK(await(s, &s->answers, 5) && s->location_count == 1);
+        CHECK(s->locations[0].range.start.line == 2 && s->locations[0].range.start.character == 1);
+        CHECK(lsp_locations(&c, LSP_LOCATION_TYPE_DEFINITION, uri, (LspPosition){5, 1},
+                            on_locations, s) == CX_OK);
+        CHECK(await(s, &s->answers, 6) && s->locations[0].range.start.line == 3);
+        CHECK(lsp_locations(&c, LSP_LOCATION_IMPLEMENTATION, uri, (LspPosition){5, 1},
+                            on_locations, s) == CX_OK);
+        CHECK(await(s, &s->answers, 7) && s->locations[0].range.start.line == 4);
+        // Uses, the declaration among them: asked for, so the fourth is there.
+        CHECK(lsp_locations(&c, LSP_LOCATION_REFERENCES, uri, (LspPosition){5, 1}, on_locations,
+                            s) == CX_OK);
+        CHECK(await(s, &s->answers, 8) && s->location_count == 4);
+        CHECK(s->locations[2].range.start.line == 2 && s->locations[3].range.start.line == 3);
 
         CHECK(lsp_did_close(&c, uri) == CX_OK);
         CHECK(await(s, &s->diagnostics, 4) && s->diag_count == 0);
@@ -235,8 +260,8 @@ void test_client(void) {
     // --- An older server: UTF-16, whole texts, no definitions ------------------------
     CHECK(start(&c, s, loop, root, "utf16") && c.state == LSP_READY);
     CHECK(c.encoding == LSP_ENCODING_UTF16 && !c.sync_incremental && !c.sync_none);
-    CHECK(!c.has_definition);
-    CHECK(lsp_definition(&c, uri, (LspPosition){1, 1}, on_locations, s) == CX_ERR_UNSUPPORTED);
+    CHECK(!c.can_locate[LSP_LOCATION_DEFINITION]);
+    CHECK(define(&c, uri, (LspPosition){1, 1}, s) == CX_ERR_UNSUPPORTED);
     {
         LspChange change = {{{0, 0}, {0, 0}}, S_INIT("x")};
         CHECK(lsp_did_change(&c, uri, 2, &change, 1) == CX_ERR_UNSUPPORTED);
@@ -274,15 +299,15 @@ void test_client(void) {
     // --- Questions that are not answered with places -----------------------------------
     // A server that never answers: whoever asked is told when the client goes.
     CHECK(start(&c, s, loop, root, "silent") && c.state == LSP_READY);
-    CHECK(lsp_definition(&c, uri, (LspPosition){3, 0}, on_locations, s) == CX_OK);
-    CHECK(lsp_definition(&c, uri, (LspPosition){4, 0}, on_locations, s) == CX_OK);
+    CHECK(define(&c, uri, (LspPosition){3, 0}, s) == CX_OK);
+    CHECK(define(&c, uri, (LspPosition){4, 0}, s) == CX_OK);
     s->loop = NULL; // the answers come at once, not from the loop
     lsp_client_destroy(&c);
     CHECK(s->answers == 2 && s->answer_status == CX_ERR_CANCELLED && s->location_count == 0);
     CHECK(loop_run(loop) == CX_OK && process_live_count(loop) == 0);
     // The same when it is asked to stop.
     CHECK(start(&c, s, loop, root, "silent") && c.state == LSP_READY);
-    CHECK(lsp_definition(&c, uri, (LspPosition){3, 0}, on_locations, s) == CX_OK);
+    CHECK(define(&c, uri, (LspPosition){3, 0}, s) == CX_OK);
     lsp_client_stop(&c);
     CHECK(s->answers == 1 && s->answer_status == CX_ERR_CANCELLED && c.state == LSP_STOPPING);
     CHECK(await(s, &s->states, 3) && c.state == LSP_STOPPED);
@@ -292,9 +317,9 @@ void test_client(void) {
     {
         int i;
         for (i = 0; i < LSP_PENDING_MAX; i++) {
-            CHECK(lsp_definition(&c, uri, (LspPosition){3, 0}, on_locations, s) == CX_OK);
+            CHECK(define(&c, uri, (LspPosition){3, 0}, s) == CX_OK);
         }
-        CHECK(lsp_definition(&c, uri, (LspPosition){3, 0}, on_locations, s) == CX_ERR_BUSY);
+        CHECK(define(&c, uri, (LspPosition){3, 0}, s) == CX_ERR_BUSY);
         CHECK(lsp_client_pending(&c) == LSP_PENDING_MAX && s->answers == 0);
         s->loop = NULL;
         lsp_client_destroy(&c);
@@ -304,14 +329,15 @@ void test_client(void) {
 
     // The server's own error, in its own words.
     CHECK(start(&c, s, loop, root, "error") && c.state == LSP_READY);
-    CHECK(lsp_definition(&c, uri, (LspPosition){3, 0}, on_locations, s) == CX_OK);
+    CHECK(define(&c, uri, (LspPosition){3, 0}, s) == CX_OK);
     CHECK(await(s, &s->answers, 1) && s->answer_status == CX_ERR_IO && s->location_count == 0);
     CHECK(strcmp(s->answer_error, "index not built") == 0);
     lsp_client_destroy(&c);
 
     // Places said the other way (LocationLink); what is no place is passed over.
-    CHECK(start(&c, s, loop, root, "link") && c.state == LSP_READY && c.has_definition);
-    CHECK(lsp_definition(&c, uri, (LspPosition){3, 6}, on_locations, s) == CX_OK);
+    CHECK(start(&c, s, loop, root, "link") && c.state == LSP_READY);
+    CHECK(c.can_locate[LSP_LOCATION_DEFINITION]);
+    CHECK(define(&c, uri, (LspPosition){3, 6}, s) == CX_OK);
     CHECK(await(s, &s->answers, 1) && s->answer_status == CX_OK && s->location_count == 1);
     CHECK(contains(s->location_uri[0], "a%20file.c.h"));
     CHECK(s->locations[0].range.start.line == 13 && s->locations[0].range.start.character == 6);

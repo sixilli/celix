@@ -1,10 +1,25 @@
+// POSIX, for the permission bits that celix has no call of its own to set:
+// the tests compile as strict C11, which hides them.
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "editor/document.h"
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
+#include "core/strbuf.h"
 #include "platform/file.h"
+#include "platform/os.h"
 
 #include "test.h"
 
 #define DOC_FILE "celix_test_document.tmp"
+// A directory of its own, so that a test can see everything saving leaves.
+#define DOC_DIR "celix_test_document_dir"
+#define DOC_NAME "x"
 
 static bool text_is(Arena *scratch, const Document *d, Str want) {
     return test_rope_is(scratch, d->text, want);
@@ -28,7 +43,7 @@ static void test_document_editing(Arena *scratch, RopePool *pool) {
     Selection sel;
     Range r;
 
-    CHECK(document_init(&d, pool, 0) == CX_OK);
+    CHECK(document_init(&d, pool, DOCUMENT_HISTORY_SIZE, 0) == CX_OK);
     CHECK(d.text.len == 0 && d.path.len == 0);
     CHECK(d.selection.len == 1 && range_eq(d.selection.items[0], range_point(0)));
     CHECK(!document_is_modified(&d));
@@ -116,8 +131,8 @@ static void test_document_files(Arena *scratch, RopePool *pool) {
     test_remove_file(scratch, S(DOC_FILE));
 
     // Saving with no file name is refused.
-    CHECK(document_init(&d, pool, 0) == CX_OK);
-    CHECK(document_save(&d, scratch, 1, &err) == CX_ERR_INVALID_ARG);
+    CHECK(document_init(&d, pool, DOCUMENT_HISTORY_SIZE, 0) == CX_OK);
+    CHECK(document_save(&d, scratch, 1, false, &err) == CX_ERR_INVALID_ARG);
 
     // Opening a file that does not exist yet: an empty document that knows
     // its name, and saving creates the file.
@@ -125,14 +140,13 @@ static void test_document_files(Arena *scratch, RopePool *pool) {
     CHECK(str_eq(d.path, S(DOC_FILE)) && d.text.len == 0);
     CHECK(edit(&d, scratch, 0, 0, S("line one\nline two\n")) == CX_OK);
     CHECK(document_is_modified(&d));
-    CHECK(document_save(&d, scratch, 5, &err) == CX_OK);
+    CHECK(document_save(&d, scratch, 5, false, &err) == CX_OK);
     CHECK(!document_is_modified(&d));
     CHECK(test_file_is(scratch, S(DOC_FILE), S("line one\nline two\n")));
-    CHECK(!file_exists(scratch, S(DOC_FILE ".celix-tmp"))); // no stray temporary
     document_destroy(&d);
 
     // Loading it back.
-    CHECK(document_init(&d, pool, 0) == CX_OK);
+    CHECK(document_init(&d, pool, DOCUMENT_HISTORY_SIZE, 0) == CX_OK);
     CHECK(document_load(&d, scratch, S(DOC_FILE), 0, &err) == CX_OK);
     CHECK(text_is(scratch, &d, S("line one\nline two\n")));
     CHECK(!document_is_modified(&d));
@@ -148,7 +162,7 @@ static void test_document_files(Arena *scratch, RopePool *pool) {
     CHECK(!document_is_modified(&d));
     CHECK(document_history_move(&d, scratch, 12, HISTORY_REDO, 1, &moved) == CX_OK && moved);
     CHECK(document_is_modified(&d));
-    CHECK(document_save(&d, scratch, 13, &err) == CX_OK);
+    CHECK(document_save(&d, scratch, 13, false, &err) == CX_OK);
     CHECK(!document_is_modified(&d));
     CHECK(test_file_is(scratch, S(DOC_FILE), S("LINE one\nline two\n")));
     CHECK(document_history_move(&d, scratch, 14, HISTORY_UNDO, 1, &moved) == CX_OK && moved);
@@ -166,14 +180,14 @@ static void test_document_files(Arena *scratch, RopePool *pool) {
         TextEdit e;
         CHECK(big != NULL);
         for (i = 0; big && i < BIG; i++) big[i] = (u8)(test_rand(&seed) % 13 == 0 ? '\n' : 'a' + i % 26);
-        CHECK(document_init(&d, pool, 0) == CX_OK);
+        CHECK(document_init(&d, pool, DOCUMENT_HISTORY_SIZE, 0) == CX_OK);
         CHECK(document_load(&d, scratch, S(DOC_FILE), 0, &err) == CX_OK);
         e = (TextEdit){0, d.text.len, (Str){big, BIG}};
         CHECK(changeset_from_edits(scratch, d.text.len, &e, 1, &t.changes) == CX_OK);
         CHECK(document_apply(&d, &t) == CX_OK);
-        CHECK(document_save(&d, scratch, 1, &err) == CX_OK);
+        CHECK(document_save(&d, scratch, 1, false, &err) == CX_OK);
         document_destroy(&d);
-        CHECK(document_init(&d, pool, 0) == CX_OK);
+        CHECK(document_init(&d, pool, DOCUMENT_HISTORY_SIZE, 0) == CX_OK);
         CHECK(document_load(&d, scratch, S(DOC_FILE), 0, &err) == CX_OK);
         CHECK(d.text.len == BIG && rope_validate(d.text));
         CHECK(big && text_is(scratch, &d, (Str){big, BIG}));
@@ -182,6 +196,331 @@ static void test_document_files(Arena *scratch, RopePool *pool) {
     }
 
     CHECK(file_remove(scratch, S(DOC_FILE)) == CX_OK);
+}
+
+// Reading the file again: the text is replaced as one undo step, the cursor
+// stays put where it can, and the file is the document's own again.
+static void test_document_reload(Arena *scratch, RopePool *pool) {
+    ArenaMark mark = arena_mark(scratch);
+    Document d;
+    Err err = {0};
+    FileStat disk;
+    Selection at;
+    Rope replayed;
+    bool moved = false;
+
+    CHECK(test_write_file(scratch, S(DOC_FILE), S("one\ntwo\nthree\n")));
+    CHECK(document_init(&d, pool, DOCUMENT_HISTORY_SIZE, 0) == CX_OK);
+    CHECK(document_reload(&d, scratch, 1, &err) == CX_ERR_INVALID_ARG);
+    CHECK(document_load(&d, scratch, S(DOC_FILE), 0, &err) == CX_OK);
+    CHECK(document_track_changes(&d) == CX_OK);
+    CHECK(selection_point(scratch, 6, &at) == CX_OK && document_set_selection(&d, &at) == CX_OK);
+
+    // Unsaved edits and a file changed elsewhere: the file wins, and undo
+    // brings the edits back.
+    CHECK(edit(&d, scratch, 0, 0, S("X")) == CX_OK);
+    CHECK(test_write_file(scratch, S(DOC_FILE), S("uno\ndos\ntres\ncuatro\n")));
+    CHECK(document_reload(&d, scratch, 2, &err) == CX_OK);
+    CHECK(text_is(scratch, &d, S("uno\ndos\ntres\ncuatro\n")));
+    CHECK(!document_is_modified(&d) && d.selection.len == 1);
+    CHECK(range_eq(d.selection.items[0], range_point(6))); // line 1, column 2
+    CHECK(file_stat(scratch, S(DOC_FILE), &disk) == CX_OK && d.disk_known && d.disk_exists);
+    CHECK(d.disk.size == disk.size && d.disk.mtime_ns == disk.mtime_ns);
+    CHECK(d.has_untold && !d.untold_lost);
+    CHECK(changeset_apply(&d.untold, d.untold_base, &replayed) == CX_OK);
+    CHECK(test_rope_is(scratch, replayed, S("uno\ndos\ntres\ncuatro\n")));
+    rope_release(&replayed);
+    CHECK(document_history_move(&d, scratch, 3, HISTORY_UNDO, 1, &moved) == CX_OK && moved);
+    CHECK(text_is(scratch, &d, S("Xone\ntwo\nthree\n")) && document_is_modified(&d));
+    CHECK(document_history_move(&d, scratch, 4, HISTORY_REDO, 1, &moved) == CX_OK && moved);
+    CHECK(text_is(scratch, &d, S("uno\ndos\ntres\ncuatro\n")) && !document_is_modified(&d));
+
+    // The file is the document's own again: saving is not refused.
+    CHECK(edit(&d, scratch, 0, 0, S("!")) == CX_OK);
+    CHECK(document_save(&d, scratch, 5, false, &err) == CX_OK);
+
+    // Reading what is already there is not a step of its own.
+    {
+        isize steps = d.history.len;
+        CHECK(document_reload(&d, scratch, 6, &err) == CX_OK && d.history.len == steps);
+        CHECK(!document_is_modified(&d));
+    }
+
+    // A shorter file: the nearest line and column that exist. Emptied: the
+    // start. Not a character's middle: the column is a byte count.
+    CHECK(selection_point(scratch, 14, &at) == CX_OK && document_set_selection(&d, &at) == CX_OK);
+    CHECK(test_write_file(scratch, S(DOC_FILE), S("\xC3\xA9\xC3\xA9\nx\n")));
+    CHECK(document_reload(&d, scratch, 7, &err) == CX_OK);
+    CHECK(range_eq(d.selection.items[0], range_point(7))); // the empty last line
+    CHECK(selection_point(scratch, 3, &at) == CX_OK && document_set_selection(&d, &at) == CX_OK);
+    CHECK(test_write_file(scratch, S(DOC_FILE), S("\xC3\xA9\xC3\xA9\xC3\xA9\n")));
+    CHECK(document_reload(&d, scratch, 8, &err) == CX_OK);
+    CHECK(range_eq(d.selection.items[0], range_point(2))); // not into the middle of a letter
+    CHECK(test_write_file(scratch, S(DOC_FILE), S("")));
+    CHECK(document_reload(&d, scratch, 9, &err) == CX_OK);
+    CHECK(d.text.len == 0 && range_eq(d.selection.items[0], range_point(0)));
+
+    // A file that has gone: an error that names it, and nothing changed.
+    CHECK(edit(&d, scratch, 0, 0, S("kept")) == CX_OK);
+    CHECK(file_remove(scratch, S(DOC_FILE)) == CX_OK);
+    CHECK(document_reload(&d, scratch, 10, &err) == CX_ERR_NOT_FOUND);
+    CHECK(strstr(err.msg, DOC_FILE) != NULL && text_is(scratch, &d, S("kept")));
+    CHECK(document_is_modified(&d));
+
+    document_destroy(&d);
+    arena_rewind(mark);
+}
+
+// Saving leaves alone what is not the document's: other files beside it,
+// the file's permissions, and a file someone else has changed since.
+static void test_document_safe_save(Arena *scratch, RopePool *pool) {
+    ArenaMark mark = arena_mark(scratch);
+    Document d;
+    Err err = {0};
+    DirList list;
+    StrBuf taken;
+    Str content;
+
+    // The name this process tries first for its temporary file.
+    strbuf_init(&taken, scratch);
+    CHECK(strbuf_appendf(&taken, DOC_DIR "/" DOC_NAME ".celix-%u-0.tmp",
+                         (u32)os_process_id()) == CX_OK);
+
+    test_remove_file(scratch, S(DOC_DIR "/" DOC_NAME));
+    test_remove_file(scratch, S(DOC_DIR "/" DOC_NAME ".celix-tmp"));
+    test_remove_file(scratch, strbuf_str(&taken));
+    if (dir_exists(scratch, S(DOC_DIR))) CHECK(dir_remove(scratch, S(DOC_DIR)) == CX_OK);
+    CHECK(dir_create(scratch, S(DOC_DIR)) == CX_OK);
+
+    // Files with the names of temporary files, the one an older celix used
+    // and the one this save tries first, are someone's files: they survive,
+    // and nothing else is left beside them.
+    CHECK(test_write_file(scratch, S(DOC_DIR "/" DOC_NAME ".celix-tmp"), S("precious")));
+    CHECK(test_write_file(scratch, strbuf_str(&taken), S("taken")));
+    CHECK(document_init(&d, pool, DOCUMENT_HISTORY_SIZE, 0) == CX_OK);
+    CHECK(document_load(&d, scratch, S(DOC_DIR "/" DOC_NAME), 0, &err) == CX_ERR_NOT_FOUND);
+    CHECK(edit(&d, scratch, 0, 0, S("saved")) == CX_OK);
+    CHECK(document_save(&d, scratch, 1, false, &err) == CX_OK);
+    CHECK(test_file_is(scratch, S(DOC_DIR "/" DOC_NAME), S("saved")));
+    CHECK(test_file_is(scratch, S(DOC_DIR "/" DOC_NAME ".celix-tmp"), S("precious")));
+    CHECK(test_file_is(scratch, strbuf_str(&taken), S("taken")));
+    CHECK(dir_read(scratch, S(DOC_DIR), &list, &err) == CX_OK && list.len == 3);
+    CHECK(file_remove(scratch, S(DOC_DIR "/" DOC_NAME ".celix-tmp")) == CX_OK);
+    CHECK(file_remove(scratch, strbuf_str(&taken)) == CX_OK);
+    document_destroy(&d);
+
+#ifndef _WIN32
+    // The file keeps its permissions: an executable stays executable, a
+    // private file stays private. Some file systems (a Windows drive seen
+    // from WSL, say) keep no permission bits, and there it cannot be seen.
+    {
+        static const mode_t modes[] = {0755, 0600};
+        usize i;
+        for (i = 0; i < sizeof modes / sizeof modes[0]; i++) {
+            struct stat sb;
+            CHECK(chmod(DOC_DIR "/" DOC_NAME, modes[i]) == 0);
+            if (stat(DOC_DIR "/" DOC_NAME, &sb) != 0 || (sb.st_mode & 07777) != modes[i]) {
+                fprintf(stderr, "  (this file system keeps no permission bits: keeping them "
+                                "on save not tested)\n");
+                break;
+            }
+            CHECK(document_init(&d, pool, DOCUMENT_HISTORY_SIZE, 0) == CX_OK);
+            CHECK(document_load(&d, scratch, S(DOC_DIR "/" DOC_NAME), 0, &err) == CX_OK);
+            CHECK(edit(&d, scratch, 0, 0, S("x")) == CX_OK);
+            CHECK(document_save(&d, scratch, 1, false, &err) == CX_OK);
+            CHECK(stat(DOC_DIR "/" DOC_NAME, &sb) == 0 && (sb.st_mode & 07777) == modes[i]);
+            document_destroy(&d);
+        }
+    }
+#endif
+
+    // Another program rewrites the file after it was read: saving would
+    // destroy that, so it is refused, and the file is left as it is, until
+    // the save is forced. After that the file is the document's again.
+    CHECK(test_write_file(scratch, S(DOC_DIR "/" DOC_NAME), S("one")));
+    CHECK(document_init(&d, pool, DOCUMENT_HISTORY_SIZE, 0) == CX_OK);
+    CHECK(document_load(&d, scratch, S(DOC_DIR "/" DOC_NAME), 0, &err) == CX_OK);
+    CHECK(edit(&d, scratch, 3, 3, S(" two")) == CX_OK);
+    CHECK(test_write_file(scratch, S(DOC_DIR "/" DOC_NAME), S("changed elsewhere")));
+    CHECK(document_save(&d, scratch, 1, false, &err) == CX_ERR_CHANGED);
+    CHECK(strstr(err.msg, DOC_DIR "/" DOC_NAME) != NULL);
+    CHECK(test_read_file(scratch, S(DOC_DIR "/" DOC_NAME), &content) &&
+          str_eq(content, S("changed elsewhere")));
+    CHECK(document_is_modified(&d));
+    CHECK(document_save(&d, scratch, 2, true, &err) == CX_OK);
+    CHECK(test_file_is(scratch, S(DOC_DIR "/" DOC_NAME), S("one two")));
+    CHECK(edit(&d, scratch, 7, 7, S(" three")) == CX_OK);
+    CHECK(document_save(&d, scratch, 3, false, &err) == CX_OK);
+    CHECK(test_file_is(scratch, S(DOC_DIR "/" DOC_NAME), S("one two three")));
+    document_destroy(&d);
+
+    // A file that was not there when the document was opened, and has been
+    // made since, is someone else's too.
+    CHECK(file_remove(scratch, S(DOC_DIR "/" DOC_NAME)) == CX_OK);
+    CHECK(document_init(&d, pool, DOCUMENT_HISTORY_SIZE, 0) == CX_OK);
+    CHECK(document_load(&d, scratch, S(DOC_DIR "/" DOC_NAME), 0, &err) == CX_ERR_NOT_FOUND);
+    CHECK(edit(&d, scratch, 0, 0, S("mine")) == CX_OK);
+    CHECK(test_write_file(scratch, S(DOC_DIR "/" DOC_NAME), S("theirs")));
+    CHECK(document_save(&d, scratch, 1, false, &err) == CX_ERR_CHANGED);
+    CHECK(test_file_is(scratch, S(DOC_DIR "/" DOC_NAME), S("theirs")));
+    document_destroy(&d);
+
+    // A file that may not be written is not, until the save is forced; it
+    // is still read-only afterwards. Where the user or the file system
+    // cannot refuse, this cannot be seen.
+    {
+        FileStat stat;
+        CHECK(test_write_file(scratch, S(DOC_DIR "/" DOC_NAME), S("locked")));
+        CHECK(document_init(&d, pool, DOCUMENT_HISTORY_SIZE, 0) == CX_OK);
+        CHECK(document_load(&d, scratch, S(DOC_DIR "/" DOC_NAME), 0, &err) == CX_OK);
+        CHECK(edit(&d, scratch, 0, 0, S("un")) == CX_OK);
+        if (test_set_writable(scratch, S(DOC_DIR "/" DOC_NAME), false) &&
+            file_stat(scratch, S(DOC_DIR "/" DOC_NAME), &stat) == CX_OK && !stat.writable) {
+            CHECK(document_save(&d, scratch, 1, false, &err) == CX_ERR_READ_ONLY);
+            CHECK(strstr(err.msg, DOC_DIR "/" DOC_NAME) != NULL);
+            CHECK(test_file_is(scratch, S(DOC_DIR "/" DOC_NAME), S("locked")));
+            CHECK(document_is_modified(&d));
+            CHECK(document_save(&d, scratch, 2, true, &err) == CX_OK && !d.saved_in_place);
+            CHECK(test_file_is(scratch, S(DOC_DIR "/" DOC_NAME), S("unlocked")));
+            CHECK(file_stat(scratch, S(DOC_DIR "/" DOC_NAME), &stat) == CX_OK && !stat.writable);
+        } else {
+            fprintf(stderr, "  (cannot make a file read-only here: refusing to write one "
+                            "not tested)\n");
+        }
+        CHECK(test_set_writable(scratch, S(DOC_DIR "/" DOC_NAME), true));
+        document_destroy(&d);
+    }
+
+    // Where a new file cannot be put in the old one's place, the old one is
+    // written in place when it may be: a directory that takes no new files
+    // (POSIX), a file another program holds open in a way that stops it
+    // being replaced (Windows). Nothing else is left in the directory.
+    {
+        FileStat stat;
+        Status st;
+        bool blocked;
+        void *held = NULL;
+        CHECK(test_write_file(scratch, S(DOC_DIR "/" DOC_NAME), S("old")));
+        CHECK(document_init(&d, pool, DOCUMENT_HISTORY_SIZE, 0) == CX_OK);
+        CHECK(document_load(&d, scratch, S(DOC_DIR "/" DOC_NAME), 0, &err) == CX_OK);
+        CHECK(edit(&d, scratch, 3, 3, S(" new")) == CX_OK);
+#ifdef _WIN32
+        held = test_hold_file(scratch, S(DOC_DIR "/" DOC_NAME));
+        blocked = held != NULL;
+#else
+        blocked = test_set_writable(scratch, S(DOC_DIR), false);
+#endif
+        st = document_save(&d, scratch, 1, false, &err);
+        test_release_file(held);
+#ifndef _WIN32
+        CHECK(test_set_writable(scratch, S(DOC_DIR), true));
+#endif
+        CHECK(st == CX_OK);
+        if (blocked && d.saved_in_place) {
+            CHECK(test_file_is(scratch, S(DOC_DIR "/" DOC_NAME), S("old new")));
+            CHECK(!document_is_modified(&d));
+            CHECK(file_stat(scratch, S(DOC_DIR "/" DOC_NAME), &stat) == CX_OK);
+            CHECK(d.disk.size == stat.size && d.disk.mtime_ns == stat.mtime_ns);
+            CHECK(dir_read(scratch, S(DOC_DIR), &list, &err) == CX_OK && list.len == 1);
+        } else {
+            fprintf(stderr, "  (this user or file system lets a new file in, or the "
+                            "file cannot be held: writing in place not tested)\n");
+        }
+        document_destroy(&d);
+    }
+
+#ifndef _WIN32
+    // Not when writing in place would fail too: a file and a directory that
+    // both refuse. The message names the file, not a temporary one.
+    {
+        FileStat stat;
+        CHECK(test_write_file(scratch, S(DOC_DIR "/" DOC_NAME), S("old")));
+        CHECK(document_init(&d, pool, DOCUMENT_HISTORY_SIZE, 0) == CX_OK);
+        CHECK(document_load(&d, scratch, S(DOC_DIR "/" DOC_NAME), 0, &err) == CX_OK);
+        CHECK(edit(&d, scratch, 3, 3, S(" new")) == CX_OK);
+        bool refused = test_set_writable(scratch, S(DOC_DIR "/" DOC_NAME), false) &&
+                       test_set_writable(scratch, S(DOC_DIR), false) &&
+                       file_stat(scratch, S(DOC_DIR "/" DOC_NAME), &stat) == CX_OK &&
+                       !stat.writable && !test_write_file(scratch, S(DOC_DIR "/probe"), S("x"));
+        test_remove_file(scratch, S(DOC_DIR "/probe"));
+        if (refused) {
+            CHECK(document_save(&d, scratch, 1, true, &err) != CX_OK);
+            CHECK(strstr(err.msg, DOC_DIR "/" DOC_NAME) != NULL && strstr(err.msg, "celix-") == NULL);
+            CHECK(!d.saved_in_place && document_is_modified(&d));
+            CHECK(test_file_is(scratch, S(DOC_DIR "/" DOC_NAME), S("old")));
+            CHECK(dir_read(scratch, S(DOC_DIR), &list, &err) == CX_OK && list.len == 1);
+        }
+        CHECK(test_set_writable(scratch, S(DOC_DIR), true));
+        CHECK(test_set_writable(scratch, S(DOC_DIR "/" DOC_NAME), true));
+        document_destroy(&d);
+    }
+#endif
+
+    CHECK(file_remove(scratch, S(DOC_DIR "/" DOC_NAME)) == CX_OK);
+    CHECK(dir_remove(scratch, S(DOC_DIR)) == CX_OK);
+    arena_rewind(mark);
+}
+
+// The history has a fixed size. Once it is full the older steps go, and
+// editing, undo and saving carry on. A small history stands in for a full
+// gigabyte.
+static void test_document_full_history(Arena *scratch, RopePool *pool) {
+    enum { BIG = 100 * 1024 };
+    ArenaMark mark = arena_mark(scratch);
+    Document d;
+    Err err = {0};
+    bool moved = false, ok = true;
+    isize i, steps;
+    i64 now = 1;
+    Str content;
+    u8 *big;
+
+    test_remove_file(scratch, S(DOC_FILE));
+    CHECK(document_init(&d, pool, KB(64), 0) == CX_OK);
+    CHECK(document_load(&d, scratch, S(DOC_FILE), 0, &err) == CX_ERR_NOT_FOUND);
+    CHECK(edit(&d, scratch, 0, 0, S("x")) == CX_OK);
+    CHECK(document_save(&d, scratch, now, false, &err) == CX_OK);
+
+    // One character a step, until the history has had to make room.
+    for (steps = 0; ok && steps < 100000 && d.history_drops == 0; steps++) {
+        ok = edit(&d, scratch, d.text.len, d.text.len, S("a")) == CX_OK &&
+             document_commit(&d, ++now) == CX_OK;
+    }
+    CHECK(ok && d.history_drops == 1);
+    for (i = 0; ok && i < 3; i++) {
+        ok = edit(&d, scratch, d.text.len, d.text.len, S("b")) == CX_OK &&
+             document_commit(&d, ++now) == CX_OK;
+    }
+    CHECK(ok && d.text.len == 1 + steps + 3);
+
+    // Undo reaches back to the text before the step that made room, and no
+    // further. That text was never saved, though the first revision now
+    // holds it: the document is still modified there.
+    for (i = 0; ok && i < 4; i++) {
+        ok = document_history_move(&d, scratch, ++now, HISTORY_UNDO, 1, &moved) == CX_OK && moved;
+    }
+    CHECK(ok && d.text.len == steps);
+    CHECK(document_history_move(&d, scratch, ++now, HISTORY_UNDO, 1, &moved) == CX_OK && !moved);
+    CHECK(document_is_modified(&d));
+    CHECK(document_history_move(&d, scratch, ++now, HISTORY_LATER, 4, &moved) == CX_OK && moved);
+    CHECK(d.text.len == 1 + steps + 3);
+    CHECK(document_save(&d, scratch, ++now, false, &err) == CX_OK && !document_is_modified(&d));
+    CHECK(test_read_file(scratch, S(DOC_FILE), &content) && content.len == 1 + steps + 3);
+
+    // One step too big for the whole history: it is made, and nothing
+    // before it can be undone.
+    big = arena_push(scratch, BIG, 1);
+    CHECK(big != NULL);
+    if (big) memset(big, 'z', BIG);
+    CHECK(big && edit(&d, scratch, 0, 0, (Str){big, BIG}) == CX_OK);
+    CHECK(document_commit(&d, ++now) == CX_OK && d.history_drops == 2);
+    CHECK(d.text.len == BIG + 1 + steps + 3 && document_is_modified(&d));
+    CHECK(document_history_move(&d, scratch, ++now, HISTORY_UNDO, 1, &moved) == CX_OK && !moved);
+    CHECK(document_save(&d, scratch, ++now, false, &err) == CX_OK && !document_is_modified(&d));
+
+    document_destroy(&d);
+    CHECK(file_remove(scratch, S(DOC_FILE)) == CX_OK);
+    arena_rewind(mark);
 }
 
 void test_document(void) {
@@ -194,6 +533,9 @@ void test_document(void) {
 
     test_document_editing(&scratch, &pool);
     test_document_files(&scratch, &pool);
+    test_document_reload(&scratch, &pool);
+    test_document_safe_save(&scratch, &pool);
+    test_document_full_history(&scratch, &pool);
 
     CHECK(rope_pool_live_nodes(&pool) == 0);
     rope_pool_destroy(&pool);

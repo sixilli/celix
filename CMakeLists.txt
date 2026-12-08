@@ -403,6 +403,7 @@ enable_testing()
 add_executable(celix_tests
   tests/test_main.c
   tests/test_util.c
+  tests/test_util_os.c
   tests/base/test_base.c
   tests/mem/test_arena.c
   tests/mem/test_pool.c

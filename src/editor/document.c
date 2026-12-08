@@ -1,11 +1,15 @@
 #include "editor/document.h"
 
 #include "core/str.h"
+#include "core/strbuf.h"
+#include "core/utf8.h"
+#include "editor/cursor.h"
 #include "platform/file.h"
+#include "platform/os.h"
 
 #define DOCUMENT_READ_CHUNK KB(64)
 
-Status document_init(Document *d, RopePool *ropes, i64 now_ms) {
+Status document_init(Document *d, RopePool *ropes, usize history_size, i64 now_ms) {
     Status st;
     *d = (Document){0};
     d->ropes = ropes;
@@ -15,7 +19,7 @@ Status document_init(Document *d, RopePool *ropes, i64 now_ms) {
     syntax_init(&d->syntax, NULL);
 
     st = arena_init(&d->meta, KB(64));
-    if (st == CX_OK) st = arena_init(&d->history_arena, GB(1));
+    if (st == CX_OK) st = arena_init(&d->history_arena, history_size);
     if (st == CX_OK) st = arena_init(&d->selection_arena[0], MB(64));
     if (st == CX_OK) st = arena_init(&d->selection_arena[1], MB(64));
     if (st == CX_OK) st = arena_init(&d->pending_arena[0], MB(256));
@@ -52,15 +56,26 @@ Status document_load(Document *d, Arena *scratch, Str path, i64 now_ms, Err *err
     RopeBuilder builder;
     File file = {0};
     Rope text = rope_empty(d->ropes);
+    FileStat disk;
+    Status found;
     u8 *chunk;
     Status st;
 
     // The path first, so that a missing file can still be created on save.
+    d->disk_known = false;
     arena_reset(&d->meta);
     st = str_copy(&d->meta, path, &d->path);
     if (st != CX_OK) return ERR(err, st, "cannot remember the path");
 
+    // Looked at before reading: if another program writes the file in
+    // between, what is recorded is older than what is read, and the next
+    // save stops to ask rather than overwriting.
+    found = file_stat(scratch, path, &disk);
     st = file_open(scratch, path, FILE_READ, &file, err);
+    if (st == CX_ERR_NOT_FOUND) {
+        d->disk_known = true;
+        d->disk_exists = false;
+    }
     if (st != CX_OK) return st;
 
     rope_builder_init(&builder, d->ropes);
@@ -104,6 +119,9 @@ Status document_load(Document *d, Arena *scratch, Str path, i64 now_ms, Err *err
         d->untold_lost = true;
     }
     d->saved_revision = 0;
+    d->disk_known = found == CX_OK || found == CX_ERR_NOT_FOUND;
+    d->disk_exists = found == CX_OK;
+    d->disk = disk;
     d->selection_slot = 0;
     arena_reset(&d->selection_arena[0]);
     return selection_point(&d->selection_arena[0], 0, &d->selection);
@@ -117,7 +135,6 @@ void document_set_language(Document *d, Language *language) {
 
 Status document_set_path(Document *d, Str path) {
     Str copy;
-    ASSERT(path.len > 0);
     // Copy before resetting: `path` may be the document's own.
     {
         Arena *idle = &d->selection_arena[1 - d->selection_slot];
@@ -128,6 +145,7 @@ Status document_set_path(Document *d, Str path) {
         arena_reset(idle);
     }
     d->saved_revision = -1; // no revision is known to match the new file
+    d->disk_known = false;
     return CX_OK;
 }
 
@@ -240,11 +258,35 @@ Status document_set_selection(Document *d, const Selection *selection) {
     return CX_OK;
 }
 
+// A history with no room left for the step is dropped and started again
+// from the text before the step, with the step as its one revision; if even
+// that does not fit, from the text as it is now. So the step is never lost
+// for want of room, and each drop is counted in `history_drops`. Starting
+// again cannot fail: resetting the arena keeps its memory committed, and the
+// first revision fitted before. The saved revision survives only where it
+// is the new first one. On any other failure the edits stay pending, to be
+// recorded by a later commit.
 Status document_commit(Document *d, i64 now_ms) {
+    Status st;
     if (!d->has_pending) return CX_OK;
-    // If this fails the edits stay pending, to be recorded by a later commit.
-    TRY(history_commit(&d->history, &d->pending, d->pending_base, &d->pending_before,
-                       &d->selection, now_ms));
+    st = history_commit(&d->history, &d->pending, d->pending_base, &d->pending_before,
+                        &d->selection, now_ms);
+    if (st == CX_ERR_OOM) {
+        bool saved_before = d->saved_revision == d->history.current;
+        d->history_drops++;
+        arena_reset(&d->history_arena);
+        TRY(history_init(&d->history, &d->history_arena, d->pending_base.len, now_ms));
+        d->saved_revision = saved_before ? 0 : -1;
+        st = history_commit(&d->history, &d->pending, d->pending_base, &d->pending_before,
+                            &d->selection, now_ms);
+        if (st == CX_ERR_OOM) {
+            arena_reset(&d->history_arena);
+            TRY(history_init(&d->history, &d->history_arena, d->text.len, now_ms));
+            d->saved_revision = -1;
+            st = CX_OK;
+        }
+    }
+    TRY(st);
     rope_release(&d->pending_base);
     d->pending = (ChangeSet){0};
     d->pending_before = (Selection){0};
@@ -308,45 +350,196 @@ bool document_is_modified(const Document *d) {
     return d->has_pending || d->history.current != d->saved_revision;
 }
 
-Status document_save(Document *d, Arena *scratch, i64 now_ms, Err *err) {
+Status document_reload(Document *d, Arena *scratch, i64 now_ms, Err *err) {
     ArenaMark mark = arena_mark(scratch);
-    File file = {0};
+    FileStat disk;
+    Str bytes;
     RopeIter it;
-    Str chunk, temp_path;
+    Str chunk;
     isize chunk_start;
-    Status st;
+    bool unchanged;
+    Status found, st;
 
     if (d->path.len == 0) return ERR(err, CX_ERR_INVALID_ARG, "the document has no file name");
-    st = document_commit(d, now_ms);
-    if (st != CX_OK) return ERR(err, st, "cannot record pending edits before saving");
-
-    // Write a new file beside the old one, then swap it in. Until the swap
-    // the old file is untouched, so a failure here loses nothing.
-    st = str_concat(scratch, d->path, S(".celix-tmp"), &temp_path);
+    // Looked at before reading, as document_load does.
+    found = file_stat(scratch, d->path, &disk);
+    st = file_read_all(scratch, d->path, GB(1), &bytes, err);
     if (st != CX_OK) {
         arena_rewind(mark);
-        return ERR(err, st, "cannot build a temporary file name");
+        return st;
     }
-    st = file_open(scratch, temp_path, FILE_CREATE, &file, err);
-    if (st == CX_OK) {
-        rope_iter_init(&it, d->text, 0);
-        while (st == CX_OK && rope_iter_next(&it, &chunk, &chunk_start)) st = file_write(&file, chunk);
-        if (st == CX_OK) st = file_flush(&file);
-        file_close(&file);
+    st = document_commit(d, now_ms);
+    if (st != CX_OK) {
+        arena_rewind(mark);
+        return ERR(err, st, "cannot record pending edits before reloading");
+    }
+
+    unchanged = bytes.len == d->text.len;
+    rope_iter_init(&it, d->text, 0);
+    while (unchanged && rope_iter_next(&it, &chunk, &chunk_start)) {
+        unchanged = str_eq(chunk, (Str){bytes.ptr + chunk_start, chunk.len});
+    }
+    if (!unchanged) {
+        Transaction t = {0};
+        isize cursor = cursor_pos(d->text, selection_primary(&d->selection));
+        isize line = rope_byte_to_line(d->text, cursor);
+        isize column = cursor - rope_line_to_byte(d->text, line);
+        isize start = 0, end, at, i;
+
+        // Where the new text has that line, or its last one; and that
+        // column, or the end of the line; but not inside a character.
+        for (i = 0; i < bytes.len && line > 0; i++) {
+            if (bytes.ptr[i] != '\n') continue;
+            line--;
+            start = i + 1;
+        }
+        end = start;
+        while (end < bytes.len && bytes.ptr[end] != '\n') end++;
+        if (end > start && end < bytes.len && bytes.ptr[end - 1] == '\r') end--;
+        at = start + (column < end - start ? column : end - start);
+        while (at > start && at < bytes.len && utf8_is_continuation(bytes.ptr[at])) at--;
+
+        if (d->text.len > 0) st = changeset_delete(scratch, &t.changes, d->text.len);
+        if (st == CX_OK && bytes.len > 0) st = changeset_insert(scratch, &t.changes, bytes);
+        if (st == CX_OK) st = selection_point(scratch, at, &t.selection);
+        if (st == CX_OK) st = document_apply(d, &t);
+        if (st == CX_OK) st = document_commit(d, now_ms);
         if (st != CX_OK) {
-            st = ERR(err, st, "cannot write '%.*s': %s", (int)d->path.len,
-                     (const char *)d->path.ptr, status_name(st));
-        } else {
-            st = file_replace(scratch, temp_path, d->path, err);
+            arena_rewind(mark);
+            return ERR(err, st, "cannot reload '%.*s': %s", (int)d->path.len,
+                       (const char *)d->path.ptr, status_name(st));
+        }
+        diagnostics_clear(&d->diagnostics);
+    }
+    arena_rewind(mark);
+    d->saved_revision = d->history.current;
+    d->disk_known = found == CX_OK;
+    d->disk_exists = found == CX_OK;
+    d->disk = disk;
+    return CX_OK;
+}
+
+// Writes `text` to the open `file` and asks for it to be put on the disk.
+static Status write_text(File *file, Rope text) {
+    RopeIter it;
+    Str chunk;
+    isize chunk_start;
+    Status st = CX_OK;
+    rope_iter_init(&it, text, 0);
+    while (st == CX_OK && rope_iter_next(&it, &chunk, &chunk_start)) st = file_write(file, chunk);
+    return st == CX_OK ? file_flush(file) : st;
+}
+
+// The temporary file is named after the file, this process and an attempt
+// number, and is created only where nothing is: whatever has the name
+// already belongs to someone, perhaps another celix saving the same file.
+#define DOCUMENT_SAVE_ATTEMPTS 100
+
+// Writes a new file beside the old one, then swaps it in. Until the swap
+// the old file is untouched, so a failure here loses nothing, and no
+// temporary file is left behind. `*out_disk` is the new file's state.
+// `*out_in_place_may_work` is set when the failure was one that writing into
+// the old file could survive: no new file could be made or swapped in.
+static Status save_by_replacing(Document *d, Arena *scratch, FileStat *out_disk,
+                                bool *out_in_place_may_work, Err *err) {
+    ArenaMark mark = arena_mark(scratch);
+    File file = {0};
+    StrBuf temp_name;
+    Str temp_path = {0};
+    i32 attempt;
+    Status st = CX_ERR_EXISTS;
+
+    *out_in_place_may_work = false;
+    strbuf_init(&temp_name, scratch);
+    for (attempt = 0; st == CX_ERR_EXISTS && attempt < DOCUMENT_SAVE_ATTEMPTS; attempt++) {
+        strbuf_clear(&temp_name);
+        st = strbuf_appendf(&temp_name, "%.*s.celix-%u-%d.tmp", (int)d->path.len,
+                            (const char *)d->path.ptr, (u32)os_process_id(), (int)attempt);
+        if (st != CX_OK) break;
+        temp_path = strbuf_str(&temp_name);
+        st = file_open(scratch, temp_path, FILE_CREATE_NEW, &file, NULL);
+    }
+    if (st != CX_OK) {
+        *out_in_place_may_work = st == CX_ERR_ACCESS;
+    } else {
+        // The permissions first, so that a private file's text is never in
+        // a file others may read. A new file has the system's defaults.
+        st = file_copy_permissions(scratch, d->path, &file, NULL);
+        if (st == CX_ERR_NOT_FOUND) st = CX_OK;
+        if (st == CX_OK) st = write_text(&file, d->text);
+        file_close(&file);
+        // Asked once the file is closed, and before the swap, which
+        // keeps the time: then it is this file's, whoever writes next.
+        if (st == CX_OK) st = file_stat(scratch, temp_path, out_disk);
+        if (st == CX_OK) {
+            st = file_replace(scratch, temp_path, d->path, NULL);
+            *out_in_place_may_work = st == CX_ERR_ACCESS || st == CX_ERR_BUSY;
         }
         if (st != CX_OK) {
-            // Leave no stray temporary file behind; the save has already
-            // failed, so this is best effort.
+            // The save has already failed; removing what is left is best effort.
             Status cleanup = file_remove(scratch, temp_path);
             (void)cleanup;
         }
     }
     arena_rewind(mark);
-    if (st == CX_OK) d->saved_revision = d->history.current;
-    return st;
+    if (st != CX_OK) {
+        return ERR(err, st, "cannot write '%.*s': %s", (int)d->path.len,
+                   (const char *)d->path.ptr, status_name(st));
+    }
+    return CX_OK;
+}
+
+Status document_save(Document *d, Arena *scratch, i64 now_ms, bool force, Err *err) {
+    ArenaMark mark = arena_mark(scratch);
+    FileStat disk = {0}, now;
+    bool in_place_may_work;
+    Status st;
+
+    d->saved_in_place = false;
+    if (d->path.len == 0) return ERR(err, CX_ERR_INVALID_ARG, "the document has no file name");
+    st = document_commit(d, now_ms);
+    if (st != CX_OK) return ERR(err, st, "cannot record pending edits before saving");
+
+    if (!force) {
+        st = file_stat(scratch, d->path, &disk);
+        if (st == CX_OK && d->disk_known &&
+            (!d->disk_exists || disk.size != d->disk.size || disk.mtime_ns != d->disk.mtime_ns)) {
+            return ERR(err, CX_ERR_CHANGED,
+                       "'%.*s' has changed on disk since it was last read or written",
+                       (int)d->path.len, (const char *)d->path.ptr);
+        }
+        if (st == CX_OK && !disk.writable) {
+            return ERR(err, CX_ERR_READ_ONLY, "%.*s is read-only", (int)d->path.len,
+                       (const char *)d->path.ptr);
+        }
+        if (d->disk_known && st != CX_OK && st != CX_ERR_NOT_FOUND) {
+            return ERR(err, st, "cannot look at '%.*s': %s", (int)d->path.len,
+                       (const char *)d->path.ptr, status_name(st));
+        }
+    }
+
+    st = save_by_replacing(d, scratch, &disk, &in_place_may_work, err);
+    if (st != CX_OK && in_place_may_work && file_stat(scratch, d->path, &now) == CX_OK &&
+        now.writable) {
+        File file = {0};
+        st = file_open(scratch, d->path, FILE_CREATE, &file, NULL);
+        if (st == CX_OK) st = write_text(&file, d->text);
+        file_close(&file);
+        if (st == CX_OK) st = file_stat(scratch, d->path, &disk);
+        if (st != CX_OK) {
+            arena_rewind(mark);
+            return ERR(err, st, "cannot write '%.*s': %s", (int)d->path.len,
+                       (const char *)d->path.ptr, status_name(st));
+        }
+        d->saved_in_place = true;
+    } else if (st != CX_OK) {
+        arena_rewind(mark);
+        return st;
+    }
+    arena_rewind(mark);
+    d->saved_revision = d->history.current;
+    d->disk_known = true;
+    d->disk_exists = true;
+    d->disk = disk;
+    return CX_OK;
 }

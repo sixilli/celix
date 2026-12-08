@@ -154,8 +154,8 @@ static inline bool draw(Fixture *f, Grid *g, ViewCursor *cursor) {
 // Where the primary cursor's character was drawn, found by its style.
 // False if it is not on screen.
 static inline bool find_cursor(Fixture *f, const Grid *g, i32 *out_x, i32 *out_y) {
-    i32 x, y;
-    for (y = 0; y < editor_view_height(&f->ed); y++) {
+    i32 x, y, end = editor_view_top(&f->ed) + editor_view_height(&f->ed);
+    for (y = editor_view_top(&f->ed); y < end; y++) {
         for (x = 0; x < g->width; x++) {
             if (style_eq(grid_cell_const(g, x, y)->style, f->ed.theme.cursor)) {
                 *out_x = x;

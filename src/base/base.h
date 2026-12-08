@@ -88,6 +88,8 @@ typedef enum Status {
     CX_ERR_EXISTS,    // already exists
     CX_ERR_CANCELLED, // stopped on request before finishing
     CX_ERR_BUSY,      // in use, or not possible right now
+    CX_ERR_CHANGED,   // changed by someone else since it was last seen
+    CX_ERR_READ_ONLY, // the file may not be written
     CX_STATUS_COUNT
 } Status;
 

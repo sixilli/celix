@@ -41,6 +41,16 @@ bool test_write_file(Arena *a, Str path, Str content);
 // that is not there, or cannot be removed, is no matter to a test that is
 // only tidying up.
 void test_remove_file(Arena *a, Str path);
+// Takes away (or gives back) the right to write to the file at `path`: the
+// read-only attribute on Windows, the write bits on POSIX. On POSIX it can
+// be a directory too, to make one that takes no new files. False if that
+// cannot be done (a directory on Windows).
+bool test_set_writable(Arena *a, Str path, bool writable);
+// Windows only (NULL elsewhere, and if it cannot be done): opens the file so
+// that other programs may read and write it but not replace or delete it,
+// until released.
+void *test_hold_file(Arena *a, Str path);
+void test_release_file(void *held);
 // True if the rope holds exactly `expected`. `scratch` is left as found.
 bool test_rope_is(Arena *scratch, Rope r, Str expected);
 // True if the file at `path` holds exactly `want`. `scratch` is left as found.

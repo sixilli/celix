@@ -62,14 +62,17 @@ static Str table_key(toml_datum_t table, int i) {
 // [editor]
 // ---------------------------------------------------------------------------
 
-// A setting is a whole number within limits, or (`is_bool`) true or
-// false, which `set` is given as 1 or 0.
+// A setting is a whole number within limits; or (`is_bool`) true or
+// false, which `set` is given as 1 or 0; or (`choices`) one of a few
+// words, separated by spaces there, which `set` is given the place of,
+// counting from 0.
 typedef struct Setting {
     const char *name;
     i64 min;
     i64 max;
     void (*set)(Editor *ed, i64 value);
     bool is_bool;
+    const char *choices;
 } Setting;
 
 static void set_tab_width(Editor *ed, i64 value) {
@@ -84,12 +87,46 @@ static void set_which_key_delay(Editor *ed, i64 value) {
     ed->which_key.delay_ms = (i32)value;
 }
 
+static void set_scrolloff(Editor *ed, i64 value) {
+    ed->scrolloff = (i32)value;
+}
+
+static void set_line_number(Editor *ed, i64 value) {
+    ed->line_numbers = (ViewNumbers)value;
+}
+
+static void set_bufferline(Editor *ed, i64 value) {
+    ed->bufferline = (EditorBufferline)value;
+}
+
 // Every setting there is. The settings reference is generated from this.
+// The words of "line-number" are in the order of ViewNumbers, and those of
+// "bufferline" in the order of EditorBufferline.
 static const Setting SETTINGS[] = {
-    {"tab-width", 1, 16, set_tab_width, false},
-    {"which-key", 0, 1, set_which_key, true},
-    {"which-key-delay", 0, WHICH_KEY_DELAY_MAX_MS, set_which_key_delay, false},
+    {"tab-width", 1, 16, set_tab_width, false, NULL},
+    {"which-key", 0, 1, set_which_key, true, NULL},
+    {"which-key-delay", 0, WHICH_KEY_DELAY_MAX_MS, set_which_key_delay, false, NULL},
+    {"scrolloff", 0, 1000, set_scrolloff, false, NULL},
+    {"line-number", 0, 0, set_line_number, false, "absolute relative both"},
+    {"bufferline", 0, 0, set_bufferline, false, "multiple always never"},
 };
+
+// Gives a setting that is one of a few words the place of the word in
+// `value`, or records that it is none of them.
+static void apply_choice(Editor *ed, const Setting *setting, toml_datum_t value) {
+    Str choices = str_from_cstr(setting->choices);
+    Str given = {(const u8 *)value.u.str.ptr, value.type == TOML_STRING ? value.u.str.len : 0};
+    isize at = 0;
+    i64 place;
+    for (place = 0; value.type == TOML_STRING && at < choices.len; place++) {
+        if (str_eq(str_next_word(choices, &at), given)) {
+            setting->set(ed, place);
+            return;
+        }
+    }
+    problem(ed, value.lineno, "%s must be one of these, in quotes: %s", setting->name,
+            setting->choices);
+}
 
 static void apply_settings(Editor *ed, toml_datum_t table) {
     int i;
@@ -105,6 +142,8 @@ static void apply_settings(Editor *ed, toml_datum_t table) {
         if (!setting) {
             problem(ed, value.lineno, "[editor] has no setting called '%.*s'", (int)key.len,
                     (const char *)key.ptr);
+        } else if (setting->choices) {
+            apply_choice(ed, setting, value);
         } else if (setting->is_bool && value.type != TOML_BOOLEAN) {
             problem(ed, value.lineno, "%s must be true or false, not %s", setting->name,
                     type_name(value.type));

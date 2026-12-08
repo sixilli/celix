@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include "core/array.h"
+#include "core/path.h"
 #include "core/str.h"
 
 // The Status that best describes an errno value.
@@ -41,6 +42,9 @@ Status file_open(Arena *scratch, Str path, FileMode mode, File *out, Err *err) {
     ArenaMark mark = arena_mark(scratch);
     char *cpath;
     int fd, error;
+    int flags = mode == FILE_READ     ? O_RDONLY
+                : mode == FILE_CREATE ? O_WRONLY | O_CREAT | O_TRUNC
+                                      : O_WRONLY | O_CREAT | O_EXCL;
     Status st;
 
     *out = (File){0};
@@ -51,8 +55,7 @@ Status file_open(Arena *scratch, Str path, FileMode mode, File *out, Err *err) {
                    (const char *)path.ptr);
     }
     do {
-        fd = mode == FILE_READ ? open(cpath, O_RDONLY | O_CLOEXEC)
-                               : open(cpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+        fd = open(cpath, flags | O_CLOEXEC, 0666);
     } while (fd < 0 && errno == EINTR);
     error = errno;
     arena_rewind(mark);
@@ -99,20 +102,92 @@ Status file_flush(File *f) {
     return fsync((int)f->handle) == 0 ? CX_OK : errno_status(errno);
 }
 
+// The rename is a change to the directory, which fsync on the file does not
+// cover: until the directory is synced too, a power cut can undo it. If the
+// directory cannot be opened for that, or its file system does not sync
+// directories (EINVAL), nothing more can be done; the rename stands.
 Status file_replace(Arena *scratch, Str from, Str to, Err *err) {
     ArenaMark mark = arena_mark(scratch);
-    char *cfrom, *cto;
-    int error = 0;
+    Str dir = path_dir(to);
+    char *cfrom, *cto, *cdir;
+    int error = 0, sync_error = 0, fd;
     Status st = str_to_cstr(scratch, from, &cfrom);
     if (st == CX_OK) st = str_to_cstr(scratch, to, &cto);
+    if (st == CX_OK) st = str_to_cstr(scratch, dir.len > 0 ? dir : S("."), &cdir);
     if (st != CX_OK) {
         arena_rewind(mark);
         return ERR(err, st, "cannot replace '%.*s': a path is not usable", (int)to.len,
                    (const char *)to.ptr);
     }
     if (rename(cfrom, cto) != 0) error = errno;
+    if (error == 0) {
+        do {
+            fd = open(cdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        } while (fd < 0 && errno == EINTR);
+        if (fd >= 0) {
+            if (fsync(fd) != 0 && errno != EINVAL) sync_error = errno;
+            (void)close(fd); // read-only: closing it cannot lose anything
+        }
+    }
     arena_rewind(mark);
     if (error != 0) return fail(err, error, "replace", to);
+    if (sync_error != 0) return fail(err, sync_error, "sync the directory of", to);
+    return CX_OK;
+}
+
+// POSIX permissions are the mode bits, owner and group. Only the superuser
+// may give a file to another owner, and an owner may only give it a group
+// they belong to, so those are best effort. A bit that grants something to
+// the owner or the group (set-user-ID, set-group-ID, the group's bits) is
+// not passed on to an owner or group that differs from the original's: the
+// group's bits become the others' instead, so the new file is open to no one
+// the old one was closed to.
+Status file_copy_permissions(Arena *scratch, Str from, File *to, Err *err) {
+    ArenaMark mark = arena_mark(scratch);
+    char *cfrom;
+    struct stat sb;
+    mode_t mode;
+    int fd = (int)to->handle, error = 0;
+    Status st = str_to_cstr(scratch, from, &cfrom);
+    ASSERT(to->open);
+    if (st == CX_OK && stat(cfrom, &sb) != 0) error = errno;
+    arena_rewind(mark);
+    if (st != CX_OK) {
+        return ERR(err, st, "cannot copy the permissions of '%.*s': the path is not usable",
+                   (int)from.len, (const char *)from.ptr);
+    }
+    if (error != 0) return fail(err, error, "copy the permissions of", from);
+    mode = sb.st_mode & 07777;
+    if (fchown(fd, sb.st_uid, sb.st_gid) != 0) {
+        mode &= (mode_t)~S_ISUID;
+        if (fchown(fd, (uid_t)-1, sb.st_gid) != 0) {
+            mode = (mode_t)((mode & ~(mode_t)(S_ISGID | S_IRWXG)) | ((mode & S_IRWXO) << 3));
+        }
+    }
+    if (fchmod(fd, mode) != 0) return fail(err, errno, "copy the permissions of", from);
+    return CX_OK;
+}
+
+Status file_stat(Arena *scratch, Str path, FileStat *out) {
+    ArenaMark mark = arena_mark(scratch);
+    char *cpath;
+    struct stat sb;
+    int error = 0;
+    bool writable = false;
+    Status st = str_to_cstr(scratch, path, &cpath);
+    *out = (FileStat){0};
+    if (st == CX_OK && stat(cpath, &sb) != 0) error = errno;
+    if (st == CX_OK && error == 0) writable = access(cpath, W_OK) == 0;
+    arena_rewind(mark);
+    if (st != CX_OK) return st;
+    if (error != 0) return errno_status(error);
+    out->size = (i64)sb.st_size;
+    out->writable = writable;
+#ifdef __APPLE__
+    out->mtime_ns = (i64)sb.st_mtimespec.tv_sec * 1000000000 + (i64)sb.st_mtimespec.tv_nsec;
+#else
+    out->mtime_ns = (i64)sb.st_mtim.tv_sec * 1000000000 + (i64)sb.st_mtim.tv_nsec;
+#endif
     return CX_OK;
 }
 

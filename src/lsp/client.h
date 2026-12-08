@@ -80,6 +80,16 @@ typedef struct LspEvents {
     void (*message)(void *user, LspClient *c, bool is_error, Str text);
 } LspEvents;
 
+// The questions whose answer is a list of places.
+typedef enum LspLocationKind {
+    LSP_LOCATION_DEFINITION,
+    LSP_LOCATION_DECLARATION,
+    LSP_LOCATION_TYPE_DEFINITION,
+    LSP_LOCATION_IMPLEMENTATION,
+    LSP_LOCATION_REFERENCES, // every use, the declaration among them
+    LSP_LOCATION_KIND_COUNT
+} LspLocationKind;
+
 // The answer to a question about places (where something is defined).
 // `st` is CX_OK with the places, of which there may be none;
 // CX_ERR_CANCELLED if the client ended before the server answered; or
@@ -112,7 +122,7 @@ struct LspClient {
     // What the server said it can do.
     bool sync_incremental; // it takes changes; otherwise it wants the whole text each time
     bool sync_none;        // it does not want to be told of documents at all
-    bool has_definition;
+    bool can_locate[LSP_LOCATION_KIND_COUNT]; // the questions about places it answers
 
     Process *process;
     LspEvents events;
@@ -166,12 +176,13 @@ MUST_CHECK Status lsp_did_close(LspClient *c, Str uri);
 
 // --- Questions -----------------------------------------------------------------
 
-// Where is the thing at `position` defined? `fn` is called exactly once,
-// later, unless this returns an error: CX_ERR_BUSY if the server is not
-// ready or too many questions are waiting, CX_ERR_UNSUPPORTED if it said
-// it cannot answer this one.
-MUST_CHECK Status lsp_definition(LspClient *c, Str uri, LspPosition position, LspLocationsFn fn,
-                                 void *user);
+// Where are the places of this `kind` for the thing at `position` (where
+// it is defined, where it is used)? `fn` is called exactly once, later,
+// unless this returns an error: CX_ERR_BUSY if the server is not ready or
+// too many questions are waiting, CX_ERR_UNSUPPORTED if it said it cannot
+// answer this one.
+MUST_CHECK Status lsp_locations(LspClient *c, LspLocationKind kind, Str uri, LspPosition position,
+                                LspLocationsFn fn, void *user);
 
 // Questions sent and not yet answered, for tests and leak checks.
 isize lsp_client_pending(const LspClient *c);

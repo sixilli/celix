@@ -78,6 +78,18 @@ isize text_next_grapheme(Rope r, isize at) {
     }
 }
 
+isize text_cluster_start(Rope r, isize at) {
+    isize steps;
+    ASSERT(at >= 0);
+    if (at >= r.len) return r.len;
+    // Back to the start of the code point, then of the cluster it is in.
+    for (steps = 0; steps < UTF8_MAX_BYTES - 1 && at > 0; steps++) {
+        if (!utf8_is_continuation(rope_byte_at(r, at))) break;
+        at--;
+    }
+    return text_prev_grapheme(r, text_next_grapheme(r, at));
+}
+
 isize text_prev_grapheme(Rope r, isize at) {
     u8 buf[TEXT_CLUSTER_MAX];
     isize chunk_start, window, start;

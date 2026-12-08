@@ -58,6 +58,14 @@ static void test_typing_and_undo(void) {
     CHECK(text_is(&f, "ello world") && sel_is(&f, "0-0"));
     press(&f, "esc");
 
+    // A command that fails part of the way through still makes an undo
+    // step of what it did, rather than sharing one with the next command.
+    CHECK(load_config(&f, "[keys.normal]\nZ = [\"delete_selection\", \":open\"]\n"));
+    press(&f, "g g Z");
+    CHECK(text_is(&f, "llo world") && message_text(&f, "open needs a file name"));
+    press(&f, "d u");
+    CHECK(text_is(&f, "llo world"));
+
     fixture_end(&f);
 }
 
@@ -225,6 +233,64 @@ static void test_editing(void) {
     fixture_end(&f);
 }
 
+static void test_paste(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    if (!fixture_start(&f)) return;
+
+    // Terminals send a line break in a paste as a carriage return.
+    press(&f, "i");
+    editor_handle_paste(&f.ed, S("a\rb\r\nc"));
+    CHECK(text_is(&f, "a\nb\nc"));
+    press(&f, "esc % d");
+
+    // A paste comes in pieces, cut wherever the reads were, here through
+    // the middle of an "é". It is still one edit, in order, and one undo
+    // step.
+    press(&f, "i");
+    type(&f, "xy");
+    press(&f, "esc g h");
+    editor_paste_piece(&f.ed, S("A\xC3"), false);
+    editor_paste_piece(&f.ed, S("\xA9" "B"), false);
+    editor_paste_piece(&f.ed, S("CD"), false);
+    CHECK(text_is(&f, "xy"));
+    editor_paste_piece(&f.ed, (Str){0}, true);
+    CHECK(text_is(&f, "xA\xC3\xA9" "BCDy"));
+    press(&f, "u");
+    CHECK(text_is(&f, "xy"));
+
+    // On the command line it stops at the first line break of the whole
+    // paste, not of each piece.
+    press(&f, ":");
+    editor_paste_piece(&f.ed, S("w so"), false);
+    editor_paste_piece(&f.ed, S("me\nrm"), false);
+    editor_paste_piece(&f.ed, S(" -rf"), true);
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 7, ":w some"));
+    press(&f, "esc");
+
+    // A paste longer than the editor takes in is refused whole, and says so.
+    {
+        Arena big = {0};
+        u8 *bytes;
+        CHECK(arena_init(&big, EDITOR_PASTE_MAX + KB(64)) == CX_OK);
+        bytes = arena_push(&big, EDITOR_PASTE_MAX, 1);
+        CHECK(bytes != NULL);
+        if (bytes) {
+            memset(bytes, 'z', EDITOR_PASTE_MAX);
+            editor_paste_piece(&f.ed, S("a"), false);
+            editor_paste_piece(&f.ed, (Str){bytes, (isize)EDITOR_PASTE_MAX}, true);
+            CHECK(text_is(&f, "xy") && message_text(&f, "Paste not inserted"));
+        }
+        arena_destroy(&big);
+    }
+    // And the next is taken in as usual.
+    editor_paste_piece(&f.ed, S("q"), true);
+    CHECK(text_is(&f, "xqy"));
+
+    fixture_end(&f);
+}
+
 static void test_multiple_cursors(void) {
     static Fixture f; // too big for the stack
     Range ranges[3] = {{0, 1}, {4, 5}, {8, 9}};
@@ -344,7 +410,8 @@ static void test_screen(void) {
     CHECK(f.ed.view->top_line == 0 && find_cursor(&f, &g, &cx, &cy) && cy == 0);
     press(&f, "7 j");
     CHECK(draw(&f, &g, &cursor));
-    CHECK(f.ed.view->top_line == 2 && find_cursor(&f, &g, &cx, &cy) && cy == 5);
+    // Scrolled before the bottom row is reached: two lines are kept below.
+    CHECK(f.ed.view->top_line == 4 && find_cursor(&f, &g, &cx, &cy) && cy == 3);
 
     // A line longer than the screen scrolls sideways to keep the cursor in.
     press(&f, "g g O");
@@ -430,14 +497,15 @@ static void test_command_line(void) {
     CHECK(f.ed.mode == MODE_SELECT);
     press(&f, "esc");
 
-    // A line longer than the command line can hold is cut off, not overrun.
+    // A line longer than the command line can hold is cut off, not overrun,
+    // and the user is told.
     press(&f, ":");
     {
         int i;
         for (i = 0; i < EDITOR_PROMPT_MAX + 50; i++) editor_handle_key(&f.ed, key_new('a', 0));
     }
     CHECK(f.ed.prompt_len == EDITOR_PROMPT_MAX);
-    CHECK(draw(&f, &g, &cursor));
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 7, "Line full"));
     press(&f, "esc");
 
     fixture_end(&f);
@@ -516,6 +584,37 @@ static void test_files_and_quit(void) {
     fixture_end(&f);
 }
 
+// A full undo history: editing goes on, and the user is told once that the
+// older steps have gone. The buffer's document is replaced by one with a
+// small history, standing in for one that has filled a gigabyte.
+static void test_full_history(void) {
+    static Fixture f; // too big for the stack
+    isize steps;
+    bool ok = true;
+    if (!fixture_start(&f)) return;
+    test_remove_file(&f.check, S(EDITOR_FILE));
+    document_destroy(f.ed.doc);
+    CHECK(document_init(f.ed.doc, &f.ed.ropes, KB(64), f.ed.now_ms) == CX_OK);
+    CHECK(document_set_path(f.ed.doc, S(EDITOR_FILE)) == CX_OK);
+
+    for (steps = 0; ok && steps < 100000 && f.ed.doc->history_drops == 0; steps++) {
+        press(&f, "i a esc");
+        ok = !f.ed.message_is_error;
+    }
+    CHECK(ok && f.ed.doc->history_drops == 1 && message_text(&f, "older undo steps"));
+    press(&f, "i b esc");
+    CHECK(f.ed.message[0] == 0 && f.ed.doc->text.len == steps + 1);
+    press(&f, "u u");
+    CHECK(f.ed.doc->text.len == steps - 1);
+    press(&f, "u");
+    CHECK(message_text(&f, "oldest") && document_is_modified(f.ed.doc));
+    press(&f, "U U");
+    command(&f, "w");
+    CHECK(!f.ed.message_is_error && !document_is_modified(f.ed.doc));
+    CHECK(file_remove(&f.check, S(EDITOR_FILE)) == CX_OK);
+    fixture_end(&f);
+}
+
 // The default keymap names only commands that exist, and every command has
 // documentation. (editor_init has already bound the table without error.)
 static void test_command_table(void) {
@@ -547,9 +646,11 @@ void test_editor(void) {
     test_typing_and_undo();
     test_movement();
     test_editing();
+    test_paste();
     test_multiple_cursors();
     test_screen();
     test_command_line();
     test_files_and_quit();
+    test_full_history();
     test_editor_commands();
 }
