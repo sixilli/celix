@@ -5,3 +5,4 @@ compile_commands.json
 AGENTS.md
 CLAUDE.md
 agents/
+.claude/
