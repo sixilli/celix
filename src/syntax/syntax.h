@@ -21,8 +21,9 @@
 //     on the caller's thread at all, and any other parse that runs out of
 //     time is carried on there: it runs as a job, on a snapshot of the
 //     text. The document can be edited meanwhile; the edits are
-//     remembered and the tree is told of them when it arrives. Until then
-//     there is no tree.
+//     remembered and the tree is told of them when it arrives. A tree
+//     there already goes on colouring meanwhile, kept in step with the
+//     edits; with none there is no colour until it arrives.
 //   - With none, the parse is abandoned and the document goes without a
 //     tree for the rest of the session.
 #ifndef CELIX_SYNTAX_SYNTAX_H
@@ -46,6 +47,9 @@ typedef struct TSQueryCursor TSQueryCursor;
 // there is one. Smaller texts parse faster than the hand-over is worth:
 // at about 10 MB a second this is some 25 ms.
 #define SYNTAX_BACKGROUND_BYTES KB(256)
+
+// A highlight of this many bytes or fewer is kept for the next call.
+#define SYNTAX_CACHE_BYTES KB(256)
 
 // Where a parse may be done in the background, and who to tell when one
 // is finished and the tree is there to be used.
@@ -71,6 +75,17 @@ typedef struct Syntax {
     void *edits;
     isize edit_count;
     isize edit_cap;
+    // Counts every change to what a highlight would say: an edit, a new
+    // tree, a dropped one.
+    u64 generation;
+    // The scopes last given by syntax_highlight, and what they were for.
+    Arena cache_arena; // reserved when first needed
+    u8 *cache;
+    isize cache_from;
+    isize cache_to;
+    u64 cache_generation;
+    const void *cache_query;
+    u64 highlight_runs; // how many times the highlight query has run
 } Syntax;
 
 // A syntax with no tree yet. `language` may be NULL.
@@ -110,9 +125,14 @@ bool syntax_is_parsing(const Syntax *s);
 
 // What each byte of [from, to) is: `*out_scopes` is an array of to - from
 // Scope values in `a`, SCOPE_NONE where the query has nothing to say, or
-// NULL if there is no current tree or no highlight query. Where captures
-// overlap, the innermost wins, and among captures of the same node the
-// one from the pattern written last in the query.
+// NULL if there is no tree or no highlight query. The tree may be one
+// not yet brought up to date (a parse is going on): it has been told of the
+// edits, so its colour is close. Where captures overlap, the innermost
+// wins, and among captures of the same node the one from the pattern
+// written last in the query.
+//
+// The last answer (up to SYNTAX_CACHE_BYTES) is kept, and given again
+// while the range and the tree are as they were.
 //
 // The cost is in proportion to the range, not the document: ask for what
 // is on screen. Requires 0 <= from <= to <= text.len.

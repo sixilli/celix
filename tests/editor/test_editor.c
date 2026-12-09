@@ -2,8 +2,10 @@
 // command line, and files.
 #include "editor/editor.h"
 
+#include "core/path.h"
 #include "core/str.h"
 #include "platform/file.h"
+#include "platform/os.h"
 
 #include "editor_fixture.h"
 
@@ -293,7 +295,7 @@ static void test_paste(void) {
 
 static void test_multiple_cursors(void) {
     static Fixture f; // too big for the stack
-    Range ranges[3] = {{0, 1}, {4, 5}, {8, 9}};
+    Range ranges[3] = {range_new(0, 1), range_new(4, 5), range_new(8, 9)};
     if (!fixture_start(&f)) return;
 
     press(&f, "i");
@@ -329,7 +331,15 @@ static void test_multiple_cursors(void) {
     CHECK(sel_is(&f, "0-4 4-8 8-12*"));
     press(&f, ",");
     CHECK(sel_is(&f, "8-12"));
+    fixture_end(&f);
 
+    // Each cursor keeps its own column across a shorter line.
+    if (!start_with(&f, "abcdef\nx\nabcdef\nx\nabcdef\n")) return;
+    ranges[0] = range_new(5, 6);
+    ranges[1] = range_new(14, 15);
+    CHECK(editor_select(&f.ed, ranges, 2, 0) == CX_OK);
+    press(&f, "j j");
+    CHECK(sel_is(&f, "14-15* 23-24"));
     fixture_end(&f);
 }
 
@@ -345,7 +355,7 @@ static void test_screen(void) {
     CHECK(draw(&f, &g, &cursor));
     CHECK(row_is(&g, 0, "   1"));
     CHECK(row_is(&g, 1, "~"));
-    CHECK(row_is(&g, 6, " NOR  [scratch]           1:1"));
+    CHECK(row_is(&g, 6, " NOR  [scratch]         1:1/1"));
     CHECK(row_is(&g, 7, ""));
     // Outside insert mode the cursor is a styled cell, here at the end of
     // the text, and the terminal's own cursor is not shown.
@@ -357,7 +367,7 @@ static void test_screen(void) {
     CHECK(draw(&f, &g, &cursor));
     CHECK(row_is(&g, 0, "   1 one tab"));
     CHECK(row_is(&g, 1, "   2 \xE6\x97\xA5\xE6\x9C\xAC wide"));
-    CHECK(row_is(&g, 6, " INS  [scratch] [+]      2:10"));
+    CHECK(row_is(&g, 6, " INS  [scratch] [+]    2:10/2"));
     // In insert mode the terminal's cursor marks the place; no cell is styled.
     CHECK(cursor.visible && cursor.x == 14 && cursor.y == 1);
     CHECK(style_eq(grid_cell(&g, 14, 1)->style, f.ed.theme.text));
@@ -375,7 +385,7 @@ static void test_screen(void) {
     CHECK(!cursor.visible && find_cursor(&f, &g, &cx, &cy) && cx == 8 && cy == 0);
     press(&f, "4 g");
     CHECK(draw(&f, &g, &cursor));
-    CHECK(row_is(&g, 6, " NOR  [scratch] [+]  4 g  1:4"));
+    CHECK(row_is(&g, 6, " NOR  \xE2\x80\xA6" "cratch] [+] 4 g  1:4/2"));
     press(&f, "esc");
 
     // A cursor on a wide character covers both of its cells.
@@ -419,11 +429,11 @@ static void test_screen(void) {
     press(&f, "esc");
     CHECK(draw(&f, &g, &cursor));
     CHECK(f.ed.view->left_column == 12); // the cursor is on the line break, one past the "z"
-    CHECK(row_is(&g, 0, "   1 cdefghijklmnopqrstuvwxyz"));
+    CHECK(row_is(&g, 0, "   1<cdefghijklmnopqrstuvwxyz"));
     CHECK(find_cursor(&f, &g, &cx, &cy) && cx == 29);
     press(&f, "g h");
     CHECK(draw(&f, &g, &cursor));
-    CHECK(f.ed.view->left_column == 0 && row_is(&g, 0, "   1 0123456789abcdefghijklmno"));
+    CHECK(f.ed.view->left_column == 0 && row_is(&g, 0, "   1 0123456789abcdefghijklmn>"));
 
     // A screen too small for the status lines still draws.
     editor_resize(&f.ed, 6, 2);
@@ -450,12 +460,12 @@ static void test_command_line(void) {
     type(&f, "hello w");
     CHECK(draw(&f, &g, &cursor));
     CHECK(row_is(&g, 7, ":hello w"));
-    CHECK(row_is(&g, 6, " CMD  [scratch]           1:1"));
+    CHECK(row_is(&g, 6, " CMD  [scratch]         1:1/1"));
     CHECK(cursor.visible && cursor.x == 8 && cursor.y == 7);
     CHECK(text_is(&f, ""));
     // Keys that are commands in normal mode are text here, counts included.
     type(&f, "3dj");
-    CHECK(f.ed.prompt_len == 10 && text_is(&f, ""));
+    CHECK(f.ed.prompt.len == 10 && text_is(&f, ""));
 
     // Editing the line.
     press(&f, "backspace backspace backspace backspace");
@@ -465,9 +475,9 @@ static void test_command_line(void) {
     type(&f, "\xC3\xA9\xE6\x97\xA5");
     CHECK(draw(&f, &g, &cursor) && cursor.x == 4); // one narrow, one wide
     press(&f, "backspace");
-    CHECK(f.ed.prompt_len == 2);
+    CHECK(f.ed.prompt.len == 2);
     press(&f, "backspace");
-    CHECK(f.ed.prompt_len == 0 && f.ed.mode == MODE_PROMPT);
+    CHECK(f.ed.prompt.len == 0 && f.ed.mode == MODE_PROMPT);
     // Backspace on an empty line leaves the command line.
     press(&f, "backspace");
     CHECK(f.ed.mode == MODE_NORMAL);
@@ -504,8 +514,194 @@ static void test_command_line(void) {
         int i;
         for (i = 0; i < EDITOR_PROMPT_MAX + 50; i++) editor_handle_key(&f.ed, key_new('a', 0));
     }
-    CHECK(f.ed.prompt_len == EDITOR_PROMPT_MAX);
+    CHECK(f.ed.prompt.len == EDITOR_PROMPT_MAX);
     CHECK(draw(&f, &g, &cursor) && row_has(&g, 7, "Line full"));
+    press(&f, "esc");
+
+    fixture_end(&f);
+}
+
+// The command line has a cursor, moved and edited by character and by
+// word, and shows the part of a long line around it.
+static void test_command_line_cursor(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    if (!fixture_start(&f)) return;
+
+    // Typing, pasting and backspace act at the cursor, which is drawn there.
+    press(&f, ":");
+    type(&f, "w x");
+    press(&f, "left left");
+    type(&f, "a");
+    CHECK(str_eq(line_edit_text(&f.ed.prompt), S("wa x")));
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 7, ":wa x") && cursor.x == 3 && cursor.y == 7);
+    press(&f, "home C-f del");
+    CHECK(str_eq(line_edit_text(&f.ed.prompt), S("w x")) && f.ed.prompt.cursor == 1);
+    press(&f, "end C-b C-b backspace backspace");
+    CHECK(str_eq(line_edit_text(&f.ed.prompt), S(" x")) && f.ed.mode == MODE_PROMPT);
+    press(&f, "right C-d");
+    editor_handle_paste(&f.ed, S("y\nz"));
+    CHECK(str_eq(line_edit_text(&f.ed.prompt), S(" y")));
+
+    // Deleting a word back, and to the end.
+    press(&f, "C-e");
+    type(&f, " foo/bar");
+    press(&f, "C-w");
+    CHECK(str_eq(line_edit_text(&f.ed.prompt), S(" y foo/")));
+    press(&f, "A-backspace A-backspace");
+    CHECK(str_eq(line_edit_text(&f.ed.prompt), S(" y ")));
+    press(&f, "C-a C-k");
+    CHECK(f.ed.prompt.len == 0 && f.ed.mode == MODE_PROMPT);
+
+    // Wider than the row: the tail with the cursor at the end, the start
+    // with it at the start.
+    type(&f, "abcdefghijklmnopqrstuvwxyz0123456789ABCD");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 7, ":mnopqrstuvwxyz0123456789ABCD"));
+    CHECK(cursor.x == 29);
+    press(&f, "home");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 7, ":abcdefghijklmnopqrstuvwxyz012"));
+    CHECK(cursor.x == 1);
+    press(&f, "esc");
+
+    fixture_end(&f);
+}
+
+static bool prompt_is(Fixture *f, const char *want) {
+    bool ok = str_eq(line_edit_text(&f->ed.prompt), str_from_cstr(want));
+    if (!ok) {
+        fprintf(stderr, "  command line is \"%.*s\"\n", (int)f->ed.prompt.len,
+                (const char *)f->ed.prompt.buf);
+    }
+    return ok;
+}
+
+// What was entered on the command line is recalled with up and down, from
+// one history for typed commands and one for patterns; the last command
+// line run is register ":". C-r inserts a register into the line.
+static void test_command_line_history(void) {
+    static Fixture f; // too big for the stack
+    if (!start_with(&f, "one two one\n")) return;
+
+    command(&f, "w");
+    press(&f, ": up");
+    CHECK(prompt_is(&f, "w"));
+    press(&f, "esc");
+
+    // Older and newer, a repeat kept once, and the line being typed kept.
+    command(&f, "goto 1");
+    command(&f, "goto 1");
+    command(&f, "frob");
+    press(&f, ":");
+    type(&f, "dra");
+    press(&f, "up");
+    CHECK(prompt_is(&f, "frob"));
+    press(&f, "C-p up up");
+    CHECK(prompt_is(&f, "w"));
+    press(&f, "down C-n");
+    CHECK(prompt_is(&f, "frob"));
+    press(&f, "down down");
+    CHECK(prompt_is(&f, "dra") && f.ed.prompt.cursor == 3);
+    press(&f, "esc");
+
+    // Patterns have their own history, and a recalled one is previewed.
+    press(&f, "/");
+    type(&f, "two");
+    press(&f, "enter g g ? up");
+    CHECK(prompt_is(&f, "two") && sel_is(&f, "4-7"));
+    press(&f, "up esc");
+    CHECK(sel_is(&f, "0-1"));
+
+    // Register ":" is read like the other read-only ones.
+    press(&f, "i C-r : esc");
+    CHECK(text_is(&f, "frobone two one\n"));
+    press(&f, "\" : y");
+    CHECK(message_text(&f, "cannot be written to"));
+
+    // C-r inserts the first value at the cursor, as far as a line break,
+    // and a pattern so inserted is previewed.
+    press(&f, "u x y :");
+    type(&f, "ab");
+    press(&f, "left C-r \"");
+    CHECK(prompt_is(&f, "aone two oneb"));
+    press(&f, "esc / t w o enter y g g / C-r \"");
+    CHECK(prompt_is(&f, "two") && sel_is(&f, "4-7"));
+    press(&f, "esc");
+
+    fixture_end(&f);
+}
+
+#define COMPLETE_DIR "celix_complete.tmp"
+
+// Tab completes a typed command's name, and the file name of the commands
+// that take one, cycling through the candidates; the doc string of the
+// command named is shown while the line is typed.
+static void test_command_line_completion(void) {
+    static Fixture f; // too big for the stack
+    Str alps = S(COMPLETE_DIR "/alps");
+    Arena *a;
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    if (!fixture_start(&f)) return;
+    a = &f.check;
+
+    // Names in order, round and back to the word as typed, either way.
+    press(&f, ":");
+    type(&f, "wri");
+    press(&f, "tab");
+    CHECK(prompt_is(&f, "write") && message_text(&f, "1 of"));
+    press(&f, "tab");
+    CHECK(prompt_is(&f, "write!"));
+    press(&f, "S-tab S-tab");
+    CHECK(prompt_is(&f, "wri"));
+    press(&f, "esc : b c o ! tab");
+    CHECK(prompt_is(&f, "bco!") && f.ed.message[0] == 0);
+    press(&f, "esc");
+
+    // File names, for the commands that take one. What a failed run left
+    // behind goes first.
+    test_remove_file(a, S(COMPLETE_DIR "/alpha.txt"));
+    test_remove_file(a, S(COMPLETE_DIR "/.hidden"));
+    if (dir_exists(a, alps)) CHECK(dir_remove(a, alps) == CX_OK);
+    if (dir_exists(a, S(COMPLETE_DIR))) CHECK(dir_remove(a, S(COMPLETE_DIR)) == CX_OK);
+    CHECK(dir_create(a, S(COMPLETE_DIR)) == CX_OK);
+    CHECK(dir_create(a, alps) == CX_OK);
+    CHECK(test_write_file(a, S(COMPLETE_DIR "/alpha.txt"), S("a")));
+    CHECK(test_write_file(a, S(COMPLETE_DIR "/.hidden"), S("h")));
+    press(&f, ":");
+    type(&f, "o celix_complete.t");
+    press(&f, "tab");
+    CHECK(prompt_is(&f, "o " COMPLETE_DIR "/"));
+    press(&f, "tab tab");
+    CHECK(prompt_is(&f, "o " COMPLETE_DIR "/"));
+    type(&f, "al");
+    press(&f, "tab tab");
+    CHECK(prompt_is(&f, "o " COMPLETE_DIR "/alps/"));
+    press(&f, "tab");
+    CHECK(prompt_is(&f, "o " COMPLETE_DIR "/al"));
+    press(&f, "C-w");
+    type(&f, ".");
+    press(&f, "tab");
+    CHECK(prompt_is(&f, "o " COMPLETE_DIR "/.hidden"));
+    press(&f, "C-u");
+    type(&f, "q " COMPLETE_DIR "/");
+    press(&f, "tab");
+    CHECK(prompt_is(&f, "q " COMPLETE_DIR "/") && message_text(&f, "Nothing to complete"));
+    press(&f, "esc");
+    test_remove_file(a, S(COMPLETE_DIR "/alpha.txt"));
+    test_remove_file(a, S(COMPLETE_DIR "/.hidden"));
+    CHECK(dir_remove(a, alps) == CX_OK);
+    CHECK(dir_remove(a, S(COMPLETE_DIR)) == CX_OK);
+
+    // The doc string, while the first word names a command.
+    press(&f, ":");
+    type(&f, "w");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 3, "write") && row_has(&g, 4, "Save the doc"));
+    type(&f, " a/b");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 4, "Save the doc"));
+    press(&f, "C-u");
+    type(&f, "wx");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 4, "~"));
     press(&f, "esc");
 
     fixture_end(&f);
@@ -527,6 +723,7 @@ static void test_files_and_quit(void) {
     // A new file.
     CHECK(editor_open(&f.ed, S(EDITOR_FILE), &err) == CX_OK);
     CHECK(strstr(f.ed.message, "New file") != NULL && text_is(&f, ""));
+    command(&f, "line-ending lf"); // a new file's is CRLF on Windows
     press(&f, "i");
     type(&f, "saved text\n");
     press(&f, "esc");
@@ -641,7 +838,232 @@ static void test_command_table(void) {
     CHECK(ok);
 }
 
+static void test_message_line(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    char long_text[400];
+    if (!fixture_start(&f)) return;
+
+    // Control characters are spaces, so that words do not join.
+    editor_message(&f.ed, true, "a\nb\tc\x01" "d");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 7, "a b c d"));
+
+    // A message that cannot be kept whole ends in an ellipsis, and so does
+    // one that cannot be shown whole.
+    memset(long_text, 'x', sizeof long_text - 1);
+    long_text[sizeof long_text - 1] = 0;
+    press(&f, "l");
+    editor_message(&f.ed, false, "%s", long_text);
+    CHECK(strlen(f.ed.message) == EDITOR_MESSAGE_MAX - 1 &&
+          strcmp(f.ed.message + strlen(f.ed.message) - 3, "\xE2\x80\xA6") == 0);
+    CHECK(draw(&f, &g, &cursor) &&
+          row_is(&g, 7, "xxxxxxxxxx" "xxxxxxxxxx" "xxxxxxxxx" "\xE2\x80\xA6"));
+
+    // Each level has its style, and a lower one does not replace a higher
+    // one still on the screen (a configuration error, then "New file").
+    press(&f, "l");
+    editor_message_at(&f.ed, MESSAGE_WARNING, "careful");
+    CHECK(draw(&f, &g, &cursor) && style_eq(grid_cell(&g, 0, 7)->style, f.ed.theme.message_warning));
+    editor_message(&f.ed, true, "broken");
+    editor_message(&f.ed, false, "New file: x");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 7, "broken") &&
+          style_eq(grid_cell(&g, 0, 7)->style, f.ed.theme.message_error));
+
+    // All of them are kept, and listed by :messages, newest first.
+    command(&f, "messages");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 5 && f.ed.messages_said == 5);
+    CHECK(strcmp(f.ed.messages[4].text, "New file: x") == 0 &&
+          f.ed.messages[2].level == MESSAGE_WARNING);
+    press(&f, "esc");
+
+    // A note on a full command line leaves the cursor in the clear.
+    press(&f, ":");
+    {
+        int i;
+        for (i = 0; i < EDITOR_PROMPT_MAX + 5; i++) editor_handle_key(&f.ed, key_new('a', 0));
+    }
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 7, "Line full"));
+    CHECK(cursor.x < 30 - 30 / 2);
+    fixture_end(&f);
+}
+
+static void test_status_line(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    Str cwd, inside;
+    char *cwd_text = NULL, row[512];
+    if (!start_with(&f, "one\ntwo\n")) return;
+
+    // A path too long for the row loses its start, not its file name or
+    // the position.
+    f.ed.doc->path = S("/no/such/place/for/a/very/long/path/to/file.c");
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(row_has(&g, 6, "\xE2\x80\xA6" "th/to/file.c") && row_has(&g, 6, "1:1/3"));
+
+    // A file below the current directory is shown relative to it.
+    CHECK(os_cwd(&f.perm, &cwd) == CX_OK && str_to_cstr(&f.perm, cwd, &cwd_text) == CX_OK);
+    CHECK(path_join(&f.perm, cwd, S("sub"), &inside) == CX_OK);
+    CHECK(path_join(&f.perm, inside, S("x.c"), &inside) == CX_OK);
+    f.ed.doc->path = inside;
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 6, "sub") && row_has(&g, 6, "x.c"));
+    CHECK(row_text(&g, 6, row) && cwd_text && strstr(row, cwd_text) == NULL);
+    fixture_end(&f);
+}
+
+// A diagnostic under the cursor is said on the message line, cut with an
+// ellipsis when it does not fit.
+static void test_diagnostic_message_line(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    Diagnostic d = {0, 3, DIAGNOSTIC_ERROR, S_INIT("0123456789 0123456789 0123456789"),
+                    S_INIT("clang")};
+    if (!start_with(&f, "abc\n")) return;
+
+    CHECK(diagnostics_set(&f.ed.doc->diagnostics, &d, 1, 4) == CX_OK);
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(row_is(&g, 7, "clang: 0123456789 0123456789 \xE2\x80\xA6"));
+    CHECK(style_eq(grid_cell(&g, 0, 7)->style, f.ed.theme.diagnostic[DIAGNOSTIC_ERROR]));
+    fixture_end(&f);
+}
+
+// The current directory is read when the editor starts and when :cd changes
+// it; showing a path asks the system for nothing.
+static void test_display_path_directory(void) {
+    static Fixture f; // too big for the stack
+    Str before, file, shown;
+    if (!fixture_start(&f)) return;
+
+    CHECK(os_cwd(&f.check, &before) == CX_OK);
+    CHECK(path_join(&f.check, before, S("x.c"), &file) == CX_OK);
+    CHECK(str_eq(editor_display_path(&f.ed, file), S("x.c")));
+    CHECK(os_chdir(&f.check, S(".."), &(Err){0}) == CX_OK);
+    CHECK(str_eq(editor_display_path(&f.ed, file), S("x.c")));
+    CHECK(os_chdir(&f.check, before, &(Err){0}) == CX_OK);
+
+    command(&f, "cd ..");
+    shown = editor_display_path(&f.ed, file);
+    CHECK(!str_eq(shown, S("x.c")) && shown.len > 3);
+    CHECK(os_chdir(&f.check, before, &(Err){0}) == CX_OK);
+    fixture_end(&f);
+}
+
+// A path outside the current directory but below the home directory is
+// shown from "~", by the home directory kept when the editor started.
+static void test_display_path_home(void) {
+    static Fixture f; // too big for the stack
+    Str home, file, inside, tilde_file;
+    if (!fixture_start(&f)) return;
+
+    CHECK(os_cwd(&f.check, &home) == CX_OK);
+    CHECK(path_join(&f.check, home, S("x.c"), &file) == CX_OK);
+    CHECK(path_join(&f.check, S("~"), S("x.c"), &tilde_file) == CX_OK);
+    f.ed.cwd = (Str){0};
+    f.ed.home = home;
+    CHECK(str_eq(editor_display_path(&f.ed, file), tilde_file));
+    CHECK(str_eq(editor_display_path(&f.ed, home), S("~")));
+    f.ed.home = (Str){0};
+    CHECK(path_join(&f.check, home, S("y.c"), &inside) == CX_OK);
+    CHECK(str_eq(editor_display_path(&f.ed, inside), inside));
+    fixture_end(&f);
+}
+
+// Screens too small for everything: the gutter goes first, and the command
+// line keeps a row.
+static void test_tiny_screen(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    if (!start_with(&f, "ab\n")) return;
+
+    editor_resize(&f.ed, 4, 3);
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "ab"));
+    editor_resize(&f.ed, 9, 3);
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1 ab"));
+
+    // With no room for a status line, the command line takes the last row.
+    editor_resize(&f.ed, 10, 2);
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "ab") && !cursor.visible);
+    press(&f, ":");
+    type(&f, "q");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 1, ":q"));
+    CHECK(cursor.visible && cursor.y == 1 && cursor.x == 2);
+    editor_resize(&f.ed, 10, 1);
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, ":q") && cursor.visible && cursor.y == 0);
+}
+
+// The cursor's shape follows the mode and the setting, and is an underline
+// while a command waits for a character; the theme can style each mode.
+static void test_cursor_modes(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    if (!start_with(&f, "abc\n")) return;
+
+    CHECK(draw(&f, &g, &cursor) && !cursor.visible && editor_cursor_shape(&f.ed) == CURSOR_BLOCK);
+    press(&f, "r");
+    CHECK(draw(&f, &g, &cursor) && cursor.visible && editor_cursor_shape(&f.ed) == CURSOR_UNDERLINE);
+    CHECK(cursor.x == 5 && cursor.y == 0);
+    press(&f, "esc i");
+    CHECK(draw(&f, &g, &cursor) && cursor.visible && editor_cursor_shape(&f.ed) == CURSOR_BAR);
+    press(&f, "esc");
+
+    CHECK(load_config(&f, "[editor]\ncursor-shape-normal = \"underline\"\n"
+                          "cursor-shape-insert = \"block\"\ncursor-shape-select = \"bar\"\n") &&
+          f.ed.config.total == 0);
+    CHECK(draw(&f, &g, &cursor) && cursor.visible && cursor.x == 5 && cursor.y == 0);
+    CHECK(editor_cursor_shape(&f.ed) == CURSOR_UNDERLINE);
+    press(&f, "i");
+    CHECK(editor_cursor_shape(&f.ed) == CURSOR_BLOCK);
+    press(&f, "esc v");
+    CHECK(draw(&f, &g, &cursor) && cursor.visible && editor_cursor_shape(&f.ed) == CURSOR_BAR);
+    press(&f, "esc");
+    CHECK(load_config(&f, "[editor]\ncursor-shape-normal = \"round\"\n") && f.ed.config.total == 1);
+    CHECK(editor_cursor_shape(&f.ed) == CURSOR_BLOCK);
+
+    CHECK(load_config(&f, "[theme]\n\"ui.statusline.insert\" = \"#f00\"\n"
+                          "\"ui.cursor.select\" = { bg = \"#0f0\" }\n") && f.ed.config.total == 0);
+    press(&f, "i");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, f.ed.height - 2, " INS "));
+    CHECK(style_eq(grid_cell_const(&g, 1, f.ed.height - 2)->style, f.ed.theme.status_insert));
+    CHECK(f.ed.theme.status_insert.bg != f.ed.theme.status_mode.bg || f.ed.theme.status_insert.fg != f.ed.theme.status_mode.fg);
+    press(&f, "esc v");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, f.ed.height - 2, " SEL "));
+    CHECK(style_eq(grid_cell_const(&g, 5, 0)->style, f.ed.theme.cursor_select));
+}
+
+// A picker is drawn over the text, and the box of hints over the picker.
+static void test_hints_over_picker(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    char row[512];
+    i32 y;
+    bool found = false;
+    if (!start_with(&f, "ab\n")) return;
+    editor_resize(&f.ed, 100, 30);
+    press(&f, "% y \" b d space b");
+    CHECK(f.ed.mode == MODE_PICKER);
+    f.ed.which_key.registers_listed = true;
+    CHECK(draw(&f, &g, &cursor));
+    for (y = 0; y < f.ed.height; y++) {
+        if (row_text(&g, y, row) && strstr(row, "registers")) found = true;
+    }
+    CHECK(found);
+    fixture_end(&f);
+}
+
 void test_editor(void) {
+    test_message_line();
+    test_status_line();
+    test_display_path_directory();
+    test_display_path_home();
+    test_diagnostic_message_line();
+    test_tiny_screen();
+    test_cursor_modes();
+    test_hints_over_picker();
     test_command_table();
     test_typing_and_undo();
     test_movement();
@@ -650,6 +1072,9 @@ void test_editor(void) {
     test_multiple_cursors();
     test_screen();
     test_command_line();
+    test_command_line_cursor();
+    test_command_line_history();
+    test_command_line_completion();
     test_files_and_quit();
     test_full_history();
     test_editor_commands();

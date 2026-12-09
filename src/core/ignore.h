@@ -16,7 +16,8 @@
 // them for free, and that is the only way this module provides it: an
 // entry is judged by its own path alone, not by its parents'.
 //
-// Not covered: the user's global ignore file and .git/info/exclude.
+// Finding the files that feed a set (the parents' ignore files, git's own)
+// is the caller's business: this module only judges paths.
 #ifndef CELIX_CORE_IGNORE_H
 #define CELIX_CORE_IGNORE_H
 

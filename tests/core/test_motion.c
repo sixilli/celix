@@ -49,20 +49,6 @@ void test_motion(void) {
     CHECK(motion_left(r, 0, 1) == 0);
     rope_release(&r);
 
-    // --- Within the line ---
-    //                            0         1         2
-    //                            0123456789012345 6789012345
-    CHECK(rope_from_str(&pool, S("  \tindented line\n\nplain\n   "), &r) == CX_OK);
-    CHECK(text_line_start(r, 7) == 0);
-    CHECK(text_line_end(r, 7) == 16);
-    CHECK(motion_first_nonblank(r, 12) == 3);
-    CHECK(motion_first_nonblank(r, 0) == 3);
-    CHECK(motion_first_nonblank(r, 17) == 17); // empty line
-    CHECK(motion_first_nonblank(r, 20) == 18);
-    CHECK(motion_first_nonblank(r, 24) == 27); // only blanks: the end of the line
-    CHECK(text_line_start(r, 27) == 24 && text_line_end(r, 24) == 27);
-    rope_release(&r);
-
     // --- Between lines: the goal column survives short lines ---
     //   line 0: "a long first line"   (17 columns)
     //   line 1: "ab"
@@ -126,6 +112,20 @@ void test_motion(void) {
     CHECK(VISITS(r, motion_next_word_start, false, 0, 7, 13, 21, 22));
     CHECK(VISITS(r, motion_prev_word_start, false, 22, 21, 13, 7, 0));
     CHECK(VISITS(r, motion_next_word_end, false, 0, 6, 13, 21, 22));
+    rope_release(&r);
+
+    // --- Paragraphs: the lines with something on them and the blank lines after ---
+    // Line starts: 0 2 4 5 7 9 11 12; the text is 13 bytes.
+    CHECK(rope_from_str(&pool, S("a\nb\n\n \nc\nd\n\ne"), &r) == CX_OK);
+    CHECK(motion_next_paragraph(r, 0, 1) == 7 && motion_next_paragraph(r, 3, 1) == 7);
+    CHECK(motion_next_paragraph(r, 4, 1) == 7); // from a blank line, past the blank lines
+    CHECK(motion_next_paragraph(r, 7, 1) == 12 && motion_next_paragraph(r, 12, 1) == 13);
+    CHECK(motion_next_paragraph(r, 0, 2) == 12 && motion_next_paragraph(r, 0, 99) == 13);
+    CHECK(motion_prev_paragraph(r, 13, 1) == 12 && motion_prev_paragraph(r, 12, 1) == 7);
+    CHECK(motion_prev_paragraph(r, 10, 1) == 7); // inside a paragraph: its start
+    CHECK(motion_prev_paragraph(r, 6, 1) == 0);  // a blank line belongs to the paragraph above
+    CHECK(motion_prev_paragraph(r, 13, 3) == 0 && motion_prev_paragraph(r, 0, 1) == 0);
+    CHECK(motion_next_paragraph(r, 0, 0) == 0);
     rope_release(&r);
 
     // An empty text and a text of only blanks.

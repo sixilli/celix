@@ -29,9 +29,8 @@ static bool selected_is(const Picker *p, const char *want) {
 }
 
 static bool query(Picker *p, const char *text) {
-    p->query_len = (isize)strlen(text);
-    memcpy(p->query, text, (usize)p->query_len);
-    return picker_filter(p) == CX_OK;
+    line_edit_clear(&p->query);
+    return line_edit_insert(&p->query, str_from_cstr(text)) == CX_OK && picker_filter(p) == CX_OK;
 }
 
 static Status never_called(Editor *ed, const PickerItem *item) {
@@ -140,7 +139,7 @@ static void test_picker_list(void) {
 
     // Starting over forgets everything.
     CHECK(picker_begin(&p, "Other", never_called) == CX_OK);
-    CHECK(p.count == 0 && p.query_len == 0 && picker_filter(&p) == CX_OK && p.match_count == 0);
+    CHECK(p.count == 0 && p.query.len == 0 && picker_filter(&p) == CX_OK && p.match_count == 0);
     picker_destroy(&p);
     picker_destroy(&p); // harmless twice
 }
@@ -160,8 +159,8 @@ static bool add_many(Picker *p, int count) {
 
 // Sets the query without matching it.
 static void set_query(Picker *p, const char *text) {
-    p->query_len = (isize)strlen(text);
-    memcpy(p->query, text, (usize)p->query_len);
+    line_edit_clear(&p->query);
+    CHECK(line_edit_insert(&p->query, str_from_cstr(text)) == CX_OK);
 }
 
 // Matches in the smallest pieces there are until it is done. Returns how
@@ -351,6 +350,18 @@ static void test_picker_drawing(void) {
     CHECK(row_text(&g, 4, row) && strstr(row, "0123456789012\xE6\x97\xA5") != NULL &&
           strstr(row, "\xE6\x9C\xAC") == NULL);
 
+    // A path of a picker that cuts on the left keeps its end, and says it
+    // has been cut.
+    CHECK(picker_begin(&p, "Paths", never_called) == CX_OK);
+    p.cut_left = true;
+    CHECK(picker_add(&p, S("0123456789/0123456789/0123456789/0123456789/0123456789/file.c"), 0) ==
+          CX_OK);
+    CHECK(picker_filter(&p) == CX_OK);
+    grid_clear(&g, theme.text);
+    CHECK(picker_render(&p, &theme, &a, &g, 0, 0, 20, 8, &cursor) == CX_OK);
+    CHECK(row_text(&g, 3, row) && strstr(row, "\xE2\x80\xA6") != NULL && strstr(row, "/file.c") != NULL &&
+          strstr(row, "0123456789/0123456789/0123456789/0123456789/0123456789") == NULL);
+
     // More items than rows: the list scrolls to keep the selection in view.
     CHECK(picker_begin(&p, "Many", never_called) == CX_OK);
     for (n = 0; n < 50; n++) {
@@ -417,7 +428,7 @@ static void test_buffer_picker(void) {
     CHECK(draw(&f, &g, &cursor) && f.ed.picker.match_count == 1);
     CHECK(selected_is(&f.ed.picker, "celix_pick_alpha.txt"));
     type(&f, "2"); // a digit is typed too, not a count
-    CHECK(f.ed.picker.query_len == 3 && f.ed.count == 0);
+    CHECK(f.ed.picker.query.len == 3 && f.ed.count == 0);
     press(&f, "backspace enter");
     CHECK(f.ed.mode == MODE_NORMAL && str_eq(f.ed.doc->path, S("celix_pick_alpha.txt")));
     // Choosing is a jump: back returns to where the picker was opened.
@@ -439,7 +450,7 @@ static void test_buffer_picker(void) {
     CHECK(f.ed.mode == MODE_NORMAL);
     // Opened again, a picker starts empty; backing out of nothing leaves.
     press(&f, "space b");
-    CHECK(f.ed.picker.query_len == 0 && f.ed.picker.match_count == 3);
+    CHECK(f.ed.picker.query.len == 0 && f.ed.picker.match_count == 3);
     press(&f, "backspace");
     CHECK(f.ed.mode == MODE_NORMAL);
     // Enter with nothing matching does nothing, and the picker stays.
@@ -449,10 +460,28 @@ static void test_buffer_picker(void) {
     CHECK(f.ed.mode == MODE_PICKER);
     // Pasting types into it, up to the first line break.
     press(&f, "backspace backspace backspace backspace");
-    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.query_len == 0);
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.query.len == 0);
     editor_handle_paste(&f.ed, S("alpha\nbeta"));
-    CHECK(f.ed.picker.query_len == 5 && draw(&f, &g, &cursor));
+    CHECK(f.ed.picker.query.len == 5 && draw(&f, &g, &cursor));
     CHECK(selected_is(&f.ed.picker, "celix_pick_alpha.txt"));
+    press(&f, "esc");
+
+    // The query has a cursor, edited with the command line's keys.
+    press(&f, "space b");
+    type(&f, "alha");
+    press(&f, "left left");
+    type(&f, "p");
+    CHECK(str_eq(line_edit_text(&f.ed.picker.query), S("alpha")) && draw(&f, &g, &cursor));
+    CHECK(selected_is(&f.ed.picker, "celix_pick_alpha.txt"));
+    {
+        i32 x = cursor.x;
+        press(&f, "C-e");
+        CHECK(draw(&f, &g, &cursor) && cursor.x == x + 2);
+    }
+    press(&f, "C-w");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.query.len == 0);
+    press(&f, "C-r %");
+    CHECK(str_eq(line_edit_text(&f.ed.picker.query), editor_buffer_name(f.ed.buffer)));
     press(&f, "esc");
 
     // Keys that arrive together, with no drawing between them, still act
@@ -488,6 +517,36 @@ static void test_buffer_picker(void) {
     CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.selected == 1);
     press(&f, "enter");
     CHECK(f.ed.mode == MODE_NORMAL);
+    fixture_end(&f);
+}
+
+// A buffer is closed from the buffer picker, unless it has unsaved changes;
+// the picker stays open, with what was typed.
+static void test_buffer_picker_close(void) {
+    static Fixture f; // too big for the stack
+    if (!fixture_start(&f)) return;
+    command(&f, "o celix_pick_one.txt");
+    command(&f, "o celix_pick_two.txt");
+    command(&f, "o celix_pick_three.txt");
+    press(&f, "i x esc");
+    CHECK(f.ed.buffer_count == 3);
+
+    press(&f, "space b");
+    type(&f, "pick");
+    CHECK(picker_filter(&f.ed.picker) == CX_OK && selected_is(&f.ed.picker, "celix_pick_two.txt"));
+    press(&f, "C-x");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.buffer_count == 2 && f.ed.picker.count == 2);
+    CHECK(str_eq(line_edit_text(&f.ed.picker.query), S("pick")));
+    CHECK(selected_is(&f.ed.picker, "celix_pick_one.txt"));
+
+    press(&f, "down");
+    CHECK(selected_is(&f.ed.picker, "celix_pick_three.txt [+]"));
+    press(&f, "C-x");
+    CHECK(f.ed.buffer_count == 2 && f.ed.message_is_error && message_text(&f, "Unsaved changes"));
+
+    press(&f, "C-l");
+    CHECK(f.ed.picker.query.len == 0);
+    press(&f, "esc");
     fixture_end(&f);
 }
 
@@ -581,6 +640,55 @@ static void test_file_picker_roots(void) {
     fixture_end(&f);
 }
 
+#define HIDDEN_TREE "celix_picker_hidden"
+
+static const char *const HIDDEN_ENTRIES[] = {
+    HIDDEN_TREE "/",
+    HIDDEN_TREE "/.git/",
+    HIDDEN_TREE "/.git/config=x\n",
+    HIDDEN_TREE "/.gitignore=x\n",
+    HIDDEN_TREE "/a.txt=a\n",
+    HIDDEN_TREE "/c.txt=c\n",
+};
+
+// Hidden files are listed when asked for, by the key or by the setting;
+// files open in a buffer come first.
+static void test_file_picker_hidden_and_open(void) {
+    static Fixture f; // too big for the stack
+    if (!fixture_start(&f)) return;
+    CHECK(test_make_tree(&f.check, HIDDEN_ENTRIES, ARRAY_COUNT(HIDDEN_ENTRIES)));
+
+    CHECK(file_picker_open(&f.ed, S(HIDDEN_TREE), false) == CX_OK);
+    CHECK(f.ed.picker.count == 2 && has_item(&f, "a.txt") && has_item(&f, "c.txt"));
+    type(&f, "git");
+    press(&f, "A-h");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 3 && has_item(&f, ".gitignore") &&
+          !has_item(&f, ".git/config"));
+    CHECK(str_eq(line_edit_text(&f.ed.picker.query), S("git")) && f.ed.picker.match_count == 1);
+    press(&f, "A-h");
+    CHECK(f.ed.picker.count == 2 && f.ed.picker.match_count == 0);
+    press(&f, "esc");
+
+    CHECK(f.ed.file_picker.show_hidden == false);
+    command(&f, "set file-picker-show-hidden true");
+    CHECK(file_picker_open(&f.ed, S(HIDDEN_TREE), false) == CX_OK && f.ed.picker.count == 3);
+    press(&f, "esc");
+    command(&f, "set file-picker-show-hidden false");
+
+    command(&f, "o " HIDDEN_TREE "/c.txt");
+    CHECK(file_picker_open(&f.ed, S(HIDDEN_TREE), false) == CX_OK);
+    CHECK(f.ed.picker.count == 2 && str_eq(f.ed.picker.items[0].text, S("c.txt")) &&
+          str_eq(f.ed.picker.items[1].text, S("a.txt")));
+    press(&f, "esc");
+
+    press(&f, "space b A-h");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.message_is_error);
+    press(&f, "esc");
+
+    CHECK(test_remove_tree(&f.check, HIDDEN_ENTRIES, ARRAY_COUNT(HIDDEN_ENTRIES)));
+    fixture_end(&f);
+}
+
 static char chosen[128];
 
 static Status remember_choice(Editor *ed, const PickerItem *item) {
@@ -651,6 +759,56 @@ static void test_file_picker_background(void) {
     // The editor closed while a walk is going waits for the walk.
     CHECK(file_picker_open(&f.ed, S(TREE), false) == CX_OK);
     CHECK(test_remove_tree(&f.check, TREE_ENTRIES, ARRAY_COUNT(TREE_ENTRIES)));
+    fixture_end(&f);
+}
+
+#define STREAM_TREE "celix_picker_stream"
+#define STREAM_FILES 2500
+
+// A walk of more files than one batch shows the first batch while the rest
+// is still being found, the file open in a buffer is first and not listed
+// twice, and leaving part-way ends the walk.
+static void test_file_picker_streaming(void) {
+    static Fixture f; // too big for the stack
+    char name[64];
+    Str path;
+    int i;
+
+    if (!fixture_start(&f)) return;
+    if (!fixture_attach_loop(&f, NULL, NULL)) return;
+    CHECK(dir_create(&f.check, S(STREAM_TREE)) == CX_OK || dir_exists(&f.check, S(STREAM_TREE)));
+    for (i = 0; i < STREAM_FILES; i++) {
+        snprintf(name, sizeof name, STREAM_TREE "/f%04d.txt", i);
+        path = str_from_cstr(name);
+        CHECK(test_write_file(&f.check, path, S("x")));
+    }
+    command(&f, "o " STREAM_TREE "/f2000.txt");
+
+    CHECK(file_picker_open(&f.ed, S(STREAM_TREE), false) == CX_OK);
+    CHECK(f.ed.picker.count == 1 && file_picker_running(&f.ed) == 1);
+    loop_turn(f.loop);
+    CHECK(f.ed.mode == MODE_PICKER && file_picker_running(&f.ed) == 1);
+    CHECK(f.ed.picker.count > 1 && f.ed.picker.count < STREAM_FILES);
+    CHECK(str_eq(f.ed.picker.items[0].text, S("f2000.txt")) && str_eq(f.ed.picker.note, S("(listing)")));
+    CHECK(loop_run(f.loop) == CX_OK && file_picker_running(&f.ed) == 0);
+    CHECK(f.ed.picker.count == STREAM_FILES && f.ed.picker.note.len == 0);
+    CHECK(str_eq(f.ed.picker.items[0].text, S("f2000.txt")) &&
+          !str_eq(f.ed.picker.items[2000].text, S("f2000.txt")));
+    press(&f, "esc");
+
+    CHECK(file_picker_open(&f.ed, S(STREAM_TREE), false) == CX_OK);
+    loop_turn(f.loop);
+    press(&f, "esc");
+    CHECK(f.ed.mode == MODE_NORMAL && f.ed.file_picker.current == NULL);
+    CHECK(loop_run(f.loop) == CX_OK && file_picker_running(&f.ed) == 0);
+    CHECK(f.ed.picker.count < STREAM_FILES && str_eq(f.ed.picker.note, S("(not all listed)")));
+
+    for (i = 0; i < STREAM_FILES; i++) {
+        snprintf(name, sizeof name, STREAM_TREE "/f%04d.txt", i);
+        path = str_from_cstr(name);
+        CHECK(file_remove(&f.check, path) == CX_OK);
+    }
+    CHECK(dir_remove(&f.check, S(STREAM_TREE)) == CX_OK);
     fixture_end(&f);
 }
 
@@ -733,8 +891,11 @@ void test_picker(void) {
     test_picker_long_lists();
     test_picker_drawing();
     test_buffer_picker();
+    test_buffer_picker_close();
     test_file_picker();
     test_file_picker_roots();
+    test_file_picker_hidden_and_open();
     test_file_picker_background();
+    test_file_picker_streaming();
     test_picker_between_frames();
 }

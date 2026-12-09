@@ -1,6 +1,9 @@
 #include "platform/os.h"
 
 #include "core/path.h"
+#ifdef _WIN32
+#include "platform/win32_internal.h"
+#endif
 
 #include "test.h"
 
@@ -27,6 +30,16 @@ void test_os(void) {
     found = S("stale");
     CHECK(os_find_program(&a, S("celix-no-such-program-anywhere"), &found) == CX_ERR_NOT_FOUND);
     CHECK(found.len == 0);
+
+    {
+        Str value = S("stale");
+        Err err = {0};
+        CHECK(os_env_get(&a, S("CELIX_TEST_ENV_SET"), &value) == CX_ERR_NOT_FOUND);
+        CHECK(os_env_set(&a, S("CELIX_TEST_ENV_SET"), S("na\xC3\xAFve value"), &err) == CX_OK);
+        CHECK(os_env_get(&a, S("CELIX_TEST_ENV_SET"), &value) == CX_OK &&
+              str_eq(value, S("na\xC3\xAFve value")));
+        CHECK(os_env_set(&a, S(""), S("x"), &err) != CX_OK && err.msg[0] != 0);
+    }
 
     // A command, found as a shell would find it: by the name as given,
     // and on Windows without the ending a program's file has.
@@ -59,5 +72,59 @@ void test_os(void) {
         CHECK(os_full_path(&a, cwd, &full) == CX_OK && str_eq(full, want)); // full already
     }
 
+    {
+        Str home;
+        CHECK(os_home_dir(&a, &home) == CX_OK && path_is_absolute(home));
+    }
+
+    // Changing directory, and back to where the test began.
+    {
+        Str before, after;
+        Err err = {0};
+        CHECK(os_cwd(&a, &before) == CX_OK);
+        CHECK(os_chdir(&a, S(".."), &err) == CX_OK);
+        CHECK(os_cwd(&a, &after) == CX_OK && !str_eq(after, before));
+        CHECK(os_chdir(&a, before, &err) == CX_OK);
+        CHECK(os_cwd(&a, &after) == CX_OK && str_eq(after, before));
+        CHECK(os_chdir(&a, S("celix-no-such-directory"), &err) == CX_ERR_NOT_FOUND);
+        CHECK(err.msg[0] != 0);
+        CHECK(os_cwd(&a, &after) == CX_OK && str_eq(after, before));
+    }
+
+    // Arguments are the command line's words as UTF-8, split as the C
+    // runtime does; elsewhere there is nothing to convert.
+#ifdef _WIN32
+    {
+        static const char *const WANT[] = {"C:\\Program Files\\c.exe",
+                                           "na\xC3\xAFve.txt",
+                                           "a b",
+                                           "c\"d",
+                                           "e\\",
+                                           "fg",
+                                           "h \"i\" j",
+                                           "",
+                                           "\\\\x",
+                                           "\xF0\x9F\x99\x82"};
+        const wchar_t *line = L"\"C:\\Program Files\\c.exe\" na\u00EFve.txt \"a b\" c\\\"d "
+                              L"\"e\\\\\" f\"\"g \"h \"\"i\"\" j\" \"\" \\\\x \U0001F642  ";
+        char **argv = NULL;
+        Err err = {0};
+        int argc = 0, i;
+        CHECK(win32_split_command_line(&a, line, &argc, &argv, &err) == CX_OK);
+        CHECK(argc == (int)ARRAY_COUNT(WANT));
+        for (i = 0; i < argc && i < (int)ARRAY_COUNT(WANT); i++) CHECK(strcmp(argv[i], WANT[i]) == 0);
+        CHECK(argv[argc] == NULL);
+        CHECK(win32_split_command_line(&a, L"   ", &argc, &argv, &err) == CX_OK && argc == 0);
+    }
+#else
+    {
+        char program[] = "celix";
+        char *words[] = {program, NULL};
+        char **argv = words;
+        int argc = 1;
+        Err err = {0};
+        CHECK(os_args(&a, &argc, &argv, &err) == CX_OK && argc == 1 && argv == words);
+    }
+#endif
     arena_destroy(&a);
 }

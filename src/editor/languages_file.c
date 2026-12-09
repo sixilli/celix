@@ -6,6 +6,7 @@
 
 #include "core/path.h"
 #include "core/strbuf.h"
+#include "editor/editor.h"
 #include "platform/file.h"
 
 // A list of languages longer than this is not a list of languages.
@@ -68,32 +69,70 @@ static bool read_string(Reader *r, Str language, Str key, toml_datum_t value, St
     return false;
 }
 
-// file-types: a list of extensions, kept as one string with a space
-// between, since an extension has no space in it. False, with the problem
-// counted, if any is wrong.
-static Status read_file_types(Reader *r, Str name, toml_datum_t value, StrBuf *types,
-                              bool *out_ok) {
+// file-types, file-names, shebangs: a list of words (extensions, file
+// names, interpreters), kept as one string with a space between, since none
+// has a space in it. False, with the problem counted, if any is wrong.
+static Status read_words(Reader *r, Str name, Str key, toml_datum_t value, StrBuf *words,
+                         bool *out_ok) {
     int k;
     *out_ok = true;
     if (value.type != TOML_ARRAY) {
-        problem(r, value.lineno, "[%.*s] file-types must be a list", (int)name.len,
-                (const char *)name.ptr);
+        problem(r, value.lineno, "[%.*s] %.*s must be a list", (int)name.len,
+                (const char *)name.ptr, (int)key.len, (const char *)key.ptr);
         *out_ok = false;
         return CX_OK;
     }
     for (k = 0; k < value.u.arr.size; k++) {
         toml_datum_t item = value.u.arr.elem[k];
-        Str type = {(const u8 *)item.u.str.ptr, item.type == TOML_STRING ? item.u.str.len : 0};
-        if (type.len == 0 || memchr(type.ptr, ' ', (usize)type.len)) {
-            problem(r, item.lineno, "[%.*s] file-types holds extensions: \"rs\", \"py\"",
-                    (int)name.len, (const char *)name.ptr);
+        Str word = {(const u8 *)item.u.str.ptr, item.type == TOML_STRING ? item.u.str.len : 0};
+        if (word.len == 0 || memchr(word.ptr, ' ', (usize)word.len)) {
+            problem(r, item.lineno, "[%.*s] %.*s holds strings with no space in them",
+                    (int)name.len, (const char *)name.ptr, (int)key.len, (const char *)key.ptr);
             *out_ok = false;
             continue;
         }
-        if (types->len > 0) TRY(strbuf_append(types, S(" ")));
-        TRY(strbuf_append(types, type));
+        if (words->len > 0) TRY(strbuf_append(words, S(" ")));
+        TRY(strbuf_append(words, word));
     }
     return CX_OK;
+}
+
+// indent: { tab-width = 4, unit = "    " }, each of them optional. The unit
+// is one tab or from 1 to EDITOR_INDENT_MAX spaces; the tab width is 1 to
+// 16 columns. False, with the problem counted, otherwise.
+static bool read_indent(Reader *r, Str name, toml_datum_t value, LanguageInfo *info) {
+    LanguageIndent indent = {0};
+    bool fine = value.type == TOML_TABLE;
+    int k;
+    for (k = 0; fine && k < value.u.tab.size; k++) {
+        Str key = {(const u8 *)value.u.tab.key[k], value.u.tab.len[k]};
+        toml_datum_t item = value.u.tab.value[k];
+        if (str_eq(key, S("tab-width"))) {
+            fine = item.type == TOML_INT64 && item.u.int64 >= 1 && item.u.int64 <= 16;
+            if (fine) indent.tab_width = (i32)item.u.int64;
+        } else if (str_eq(key, S("unit"))) {
+            Str unit = {(const u8 *)item.u.str.ptr, item.type == TOML_STRING ? item.u.str.len : 0};
+            bool tab = str_eq(unit, S("\t"));
+            isize spaces = 0;
+            while (!tab && spaces < unit.len && unit.ptr[spaces] == ' ') spaces++;
+            fine = tab || (spaces >= 1 && spaces == unit.len && spaces <= EDITOR_INDENT_MAX);
+            if (fine) {
+                indent.unit = tab ? 0 : (i32)spaces;
+                indent.unit_known = true;
+            }
+        } else {
+            fine = false;
+        }
+    }
+    if (!fine) {
+        problem(r, value.lineno,
+                "[%.*s] indent must be { tab-width = 4, unit = \"    \" }: a unit is a tab or "
+                "up to 16 spaces",
+                (int)name.len, (const char *)name.ptr);
+        return false;
+    }
+    info->indent = indent;
+    return true;
 }
 
 // language-server: the program, then its arguments, each a string, the
@@ -129,6 +168,30 @@ static Status read_server(Reader *r, Str name, toml_datum_t value, LanguageInfo 
     return CX_OK;
 }
 
+// block-comment-tokens: { start = "/*", end = "*/" }, both strings, neither
+// empty. False, with the problem counted, otherwise.
+static bool read_block_tokens(Reader *r, Str name, toml_datum_t value, LanguageInfo *info) {
+    Str start = {0}, end = {0};
+    bool fine = value.type == TOML_TABLE;
+    int k;
+    for (k = 0; fine && k < value.u.tab.size; k++) {
+        Str key = {(const u8 *)value.u.tab.key[k], value.u.tab.len[k]};
+        toml_datum_t item = value.u.tab.value[k];
+        Str *into = str_eq(key, S("start")) ? &start : str_eq(key, S("end")) ? &end : NULL;
+        fine = into && item.type == TOML_STRING && item.u.str.len > 0;
+        if (fine) *into = (Str){(const u8 *)item.u.str.ptr, item.u.str.len};
+    }
+    if (!fine || start.len == 0 || end.len == 0) {
+        problem(r, value.lineno,
+                "[%.*s] block-comment-tokens must be { start = \"/*\", end = \"*/\" }",
+                (int)name.len, (const char *)name.ptr);
+        return false;
+    }
+    info->block_comment_start = start;
+    info->block_comment_end = end;
+    return true;
+}
+
 // A name ends up in file names and in the name of a function: small
 // letters, digits, - and _.
 static bool is_language_name(Str name) {
@@ -144,7 +207,7 @@ static bool is_language_name(Str name) {
 // One language: a table of what is said of it.
 static Status read_language(Reader *r, Str name, toml_datum_t table) {
     LanguageInfo info = {0};
-    StrBuf types;
+    StrBuf types, names, shebangs;
     bool ok = true;
     int i;
 
@@ -155,6 +218,8 @@ static Status read_language(Reader *r, Str name, toml_datum_t table) {
     }
     info.name = name;
     strbuf_init(&types, r->scratch);
+    strbuf_init(&names, r->scratch);
+    strbuf_init(&shebangs, r->scratch);
     for (i = 0; i < table.u.tab.size; i++) {
         Str key = {(const u8 *)table.u.tab.key[i], table.u.tab.len[i]};
         toml_datum_t value = table.u.tab.value[i];
@@ -168,9 +233,31 @@ static Status read_language(Reader *r, Str name, toml_datum_t table) {
         } else if (str_eq(key, S("inherits"))) {
             fine = read_string(r, name, key, value, &info.inherits);
         } else if (str_eq(key, S("file-types"))) {
-            TRY(read_file_types(r, name, value, &types, &fine));
+            TRY(read_words(r, name, key, value, &types, &fine));
+        } else if (str_eq(key, S("file-names"))) {
+            TRY(read_words(r, name, key, value, &names, &fine));
+        } else if (str_eq(key, S("shebangs"))) {
+            TRY(read_words(r, name, key, value, &shebangs, &fine));
+        } else if (str_eq(key, S("language-id"))) {
+            fine = read_string(r, name, key, value, &info.id);
+            if (fine && info.id.len == 0) {
+                problem(r, value.lineno, "[%.*s] language-id must not be empty", (int)name.len,
+                        (const char *)name.ptr);
+                fine = false;
+            }
+        } else if (str_eq(key, S("indent"))) {
+            fine = read_indent(r, name, value, &info);
         } else if (str_eq(key, S("language-server"))) {
             TRY(read_server(r, name, value, &info, &fine));
+        } else if (str_eq(key, S("comment-token"))) {
+            fine = read_string(r, name, key, value, &info.comment_token);
+            if (fine && info.comment_token.len == 0) {
+                problem(r, value.lineno, "[%.*s] comment-token must not be empty", (int)name.len,
+                        (const char *)name.ptr);
+                fine = false;
+            }
+        } else if (str_eq(key, S("block-comment-tokens"))) {
+            fine = read_block_tokens(r, name, value, &info);
         } else {
             problem(r, value.lineno, "[%.*s] has nothing called '%.*s'", (int)name.len,
                     (const char *)name.ptr, (int)key.len, (const char *)key.ptr);
@@ -186,6 +273,8 @@ static Status read_language(Reader *r, Str name, toml_datum_t table) {
     }
     if (!ok) return CX_OK;
     info.file_types = strbuf_str(&types);
+    info.file_names = strbuf_str(&names);
+    info.shebangs = strbuf_str(&shebangs);
     return languages_add(r->languages, &info);
 }
 

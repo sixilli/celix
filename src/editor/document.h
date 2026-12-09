@@ -16,22 +16,41 @@
 #include "core/history.h"
 #include "core/rope.h"
 #include "core/selection.h"
+#include "core/text.h"
 #include "core/transaction.h"
 #include "editor/diagnostics.h"
 #include "mem/arena.h"
 #include "platform/file.h"
 #include "syntax/syntax.h"
 
+// A selection of a document's text other than its own: that of a window
+// showing the document while another window is the one being edited. While
+// it is parked in the document (document_park_selection), every change to
+// the text carries it along as it does the document's own. Zeroed is empty;
+// its memory is reserved the first time it is parked.
+typedef struct DocumentSelection {
+    Selection selection;
+    Selection mapped; // built by a change still in progress, in the idle arena
+    Arena arena[2];   // `selection` is in arena[slot]
+    i32 slot;
+    struct DocumentSelection *next_parked;
+} DocumentSelection;
+
 typedef struct Document {
     RopePool *ropes;
     Rope text;
+    // The selection of the window being edited, if that window shows this
+    // document; otherwise the one it was last left with. Undo and redo put
+    // back the selection recorded with the change into this one only.
     Selection selection;
+    DocumentSelection *parked; // the other windows' selections, carried along
     History history;
     // How many times the history has been dropped to make room for a new
     // step (document_commit). A revision index taken before a drop means
     // nothing after it, so whoever keeps one keeps this count beside it.
     isize history_drops;
     Str path;             // empty for a document with no file yet
+    Str uri;              // path as a file: URI, in `meta`; empty until document_uri builds it
     isize saved_revision; // the revision that matches the file on disk; -1 if none
     // The file as it was when last read or written, to tell whether another
     // program has changed it since. `disk_known` is false when there is
@@ -43,10 +62,27 @@ typedef struct Document {
     // The last save wrote into the file itself, because a new file could
     // not be put in its place.
     bool saved_in_place;
+    // The unit of indentation the file was written with, as
+    // text_detect_indent judged it when the file was read: 0 for a tab,
+    // else that many spaces. `indent_known` is false when the file gave no
+    // evidence, or there is no file.
+    bool indent_known;
+    i32 indent;
+    // The line break every command writes into the text: that of the file's
+    // first line break when it was read (text_detect_line_ending), or
+    // TEXT_LINE_ENDING_NATIVE for a text that had none; :line-ending changes it.
+    TextLineEnding line_ending;
     // The syntax tree, if the text is in a language the editor knows. It
     // is told of every change here; whoever wants to read it brings it up
     // to date first (syntax_update).
     Syntax syntax;
+    // The language the user chose for this text (:set-language), which
+    // holds whatever the file's name says; NULL to go by the name.
+    Language *language_chosen;
+    // What document_detect_language found, kept until the file's name or
+    // text is replaced.
+    Language *language_detected;
+    bool language_detected_known;
 
     // What a language server has said is wrong with the text, carried
     // along with every change.
@@ -92,10 +128,11 @@ MUST_CHECK Status document_init(Document *d, RopePool *ropes, usize history_size
 // Releases the text and all memory. Safe on a zeroed Document.
 void document_destroy(Document *d);
 
-// Replaces the content of a freshly initialised document with a file's.
-// The path is remembered either way; if the file does not exist the result
-// is CX_ERR_NOT_FOUND and the document stays empty, ready to be saved as a
-// new file.
+// Replaces the content of a freshly initialised document with a file's, and
+// judges the file's unit of indentation (`indent`, `indent_known`) and its
+// `line_ending`; reloading judges them again. The path is remembered either
+// way; if the file does not exist the result is CX_ERR_NOT_FOUND and the
+// document stays empty, ready to be saved as a new file.
 MUST_CHECK Status document_load(Document *d, Arena *scratch, Str path, i64 now_ms, Err *err);
 
 // Reads the document's file again and makes its text the document's, as one
@@ -115,6 +152,13 @@ MUST_CHECK Status document_reload(Document *d, Arena *scratch, i64 now_ms, Err *
 // the syntax tree is dropped and will be made again when next wanted.
 void document_set_language(Document *d, Language *language);
 
+// The language the document's file name and first line say it is in
+// (languages_for_path), NULL for none. Worked out the first time it is asked
+// and kept until the path is changed or the file is read again, so it is
+// cheap to ask every frame; a "#!" typed into a scratch buffer counts once
+// it has a name.
+Language *document_detect_language(Document *d, Languages *l);
+
 // Starts gathering the changes made from now on, for a language server
 // that has just been told of the text as it stands: the text becomes
 // `untold_base`, and nothing is untold. Called again each time the server
@@ -129,12 +173,36 @@ void document_untrack_changes(Document *d);
 // document again.
 MUST_CHECK Status document_set_path(Document *d, Str path);
 
+// Spells the name of the document's file another way (a full path in place
+// of a relative one) without changing which file it is: what is known of
+// the file on disk, and which revision is saved, are kept.
+MUST_CHECK Status document_respell_path(Document *d, Str path);
+
+// The name language servers know the document's file by: its full path as
+// a file: URI. Built on first use, kept until the path changes; `scratch`
+// holds the temporaries. A view into the document. `out` is empty on failure.
+MUST_CHECK Status document_uri(Document *d, Arena *scratch, Str *out);
+
 // Applies an edit. On failure the document is unchanged.
 MUST_CHECK Status document_apply(Document *d, const Transaction *t);
 
 // Moves the cursors without changing the text. The selection must fit the
 // text; CX_ERR_INVALID_ARG otherwise.
 MUST_CHECK Status document_set_selection(Document *d, const Selection *selection);
+
+// Puts a copy of the document's selection in `s`, which must not be parked
+// anywhere, and carries `s` through every change from now on (document_apply,
+// undo and redo, reload) until document_unpark_selection. On failure `s` is
+// not parked.
+MUST_CHECK Status document_park_selection(Document *d, DocumentSelection *s);
+// Makes the selection parked in `s` the document's own again, and stops
+// carrying `s`. On failure nothing changes and `s` stays parked.
+MUST_CHECK Status document_unpark_selection(Document *d, DocumentSelection *s);
+// Stops carrying the selection parked in `s`, leaving the document's own as
+// it is: for a window that stops showing the document.
+void document_forget_selection(Document *d, DocumentSelection *s);
+// Gives back the memory of `s`, which is not parked. Safe on a zeroed one.
+void document_selection_destroy(DocumentSelection *s);
 
 // Ends the current undo step. Does nothing if there are no edits to record.
 // When the history is full, the steps before this one are dropped to make

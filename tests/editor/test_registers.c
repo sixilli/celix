@@ -92,6 +92,10 @@ static void test_register_commands(void) {
     press(&f, "\" a p");
     CHECK(text_is(&f, "oneone two\n") && sel_is(&f, "3-6"));
     press(&f, "u");
+    // A count given before the register name is kept for the command.
+    press(&f, "3 \" a p");
+    CHECK(text_is(&f, "oneoneoneone two\n"));
+    press(&f, "u");
 
     // The choice is for one command only, whatever that command is.
     press(&f, "\" a l p");
@@ -122,7 +126,7 @@ static void test_register_commands(void) {
     press(&f, "% \" c c");
     type(&f, "x y");
     press(&f, "esc \" c p");
-    CHECK(text_is(&f, "x ytwoone\n")); // text that is whole lines goes on the line below
+    CHECK(text_is(&f, "x y\ntwoone")); // text that is whole lines goes on the line below
     fixture_end(&f);
 }
 
@@ -184,6 +188,44 @@ static void test_insert_register(void) {
     fixture_end(&f);
 }
 
+static bool frame_has(const Fixture *f, const Grid *g, const char *part) {
+    i32 y;
+    for (y = 0; y < f->ed.height; y++) {
+        char row[512];
+        if (row_text(g, y, row) && strstr(row, part)) return true;
+    }
+    return false;
+}
+
+static void test_register_list(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    if (!start_with(&f, "ab\tcd\n")) return;
+    editor_resize(&f.ed, 100, 30);
+
+    command(&f, "reg");
+    CHECK(message_text(&f, "No registers hold anything") && !f.ed.which_key.registers_listed);
+    press(&f, "% y \" b d");
+    CHECK(draw(&f, &g, &cursor) && !frame_has(&f, &g, "registers"));
+
+    // The list stays up until the next key.
+    command(&f, "registers");
+    CHECK(draw(&f, &g, &cursor) && frame_has(&f, &g, "registers"));
+    CHECK(frame_has(&f, &g, "\"  ab\\tcd\\n") && frame_has(&f, &g, "b  ab\\tcd\\n"));
+    press(&f, "esc");
+    CHECK(draw(&f, &g, &cursor) && !frame_has(&f, &g, "registers"));
+
+    // While a name is awaited: after `"` and after insert mode's `C-r`.
+    press(&f, "\"");
+    CHECK(draw(&f, &g, &cursor) && frame_has(&f, &g, "register") && frame_has(&f, &g, "b  ab"));
+    press(&f, "esc i C-r");
+    CHECK(draw(&f, &g, &cursor) && frame_has(&f, &g, "b  ab"));
+    press(&f, "b");
+    CHECK(draw(&f, &g, &cursor) && !frame_has(&f, &g, "b  ab\\t"));
+    fixture_end(&f);
+}
+
 // With no system clipboard attached (as in every test), "+" is a register
 // like any other, and the clipboard commands use it.
 static void test_clipboard_commands(void) {
@@ -224,10 +266,29 @@ static void test_clipboard_commands(void) {
     fixture_end(&f);
 }
 
+// With no clipboard program to reach (as in every test) but a terminal to
+// ask, a yank to "+" or "*" queues the OSC 52 sequence for the application
+// to write; one to the default register queues nothing.
+static void test_terminal_clipboard(void) {
+    static Fixture f; // too big for the stack
+    if (!start_with(&f, "ab cd\n")) return;
+    f.ed.terminal_clipboard = true;
+
+    press(&f, "e y");
+    CHECK(f.ed.terminal_out.len == 0);
+    press(&f, "space y");
+    CHECK(str_eq(strbuf_str(&f.ed.terminal_out), S("\x1B]52;c;YWI=\x1B\\")));
+    press(&f, "\" * y");
+    CHECK(str_eq(strbuf_str(&f.ed.terminal_out), S("\x1B]52;c;YWI=\x1B\\\x1B]52;p;YWI=\x1B\\")));
+    fixture_end(&f);
+}
+
 void test_registers(void) {
+    test_terminal_clipboard();
     test_registers_store();
     test_register_commands();
     test_special_registers();
     test_insert_register();
+    test_register_list();
     test_clipboard_commands();
 }

@@ -2,6 +2,7 @@
 
 #include <process.h>
 
+#include "core/str.h"
 #include "platform/file.h"
 #include "platform/win32_internal.h"
 
@@ -112,6 +113,69 @@ i64 os_process_id(void) {
     return (i64)GetCurrentProcessId();
 }
 
+Status win32_split_command_line(Arena *a, const wchar_t *line, int *out_argc, char ***out_argv,
+                                Err *err) {
+    isize len = (isize)wcslen(line);
+    // Every word takes at least a character and a separator.
+    char **argv = ARENA_ARRAY(a, char *, len / 2 + 2);
+    wchar_t *word = ARENA_ARRAY(a, wchar_t, len + 1);
+    const wchar_t *p = line;
+    int argc = 0;
+
+    *out_argc = 0;
+    *out_argv = NULL;
+    if (!argv || !word) return ERR(err, CX_ERR_OOM, "out of memory reading the command line");
+    for (;;) {
+        isize n = 0;
+        Str utf8;
+        Status st;
+        while (*p == L' ' || *p == L'\t') p++;
+        if (!*p) break;
+        if (argc == 0) {
+            bool quoted = *p == L'"';
+            if (quoted) p++;
+            while (*p && (quoted ? *p != L'"' : (*p != L' ' && *p != L'\t'))) word[n++] = *p++;
+            if (quoted && *p) p++;
+        } else {
+            bool quoted = false;
+            while (*p && (quoted || (*p != L' ' && *p != L'\t'))) {
+                isize slashes = 0, i;
+                while (*p == L'\\') {
+                    slashes++;
+                    p++;
+                }
+                if (*p != L'"') {
+                    for (i = 0; i < slashes; i++) word[n++] = L'\\';
+                    if (*p && (quoted || (*p != L' ' && *p != L'\t'))) word[n++] = *p++;
+                    continue;
+                }
+                for (i = 0; i < slashes / 2; i++) word[n++] = L'\\';
+                if (slashes & 1) {
+                    word[n++] = *p++;
+                } else if (quoted && p[1] == L'"') {
+                    word[n++] = L'"';
+                    p += 2;
+                } else {
+                    quoted = !quoted;
+                    p++;
+                }
+            }
+        }
+        st = win32_utf8(a, word, n, &utf8);
+        if (st == CX_OK) st = str_to_cstr(a, utf8, &argv[argc]);
+        if (st != CX_OK) return ERR(err, st, "cannot read argument %d of the command line", argc);
+        argc++;
+    }
+    argv[argc] = NULL;
+    *out_argc = argc;
+    *out_argv = argv;
+    return CX_OK;
+}
+
+Status os_args(Arena *a, int *argc, char ***argv, Err *err) {
+    return win32_split_command_line(a, GetCommandLineW(), argc, argv, err);
+}
+
 Status os_cwd(Arena *a, Str *out) {
     wchar_t *wide;
     DWORD need, got;
@@ -154,6 +218,10 @@ bool os_is_executable_file(Arena *scratch, Str path) {
 
 void os_crash_for_testing(void) {
     RaiseException(EXCEPTION_ACCESS_VIOLATION, EXCEPTION_NONCONTINUABLE, 0, NULL);
+}
+
+Status os_home_dir(Arena *a, Str *out) {
+    return os_env_get(a, S("USERPROFILE"), out);
 }
 
 Status os_config_dir(Arena *a, Str *out) {

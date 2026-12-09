@@ -112,7 +112,7 @@ static void test_search_preview(void) {
     CHECK(sel_is(&f, "0-1"));
     // Pasting into the line counts as typing.
     editor_handle_paste(&f.ed, S("needle\nignored"));
-    CHECK(sel_is(&f, "200-206") && f.ed.prompt_len == 6);
+    CHECK(sel_is(&f, "200-206") && f.ed.prompt.len == 6);
 
     // Leaving the line puts everything back, the view included.
     press(&f, "esc");
@@ -310,7 +310,7 @@ static void test_search_limits(void) {
     press(&f, ":");
     type(&f, "q");
     press(&f, "C-f");
-    CHECK(f.ed.mode == MODE_PROMPT && f.ed.prompt_kind == PROMPT_SEARCH && f.ed.prompt_len == 0);
+    CHECK(f.ed.mode == MODE_PROMPT && f.ed.prompt_kind == PROMPT_SEARCH && f.ed.prompt.len == 0);
     type(&f, "b");
     press(&f, "enter");
     CHECK(f.ed.mode == MODE_NORMAL && sel_is(&f, "48-49") && !f.ed.quit);

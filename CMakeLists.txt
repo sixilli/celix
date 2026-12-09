@@ -277,7 +277,10 @@ set(CELIX_CORE_SOURCES
   src/mem/pool.c
   src/prof/prof.c
   src/core/array.c
+  src/core/autopair.c
+  src/core/base64.c
   src/core/changeset.c
+  src/core/comment.c
   src/core/fuzzy.c
   src/core/glob.c
   src/core/grapheme.c
@@ -287,8 +290,14 @@ set(CELIX_CORE_SOURCES
   src/core/input.c
   src/core/key.c
   src/core/last_line.c
+  src/core/layout.c
+  src/core/line_edit.c
+  src/core/line_history.c
   src/core/motion.c
+  src/core/number.c
   src/core/path.c
+  src/core/args.c
+  src/core/reflow.c
   src/core/regex.c
   src/core/rope.c
   src/core/selection.c
@@ -299,6 +308,7 @@ set(CELIX_CORE_SOURCES
   src/core/textobject.c
   src/core/transaction.c
   src/core/utf8.c
+  src/core/wrap.c
   src/syntax/language.c
   src/syntax/scope.c
   src/syntax/syntax.c
@@ -319,7 +329,10 @@ set(CELIX_CORE_SOURCES
   src/editor/global_search.c
   src/editor/grammar_install.c
   src/editor/health.c
+  src/editor/goto_file.c
+  src/editor/jump_picker.c
   src/editor/jumps.c
+  src/editor/palette.c
   src/editor/keymap.c
   src/editor/info_box.c
   src/editor/language_servers.c
@@ -409,7 +422,10 @@ add_executable(celix_tests
   tests/mem/test_pool.c
   tests/mem/test_sync_pool.c
   tests/core/test_array.c
+  tests/core/test_autopair.c
+  tests/core/test_base64.c
   tests/core/test_changeset.c
+  tests/core/test_comment.c
   tests/core/test_fuzzy.c
   tests/core/test_glob.c
   tests/core/test_grapheme.c
@@ -419,9 +435,15 @@ add_executable(celix_tests
   tests/core/test_input.c
   tests/core/test_key.c
   tests/core/test_last_line.c
+  tests/core/test_layout.c
+  tests/core/test_line_edit.c
+  tests/core/test_line_history.c
   tests/core/test_motion.c
   tests/core/test_num.c
+  tests/core/test_number.c
   tests/core/test_path.c
+  tests/core/test_args.c
+  tests/core/test_reflow.c
   tests/core/test_regex.c
   tests/core/test_rope.c
   tests/core/test_selection.c
@@ -432,6 +454,7 @@ add_executable(celix_tests
   tests/core/test_textobject.c
   tests/core/test_transaction.c
   tests/core/test_utf8.c
+  tests/core/test_wrap.c
   tests/platform/test_clipboard.c
   tests/platform/test_dylib.c
   tests/platform/test_file.c
@@ -445,6 +468,7 @@ add_executable(celix_tests
   tests/lsp/test_position.c
   tests/lsp/test_uri.c
   tests/syntax/test_language.c
+  tests/syntax/test_grammars.c
   tests/syntax/test_scope.c
   tests/syntax/test_syntax.c
   tests/term/test_encode.c
@@ -457,13 +481,18 @@ add_executable(celix_tests
   tests/editor/test_global_search.c
   tests/editor/test_grammar_install.c
   tests/editor/test_jumps.c
+  tests/editor/test_picker_commands.c
   tests/editor/test_keymap.c
   tests/editor/test_languages_file.c
   tests/editor/test_macros.c
   tests/editor/test_picker.c
   tests/editor/test_registers.c
   tests/editor/test_search.c
+  tests/editor/test_mouse.c
+  tests/editor/test_windows.c
+  tests/editor/test_view.c
   tests/editor/test_surround.c
+  tests/editor/test_line_ending.c
   tests/editor/test_theme.c
   tests/editor/test_tree_select.c
   tests/editor/test_workspace.c
@@ -473,7 +502,7 @@ add_executable(celix_tests
   tests/editor/test_language_servers.c
   tests/editor/test_health.c)
 target_include_directories(celix_tests PRIVATE tests tests/editor)
-target_link_libraries(celix_tests PRIVATE celix_core)
+target_link_libraries(celix_tests PRIVATE celix_core tree_sitter)
 add_dependencies(celix_tests celix_runtime)
 # A program for the process tests to run.
 add_executable(test_child tests/child.c)
@@ -481,7 +510,14 @@ add_dependencies(celix_tests test_child)
 # A stand-in language server for the client's tests to talk to.
 add_executable(test_lsp_server tests/lsp_server.c)
 add_dependencies(celix_tests test_lsp_server)
+# A stand-in for ripgrep, built as `rg` in a directory of its own so that a
+# test can put that directory on PATH.
+add_executable(fake_rg tests/fake_rg.c)
+set_target_properties(fake_rg PROPERTIES OUTPUT_NAME rg
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/fake_rg)
+add_dependencies(celix_tests fake_rg)
 target_compile_definitions(celix_tests PRIVATE
+  TEST_FAKE_RG_DIR="$<TARGET_FILE_DIR:fake_rg>"
   TEST_RUNTIME_DIR="${CELIX_RUNTIME_DIR}"
   TEST_CHILD_PATH="$<TARGET_FILE:test_child>"
   TEST_LSP_SERVER_PATH="$<TARGET_FILE:test_lsp_server>")

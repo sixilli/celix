@@ -28,6 +28,16 @@ bool str_starts_with(Str s, Str prefix) {
     return s.len >= prefix.len && str_eq((Str){s.ptr, prefix.len}, prefix);
 }
 
+static bool is_blank_or_break(u8 c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+Str str_trim(Str s) {
+    while (s.len > 0 && is_blank_or_break(s.ptr[s.len - 1])) s.len--;
+    while (s.len > 0 && is_blank_or_break(s.ptr[0])) s = (Str){s.ptr + 1, s.len - 1};
+    return s;
+}
+
 u8 str_ascii_lower(u8 c) {
     return c >= 'A' && c <= 'Z' ? (u8)(c + ('a' - 'A')) : c;
 }
@@ -39,11 +49,29 @@ int str_hex_digit(u8 c) {
     return -1;
 }
 
+Status str_parse_count(Str s, isize *out) {
+    isize i, n = 0;
+    *out = 0;
+    if (s.len == 0) return CX_ERR_INVALID_ARG;
+    for (i = 0; i < s.len; i++) {
+        isize digit = (isize)s.ptr[i] - '0';
+        if (digit < 0 || digit > 9) return CX_ERR_INVALID_ARG;
+        if (n > (INT32_MAX - digit) / 10) return CX_ERR_OVERFLOW;
+        n = n * 10 + digit;
+    }
+    *out = n;
+    return CX_OK;
+}
+
+static bool is_word_space(u8 c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
 Str str_next_word(Str s, isize *at) {
     isize start;
-    while (*at < s.len && s.ptr[*at] == ' ') (*at)++;
+    while (*at < s.len && is_word_space(s.ptr[*at])) (*at)++;
     start = *at;
-    while (*at < s.len && s.ptr[*at] != ' ') (*at)++;
+    while (*at < s.len && !is_word_space(s.ptr[*at])) (*at)++;
     return (Str){s.ptr + start, *at - start};
 }
 
@@ -52,6 +80,15 @@ bool str_has_word(Str list, Str word) {
     if (word.len == 0) return false;
     while (at < list.len) {
         if (str_eq(str_next_word(list, &at), word)) return true;
+    }
+    return false;
+}
+
+bool str_has_word_ascii_case(Str list, Str word) {
+    isize at = 0;
+    if (word.len == 0) return false;
+    while (at < list.len) {
+        if (str_eq_ascii_case(str_next_word(list, &at), word)) return true;
     }
     return false;
 }
@@ -88,5 +125,25 @@ Status str_join(Arena *a, const Str *parts, isize count, Str sep, Str *out) {
         }
     }
     *out = (Str){p, (isize)total};
+    return CX_OK;
+}
+
+int str_compare(Str x, Str y) {
+    isize common = x.len < y.len ? x.len : y.len;
+    int order = common > 0 ? memcmp(x.ptr, y.ptr, (usize)common) : 0;
+    if (order != 0) return order;
+    return x.len < y.len ? -1 : x.len > y.len ? 1 : 0;
+}
+
+Status str_repeat(Arena *a, Str s, isize times, Str *out) {
+    u8 *p;
+    isize i;
+    *out = (Str){0};
+    if (s.len == 0 || times <= 0) return CX_OK;
+    if (times > PTRDIFF_MAX / s.len) return CX_ERR_OVERFLOW;
+    p = arena_push(a, (usize)(s.len * times), 1);
+    if (!p) return CX_ERR_OOM;
+    for (i = 0; i < times; i++) memcpy(p + i * s.len, s.ptr, (usize)s.len);
+    *out = (Str){p, s.len * times};
     return CX_OK;
 }

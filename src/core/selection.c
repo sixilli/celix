@@ -43,6 +43,7 @@ void selection_normalize(Selection *s) {
             if (range_is_empty(a) || range_eq(b, primary)) direction = b;
             if (range_eq(a, primary)) direction = a;
             s->items[last] = range_is_forward(direction) ? range_new(from, to) : range_new(to, from);
+            s->items[last].goal = direction.goal;
             // The merged range now stands for the primary if either part did.
             if (range_eq(a, primary) || range_eq(b, primary)) primary = s->items[last];
         } else {
@@ -101,4 +102,17 @@ bool selection_is_valid(const Selection *s, isize doc_len) {
         }
     }
     return true;
+}
+
+isize selection_first_ending_at_or_after(const Selection *s, isize pos) {
+    isize lo = 0, hi = s->len;
+    while (lo < hi) {
+        isize mid = lo + (hi - lo) / 2;
+        if (range_to(s->items[mid]) < pos) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
 }

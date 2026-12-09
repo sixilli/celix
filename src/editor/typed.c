@@ -1,14 +1,26 @@
 // Typed commands: what can be entered on the command line after ":".
 #include "editor/command.h"
 
+#include "core/path.h"
 #include "core/str.h"
 #include "core/strbuf.h"
+#include "core/text.h"
+#include "editor/config.h"
 #include "platform/file.h"
 #include "platform/os.h"
 
 // ---------------------------------------------------------------------------
 // The commands
 // ---------------------------------------------------------------------------
+
+// `path` with a leading "~" meaning the user's home directory, in the
+// scratch arena. A path that is left as written if there is no home to be
+// found.
+static Status expand_home(Editor *ed, Str path, Str *out) {
+    Str home;
+    if (os_home_dir(ed->scratch, &home) != CX_OK) home = (Str){0};
+    return path_expand_home(ed->scratch, path, home, out);
+}
 
 // Saves the document, to `path` if one is given. Reports the outcome in the
 // message line either way. Without `force`, a file that is not this
@@ -22,6 +34,11 @@ static Status save_document(Editor *ed, Str path, bool force) {
     FileStat old_disk = ed->doc->disk;
     Status st = CX_OK;
     if (path.len > 0) {
+        st = expand_home(ed, path, &path);
+        if (st != CX_OK) {
+            editor_message(ed, true, "cannot use that file name: %s", status_name(st));
+            return st;
+        }
         Buffer *holder = editor_buffer_for_path(ed, path);
         if (holder && holder != ed->buffer) {
             editor_message(ed, true, "%.*s is already open in another buffer", (int)path.len,
@@ -120,19 +137,22 @@ static Status typed_reload_force(Editor *ed, Str argument) {
     return reload_document(ed, true);
 }
 
-// Says which buffers have unsaved changes, and how to go ahead regardless.
-static void report_unsaved(Editor *ed, const char *what) {
+// Says which buffers have unsaved changes, other than `except` if it is not
+// NULL, and how to go ahead regardless.
+static void report_unsaved(Editor *ed, const Buffer *except, const char *what) {
     StrBuf names;
-    isize i, count = editor_modified_count(ed);
+    isize i, count = 0;
+    bool listing = true;
     strbuf_init(&names, ed->scratch);
     for (i = 0; i < ed->buffer_count; i++) {
         const Buffer *b = ed->buffers[i];
         Str name = editor_buffer_name(b);
-        if (!document_is_modified(&b->doc)) continue;
+        if (b == except || !document_is_modified(&b->doc)) continue;
+        count++;
         // Best effort: a list cut short still says enough.
-        if (strbuf_appendf(&names, "%s%.*s", names.len > 0 ? ", " : "", (int)name.len,
-                           (const char *)name.ptr) != CX_OK) {
-            break;
+        if (listing && strbuf_appendf(&names, "%s%.*s", names.len > 0 ? ", " : "", (int)name.len,
+                                      (const char *)name.ptr) != CX_OK) {
+            listing = false;
         }
     }
     editor_message(ed, true, "Unsaved changes in %d buffer%s (%.*s): add ! to %s anyway",
@@ -140,48 +160,127 @@ static void report_unsaved(Editor *ed, const char *what) {
                    what);
 }
 
-static Status typed_quit(Editor *ed, Str argument) {
-    (void)argument;
-    if (editor_modified_count(ed) > 0) {
-        report_unsaved(ed, "quit");
+// Ends the session; without `force`, not while a buffer has unsaved changes.
+static Status quit_all(Editor *ed, bool force) {
+    if (!force && editor_modified_count(ed) > 0) {
+        report_unsaved(ed, NULL, "quit");
         return CX_ERR_BUSY;
     }
     ed->quit = true;
     return CX_OK;
+}
+
+// Closes the window being edited, if there are others: its buffer stays
+// open, so nothing is lost and nothing is asked. In the last window, quits as
+// quit_all does.
+static Status quit_window(Editor *ed, bool force) {
+    if (ed->layout.window_count > 1) return editor_close_window(ed, ed->window);
+    return quit_all(ed, force);
+}
+
+static Status typed_quit(Editor *ed, Str argument) {
+    (void)argument;
+    return quit_window(ed, false);
 }
 
 static Status typed_quit_force(Editor *ed, Str argument) {
     (void)argument;
-    ed->quit = true;
-    return CX_OK;
+    return quit_window(ed, true);
+}
+
+static Status typed_quit_all(Editor *ed, Str argument) {
+    (void)argument;
+    return quit_all(ed, false);
+}
+
+static Status typed_quit_all_force(Editor *ed, Str argument) {
+    (void)argument;
+    return quit_all(ed, true);
 }
 
 static Status typed_write_quit(Editor *ed, Str argument) {
     TRY(write_document(ed, argument));
-    if (editor_modified_count(ed) > 0) {
-        report_unsaved(ed, "quit");
-        return CX_ERR_BUSY;
-    }
-    ed->quit = true;
-    return CX_OK;
+    return quit_window(ed, false);
 }
 
-// Quits even if the write fails.
+// Closes the window, or quits, even if the write fails.
 static Status typed_write_quit_force(Editor *ed, Str argument) {
     Status ignored = write_document(ed, argument);
     (void)ignored; // the user asked to leave regardless
-    ed->quit = true;
-    return CX_OK;
+    return quit_window(ed, true);
+}
+
+// A new window beside or below the one being edited, on the same buffer, or
+// on the file named.
+static Status split_window(Editor *ed, Str argument, bool side_by_side) {
+    Str path;
+    Status st;
+    if (argument.len == 0) return editor_split(ed, side_by_side);
+    st = expand_home(ed, argument, &path);
+    if (st != CX_OK) {
+        editor_message(ed, true, "cannot use that file name: %s", status_name(st));
+        return st;
+    }
+    return editor_split_go_to_file(ed, side_by_side, path);
+}
+
+static Status typed_vsplit(Editor *ed, Str argument) {
+    return split_window(ed, argument, true);
+}
+
+static Status typed_hsplit(Editor *ed, Str argument) {
+    return split_window(ed, argument, false);
 }
 
 // --- Buffers ---------------------------------------------------------------------
 
 static Status typed_open(Editor *ed, Str argument) {
+    Str path;
+    Status st;
     if (argument.len == 0) {
         editor_message(ed, true, "open needs a file name");
         return CX_ERR_INVALID_ARG;
     }
-    return editor_go_to_file(ed, argument);
+    st = expand_home(ed, argument, &path);
+    if (st != CX_OK) {
+        editor_message(ed, true, "cannot use that file name: %s", status_name(st));
+        return st;
+    }
+    return editor_go_to_file(ed, path);
+}
+
+// Goes to the line the text gives, counting from 1; a line past the end is
+// the last one, and 0 the first.
+static Status typed_goto(Editor *ed, Str argument) {
+    isize line;
+    Status st = str_parse_count(argument, &line);
+    if (st != CX_OK) {
+        editor_message(ed, true, "goto needs a line number");
+        return st;
+    }
+    return command_goto_line(ed, line > 0 ? line : 1);
+}
+
+// Moves back or forward through the revisions, a number of steps given or
+// else one.
+static Status history_steps(Editor *ed, Str argument, HistoryMove move) {
+    isize steps = 1;
+    if (argument.len > 0) {
+        Status st = str_parse_count(argument, &steps);
+        if (st != CX_OK || steps < 1) {
+            editor_message(ed, true, "needs a number of steps, 1 or more");
+            return CX_ERR_INVALID_ARG;
+        }
+    }
+    return command_history_move(ed, move, steps);
+}
+
+static Status typed_earlier(Editor *ed, Str argument) {
+    return history_steps(ed, argument, HISTORY_EARLIER);
+}
+
+static Status typed_later(Editor *ed, Str argument) {
+    return history_steps(ed, argument, HISTORY_LATER);
 }
 
 static Status typed_new(Editor *ed, Str argument) {
@@ -202,18 +301,96 @@ static Status typed_buffer_previous(Editor *ed, Str argument) {
     return editor_step_buffer(ed, -1);
 }
 
-static Status typed_buffer_close(Editor *ed, Str argument) {
-    (void)argument;
-    if (document_is_modified(ed->doc)) {
-        editor_message(ed, true, "Unsaved changes (add ! to close anyway)");
+// The buffer `name` refers to, as the buffer line or the buffer picker names
+// it (the shortest tail of its path that no other buffer shares, or any
+// longer tail), or by its whole path, or by any spelling of a file it holds.
+// Not found, or a tail that more than one buffer ends with, is explained in
+// the message line.
+static Status find_buffer(Editor *ed, Str name, Buffer **out) {
+    Buffer *found = NULL;
+    isize i, matches = 0;
+
+    *out = NULL;
+    for (i = 0; i < ed->buffer_count; i++) {
+        Str have = editor_buffer_name(ed->buffers[i]);
+        isize steps = 1;
+        Str tail = path_tail(have, steps);
+        while (!str_eq(tail, name) && tail.len < have.len) tail = path_tail(have, ++steps);
+        if (!str_eq(tail, name)) continue;
+        if (str_eq(have, name)) {
+            matches = 1;
+            found = ed->buffers[i];
+            break;
+        }
+        found = ed->buffers[i];
+        matches++;
+    }
+    if (matches == 0) {
+        Str path;
+        if (expand_home(ed, name, &path) == CX_OK) found = editor_buffer_for_path(ed, path);
+        matches = found ? 1 : 0;
+    }
+    if (matches == 0) {
+        editor_message(ed, true, "no buffer called '%.*s'", (int)name.len, (const char *)name.ptr);
+        return CX_ERR_NOT_FOUND;
+    }
+    if (matches > 1) {
+        editor_message(ed, true, "more than one buffer is called '%.*s': give more of the path",
+                       (int)name.len, (const char *)name.ptr);
+        return CX_ERR_INVALID_ARG;
+    }
+    *out = found;
+    return CX_OK;
+}
+
+// Closes the buffer `argument` names, or the one shown if it is empty.
+// Without `force`, a buffer with unsaved changes is kept.
+static Status close_named(Editor *ed, Str argument, bool force) {
+    Buffer *b = ed->buffer;
+    if (argument.len > 0) TRY(find_buffer(ed, argument, &b));
+    if (!force && document_is_modified(&b->doc)) {
+        Str name = editor_buffer_name(b);
+        editor_message(ed, true, "Unsaved changes in %.*s (add ! to close anyway)",
+                       (int)name.len, (const char *)name.ptr);
         return CX_ERR_BUSY;
     }
-    return editor_close_buffer(ed, ed->buffer);
+    return editor_close_buffer(ed, b);
+}
+
+static Status typed_buffer_close(Editor *ed, Str argument) {
+    return close_named(ed, argument, false);
 }
 
 static Status typed_buffer_close_force(Editor *ed, Str argument) {
+    return close_named(ed, argument, true);
+}
+
+// Closes every buffer but the one shown. Without `force`, none is closed if
+// any of them has unsaved changes.
+static Status close_others(Editor *ed, bool force) {
+    isize i;
+    if (!force) {
+        for (i = 0; i < ed->buffer_count; i++) {
+            if (ed->buffers[i] != ed->buffer && document_is_modified(&ed->buffers[i]->doc)) {
+                report_unsaved(ed, ed->buffer, "close them");
+                return CX_ERR_BUSY;
+            }
+        }
+    }
+    for (i = ed->buffer_count - 1; i >= 0; i--) {
+        if (ed->buffers[i] != ed->buffer) TRY(editor_close_buffer(ed, ed->buffers[i]));
+    }
+    return CX_OK;
+}
+
+static Status typed_buffer_close_others(Editor *ed, Str argument) {
     (void)argument;
-    return editor_close_buffer(ed, ed->buffer);
+    return close_others(ed, false);
+}
+
+static Status typed_buffer_close_others_force(Editor *ed, Str argument) {
+    (void)argument;
+    return close_others(ed, true);
 }
 
 // Saves every buffer that has changes and a file to save them to. Fails,
@@ -261,7 +438,7 @@ static Status typed_write_quit_all(Editor *ed, Str argument) {
 // Installs a grammar: the one named, or the one this file's language needs.
 static Status typed_grammar_install(Editor *ed, Str argument) {
     Language *language = argument.len > 0 ? languages_by_name(&ed->languages, argument)
-                                          : languages_for_path(&ed->languages, ed->doc->path);
+                                          : document_detect_language(ed->doc, &ed->languages);
     if (!language && argument.len > 0) {
         editor_message(ed, true, "celix knows no language called '%.*s'", (int)argument.len,
                        (const char *)argument.ptr);
@@ -288,6 +465,231 @@ static Status typed_config_reload(Editor *ed, Str argument) {
     return st;
 }
 
+// Says in the message line what the setting `name` is now.
+static Status say_setting(Editor *ed, Str name) {
+    Err err = {0};
+    Str value;
+    Status st = config_get(ed, ed->scratch, name, &value, &err);
+    if (st != CX_OK) {
+        editor_message(ed, true, "%s", err.msg);
+        return st;
+    }
+    editor_message(ed, false, "%.*s = %.*s", (int)name.len, (const char *)name.ptr, (int)value.len,
+                   (const char *)value.ptr);
+    return CX_OK;
+}
+
+// :set <name> <value>, the value being the rest of the line (a list
+// setting takes several numbers).
+static Status typed_set(Editor *ed, Str argument) {
+    Err err = {0};
+    isize at = 0;
+    Str name = str_next_word(argument, &at);
+    Str value = str_trim((Str){argument.ptr + at, argument.len - at});
+    Status st;
+    if (value.len == 0) {
+        editor_message(ed, true, "set needs a setting and a value: :set <name> <value>");
+        return CX_ERR_INVALID_ARG;
+    }
+    st = config_set(ed, name, value, &err);
+    if (st != CX_OK) {
+        editor_message(ed, true, "%s", err.msg);
+        return st;
+    }
+    return say_setting(ed, name);
+}
+
+static Status typed_get(Editor *ed, Str argument) {
+    isize at = 0;
+    Str name = str_next_word(argument, &at);
+    if (name.len == 0) {
+        editor_message(ed, true, "get needs the name of a setting");
+        return CX_ERR_INVALID_ARG;
+    }
+    return say_setting(ed, name);
+}
+
+static Status typed_toggle(Editor *ed, Str argument) {
+    Err err = {0};
+    isize at = 0;
+    Str name = str_next_word(argument, &at);
+    Status st;
+    if (name.len == 0) {
+        editor_message(ed, true, "toggle needs the name of a setting");
+        return CX_ERR_INVALID_ARG;
+    }
+    st = config_toggle(ed, name, &err);
+    if (st != CX_OK) {
+        editor_message(ed, true, "%s", err.msg);
+        return st;
+    }
+    return say_setting(ed, name);
+}
+
+// Opens the configuration file: the one that was loaded, or the one that
+// would be (it may not exist yet, and is then a new file).
+static Status typed_config_open(Editor *ed, Str argument) {
+    Str path = ed->config.path;
+    (void)argument;
+    if (path.len == 0 && config_default_path(ed->scratch, &path) != CX_OK) {
+        editor_message(ed, true, "The system gives no place for a configuration file");
+        return CX_ERR_NOT_FOUND;
+    }
+    return editor_go_to_file(ed, path);
+}
+
+// Opens the configuration file, at the line of the problem chosen, if it
+// was tied to one.
+static Status go_to_config_problem(Editor *ed, const PickerItem *item) {
+    TRY(typed_config_open(ed, (Str){0}));
+    return item->data > 0 ? command_goto_line(ed, (isize)item->data) : CX_OK;
+}
+
+// Lists in a picker what was wrong with the configuration file when it was
+// last read, each with its line; choosing one opens the file there.
+static Status typed_config_problems(Editor *ed, Str argument) {
+    const ConfigReport *report = &ed->config;
+    isize i;
+    (void)argument;
+    TRY(picker_begin(&ed->picker, "Configuration problems", go_to_config_problem));
+    for (i = 0; i < report->len; i++) {
+        const ConfigProblem *p = &report->items[i];
+        StrBuf text;
+        strbuf_init(&text, ed->scratch);
+        if (p->line > 0) TRY(strbuf_appendf(&text, "line %d  ", (int)p->line));
+        TRY(strbuf_append(&text, p->text));
+        TRY(picker_add(&ed->picker, strbuf_str(&text), p->line));
+    }
+    if (report->total > report->len) {
+        StrBuf note;
+        strbuf_init(&note, ed->scratch);
+        TRY(strbuf_appendf(&note, "the first %d of %d", (int)report->len, (int)report->total));
+        TRY(picker_set_note(&ed->picker, strbuf_str(&note)));
+    }
+    return editor_open_picker(ed, "No configuration problems");
+}
+
+// :indent-style tabs, or a number of spaces: the unit of indentation of this
+// buffer, in place of the one its file was found to use or the `indent`
+// setting. With no argument, says which is in force.
+static Status typed_indent_style(Editor *ed, Str argument) {
+    Document *d = ed->doc;
+    i32 indent;
+    if (argument.len > 0) {
+        isize spaces = 0;
+        if (!str_eq(argument, S("tabs")) &&
+            (str_parse_count(argument, &spaces) != CX_OK || spaces < 1 ||
+             spaces > EDITOR_INDENT_MAX)) {
+            editor_message(ed, true, "indent-style takes tabs, or a number of spaces from 1 to %d",
+                           EDITOR_INDENT_MAX);
+            return CX_ERR_INVALID_ARG;
+        }
+        d->indent_known = true;
+        d->indent = (i32)spaces;
+    }
+    indent = editor_indent(ed);
+    if (indent == 0) {
+        editor_message(ed, false, "Indent with tabs");
+    } else {
+        editor_message(ed, false, "Indent with %d spaces", (int)indent);
+    }
+    return CX_OK;
+}
+
+// :line-ending lf or crlf: the line break of this buffer, every one in the
+// text rewritten to match (command_set_line_ending). With no argument, says
+// which is in force.
+static Status typed_line_ending(Editor *ed, Str argument) {
+    if (str_eq_ascii_case(argument, S("lf"))) {
+        TRY(command_set_line_ending(ed, TEXT_LINE_ENDING_LF));
+    } else if (str_eq_ascii_case(argument, S("crlf"))) {
+        TRY(command_set_line_ending(ed, TEXT_LINE_ENDING_CRLF));
+    } else if (argument.len > 0) {
+        editor_message(ed, true, "line-ending takes lf or crlf");
+        return CX_ERR_INVALID_ARG;
+    }
+    editor_message(ed, false, "Line endings: %s",
+                   ed->doc->line_ending == TEXT_LINE_ENDING_CRLF ? "CRLF" : "LF");
+    return CX_OK;
+}
+
+// Sets the language of this buffer by name, in place of the one its file's
+// name gives; with no name, or "auto", goes back to the file's name.
+static Status typed_set_language(Editor *ed, Str argument) {
+    Language *language;
+    if (argument.len == 0 || str_eq(argument, S("auto"))) {
+        language = document_detect_language(ed->doc, &ed->languages);
+        ed->doc->language_chosen = NULL;
+        document_set_language(ed->doc, language);
+        editor_message(ed, false, "Language: %s", language ? language->name : "none");
+        return CX_OK;
+    }
+    language = languages_by_name(&ed->languages, argument);
+    if (!language) {
+        editor_message(ed, true, "celix knows no language called '%.*s'", (int)argument.len,
+                       (const char *)argument.ptr);
+        return CX_ERR_NOT_FOUND;
+    }
+    ed->doc->language_chosen = language;
+    document_set_language(ed->doc, language);
+    editor_message(ed, false, "Language: %s", language->name);
+    return CX_OK;
+}
+
+// Changes the directory celix works in. A relative file name that a buffer
+// has is made a full path first, so that it stays the same file.
+static Status typed_cd(Editor *ed, Str argument) {
+    Err err = {0};
+    Str dir, before = {0};
+    isize i;
+    Status st = expand_home(ed, argument.len > 0 ? argument : S("~"), &dir);
+    if (st == CX_OK) st = os_cwd(ed->scratch, &before);
+    if (st == CX_OK) st = os_chdir(ed->scratch, dir, &err);
+    if (st != CX_OK) {
+        editor_message(ed, true, "%s", err.msg[0] ? err.msg : status_name(st));
+        return st;
+    }
+    st = editor_refresh_cwd(ed);
+    if (st != CX_OK) {
+        editor_message(ed, true, "Changed directory, but cannot read where it is: %s",
+                       status_name(st));
+        return st;
+    }
+    for (i = 0; i < ed->buffer_count; i++) {
+        Document *d = &ed->buffers[i]->doc;
+        Str full;
+        if (d->path.len == 0 || path_is_absolute(d->path)) continue;
+        st = path_join(ed->scratch, before, d->path, &full);
+        if (st == CX_OK) st = path_normalize(ed->scratch, full, &full);
+        if (st == CX_OK) st = document_respell_path(d, full);
+        if (st != CX_OK) {
+            editor_message(ed, true, "Changed directory, but could not keep the name of %.*s: %s",
+                           (int)d->path.len, (const char *)d->path.ptr, status_name(st));
+            return st;
+        }
+    }
+    editor_message(ed, false, "%.*s", (int)ed->cwd.len, (const char *)ed->cwd.ptr);
+    return CX_OK;
+}
+
+static Status typed_nohlsearch(Editor *ed, Str argument) {
+    (void)argument;
+    ed->search_hidden = true;
+    return CX_OK;
+}
+
+static Status typed_pwd(Editor *ed, Str argument) {
+    Str cwd;
+    Status st = os_cwd(ed->scratch, &cwd);
+    (void)argument;
+    if (st != CX_OK) {
+        editor_message(ed, true, "The current directory cannot be found: %s", status_name(st));
+        return st;
+    }
+    editor_message(ed, false, "%.*s", (int)cwd.len, (const char *)cwd.ptr);
+    return CX_OK;
+}
+
 static Status typed_lsp_restart(Editor *ed, Str argument) {
     (void)argument;
     return language_servers_restart(ed);
@@ -296,6 +698,73 @@ static Status typed_lsp_restart(Editor *ed, Str argument) {
 static Status typed_lsp_stop(Editor *ed, Str argument) {
     (void)argument;
     return language_servers_stop(ed);
+}
+
+static Status typed_sort(Editor *ed, Str argument) {
+    (void)argument;
+    return command_sort_selections(ed, false);
+}
+
+static Status typed_rsort(Editor *ed, Str argument) {
+    (void)argument;
+    return command_sort_selections(ed, true);
+}
+
+#define REFLOW_WIDTH_DEFAULT 79
+
+// Fills the lines of the selections to the width given, or 79 columns.
+static Status typed_reflow(Editor *ed, Str argument) {
+    isize width = REFLOW_WIDTH_DEFAULT;
+    if (argument.len > 0) {
+        Status st = str_parse_count(argument, &width);
+        if (st != CX_OK || width < 1) {
+            editor_message(ed, true, "reflow needs a width in columns, 1 or more");
+            return CX_ERR_INVALID_ARG;
+        }
+    }
+    return command_reflow_selections(ed, width);
+}
+
+// Lists the registers that hold something, in the info box, until the next
+// key.
+static Status typed_registers(Editor *ed, Str argument) {
+    isize i;
+    (void)argument;
+    for (i = 0; i < ed->registers.len; i++) {
+        if (ed->registers.slots[i].count > 0) {
+            ed->which_key.registers_listed = true;
+            return CX_OK;
+        }
+    }
+    editor_message(ed, false, "No registers hold anything");
+    return CX_OK;
+}
+
+static Status accept_message(Editor *ed, const PickerItem *item) {
+    (void)ed;
+    (void)item;
+    return CX_OK;
+}
+
+// Lists the messages said lately in a picker, the newest first; warnings
+// and errors are marked.
+static Status typed_messages(Editor *ed, Str argument) {
+    isize kept = ed->messages_said < EDITOR_MESSAGES_KEPT ? ed->messages_said : EDITOR_MESSAGES_KEPT;
+    isize i;
+    (void)argument;
+    TRY(picker_begin(&ed->picker, "Messages", accept_message));
+    ed->picker.no_place = true;
+    for (i = 1; i <= kept; i++) {
+        const EditorMessage *m = &ed->messages[(ed->messages_said - i) % EDITOR_MESSAGES_KEPT];
+        const char *mark = m->level == MESSAGE_ERROR ? "error: "
+                           : m->level == MESSAGE_WARNING ? "warning: "
+                                                         : "";
+        StrBuf line;
+        strbuf_init(&line, ed->scratch);
+        TRY(strbuf_appendf(&line, "%s%s", mark, m->text));
+        TRY(picker_add(&ed->picker, strbuf_str(&line), i));
+    }
+    return editor_open_picker(ed, "No messages yet");
 }
 
 #ifdef CELIX_DEBUG
@@ -317,23 +786,65 @@ static const TypedCommand TYPED_COMMANDS[] = {
     {"update", "u", typed_update, "Save the document if it has unsaved changes"},
     {"reload", "rl", typed_reload, "Read the file again, unless the buffer has unsaved changes"},
     {"reload!", "rl!", typed_reload_force, "Read the file again, discarding unsaved changes"},
-    {"quit", "q quit-all qa", typed_quit, "Quit, unless a buffer has unsaved changes"},
-    {"quit!", "q! quit-all! qa!", typed_quit_force, "Quit, discarding unsaved changes"},
+    {"quit", "q", typed_quit,
+     "Close the window; in the last one, quit, unless a buffer has unsaved changes"},
+    {"quit!", "q!", typed_quit_force,
+     "Close the window; in the last one, quit, discarding unsaved changes"},
+    {"quit-all", "qa", typed_quit_all, "Quit, unless a buffer has unsaved changes"},
+    {"quit-all!", "qa!", typed_quit_all_force, "Quit, discarding unsaved changes"},
+    {"vsplit", "vs", typed_vsplit,
+     "Split the window: the same buffer, or the file named, in a new window to the right"},
+    {"hsplit", "hs sp", typed_hsplit,
+     "Split the window: the same buffer, or the file named, in a new window below"},
     {"write-all", "wa", write_all, "Save every buffer that has changes"},
     {"write-quit-all", "wqa xa", typed_write_quit_all, "Save every buffer and quit"},
     {"open", "o edit e", typed_open, "Open a file, or show it if it is already open"},
     {"new", "n", typed_new, "Open a new, empty buffer"},
     {"buffer-next", "bn bnext", typed_buffer_next, "Show the next buffer"},
     {"buffer-previous", "bp bprev", typed_buffer_previous, "Show the previous buffer"},
-    {"buffer-close", "bc bclose", typed_buffer_close, "Close the buffer, unless it has unsaved changes"},
-    {"buffer-close!", "bc! bclose!", typed_buffer_close_force, "Close the buffer, discarding unsaved changes"},
-    {"write-quit", "wq x", typed_write_quit, "Save the document and quit"},
-    {"write-quit!", "wq! x!", typed_write_quit_force, "Save the document and quit, even if saving fails"},
+    {"buffer-close", "bc bclose", typed_buffer_close,
+     "Close the buffer (or the one named), and the other windows showing it, unless it has "
+     "unsaved changes"},
+    {"buffer-close!", "bc! bclose!", typed_buffer_close_force,
+     "Close the buffer (or the one named), and the other windows showing it, discarding unsaved "
+     "changes"},
+    {"buffer-close-others", "bco bcloseothers", typed_buffer_close_others,
+     "Close every other buffer, unless one has unsaved changes"},
+    {"buffer-close-others!", "bco! bcloseothers!", typed_buffer_close_others_force,
+     "Close every other buffer, discarding unsaved changes"},
+    {"goto", "g", typed_goto, "Go to a line, counting from 1 (also just :<number>)"},
+    {"earlier", "ea", typed_earlier, "Go back through the history, by a number of steps"},
+    {"later", "lat", typed_later, "Go forward through the history, by a number of steps"},
+    {"write-quit", "wq x", typed_write_quit,
+     "Save the document, then close the window or quit as :q does"},
+    {"write-quit!", "wq! x!", typed_write_quit_force,
+     "Save the document, then close the window or quit as :q! does, even if saving fails"},
     {"config-reload", "", typed_config_reload, "Read the configuration file again"},
+    {"config-open", "", typed_config_open, "Open the configuration file in a buffer"},
+    {"config-problems", "", typed_config_problems,
+     "List what is wrong in the configuration file; choosing one opens the file there"},
+    {"set", "", typed_set, "Set a setting for this session: :set <name> <value>"},
+    {"get", "", typed_get, "Show the value of a setting"},
+    {"toggle", "", typed_toggle, "Flip a setting that is true or false"},
+    {"indent-style", "", typed_indent_style,
+     "Indent with tabs, or with a number of spaces; with no argument, show which"},
+    {"line-ending", "", typed_line_ending,
+     "End lines with lf or crlf, rewriting those there are; with no argument, show which"},
+    {"set-language", "lang", typed_set_language,
+     "Set this buffer's language by name; no argument or auto detects it from the file name"},
+    {"cd", "", typed_cd, "Change the directory celix works in (to home with no argument)"},
+    {"nohlsearch", "noh", typed_nohlsearch,
+     "Hide the search matches until the next search"},
+    {"pwd", "", typed_pwd, "Show the directory celix works in"},
     {"grammar-install", "", typed_grammar_install,
      "Fetch and build the grammar of the language named, or of this file's"},
     {"lsp-restart", "", typed_lsp_restart, "Start this file's language server again"},
     {"lsp-stop", "", typed_lsp_stop, "Stop this file's language server"},
+    {"sort", "", typed_sort, "Sort the selections' texts among themselves, or one selection's lines"},
+    {"rsort", "", typed_rsort, "Sort the selections' texts among themselves, in reverse order"},
+    {"reflow", "", typed_reflow, "Fill the lines of the selections to a width in columns (79)"},
+    {"registers", "reg", typed_registers, "Show the registers that hold something"},
+    {"messages", "", typed_messages, "List the messages shown lately, the newest first"},
 #ifdef CELIX_DEBUG
     {"debug-crash", "", typed_debug_crash, "Crash on purpose (debug builds only)"},
 #endif
@@ -345,6 +856,13 @@ isize typed_command_count(void) {
 
 const TypedCommand *typed_command_at(isize index) {
     return &TYPED_COMMANDS[index];
+}
+
+bool typed_command_takes_path(isize index) {
+    TypedCommandFn fn = TYPED_COMMANDS[index].fn;
+    return fn == typed_open || fn == write_document || fn == write_document_force ||
+           fn == typed_update || fn == typed_write_quit || fn == typed_write_quit_force ||
+           fn == typed_cd || fn == typed_vsplit || fn == typed_hsplit;
 }
 
 // ---------------------------------------------------------------------------
@@ -383,6 +901,7 @@ Status typed_command_run(Editor *ed, Str line) {
 
     found = typed_command_find(name);
     if (found >= 0) return TYPED_COMMANDS[found].fn(ed, argument);
+    if (name.ptr[0] >= '0' && name.ptr[0] <= '9') return typed_goto(ed, name);
     editor_message(ed, true, "no such command: '%.*s'", (int)name.len, (const char *)name.ptr);
     return CX_ERR_NOT_FOUND;
 }

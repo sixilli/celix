@@ -48,7 +48,13 @@ void health_print(const Health *h, FILE *f) {
                     TOOLS[t].name, TOOLS[t].purpose);
         }
     }
-    fprintf(f, "  %-9s %s%s\n", "clipboard",
-            strncmp(h->clipboard, "MISSING", 7) == 0 ? "" : "ok       ", h->clipboard);
+    if (strncmp(h->clipboard, "MISSING", 7) == 0) {
+        fprintf(f, "  %-9s ok       terminal only (OSC 52): yanks reach the clipboard if the\n"
+                   "                     terminal allows it; nothing can be pasted from it.\n"
+                   "                     For both, %s\n",
+                "clipboard", h->clipboard + 9);
+    } else {
+        fprintf(f, "  %-9s ok       %s\n", "clipboard", h->clipboard);
+    }
     fprintf(f, "probe took %.3f ms\n", (double)h->probe_ns / 1e6);
 }

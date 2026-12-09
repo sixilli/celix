@@ -10,7 +10,10 @@
 //     ("ui.selection", "ui.statusline").
 //
 // Some names are a general form of others: "ui.cursor" is every cursor and
-// "ui.cursor.primary" the main one. Setting the general name sets the
+// "ui.cursor.primary" the main one, which "ui.cursor.normal" and
+// "ui.cursor.select" tell by mode; "ui.statusline"
+// is the row and the mode's name in it, which "ui.statusline.normal",
+// ".insert" and ".select" tell by mode. Setting the general name sets the
 // particular ones too, so set the general first.
 //
 // This module is the names and the colours. Reading them from a
@@ -30,9 +33,11 @@ typedef struct Theme {
     Style line_number;
     Style line_number_current;
     Style past_end; // the marker on screen rows below the last line
+    Style overflow; // the marks where a line runs off the left or right of the view
     Style status;
     Style status_mode;
     Style message;
+    Style message_warning;
     Style message_error;
     Style picker_border;
     Style picker_selected; // the row of the item that Enter would choose
@@ -41,11 +46,35 @@ typedef struct Theme {
     Style info_key;        // the keys in it
     Style bufferline;        // the row of open buffers' names
     Style bufferline_active; // the name of the buffer being edited, in that row
+    // What differs in insert and select mode: the mode's name in the status
+    // line (`status_mode` is normal mode's), and, in select mode, the
+    // primary cursor's character (`cursor` is normal mode's). Insert mode
+    // shows the terminal's own cursor, so it has no cursor style.
+    Style status_insert;
+    Style status_select;
+    Style cursor_select;
     // A diagnostic, by severity: its mark in the gutter and its message.
     Style diagnostic[DIAGNOSTIC_SEVERITY_COUNT];
     // Laid over the text a diagnostic is about, as syntax styles are: only
     // the foreground (when not default) and the attributes are used.
     Style diagnostic_text[DIAGNOSTIC_SEVERITY_COUNT];
+    // Laid over the stand-in drawn for a character with no width of its own
+    // (a control character, a byte order mark) or for bytes that are not
+    // UTF-8, as syntax styles are.
+    Style control;
+    // Laid over the marks of the `whitespace` setting and the guides of the
+    // `indent-guides` setting in the same way.
+    Style whitespace;
+    Style indent_guide;
+    // Laid over the text with style_over, so that what they leave at the
+    // default shows what is beneath: the line of the primary cursor (with
+    // the `cursorline` setting), the columns of the `rulers` setting, the
+    // bracket that pairs with the one under the primary cursor, and every
+    // match of the last search on screen.
+    Style cursorline;
+    Style ruler;
+    Style cursor_match;
+    Style search_match;
     // What each kind of source text looks like. Only the foreground and
     // the attributes are used, laid over the text's own style; a default
     // foreground leaves the colour alone.
@@ -98,7 +127,8 @@ ThemeKey theme_set(Theme *t, Str key, Style style);
 void theme_finish(Theme *t);
 
 // A colour from how a theme writes one: a name ("red", "light-blue",
-// "gray", "default"), "#rrggbb", or a number from 0 to 255 for one of the
+// "gray", "default"), "#rrggbb" or "#rgb" (each digit doubled: "#f80" is
+// "#ff8800"), or a number from 0 to 255 for one of the
 // terminal's 256 colours. False if it is none of these.
 bool theme_color_from_name(Str name, Color *out);
 

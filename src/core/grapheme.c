@@ -126,3 +126,25 @@ isize grapheme_str_width(Str s) {
     }
     return width;
 }
+
+Str grapheme_fit_head(Str s, isize columns) {
+    isize i = 0, width = 0;
+    while (i < s.len) {
+        isize next = grapheme_next(s, i);
+        isize w = grapheme_width((Str){s.ptr + i, next - i});
+        if (width + w > columns) break;
+        width += w;
+        i = next;
+    }
+    return (Str){s.ptr, i};
+}
+
+Str grapheme_fit_tail(Str s, isize columns) {
+    isize i = 0, excess = grapheme_str_width(s) - columns;
+    while (i < s.len && excess > 0) {
+        isize next = grapheme_next(s, i);
+        excess -= grapheme_width((Str){s.ptr + i, next - i});
+        i = next;
+    }
+    return (Str){s.ptr + i, s.len - i};
+}

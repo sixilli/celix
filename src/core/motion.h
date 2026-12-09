@@ -17,12 +17,6 @@
 isize motion_right(Rope r, isize pos, isize count);
 isize motion_left(Rope r, isize pos, isize count);
 
-// --- Within the line ---------------------------------------------------------
-
-// The first character that is not a space or tab; the end of the line if
-// there is none.
-isize motion_first_nonblank(Rope r, isize pos);
-
 // --- Between lines -------------------------------------------------------------
 
 // `count` lines down or up, keeping the display column where possible.
@@ -61,5 +55,18 @@ isize motion_prev_word_start(Rope r, isize pos, bool big);
 // End of the word `pos` is in (the position just past its last character),
 // or of the next word if `pos` is already at an end or between words.
 isize motion_next_word_end(Rope r, isize pos, bool big);
+
+// --- Paragraphs ------------------------------------------------------------------
+//
+// A paragraph is a run of lines with something on them, together with the
+// blank lines after it (text_line_is_blank). Results are line starts.
+
+// The start of the paragraph after the one `pos` is in, `count` times over:
+// past the rest of its lines and the blank lines after them. r.len if the
+// text ends first.
+isize motion_next_paragraph(Rope r, isize pos, isize count);
+// The start of the paragraph `pos` is in, if `pos` is past it; otherwise of
+// the one before; `count` times over. 0 if the text starts first.
+isize motion_prev_paragraph(Rope r, isize pos, isize count);
 
 #endif

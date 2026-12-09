@@ -25,6 +25,7 @@ static Status errno_status(int error) {
     case ETXTBSY: return CX_ERR_BUSY;
     case EEXIST: return CX_ERR_EXISTS;
     case ENOMEM: return CX_ERR_OOM;
+    case EISDIR: return CX_ERR_IS_DIR;
     case ENAMETOOLONG: return CX_ERR_OVERFLOW;
     default: return CX_ERR_IO;
     }
@@ -69,6 +70,10 @@ void file_close(File *f) {
     if (!f->open) return;
     (void)close((int)f->handle); // nothing useful to do if this fails
     *f = (File){0};
+}
+
+void file_stdin(File *out) {
+    *out = (File){STDIN_FILENO, true};
 }
 
 Status file_read(File *f, u8 *buf, isize cap, isize *out_len) {

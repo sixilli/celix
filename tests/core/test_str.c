@@ -31,11 +31,22 @@ void test_str(void) {
         CHECK(str_join(&a, parts, 1, S(", "), &joined) == CX_OK && str_eq(joined, S("a")));
         CHECK(str_join(&a, parts, 3, S(""), &joined) == CX_OK && str_eq(joined, S("acd")));
         CHECK(str_join(&a, parts, 0, S(", "), &joined) == CX_OK && joined.len == 0);
+        CHECK(str_repeat(&a, S("ab"), 3, &joined) == CX_OK && str_eq(joined, S("ababab")));
+        CHECK(str_repeat(&a, S("ab"), 0, &joined) == CX_OK && joined.len == 0);
+        CHECK(str_repeat(&a, S("ab"), PTRDIFF_MAX, &joined) == CX_ERR_OVERFLOW && joined.len == 0);
     }
+
+    CHECK(str_eq(str_trim(S(" \t a b\r\n")), S("a b")) && str_trim(S(" \n")).len == 0);
+    CHECK(str_compare(S("a"), S("b")) < 0 && str_compare(S("b"), S("a")) > 0);
+    CHECK(str_compare(S("ab"), S("ab")) == 0 && str_compare(S(""), S("")) == 0);
+    CHECK(str_compare(S("ab"), S("abc")) < 0 && str_compare(S("abc"), S("")) > 0);
+    CHECK(str_compare(S("\xC3\xA9"), S("z")) > 0);
 
     CHECK(str_starts_with(S("edit 42"), S("edit")) && str_starts_with(S("edit"), S("edit")));
     CHECK(str_starts_with(S("edit"), S("")) && str_starts_with((Str){0}, (Str){0}));
     CHECK(!str_starts_with(S("edit"), S("edit 42")) && !str_starts_with(S("edit"), S("eda")));
+    CHECK(str_compare(S("ab"), S("abc")) < 0 && str_compare(S("b"), S("abc")) > 0);
+    CHECK(str_compare(S("abc"), S("abc")) == 0 && str_compare((Str){0}, S("")) == 0);
     CHECK(str_eq_ascii_case(S("Content-Length"), S("content-LENGTH")) && str_eq_ascii_case(S(""), S("")));
     CHECK(!str_eq_ascii_case(S(".exe"), S(".ex")) && !str_eq_ascii_case(S("a["), S("a{")));
     CHECK(str_ascii_lower('Q') == 'q' && str_ascii_lower('q') == 'q');
@@ -43,6 +54,16 @@ void test_str(void) {
     CHECK(str_ascii_lower(0xC3) == 0xC3);
     CHECK(str_hex_digit('0') == 0 && str_hex_digit('a') == 10 && str_hex_digit('F') == 15);
     CHECK(str_hex_digit('g') == -1 && str_hex_digit('/') == -1 && str_hex_digit(0xE9) == -1);
+    {
+        isize n = -1;
+        CHECK(str_parse_count(S("0"), &n) == CX_OK && n == 0);
+        CHECK(str_parse_count(S("0042"), &n) == CX_OK && n == 42);
+        CHECK(str_parse_count(S("2147483647"), &n) == CX_OK && n == 2147483647);
+        CHECK(str_parse_count(S("2147483648"), &n) == CX_ERR_OVERFLOW && n == 0);
+        CHECK(str_parse_count(S(""), &n) == CX_ERR_INVALID_ARG && n == 0);
+        CHECK(str_parse_count(S("-1"), &n) == CX_ERR_INVALID_ARG);
+        CHECK(str_parse_count(S("5m"), &n) == CX_ERR_INVALID_ARG);
+    }
     {
         Str list = S("  ab c  d ");
         isize at = 0;
@@ -52,6 +73,12 @@ void test_str(void) {
         CHECK(str_next_word(list, &at).len == 0 && at == list.len);
         CHECK(str_has_word(list, S("c")) && !str_has_word(list, S("a")));
         CHECK(!str_has_word(list, S("")) && !str_has_word(S(""), S("a")));
+        CHECK(str_has_word_ascii_case(list, S("AB")) && !str_has_word_ascii_case(list, S("A")));
+        CHECK(!str_has_word_ascii_case(list, S("")));
+        at = 0;
+        list = S("a\r\nb\tc");
+        CHECK(str_eq(str_next_word(list, &at), S("a")) && str_eq(str_next_word(list, &at), S("b")));
+        CHECK(str_eq(str_next_word(list, &at), S("c")));
     }
     CHECK(!str_eq_ascii_case(S("caf\xC3\xA9"), S("CAF\xC3\x89"))); // only ASCII letters
     CHECK(!str_starts_with(S(""), S("e")));

@@ -16,40 +16,99 @@ static bool picker_is_ours(const Editor *ed) {
     return ed->mode == MODE_PICKER && ed->picker.accept == open_picked_file;
 }
 
-// Puts what a walk found into the picker.
-static Status fill(Editor *ed, const FileWalk *walk) {
-    isize i;
-    for (i = 0; i < walk->count; i++) TRY(picker_add(&ed->picker, walk->paths[i], i));
-    return picker_set_note(&ed->picker, walk->truncated ? S("(there are more)") : S(""));
+// Puts the files open in a buffer below the picker's root first in the
+// picker, with nothing yet known of whether the walk will find them.
+static Status add_open_files(Editor *ed) {
+    Str root = ed->file_picker.root.len > 0 ? ed->file_picker.root : ed->cwd;
+    ArenaMark mark = arena_mark(ed->scratch);
+    isize b, k;
+
+    ed->file_picker.open_count = 0;
+    for (b = 0; b < ed->buffer_count; b++) {
+        Str path = ed->buffers[b]->doc.path, below;
+        u8 *slashed;
+        if (path.len == 0) continue;
+        if (!path_is_absolute(path)) TRY(path_join(ed->scratch, ed->cwd, path, &path));
+        if (!path_relative(path, root, &below)) continue;
+        slashed = arena_push(ed->scratch, (usize)below.len, 1);
+        if (!slashed) return CX_ERR_OOM;
+        for (k = 0; k < below.len; k++) slashed[k] = path_is_sep(below.ptr[k]) ? '/' : below.ptr[k];
+        TRY(picker_add(&ed->picker, (Str){slashed, below.len}, ed->picker.count));
+    }
+    arena_rewind(mark);
+    ed->file_picker.open_count = ed->picker.count;
+    return CX_OK;
+}
+
+// Adds what a walk found to the picker, but for the files open in a buffer,
+// which are there already.
+static Status add_batch(Editor *ed, const FileWalk *walk) {
+    isize i, k;
+    for (i = 0; i < walk->count; i++) {
+        bool open = false;
+        for (k = 0; k < ed->file_picker.open_count && !open; k++) {
+            open = str_eq(ed->picker.items[k].text, walk->paths[i]);
+        }
+        if (!open) TRY(picker_add(&ed->picker, walk->paths[i], ed->picker.count));
+    }
+    return CX_OK;
 }
 
 // --- In the background ----------------------------------------------------------
 
+// Asked by the walker, on the worker: whether the job now running for the
+// listing has been cancelled.
 static bool walk_stopped(void *user) {
-    return job_is_cancelled(user);
+    const FileListing *l = user;
+    return job_is_cancelled(l->working);
 }
 
-// On a worker thread: the listing's two arenas, and the file system.
+// On a worker thread: finds the next batch, in the listing's two arenas
+// and the file system. The first job also makes the walker.
 static void walk_work(Job *job, void *user) {
     FileListing *l = user;
-    l->status = file_walk(&l->arena, &l->scratch, l->root, l->max_files, walk_stopped, job,
-                          &l->walk, NULL);
+    l->working = job;
+    l->status = l->walker ? CX_OK
+                          : file_walker_begin(&l->scratch, l->root, FILE_PICKER_MAX_FILES,
+                                              l->show_hidden, walk_stopped, l, &l->walker, NULL);
+    if (l->status == CX_OK) {
+        l->status = file_walker_next(l->walker, &l->arena, FILE_PICKER_BATCH, &l->batch,
+                                     &l->finished, NULL);
+    }
 }
 
 static void walk_done(void *user, bool cancelled) {
     FileListing *l = user;
     Editor *ed = l->editor;
     Status st = l->status;
+    Err err = {0};
     bool awaited = ed->file_picker.current == l;
-    l->running = false;
+
     l->job = NULL;
-    if (awaited) ed->file_picker.current = NULL;
-    if (cancelled || !awaited || !picker_is_ours(ed)) return;
-    if (st == CX_OK) st = fill(ed, &l->walk);
+    if (cancelled || !awaited || !picker_is_ours(ed)) {
+        l->running = false;
+        if (awaited) ed->file_picker.current = NULL;
+        return;
+    }
+    if (st == CX_OK) st = add_batch(ed, &l->batch);
+    l->found += l->batch.count;
+    if (st == CX_OK && l->finished) {
+        st = picker_set_note(&ed->picker, l->batch.truncated ? S("(there are more)") : S(""));
+    } else if (st == CX_OK) {
+        arena_reset(&l->arena);
+        l->batch = (FileWalk){0};
+        st = job_start(ed->loop, walk_work, walk_done, l, &l->job, &err);
+        if (st == CX_OK) {
+            editor_wake(ed);
+            return;
+        }
+    }
+    l->running = false;
+    ed->file_picker.current = NULL;
     if (st != CX_OK) {
         editor_close_picker(ed);
-        editor_message(ed, true, "cannot list the files: %s", status_name(st));
-    } else if (l->walk.count == 0) {
+        editor_message(ed, true, "cannot list the files: %s", err.msg[0] ? err.msg : status_name(st));
+    } else if (l->found == 0 && ed->picker.count == 0) {
         editor_close_picker(ed);
         editor_message(ed, true, "No files here");
     }
@@ -78,10 +137,13 @@ static Status start_walk(Editor *ed, Str root) {
     arena_reset(&l->arena);
     arena_reset(&l->scratch);
     l->editor = ed;
-    l->max_files = FILE_PICKER_MAX_FILES;
-    l->walk = (FileWalk){0};
+    l->show_hidden = fp->show_hidden;
+    l->walker = NULL;
+    l->batch = (FileWalk){0};
+    l->finished = false;
+    l->found = 0;
     l->status = CX_OK;
-    TRY(str_copy(&l->arena, root, &l->root));
+    TRY(str_copy(&l->scratch, root, &l->root));
     st = job_start(ed->loop, walk_work, walk_done, l, &l->job, &err);
     if (st != CX_OK) {
         editor_message(ed, true, "%s", err.msg[0] ? err.msg : status_name(st));
@@ -94,9 +156,15 @@ static Status start_walk(Editor *ed, Str root) {
 
 void file_picker_stop(Editor *ed) {
     FileListing *l = ed->file_picker.current;
+    Status st;
     if (!l) return;
     job_cancel(l->job);
     ed->file_picker.current = NULL;
+    // The picker may be shown again as it was left (last_picker).
+    if (picker_is_ours(ed)) {
+        st = picker_set_note(&ed->picker, S("(not all listed)"));
+        if (st != CX_OK) ed->picker.note = (Str){0};
+    }
 }
 
 isize file_picker_running(const Editor *ed) {
@@ -132,11 +200,13 @@ Status file_picker_open(Editor *ed, Str from, bool from_workspace_root) {
     if (from_workspace_root) TRY(workspace_root(ed->scratch, ed->scratch, start, &root));
 
     TRY(picker_begin(&ed->picker, "Open file", open_picked_file));
+    ed->picker.cut_left = true;
     // Paths from the current directory open as they stand, and keep their
     // short names; from anywhere else they need the root in front.
     fp->root = (Str){0};
     if (!str_eq(root, cwd)) TRY(str_copy(&ed->picker.arena, root, &fp->root));
 
+    TRY(add_open_files(ed));
     if (ed->loop) {
         TRY(start_walk(ed, root));
         if (!fp->current) return CX_OK; // it could not be started, and has said why
@@ -145,13 +215,31 @@ Status file_picker_open(Editor *ed, Str from, bool from_workspace_root) {
     }
     {
         FileWalk walk;
-        st = file_walk(&ed->picker.arena, ed->scratch, root, FILE_PICKER_MAX_FILES_ALONE, NULL,
-                       NULL, &walk, &err);
+        st = file_walk(&ed->picker.arena, ed->scratch, root, FILE_PICKER_MAX_FILES_ALONE,
+                       fp->show_hidden, NULL, NULL, &walk, &err);
         if (st != CX_OK) {
             editor_message(ed, true, "%s", err.msg[0] ? err.msg : status_name(st));
             return st;
         }
-        TRY(fill(ed, &walk));
+        TRY(add_batch(ed, &walk));
+        TRY(picker_set_note(&ed->picker, walk.truncated ? S("(there are more)") : S("")));
     }
     return editor_open_picker(ed, "No files here");
+}
+
+Status file_picker_toggle_hidden(Editor *ed) {
+    FilePicker *fp = &ed->file_picker;
+    Str root = fp->root.len > 0 ? fp->root : ed->cwd, query;
+
+    if (!picker_is_ours(ed)) {
+        editor_message(ed, true, "Only the file list can show hidden files");
+        return CX_OK;
+    }
+    TRY(str_copy(ed->scratch, root, &root));
+    TRY(str_copy(ed->scratch, line_edit_text(&ed->picker.query), &query));
+    fp->show_hidden = !fp->show_hidden;
+    TRY(file_picker_open(ed, root, false));
+    if (ed->mode != MODE_PICKER) return CX_OK;
+    TRY(line_edit_insert(&ed->picker.query, query));
+    return picker_filter(&ed->picker);
 }

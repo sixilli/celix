@@ -473,7 +473,9 @@ static void test_syntax_background(Ctx *ctx) {
                 if (e == 1) break;
                 CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, 0, &background,
                                     &err) == CX_OK);
-                CHECK(syntax_is_parsing(&s) && s.tree == NULL && !s.gave_up);
+                CHECK(syntax_is_parsing(&s) && s.tree != NULL && !s.gave_up);
+                CHECK(syntax_highlight(&s, &ctx->scratch, text, 0, 30, &scopes) == CX_OK &&
+                      scopes != NULL && scopes[0] == SCOPE_TYPE);
             }
             CHECK(loop_run(loop) == CX_OK && wakes == 1 && s.tree != NULL);
             CHECK(!syntax_is_current(&s)); // the second edit is still to be parsed
@@ -486,6 +488,32 @@ static void test_syntax_background(Ctx *ctx) {
     arena_reset(&ctx->scratch);
     loop_destroy(loop);
     arena_destroy(&loop_arena);
+}
+
+// The same range asked for twice runs the query once; an edit, or another
+// range, runs it again.
+static void test_syntax_highlight_cache(Ctx *ctx) {
+    Syntax s;
+    Rope text;
+    ChangeSet cs;
+    u8 *first = NULL, *again = NULL, *part = NULL;
+
+    CHECK(rope_from_str(&ctx->pool, S("int x = 1; // note\n"), &text) == CX_OK);
+    syntax_init(&s, ctx->c);
+    first = scopes_of(ctx, &s, text);
+    CHECK(first != NULL && s.highlight_runs == 1);
+    CHECK(syntax_highlight(&s, &ctx->scratch, text, 0, text.len, &again) == CX_OK && again &&
+          again != first && memcmp(first, again, (usize)text.len) == 0 && s.highlight_runs == 1);
+    CHECK(syntax_highlight(&s, &ctx->scratch, text, 4, text.len, &part) == CX_OK && part &&
+          s.highlight_runs == 2);
+    CHECK(changeset_identity(&ctx->scratch, text.len, &cs) == CX_OK);
+    syntax_edit(&s, text, &cs);
+    first = scopes_of(ctx, &s, text);
+    CHECK(first != NULL && s.highlight_runs == 3);
+
+    syntax_destroy(&s);
+    rope_release(&text);
+    arena_reset(&ctx->scratch);
 }
 
 // A parse that overruns its budget is abandoned for good.
@@ -545,6 +573,7 @@ void test_syntax(void) {
         test_syntax_broken_source(&ctx);
         test_syntax_without_a_grammar(&ctx);
         test_syntax_edits(&ctx);
+        test_syntax_highlight_cache(&ctx);
         test_syntax_budget(&ctx);
         test_syntax_background(&ctx);
     } else {

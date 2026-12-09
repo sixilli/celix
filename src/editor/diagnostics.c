@@ -97,9 +97,18 @@ const Diagnostic *diagnostics_next(const Diagnostics *d, isize pos, bool backwar
 
 DiagnosticSeverity diagnostics_worst_in(const Diagnostics *d, isize from, isize to) {
     DiagnosticSeverity worst = DIAGNOSTIC_SEVERITY_COUNT;
-    isize i;
-    for (i = 0; i < d->count && d->items[i].from < to; i++) {
-        if (d->items[i].from >= from && d->items[i].severity < worst) worst = d->items[i].severity;
+    isize lo = 0, hi = d->count, i;
+    // Items are sorted by start: find the first that starts in [from, to).
+    while (lo < hi) {
+        isize mid = lo + (hi - lo) / 2;
+        if (d->items[mid].from < from) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    for (i = lo; i < d->count && d->items[i].from < to; i++) {
+        if (d->items[i].severity < worst) worst = d->items[i].severity;
     }
     return worst;
 }

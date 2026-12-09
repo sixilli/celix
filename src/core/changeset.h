@@ -16,6 +16,7 @@
 #define CELIX_CORE_CHANGESET_H
 
 #include "base/base.h"
+#include "core/array.h"
 #include "core/rope.h"
 #include "core/selection.h"
 #include "mem/arena.h"
@@ -59,6 +60,8 @@ typedef struct TextEdit {
     Str text;
 } TextEdit;
 
+typedef ARRAY_OF(TextEdit) TextEdits;
+
 // A change set for a document of `doc_len` bytes from a list of
 // replacements, which must be in ascending order and not overlap.
 // CX_ERR_INVALID_ARG otherwise.
@@ -73,6 +76,11 @@ MUST_CHECK Status changeset_copy(Arena *a, const ChangeSet *cs, ChangeSet *out);
 
 // True if the change set changes nothing.
 bool changeset_is_identity(const ChangeSet *cs);
+
+// Where the last of the places `cs` changes lies in the text it produces:
+// [*out_from, *out_to) is the text inserted there, empty where text was
+// only deleted. False, with both 0, if it changes nothing.
+bool changeset_last_change(const ChangeSet *cs, isize *out_from, isize *out_to);
 
 // --- Using -----------------------------------------------------------------
 

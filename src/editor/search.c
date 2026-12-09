@@ -2,6 +2,7 @@
 
 #include "core/array.h"
 #include "core/regex.h"
+#include "core/str.h"
 #include "core/strbuf.h"
 #include "core/text.h"
 
@@ -113,6 +114,7 @@ static Str last_pattern(const Editor *ed) {
 }
 
 Status search_remember(Editor *ed, Str pattern) {
+    ed->search_hidden = false;
     return registers_set(&ed->registers, SEARCH_REGISTER, &pattern, 1);
 }
 
@@ -127,6 +129,7 @@ Status search_next(Editor *ed, bool forward, bool extend, isize count) {
         editor_message(ed, true, "Nothing has been searched for yet");
         return CX_OK;
     }
+    ed->search_hidden = false;
     TRY(compile(ed, pattern, true, &re, &ok));
     if (!ok) return CX_OK;
     // PCRE2 matches against contiguous text only, so every use of a pattern starts with this
@@ -183,6 +186,38 @@ Status search_use_selection(Editor *ed, bool whole_words) {
     TRY(search_remember(ed, strbuf_str(&pattern)));
     editor_message(ed, false, "Searching for '%.*s'", (int)pattern.len, (const char *)pattern.ptr);
     return CX_OK;
+}
+
+// ---------------------------------------------------------------------------
+// The matches on screen
+// ---------------------------------------------------------------------------
+
+Status search_shown_pattern(Editor *ed, Regex **out) {
+    SearchShown *s = &ed->search_shown;
+    Str pattern = last_pattern(ed);
+    bool ok = false;
+
+    *out = NULL;
+    if (!ed->search_highlight || ed->search_hidden) return CX_OK;
+    if (pattern.len == 0 || pattern.len > (isize)SEARCH_PATTERN_MAX) return CX_OK;
+    if (!s->compiled || !str_eq(pattern, s->source)) {
+        regex_destroy(&s->regex);
+        s->compiled = false;
+        s->source = (Str){0};
+        if (!s->arena.base) TRY(arena_init(&s->arena, SEARCH_PATTERN_MAX));
+        arena_reset(&s->arena);
+        TRY(str_copy(&s->arena, pattern, &s->source));
+        TRY(compile(ed, pattern, false, &s->regex, &ok));
+        s->compiled = true;
+    }
+    *out = s->regex.code ? &s->regex : NULL;
+    return CX_OK;
+}
+
+void search_shown_destroy(Editor *ed) {
+    regex_destroy(&ed->search_shown.regex);
+    arena_destroy(&ed->search_shown.arena);
+    ed->search_shown = (SearchShown){0};
 }
 
 // ---------------------------------------------------------------------------
@@ -300,9 +335,9 @@ static Status apply(Editor *ed, Str pattern, bool final) {
 }
 
 Status search_prompt_preview(Editor *ed) {
-    return apply(ed, (Str){ed->prompt, ed->prompt_len}, false);
+    return apply(ed, line_edit_text(&ed->prompt), false);
 }
 
 Status search_prompt_accept(Editor *ed) {
-    return apply(ed, (Str){ed->prompt, ed->prompt_len}, true);
+    return apply(ed, line_edit_text(&ed->prompt), true);
 }

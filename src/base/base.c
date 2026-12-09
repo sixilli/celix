@@ -32,6 +32,8 @@ const char *status_name(Status st) {
     case CX_ERR_BUSY: return "busy";
     case CX_ERR_CHANGED: return "changed elsewhere";
     case CX_ERR_READ_ONLY: return "read-only";
+    case CX_ERR_IS_DIR: return "is a directory";
+    case CX_ERR_BAD_NAME: return "invalid name";
     case CX_STATUS_COUNT: break;
     }
     return "unknown status";

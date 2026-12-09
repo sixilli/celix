@@ -33,4 +33,12 @@ i32 grapheme_width(Str cluster);
 // Total display width of `s`.
 isize grapheme_str_width(Str s);
 
+// The longest start of `s`, in whole clusters, that is no wider than
+// `columns` (>= 0), as a view into `s`.
+Str grapheme_fit_head(Str s, isize columns);
+
+// The longest end of `s`, in whole clusters, that is no wider than `columns`
+// (>= 0), as a view into `s`.
+Str grapheme_fit_tail(Str s, isize columns);
+
 #endif

@@ -18,21 +18,6 @@ isize motion_left(Rope r, isize pos, isize count) {
 }
 
 // ---------------------------------------------------------------------------
-// Within the line
-// ---------------------------------------------------------------------------
-
-isize motion_first_nonblank(Rope r, isize pos) {
-    isize at = text_line_start(r, pos);
-    isize end = text_line_end(r, pos);
-    while (at < end) {
-        u8 c = rope_byte_at(r, at);
-        if (c != ' ' && c != '\t') break;
-        at++;
-    }
-    return at;
-}
-
-// ---------------------------------------------------------------------------
 // Between lines
 // ---------------------------------------------------------------------------
 
@@ -119,4 +104,29 @@ isize motion_next_word_end(Rope r, isize pos, bool big) {
     pos = motion_skip_forward(r, pos, big, TEXT_WORD_BLANK);
     if (pos >= r.len || kind_at(r, pos, big) == TEXT_WORD_BREAK) return pos;
     return motion_skip_forward(r, pos, big, kind_at(r, pos, big));
+}
+
+// ---------------------------------------------------------------------------
+// Paragraphs
+// ---------------------------------------------------------------------------
+
+isize motion_next_paragraph(Rope r, isize pos, isize count) {
+    pos = text_line_start(r, pos);
+    while (count-- > 0 && pos < r.len) {
+        while (pos < r.len && !text_line_is_blank(r, pos)) pos = text_next_line_start(r, pos);
+        while (pos < r.len && text_line_is_blank(r, pos)) pos = text_next_line_start(r, pos);
+    }
+    return pos;
+}
+
+isize motion_prev_paragraph(Rope r, isize pos, isize count) {
+    while (count-- > 0 && pos > 0) {
+        isize line = text_line_start(r, pos);
+        // From a line start, the search begins on the line above.
+        if (line == pos) line = text_line_start(r, pos - 1);
+        while (line > 0 && text_line_is_blank(r, line)) line = text_line_start(r, line - 1);
+        while (line > 0 && !text_line_is_blank(r, line - 1)) line = text_line_start(r, line - 1);
+        pos = line;
+    }
+    return pos;
 }

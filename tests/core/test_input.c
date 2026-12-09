@@ -33,7 +33,8 @@ static Status describe(const InputEvent *e, StrBuf *out, bool *paste_open) {
     case INPUT_FOCUS_IN: return strbuf_append(out, S("<focus-in>"));
     case INPUT_FOCUS_OUT: return strbuf_append(out, S("<focus-out>"));
     case INPUT_REPLY:
-        return strbuf_appendf(out, "<reply %s%c>", e->reply_private ? "?" : "", e->reply_final);
+        return strbuf_appendf(out, "<reply %s%c %d %d>", e->reply_private ? "?" : "",
+                              e->reply_final, (int)e->reply_param[0], (int)e->reply_param[1]);
     case INPUT_UNKNOWN: return strbuf_append(out, S("<unknown>"));
     }
     return CX_OK;
@@ -127,6 +128,7 @@ void test_input(void) {
     CHECK(PARSES("\x1B[1~\x1B[4~\x1B[7~\x1B[8~", "home end home end"));
     CHECK(PARSES("\x1B[2~\x1B[3~\x1B[5~\x1B[6~", "insert del pageup pagedown"));
     CHECK(PARSES("\x1B[Z", "S-tab"));
+    CHECK(PARSES("\x1B[E\x1BOE\x1B[1;5E", "begin begin C-begin")); // keypad 5, num lock off
 
     // --- Modifiers on them ---
     CHECK(PARSES("\x1B[1;2A", "S-up"));
@@ -162,7 +164,7 @@ void test_input(void) {
     CHECK(PARSES("\x1B[104;5u\x1B[105;5u", "C-h C-i")); // distinct from backspace and tab
     CHECK(PARSES("\x1B[233;3u", "A-\xC3\xA9"));
     CHECK(PARSES("\x1B[57376u\x1B[57387u", "f13 f24"));
-    CHECK(PARSES("\x1B[57400u\x1B[57414u\x1B[57419u", "1 enter up")); // keypad
+    CHECK(PARSES("\x1B[57400u\x1B[57414u\x1B[57419u\x1B[57427u", "1 enter up begin")); // keypad
     CHECK(PARSES("\x1B[57358u", "<unknown>"));  // caps lock on its own
     CHECK(PARSES("\x1B[97;1:3u", ""));          // key release: ignored
     CHECK(PARSES("\x1B[97;1:2u", "a"));         // key repeat
@@ -218,10 +220,10 @@ void test_input(void) {
 
     // --- Focus and replies ---
     CHECK(PARSES("\x1B[I\x1B[O", "<focus-in> <focus-out>"));
-    CHECK(PARSES("\x1B[?62;22c", "<reply ?c>"));       // device attributes
-    CHECK(PARSES("\x1B[?1u", "<reply ?u>"));           // kitty flags
-    CHECK(PARSES("\x1B[?2026;2$y", "<reply ?y>"));     // mode report
-    CHECK(PARSES("\x1B[24;80R", "<reply R>"));         // cursor position
+    CHECK(PARSES("\x1B[?62;22c", "<reply ?c 62 22>")); // device attributes
+    CHECK(PARSES("\x1B[?1u", "<reply ?u 1 0>"));       // kitty flags
+    CHECK(PARSES("\x1B[?2026;2$y", "<reply ?y 2026 2>")); // mode report
+    CHECK(PARSES("\x1B[24;80R", "<reply R 24 80>"));   // cursor position
 
     // --- Unknown and malformed sequences never become typing ---
     CHECK(PARSES("\x1B[99~", "<unknown>"));

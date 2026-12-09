@@ -39,6 +39,7 @@ enum {
     KEY_PAGE_DOWN,
     KEY_INSERT,
     KEY_DELETE,
+    KEY_BEGIN, // the middle of the keypad (5) with Num Lock off
     KEY_F1 // KEY_F1 + (n - 1) is Fn, up to KEY_F_COUNT
 };
 
@@ -79,6 +80,14 @@ Key key_normalize(Key k);
 // Reads one key in the notation above. Modifier prefixes and key names are
 // case-sensitive as shown. CX_ERR_INVALID_ARG if `text` is not a key.
 MUST_CHECK Status key_parse(Str text, Key *out);
+
+// Reads the keys of `text` from byte `at`, written in the notation above and
+// separated by spaces, into `out`, which holds `cap`. `*out_count` is how many
+// there are, 0 on failure. CX_ERR_INVALID_ARG if a word is not a key,
+// CX_ERR_OVERFLOW if there are more than `cap`; `*out_bad` is that word,
+// viewing `text`, and empty on success.
+MUST_CHECK Status key_parse_sequence(Str text, isize at, Key *out, isize cap, isize *out_count,
+                                     Str *out_bad);
 
 // Appends the notation for `k` (normalised) to `out`. Parsing the result
 // gives back the same key.

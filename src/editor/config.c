@@ -62,86 +62,312 @@ static Str table_key(toml_datum_t table, int i) {
 // [editor]
 // ---------------------------------------------------------------------------
 
+// The longest list a setting can hold.
+#define SETTING_LIST_MAX 16
+
 // A setting is a whole number within limits; or (`is_bool`) true or
 // false, which `set` is given as 1 or 0; or (`choices`) one of a few
 // words, separated by spaces there, which `set` is given the place of,
-// counting from 0.
+// counting from 0. `get` returns what `set` was given. A list
+// (`list_max` above 0) is up to that many whole numbers, each within the
+// limits, given to `set_list` all at once; `get_list` writes them to `out`
+// and returns how many there are. A list has no `set` or `get`.
 typedef struct Setting {
     const char *name;
     i64 min;
     i64 max;
     void (*set)(Editor *ed, i64 value);
+    i64 (*get)(const Editor *ed);
     bool is_bool;
     const char *choices;
+    isize list_max;
+    void (*set_list)(Editor *ed, const i64 *values, isize count);
+    isize (*get_list)(const Editor *ed, i64 out[SETTING_LIST_MAX]);
 } Setting;
 
 static void set_tab_width(Editor *ed, i64 value) {
     ed->tab_width = (i32)value;
 }
 
+static i64 get_tab_width(const Editor *ed) {
+    return ed->tab_width;
+}
+
+static void set_indent(Editor *ed, i64 value) {
+    ed->indent = (i32)value;
+}
+
+static i64 get_indent(const Editor *ed) {
+    return ed->indent;
+}
+
+static void set_auto_pairs(Editor *ed, i64 value) {
+    ed->auto_pairs = value != 0;
+}
+
+static i64 get_auto_pairs(const Editor *ed) {
+    return ed->auto_pairs ? 1 : 0;
+}
+
 static void set_which_key(Editor *ed, i64 value) {
     ed->which_key.enabled = value != 0;
+}
+
+static i64 get_which_key(const Editor *ed) {
+    return ed->which_key.enabled ? 1 : 0;
 }
 
 static void set_which_key_delay(Editor *ed, i64 value) {
     ed->which_key.delay_ms = (i32)value;
 }
 
+static i64 get_which_key_delay(const Editor *ed) {
+    return ed->which_key.delay_ms;
+}
+
+static void set_true_color(Editor *ed, i64 value) {
+    ed->true_color = value != 0;
+}
+
+static i64 get_true_color(const Editor *ed) {
+    return ed->true_color ? 1 : 0;
+}
+
+static void set_mouse(Editor *ed, i64 value) {
+    ed->mouse = value != 0;
+}
+
+static i64 get_mouse(const Editor *ed) {
+    return ed->mouse ? 1 : 0;
+}
+
+static void set_escape_delay(Editor *ed, i64 value) {
+    ed->escape_delay_ms = (i32)value;
+}
+
+static i64 get_escape_delay(const Editor *ed) {
+    return ed->escape_delay_ms;
+}
+
 static void set_scrolloff(Editor *ed, i64 value) {
     ed->scrolloff = (i32)value;
+}
+
+static i64 get_scrolloff(const Editor *ed) {
+    return ed->scrolloff;
 }
 
 static void set_line_number(Editor *ed, i64 value) {
     ed->line_numbers = (ViewNumbers)value;
 }
 
+static i64 get_line_number(const Editor *ed) {
+    return (i64)ed->line_numbers;
+}
+
 static void set_bufferline(Editor *ed, i64 value) {
     ed->bufferline = (EditorBufferline)value;
 }
 
+static i64 get_bufferline(const Editor *ed) {
+    return (i64)ed->bufferline;
+}
+
+static void set_cursor_shape_normal(Editor *ed, i64 value) {
+    ed->cursor_shapes[MODE_NORMAL] = (CursorShape)value;
+}
+
+static i64 get_cursor_shape_normal(const Editor *ed) {
+    return (i64)ed->cursor_shapes[MODE_NORMAL];
+}
+
+static void set_cursor_shape_insert(Editor *ed, i64 value) {
+    ed->cursor_shapes[MODE_INSERT] = (CursorShape)value;
+}
+
+static i64 get_cursor_shape_insert(const Editor *ed) {
+    return (i64)ed->cursor_shapes[MODE_INSERT];
+}
+
+static void set_cursor_shape_select(Editor *ed, i64 value) {
+    ed->cursor_shapes[MODE_SELECT] = (CursorShape)value;
+}
+
+static i64 get_cursor_shape_select(const Editor *ed) {
+    return (i64)ed->cursor_shapes[MODE_SELECT];
+}
+
+static void set_cursorline(Editor *ed, i64 value) {
+    ed->cursorline = value != 0;
+}
+
+static i64 get_cursorline(const Editor *ed) {
+    return ed->cursorline ? 1 : 0;
+}
+
+static void set_search_highlight(Editor *ed, i64 value) {
+    ed->search_highlight = value != 0;
+}
+
+static i64 get_search_highlight(const Editor *ed) {
+    return ed->search_highlight ? 1 : 0;
+}
+
+static void set_whitespace(Editor *ed, i64 value) {
+    ed->whitespace = (ViewWhitespace)value;
+}
+
+static i64 get_whitespace(const Editor *ed) {
+    return (i64)ed->whitespace;
+}
+
+static void set_indent_guides(Editor *ed, i64 value) {
+    ed->indent_guides = value != 0;
+}
+
+static i64 get_indent_guides(const Editor *ed) {
+    return ed->indent_guides ? 1 : 0;
+}
+
+static void set_soft_wrap(Editor *ed, i64 value) {
+    ed->soft_wrap = value != 0;
+}
+
+static i64 get_soft_wrap(const Editor *ed) {
+    return ed->soft_wrap ? 1 : 0;
+}
+
+static void set_file_picker_show_hidden(Editor *ed, i64 value) {
+    ed->file_picker.show_hidden = value != 0;
+}
+
+static i64 get_file_picker_show_hidden(const Editor *ed) {
+    return ed->file_picker.show_hidden ? 1 : 0;
+}
+
+_Static_assert(EDITOR_RULERS_MAX <= SETTING_LIST_MAX, "rulers is a list setting");
+
+static void set_rulers(Editor *ed, const i64 *values, isize count) {
+    isize i;
+    for (i = 0; i < count; i++) ed->rulers[i] = (i32)values[i];
+    ed->ruler_count = (i32)count;
+}
+
+static isize get_rulers(const Editor *ed, i64 out[SETTING_LIST_MAX]) {
+    i32 i;
+    for (i = 0; i < ed->ruler_count; i++) out[i] = ed->rulers[i];
+    return ed->ruler_count;
+}
+
 // Every setting there is. The settings reference is generated from this.
-// The words of "line-number" are in the order of ViewNumbers, and those of
-// "bufferline" in the order of EditorBufferline.
+// The words of "line-number" are in the order of ViewNumbers, those of
+// "bufferline" in the order of EditorBufferline, those of the cursor shapes
+// in the order of CursorShape, and those of "whitespace" in the order of
+// ViewWhitespace. "indent" is 0 for a tab, or the number
+// of spaces in one level of indentation. "rulers" are text columns, counting
+// from 1.
 static const Setting SETTINGS[] = {
-    {"tab-width", 1, 16, set_tab_width, false, NULL},
-    {"which-key", 0, 1, set_which_key, true, NULL},
-    {"which-key-delay", 0, WHICH_KEY_DELAY_MAX_MS, set_which_key_delay, false, NULL},
-    {"scrolloff", 0, 1000, set_scrolloff, false, NULL},
-    {"line-number", 0, 0, set_line_number, false, "absolute relative both"},
-    {"bufferline", 0, 0, set_bufferline, false, "multiple always never"},
+    {"tab-width", 1, 16, set_tab_width, get_tab_width, false, NULL, 0, NULL, NULL},
+    {"indent", 0, EDITOR_INDENT_MAX, set_indent, get_indent, false, NULL, 0, NULL, NULL},
+    {"auto-pairs", 0, 1, set_auto_pairs, get_auto_pairs, true, NULL, 0, NULL, NULL},
+    {"which-key", 0, 1, set_which_key, get_which_key, true, NULL, 0, NULL, NULL},
+    {"which-key-delay", 0, WHICH_KEY_DELAY_MAX_MS, set_which_key_delay, get_which_key_delay, false,
+     NULL, 0, NULL, NULL},
+    {"mouse", 0, 1, set_mouse, get_mouse, true, NULL, 0, NULL, NULL},
+    {"scrolloff", 0, 1000, set_scrolloff, get_scrolloff, false, NULL, 0, NULL, NULL},
+    {"line-number", 0, 0, set_line_number, get_line_number, false, "absolute relative both", 0,
+     NULL, NULL},
+    {"bufferline", 0, 0, set_bufferline, get_bufferline, false, "multiple always never", 0, NULL,
+     NULL},
+    {"true-color", 0, 1, set_true_color, get_true_color, true, NULL, 0, NULL, NULL},
+    {"escape-delay", 0, EDITOR_ESCAPE_DELAY_MAX_MS, set_escape_delay, get_escape_delay, false, NULL,
+     0, NULL, NULL},
+    {"cursor-shape-normal", 0, 0, set_cursor_shape_normal, get_cursor_shape_normal, false,
+     "block underline bar", 0, NULL, NULL},
+    {"cursor-shape-insert", 0, 0, set_cursor_shape_insert, get_cursor_shape_insert, false,
+     "block underline bar", 0, NULL, NULL},
+    {"cursor-shape-select", 0, 0, set_cursor_shape_select, get_cursor_shape_select, false,
+     "block underline bar", 0, NULL, NULL},
+    {"cursorline", 0, 1, set_cursorline, get_cursorline, true, NULL, 0, NULL, NULL},
+    {"search-highlight", 0, 1, set_search_highlight, get_search_highlight, true, NULL, 0, NULL,
+     NULL},
+    {"rulers", 1, 1000, NULL, NULL, false, NULL, EDITOR_RULERS_MAX, set_rulers, get_rulers},
+    {"whitespace", 0, 0, set_whitespace, get_whitespace, false, "none all trailing", 0, NULL,
+     NULL},
+    {"indent-guides", 0, 1, set_indent_guides, get_indent_guides, true, NULL, 0, NULL, NULL},
+    {"soft-wrap", 0, 1, set_soft_wrap, get_soft_wrap, true, NULL, 0, NULL, NULL},
+    {"file-picker-show-hidden", 0, 1, set_file_picker_show_hidden, get_file_picker_show_hidden,
+     true, NULL, 0, NULL, NULL},
 };
+
+// The setting called `name`, or NULL.
+static const Setting *setting_find(Str name) {
+    usize s;
+    for (s = 0; s < ARRAY_COUNT(SETTINGS); s++) {
+        if (str_eq(name, str_from_cstr(SETTINGS[s].name))) return &SETTINGS[s];
+    }
+    return NULL;
+}
+
+// The place of `word` among the choices of `setting`, counting from 0; -1
+// if it is none of them.
+static i64 choice_place(const Setting *setting, Str word) {
+    Str choices = str_from_cstr(setting->choices);
+    isize at = 0;
+    i64 place;
+    for (place = 0; at < choices.len; place++) {
+        if (str_eq(str_next_word(choices, &at), word)) return place;
+    }
+    return -1;
+}
 
 // Gives a setting that is one of a few words the place of the word in
 // `value`, or records that it is none of them.
 static void apply_choice(Editor *ed, const Setting *setting, toml_datum_t value) {
-    Str choices = str_from_cstr(setting->choices);
     Str given = {(const u8 *)value.u.str.ptr, value.type == TOML_STRING ? value.u.str.len : 0};
-    isize at = 0;
-    i64 place;
-    for (place = 0; value.type == TOML_STRING && at < choices.len; place++) {
-        if (str_eq(str_next_word(choices, &at), given)) {
-            setting->set(ed, place);
-            return;
-        }
+    i64 place = value.type == TOML_STRING ? choice_place(setting, given) : -1;
+    if (place >= 0) {
+        setting->set(ed, place);
+        return;
     }
     problem(ed, value.lineno, "%s must be one of these, in quotes: %s", setting->name,
             setting->choices);
 }
 
+// What a list setting must be, for messages.
+#define LIST_SHAPE "%s must be a list of at most %d whole numbers from %d to %d"
+
+// Gives a list setting the numbers in `value`, or records what is wrong
+// with them, in which case the setting keeps what it had.
+static void apply_list(Editor *ed, const Setting *setting, toml_datum_t value) {
+    i64 values[SETTING_LIST_MAX];
+    bool ok = value.type == TOML_ARRAY && value.u.arr.size <= setting->list_max;
+    int i;
+    for (i = 0; ok && i < value.u.arr.size; i++) {
+        toml_datum_t item = value.u.arr.elem[i];
+        ok = item.type == TOML_INT64 && item.u.int64 >= setting->min &&
+             item.u.int64 <= setting->max;
+        values[i] = ok ? item.u.int64 : 0;
+    }
+    if (ok) {
+        setting->set_list(ed, values, value.u.arr.size);
+        return;
+    }
+    problem(ed, value.lineno, LIST_SHAPE, setting->name, (int)setting->list_max, (int)setting->min,
+            (int)setting->max);
+}
+
 static void apply_settings(Editor *ed, toml_datum_t table) {
     int i;
-    usize s;
     for (i = 0; i < table.u.tab.size; i++) {
         Str key = table_key(table, i);
         toml_datum_t value = table.u.tab.value[i];
-        const Setting *setting = NULL;
-        for (s = 0; s < ARRAY_COUNT(SETTINGS); s++) {
-            Str name = {(const u8 *)SETTINGS[s].name, (isize)strlen(SETTINGS[s].name)};
-            if (str_eq(key, name)) setting = &SETTINGS[s];
-        }
+        const Setting *setting = setting_find(key);
         if (!setting) {
             problem(ed, value.lineno, "[editor] has no setting called '%.*s'", (int)key.len,
                     (const char *)key.ptr);
+        } else if (setting->list_max > 0) {
+            apply_list(ed, setting, value);
         } else if (setting->choices) {
             apply_choice(ed, setting, value);
         } else if (setting->is_bool && value.type != TOML_BOOLEAN) {
@@ -161,6 +387,127 @@ static void apply_settings(Editor *ed, toml_datum_t table) {
     }
 }
 
+// The setting called `name`, or CX_ERR_NOT_FOUND with the names there are
+// in `err`. Uses `scratch` and leaves it as it found it.
+static Status setting_lookup(Arena *scratch, Str name, const Setting **out, Err *err) {
+    ArenaMark mark = arena_mark(scratch);
+    StrBuf names;
+    Status st;
+    usize s;
+    *out = setting_find(name);
+    if (*out) return CX_OK;
+    strbuf_init(&names, scratch);
+    for (s = 0; s < ARRAY_COUNT(SETTINGS); s++) {
+        // A list cut short for lack of memory still says enough.
+        if (strbuf_appendf(&names, "%s%s", s > 0 ? " " : "", SETTINGS[s].name) != CX_OK) break;
+    }
+    st = ERR(err, CX_ERR_NOT_FOUND, "no setting called '%.*s' (%.*s)", (int)name.len,
+             (const char *)name.ptr, (int)names.len, (const char *)names.ptr);
+    arena_rewind(mark);
+    return st;
+}
+
+Status config_get(const Editor *ed, Arena *a, Str name, Str *out, Err *err) {
+    const Setting *setting;
+    i64 value;
+    *out = (Str){0};
+    TRY(setting_lookup(a, name, &setting, err));
+    if (setting->list_max > 0) {
+        i64 values[SETTING_LIST_MAX];
+        isize count = setting->get_list(ed, values), i;
+        StrBuf text;
+        strbuf_init(&text, a);
+        TRY(strbuf_append_byte(&text, '['));
+        for (i = 0; i < count; i++) {
+            TRY(strbuf_appendf(&text, "%s%d", i > 0 ? ", " : "", (int)values[i]));
+        }
+        TRY(strbuf_append_byte(&text, ']'));
+        *out = strbuf_str(&text);
+        return CX_OK;
+    }
+    value = setting->get(ed);
+    if (setting->is_bool) return str_copy(a, value ? S("true") : S("false"), out);
+    if (setting->choices) {
+        Str choices = str_from_cstr(setting->choices), word = {0};
+        isize at = 0;
+        i64 place;
+        for (place = 0; place <= value; place++) word = str_next_word(choices, &at);
+        return str_copy(a, word, out);
+    }
+    {
+        StrBuf text;
+        strbuf_init(&text, a);
+        TRY(strbuf_appendf(&text, "%d", (int)value));
+        *out = strbuf_str(&text);
+    }
+    return CX_OK;
+}
+
+Status config_set(Editor *ed, Str name, Str value, Err *err) {
+    const Setting *setting;
+    i64 number;
+    TRY(setting_lookup(ed->scratch, name, &setting, err));
+    if (setting->list_max > 0) {
+        // The numbers may be written as in the file, "[80, 100]", or plainly,
+        // "80 100"; "[]" is none.
+        i64 values[SETTING_LIST_MAX];
+        isize count = 0, at = 0;
+        while (at < value.len) {
+            isize start, parsed = 0;
+            while (at < value.len && memchr(" ,[]", value.ptr[at], 4)) at++;
+            start = at;
+            while (at < value.len && !memchr(" ,[]", value.ptr[at], 4)) at++;
+            if (at == start) break;
+            if (count == setting->list_max ||
+                str_parse_count((Str){value.ptr + start, at - start}, &parsed) != CX_OK ||
+                parsed < setting->min || parsed > setting->max) {
+                return ERR(err, CX_ERR_INVALID_ARG, LIST_SHAPE, setting->name,
+                           (int)setting->list_max, (int)setting->min, (int)setting->max);
+            }
+            values[count++] = parsed;
+        }
+        setting->set_list(ed, values, count);
+        return CX_OK;
+    }
+    if (setting->choices) {
+        number = choice_place(setting, value);
+        if (number < 0) {
+            return ERR(err, CX_ERR_INVALID_ARG, "%s must be one of: %s", setting->name,
+                       setting->choices);
+        }
+    } else if (setting->is_bool) {
+        if (!str_eq(value, S("true")) && !str_eq(value, S("false"))) {
+            return ERR(err, CX_ERR_INVALID_ARG, "%s must be true or false", setting->name);
+        }
+        number = str_eq(value, S("true")) ? 1 : 0;
+    } else {
+        isize parsed;
+        Status st = str_parse_count(value, &parsed);
+        if (st != CX_OK && st != CX_ERR_OVERFLOW) {
+            return ERR(err, CX_ERR_INVALID_ARG, "%s must be a whole number from %d to %d",
+                       setting->name, (int)setting->min, (int)setting->max);
+        }
+        number = st == CX_OK ? parsed : setting->max + 1;
+        if (number < setting->min || number > setting->max) {
+            return ERR(err, CX_ERR_INVALID_ARG, "%s must be between %d and %d", setting->name,
+                       (int)setting->min, (int)setting->max);
+        }
+    }
+    setting->set(ed, number);
+    return CX_OK;
+}
+
+Status config_toggle(Editor *ed, Str name, Err *err) {
+    const Setting *setting;
+    TRY(setting_lookup(ed->scratch, name, &setting, err));
+    if (!setting->is_bool) {
+        return ERR(err, CX_ERR_INVALID_ARG, "%s is not true or false, so it cannot be toggled",
+                   setting->name);
+    }
+    setting->set(ed, setting->get(ed) ? 0 : 1);
+    return CX_OK;
+}
+
 // ---------------------------------------------------------------------------
 // [keys.<mode>]
 // ---------------------------------------------------------------------------
@@ -173,14 +520,38 @@ typedef struct KeyPath {
     isize depth;
 } KeyPath;
 
-// Works out what one string in a binding means: a command by name, or a
-// typed command line if it begins with ":". If it names nothing, reports a
-// problem and sets `*out_ok` to false; only running out of memory fails.
+// Works out what one string in a binding means: a command by name; a typed
+// command line if it begins with ":"; or, if it begins with "@", a macro of
+// the keys after it, in key notation ("@j j d"), pressed as if typed. If it
+// names nothing, reports a problem and sets `*out_ok` to false; only running
+// out of memory fails.
 static Status resolve_step(Editor *ed, toml_datum_t value, ActionStep *out, bool *out_ok) {
     Str text = {(const u8 *)value.u.str.ptr, value.u.str.len};
     isize command;
     *out_ok = false;
-    if (text.len > 0 && text.ptr[0] == ':') {
+    *out = (ActionStep){0};
+    if (text.len == 0) {
+        problem(ed, value.lineno,
+                "an empty binding does nothing: bind the key to \"no_op\" to unbind it");
+        return CX_OK;
+    }
+    if (text.ptr[0] == '@') {
+        Key *keys = ARENA_ARRAY(&ed->config_arena, Key, text.len / 2 + 1);
+        Str bad;
+        if (!keys) return CX_ERR_OOM;
+        if (key_parse_sequence(text, 1, keys, text.len / 2 + 1, &out->key_count, &bad) != CX_OK ||
+            out->key_count == 0) {
+            problem(ed, value.lineno,
+                    "a macro is '@' and then keys in key notation, separated by spaces; '%.*s' is not a key",
+                    (int)bad.len, (const char *)bad.ptr);
+            return CX_OK;
+        }
+        out->command = ACTION_KEYS;
+        out->keys = keys;
+        *out_ok = true;
+        return CX_OK;
+    }
+    if (text.ptr[0] == ':') {
         Str line = {text.ptr + 1, text.len - 1}, name = line;
         isize split = 0;
         while (split < line.len && line.ptr[split] != ' ') split++;
@@ -190,7 +561,7 @@ static Status resolve_step(Editor *ed, toml_datum_t value, ActionStep *out, bool
                     (const char *)name.ptr);
             return CX_OK;
         }
-        out->command = -1;
+        out->command = ACTION_TYPED;
         TRY(str_copy(&ed->config_arena, line, &out->typed));
         *out_ok = true;
         return CX_OK;
@@ -202,14 +573,19 @@ static Status resolve_step(Editor *ed, toml_datum_t value, ActionStep *out, bool
         return CX_OK;
     }
     out->command = (i32)command;
-    out->typed = (Str){0};
     *out_ok = true;
     return CX_OK;
 }
 
-// Binds the key sequence in `path` to the steps given.
-static Status bind_steps(Editor *ed, const KeyPath *path, const ActionStep *steps, isize count) {
+// Binds the key sequence in `path` to the steps given, the binding being
+// written on `line`. A binding that makes others unreachable is reported: a
+// key that ran a command cannot also lead to longer sequences, nor the
+// reverse. The new binding stands.
+static Status bind_steps(Editor *ed, const KeyPath *path, const ActionStep *steps, isize count,
+                         i32 line) {
     Action action = {NULL, count};
+    KeymapDisplaced lost;
+    StrBuf shown;
     i32 id;
     // One plain command is bound as itself; anything else becomes an action.
     if (count == 1 && steps[0].command >= 0) {
@@ -221,7 +597,23 @@ static Status bind_steps(Editor *ed, const KeyPath *path, const ActionStep *step
         TRY(ARRAY_PUSH(&ed->config_arena, &ed->actions, &action));
         id = (i32)(command_count() + ed->actions.len - 1);
     }
-    return keymap_bind(&ed->keymaps[path->mode], &ed->config_arena, path->keys, path->depth, id);
+    TRY(keymap_bind(&ed->keymaps[path->mode], &ed->config_arena, path->keys, path->depth, id,
+                    &lost));
+    if (lost.below == 0 && lost.prefix == 0) return CX_OK;
+    strbuf_init(&shown, ed->scratch);
+    TRY(key_format_sequence(path->keys, path->depth, &shown));
+    if (lost.below > 0) {
+        problem(ed, line, "[keys.%s] %.*s: replaces the longer bindings that start with it (%d)",
+                path->mode_name, (int)shown.len, (const char *)shown.ptr, (int)lost.below);
+    } else {
+        StrBuf prefix;
+        strbuf_init(&prefix, ed->scratch);
+        TRY(key_format_sequence(path->keys, lost.prefix, &prefix));
+        problem(ed, line, "[keys.%s] %.*s: the binding of '%.*s' is gone, as it now leads to this one",
+                path->mode_name, (int)shown.len, (const char *)shown.ptr, (int)prefix.len,
+                (const char *)prefix.ptr);
+    }
+    return CX_OK;
 }
 
 static Status apply_binding(Editor *ed, KeyPath *path, toml_datum_t value);
@@ -260,7 +652,7 @@ static Status apply_binding(Editor *ed, KeyPath *path, toml_datum_t value) {
 
     case TOML_STRING:
         TRY(resolve_step(ed, value, &one, &resolved));
-        if (resolved) TRY(bind_steps(ed, path, &one, 1));
+        if (resolved) TRY(bind_steps(ed, path, &one, 1, value.lineno));
         return CX_OK;
 
     case TOML_ARRAY: {
@@ -279,11 +671,17 @@ static Status apply_binding(Editor *ed, KeyPath *path, toml_datum_t value) {
             } else {
                 TRY(resolve_step(ed, item, &steps[i], &resolved));
                 if (!resolved) ok = false;
+                if (resolved && steps[i].command == ACTION_KEYS && i + 1 < count) {
+                    problem(ed, item.lineno ? item.lineno : value.lineno,
+                            "a macro of keys is pressed after everything else the binding does, "
+                            "so it can only be last in a list");
+                    ok = false;
+                }
             }
         }
         // A list with anything wrong in it is not bound at all: running
         // part of it would do something the user did not ask for.
-        if (ok) TRY(bind_steps(ed, path, steps, count));
+        if (ok) TRY(bind_steps(ed, path, steps, count, value.lineno));
         return CX_OK;
     }
 

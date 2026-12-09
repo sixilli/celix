@@ -1,6 +1,8 @@
 #include "core/text.h"
 
 #include "core/grapheme.h"
+#include "core/num.h"
+#include "core/str.h"
 
 #include "test.h"
 
@@ -23,7 +25,7 @@ static bool graphemes_match_flat(Arena *scratch, Rope r) {
         if (text_next_grapheme(r, at) != next) ok = false;
         if (text_prev_grapheme(r, next) != at) ok = false;
         if (ok && text_cluster_columns(r, at, next, 0, 8) !=
-                      grapheme_width((Str){flat.ptr + at, next - at})) {
+                      num_max(grapheme_width((Str){flat.ptr + at, next - at}), 1)) {
             ok = false;
         }
         at = next;
@@ -96,6 +98,25 @@ static void test_text_lines_and_columns(Arena *scratch, RopePool *pool) {
     CHECK(text_next_line_start(r, 16) == 19); // last line: the end of the text
     rope_release(&r);
 
+    // Indentation, from anywhere on the line.
+    //                           0         1         2
+    //                           0123456789012345 6789012345
+    CHECK(rope_from_str(pool, S("  \tindented line\n\nplain\n   "), &r) == CX_OK);
+    CHECK(text_indent_end(r, 12) == 3 && text_indent_end(r, 0) == 3);
+    CHECK(text_indent_end(r, 17) == 17); // empty line
+    CHECK(text_indent_end(r, 20) == 18); // none
+    CHECK(text_indent_end(r, 24) == 27); // only blanks: the end of the line
+    CHECK(text_line_is_blank(r, 17) && text_line_is_blank(r, 25) && !text_line_is_blank(r, 1));
+    rope_release(&r);
+
+    // The blanks a line ends with, before its line break.
+    //                           0123 4 5 67 8 9
+    CHECK(rope_from_str(pool, S("ab \t\r\nx\n\n   "), &r) == CX_OK);
+    CHECK(text_trailing_start(r, 0) == 2 && text_trailing_start(r, 6) == 7);
+    CHECK(text_trailing_start(r, 8) == 8);   // empty line
+    CHECK(text_trailing_start(r, 10) == 9);  // only blanks: the start of the line
+    rope_release(&r);
+
     // Columns: a tab stops at multiples of the tab width, wide characters
     // take two, combining marks none.
     CHECK(rope_from_str(pool, S("a\tb" CJK "c" E_ACUTE "d\n\tx"), &r) == CX_OK);
@@ -122,10 +143,94 @@ static void test_text_lines_and_columns(Arena *scratch, RopePool *pool) {
     CHECK(text_at_column(r, 12, 99, 4) == 14);
     rope_release(&r);
 
+    // A character with no width of its own takes a column, for its stand-in.
+    CHECK(rope_from_str(pool, S("a\x01" "b"), &r) == CX_OK);
+    CHECK(text_column_at(r, 2, 4) == 2 && text_at_column(r, 0, 1, 4) == 1);
+    rope_release(&r);
+
     // An empty text.
     r = rope_empty(pool);
     CHECK(text_line_start(r, 0) == 0 && text_line_end(r, 0) == 0);
     CHECK(text_column_at(r, 0, 4) == 0 && text_at_column(r, 0, 5, 4) == 0);
+}
+
+static bool detects(RopePool *pool, const char *text, bool want_found, i32 want) {
+    Rope r;
+    i32 indent = -1;
+    bool found = false, ok = rope_from_str(pool, str_from_cstr(text), &r) == CX_OK;
+    if (ok) found = text_detect_indent(r, &indent);
+    rope_release(&r);
+    ok = ok && found == want_found && indent == want;
+    if (!ok) {
+        fprintf(stderr, "  detected %d (%s) in \"%s\"\n", (int)indent, found ? "found" : "none",
+                text);
+    }
+    return ok;
+}
+
+static void test_text_detect_indent(Arena *scratch, RopePool *pool) {
+    Rope many, r;
+    i32 indent;
+    // Going in by four, coming out by eight, and a line out of step.
+    CHECK(detects(pool, "a {\n    b {\n        c\n}\n   d\n    e\n", true, 4));
+    // Tabs; the lines of a block comment do not count as spaces.
+    CHECK(detects(pool, "/*\n * doc\n */\nf {\n\tx\n\ty\n}\n", true, 0));
+    // A tie goes to the smaller step.
+    CHECK(detects(pool, "a\n  b\nc\n    d\n", true, 2));
+    // No evidence: no indentation, or spaces then a tab.
+    CHECK(detects(pool, "a\n\nb\n", false, 0));
+    CHECK(detects(pool, " \tx\n", false, 0));
+    CHECK(detects(pool, "", false, 0));
+    // Only the first lines are looked at.
+    CHECK(repeated(scratch, pool, S("x\n"), 2 * TEXT_INDENT_SAMPLE_LINES, &many) == CX_OK);
+    CHECK(rope_insert(many, many.len, S("    y\n"), &r) == CX_OK);
+    CHECK(!text_detect_indent(r, &indent) && indent == 0);
+    rope_release(&r);
+    rope_release(&many);
+}
+
+// Binary: a NUL among the first bytes, not one further on.
+static void test_text_is_binary(Arena *scratch, RopePool *pool) {
+    Rope r, many;
+    CHECK(repeated(scratch, pool, S("text\n"), TEXT_BINARY_SAMPLE - 1, &many) == CX_OK);
+    CHECK(!text_is_binary(many));
+    CHECK(rope_insert(many, TEXT_BINARY_SAMPLE - 1, (Str){(const u8 *)"\0", 1}, &r) == CX_OK);
+    CHECK(text_is_binary(r));
+    rope_release(&r);
+    CHECK(rope_insert(many, TEXT_BINARY_SAMPLE, (Str){(const u8 *)"\0", 1}, &r) == CX_OK);
+    CHECK(!text_is_binary(r));
+    rope_release(&r);
+    rope_release(&many);
+}
+
+// The first line break decides; with none, the caller's choice. Converting
+// gives every kind of line break the one asked for, and copies nothing when
+// there is nothing to change.
+static void test_text_line_endings(Arena *scratch, RopePool *pool) {
+    static const struct {
+        const char *text;
+        TextLineEnding want;
+    } DETECT[] = {
+        {"a\r\nb\nc\n", TEXT_LINE_ENDING_CRLF},
+        {"a\nb\r\n", TEXT_LINE_ENDING_LF},
+        {"\r\n", TEXT_LINE_ENDING_CRLF},
+        {"a\rb", TEXT_LINE_ENDING_CRLF}, // no line break, so the fallback
+    };
+    Str s = S("a\r\nb\nc\rd\r"), out;
+    isize i;
+    for (i = 0; i < (isize)ARRAY_COUNT(DETECT); i++) {
+        Rope r;
+        CHECK(rope_from_str(pool, str_from_cstr(DETECT[i].text), &r) == CX_OK);
+        CHECK(text_detect_line_ending(r, TEXT_LINE_ENDING_CRLF) == DETECT[i].want);
+        rope_release(&r);
+    }
+    CHECK(text_convert_line_breaks(scratch, s, TEXT_LINE_ENDING_LF, &out) == CX_OK &&
+          str_eq(out, S("a\nb\nc\nd\n")));
+    CHECK(text_convert_line_breaks(scratch, s, TEXT_LINE_ENDING_CRLF, &out) == CX_OK &&
+          str_eq(out, S("a\r\nb\r\nc\r\nd\r\n")));
+    s = S("a\r\nb\r\n");
+    CHECK(text_convert_line_breaks(scratch, s, TEXT_LINE_ENDING_CRLF, &out) == CX_OK &&
+          out.ptr == s.ptr && out.len == s.len);
 }
 
 static void test_text_codepoints(RopePool *pool) {
@@ -182,6 +287,9 @@ void test_text(void) {
     test_text_codepoints(&pool);
     test_text_graphemes(&scratch, &pool);
     test_text_lines_and_columns(&scratch, &pool);
+    test_text_detect_indent(&scratch, &pool);
+    test_text_is_binary(&scratch, &pool);
+    test_text_line_endings(&scratch, &pool);
 
     CHECK(rope_pool_live_nodes(&pool) == 0);
     rope_pool_destroy(&pool);

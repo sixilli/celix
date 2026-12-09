@@ -3,13 +3,17 @@
 
 #include "editor_fixture.h"
 
+#define INDENT_FILE "celix_test_indent.txt"
+
 // Starts a fixture holding `text`, in normal mode with the cursor on the
 // first character.
 // ---------------------------------------------------------------------------
 
 static void test_yank_and_paste(void) {
     static Fixture f; // too big for the stack
-    Range two[2] = {{0, 2}, {3, 5}};
+    Range two[2] = {range_new(0, 2), range_new(3, 5)};
+    Range mixed_yank[2] = {range_new(0, 3), range_new(6, 8)};
+    Range mixed_put[2] = {range_new(3, 5), range_new(6, 8)};
     Selection sel;
 
     if (!start_with(&f, "one two\n")) return;
@@ -65,6 +69,31 @@ static void test_yank_and_paste(void) {
     CHECK(message_text(&f, "Yanked 2 selections"));
     press(&f, "p");
     CHECK(text_is(&f, "abab cdcd\n") && sel_is(&f, "2-4* 7-9"));
+    fixture_end(&f);
+
+    // Lines and other text yanked together are pasted as plain text.
+    if (!start_with(&f, "ab\ncd ef\n")) return;
+    CHECK(selection_from_ranges(&f.check, mixed_yank, 2, 0, &sel) == CX_OK);
+    CHECK(document_set_selection(f.ed.doc, &sel) == CX_OK);
+    press(&f, "y");
+    CHECK(selection_from_ranges(&f.check, mixed_put, 2, 0, &sel) == CX_OK);
+    CHECK(document_set_selection(f.ed.doc, &sel) == CX_OK);
+    press(&f, "p");
+    CHECK(text_is(&f, "ab\ncdab\n efef\n"));
+    fixture_end(&f);
+
+    // A count repeats the text at each selection, for "p" and "R" alike.
+    if (!start_with(&f, "one two\n")) return;
+    press(&f, "w y 3 p");
+    CHECK(text_is(&f, "one one one one two\n"));
+    press(&f, "2 R");
+    CHECK(text_is(&f, "one one one two\n"));
+    fixture_end(&f);
+
+    // A line at the end of a text with no final line break still starts a line.
+    if (!start_with(&f, "b")) return;
+    press(&f, "x y p");
+    CHECK(text_is(&f, "b\nb"));
     fixture_end(&f);
 }
 
@@ -124,6 +153,12 @@ static void test_find_character(void) {
     CHECK(text_is(&f, "------------------\n---------\n")); // line breaks survive
     press(&f, "u r esc");
     CHECK(text_is(&f, "xxxxx world, hello\nnext line\n"));
+    fixture_end(&f);
+
+    // A character with a combining mark is one character to replace.
+    if (!start_with(&f, "e\xcc\x81z\n")) return;
+    press(&f, "r x");
+    CHECK(text_is(&f, "xz\n"));
     fixture_end(&f);
 }
 
@@ -232,6 +267,17 @@ static void test_selection_shapes(void) {
     CHECK(sel_is(&f, "8-9 21-22*"));
     fixture_end(&f);
 
+    // A selection of whole lines ends at the next line start; the copy goes one line down.
+    if (!start_with(&f, "a\nb\nc\n")) return;
+    press(&f, "x C");
+    CHECK(sel_is(&f, "0-2 2-4*"));
+    fixture_end(&f);
+
+    if (!start_with(&f, "ab\n\ncd\n")) return;
+    press(&f, "g g j C");
+    CHECK(sel_is(&f, "3-4 4-5*"));
+    fixture_end(&f);
+
     // Trimming blank space from the ends.
     if (!start_with(&f, "  word  \n\n")) return;
     press(&f, "% _");
@@ -261,6 +307,21 @@ static void test_goto_and_scrolling(void) {
     CHECK(sel_is(&f, "13-14"));
     press(&f, "4 g |");
     CHECK(sel_is(&f, "16-17"));
+    press(&f, "g g");
+
+    // The same by typed command, as a jump.
+    command(&f, "12");
+    CHECK(sel_is(&f, "143-144"));
+    command(&f, "goto 5");
+    CHECK(sel_is(&f, "52-53"));
+    command(&f, "99999");
+    CHECK(sel_is(&f, "520-520"));
+    command(&f, "0");
+    CHECK(sel_is(&f, "0-1"));
+    press(&f, "C-o");
+    CHECK(sel_is(&f, "520-520"));
+    command(&f, "goto x");
+    CHECK(f.ed.message_is_error && sel_is(&f, "520-520"));
     press(&f, "g g");
 
     // Pages and half pages move the view and the cursor together. (With
@@ -338,6 +399,58 @@ static void test_goto_and_scrolling(void) {
     fixture_end(&f);
 }
 
+#define WORDS5 "abcd abcd abcd abcd abcd "
+#define WORDS40 WORDS5 WORDS5 WORDS5 WORDS5 WORDS5 WORDS5 WORDS5 WORDS5
+
+// Under soft wrap, j and k still go by lines of the text, g j and g k by
+// rows of the screen, and paging, z and the window's top and bottom count
+// rows.
+static void test_soft_wrap_moves(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor;
+
+    // At 25 columns of text the second line takes rows 1 to 10, starting at
+    // 5, 30, 50, 70, ... 190 (five words, then four after the "↪ "); "tail"
+    // is row 11. Six rows are shown.
+    if (!start_with(&f, "head\n" WORDS40 "\ntail")) return;
+    command(&f, "set soft-wrap true");
+    f.ed.scrolloff = 0;
+    press(&f, "j j");
+    CHECK(sel_is(&f, "206-207"));
+    press(&f, "g g l l g j");
+    CHECK(sel_is(&f, "7-8"));
+    press(&f, "g j");
+    CHECK(sel_is(&f, "30-31")); // the prefix's columns count
+    press(&f, "g k g k");
+    CHECK(sel_is(&f, "2-3"));
+    press(&f, "3 g j");
+    CHECK(sel_is(&f, "50-51"));
+
+    press(&f, "g g C-f");
+    CHECK(draw(&f, &g, &cursor) && sel_is(&f, "110-111"));
+    CHECK(f.ed.view->top_line == 1 && f.ed.view->top_offset == 105);
+    press(&f, "C-u");
+    CHECK(draw(&f, &g, &cursor) && sel_is(&f, "50-51") && f.ed.view->top_offset == 45);
+    press(&f, "C-b");
+    CHECK(draw(&f, &g, &cursor) && sel_is(&f, "0-1") && f.ed.view->top_line == 0);
+
+    press(&f, "4 g j z t");
+    CHECK(draw(&f, &g, &cursor) && sel_is(&f, "70-71"));
+    CHECK(f.ed.view->top_line == 1 && f.ed.view->top_offset == 65);
+    press(&f, "z b");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 0 && f.ed.view->top_offset == 0);
+    press(&f, "z z");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 1 && f.ed.view->top_offset == 0);
+    press(&f, "z t z j");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_offset == 85 && sel_is(&f, "90-91"));
+    press(&f, "g b");
+    CHECK(sel_is(&f, "190-191"));
+    press(&f, "g t");
+    CHECK(sel_is(&f, "90-91"));
+    fixture_end(&f);
+}
+
 static void test_brackets(void) {
     static Fixture f; // too big for the stack
     if (!start_with(&f, "a(b[c]d)e <x> {\n}\n")) return;
@@ -353,6 +466,12 @@ static void test_brackets(void) {
     CHECK(sel_is(&f, "16-17"));
     press(&f, "g g l v m m"); // extends in select mode
     CHECK(sel_is(&f, "1-8"));
+    fixture_end(&f);
+
+    // Not on a bracket: to the closing one of the pair around the cursor.
+    if (!start_with(&f, "f(a, b)\n")) return;
+    press(&f, "l l m m");
+    CHECK(sel_is(&f, "6-7"));
     fixture_end(&f);
 
     // A bracket with no partner.
@@ -411,6 +530,146 @@ static void test_insert_mode_keys(void) {
     CHECK(sel_is(&f, "1-1"));
     press(&f, "esc");
     fixture_end(&f);
+
+    // Word deletion stops at a line break: it takes just that one.
+    if (!start_with(&f, "foo\n\n\nbar\n")) return;
+    press(&f, "j j j i C-w");
+    CHECK(text_is(&f, "foo\n\nbar\n") && sel_is(&f, "5-5"));
+    press(&f, "esc g g A A-d");
+    CHECK(text_is(&f, "foo\nbar\n"));
+    fixture_end(&f);
+}
+
+// A new line starts with the indentation of the line it was opened from,
+// and one level more after an opening bracket.
+static void test_new_line_indentation(void) {
+    static Fixture f; // too big for the stack
+    if (!start_with(&f, "    foo\n")) return;
+    press(&f, "A enter");
+    type(&f, "x");
+    CHECK(text_is(&f, "    foo\n    x\n") && sel_is(&f, "13-13"));
+    press(&f, "esc u g g o");
+    type(&f, "x");
+    CHECK(text_is(&f, "    foo\n    x\n"));
+    press(&f, "esc u g g O");
+    type(&f, "x");
+    CHECK(text_is(&f, "    x\n    foo\n"));
+    // Inside the indentation, only what is before the cursor is carried.
+    press(&f, "esc u g g l l i enter esc");
+    CHECK(text_is(&f, "  \n    foo\n"));
+    fixture_end(&f);
+
+    // Each cursor takes its own line's indentation.
+    if (!start_with(&f, "a\n\tb\n")) return;
+    press(&f, "% A-s o");
+    type(&f, "x");
+    CHECK(text_is(&f, "a\nx\n\tb\n\tx\n"));
+    fixture_end(&f);
+
+    // After an opening bracket, the last thing on the line or before the
+    // cursor, one level more; not for "O", nor after a closed pair.
+    if (!start_with(&f, "\tif (a) { \n\tf(a)\n")) return;
+    press(&f, "o");
+    type(&f, "x");
+    CHECK(text_is(&f, "\tif (a) { \n\t\tx\n\tf(a)\n"));
+    press(&f, "esc u g g O");
+    type(&f, "x");
+    CHECK(text_is(&f, "\tx\n\tif (a) { \n\tf(a)\n"));
+    press(&f, "esc u g g 5 l i enter");
+    type(&f, "x");
+    CHECK(text_is(&f, "\tif (\n\t\txa) { \n\tf(a)\n"));
+    press(&f, "esc u g g j A enter");
+    type(&f, "x");
+    CHECK(text_is(&f, "\tif (a) { \n\tf(a)\n\tx\n"));
+    fixture_end(&f);
+
+    // A count opens that many lines, with a cursor on each.
+    if (!start_with(&f, "  a\nb\n")) return;
+    press(&f, "3 o");
+    type(&f, "x");
+    CHECK(text_is(&f, "  a\n  x\n  x\n  x\nb\n"));
+    press(&f, "esc u g g 2 O");
+    type(&f, "y");
+    CHECK(text_is(&f, "  y\n  y\n  a\nb\n"));
+    fixture_end(&f);
+}
+
+// The `indent` setting: a tab, or that many spaces.
+static void test_indent_unit(void) {
+    static Fixture f; // too big for the stack
+    if (!start_with(&f, "a(\n")) return;
+    CHECK(load_config(&f, "[editor]\nindent = 4\n") && f.ed.config.total == 0);
+    press(&f, "i tab esc");
+    CHECK(text_is(&f, "    a(\n"));
+    press(&f, ">");
+    CHECK(text_is(&f, "        a(\n"));
+    press(&f, "A enter");
+    CHECK(text_is(&f, "        a(\n            \n"));
+    // Backspace in indentation made of spaces goes back to the previous stop.
+    press(&f, "backspace");
+    CHECK(text_is(&f, "        a(\n        \n"));
+    press(&f, "left left backspace");
+    CHECK(text_is(&f, "        a(\n      \n") && sel_is(&f, "15-15"));
+    // Anything else before the cursor, and it deletes one character.
+    type(&f, "b");
+    press(&f, "backspace");
+    CHECK(text_is(&f, "        a(\n      \n"));
+    press(&f, "esc g g <");
+    CHECK(text_is(&f, "    a(\n      \n"));
+    // In insert mode, S-tab takes a level off each cursor's line.
+    press(&f, "% A-s A S-tab");
+    CHECK(text_is(&f, "a(\n  \n") && sel_is(&f, "2-2* 5-5"));
+    press(&f, "esc");
+    fixture_end(&f);
+
+    // A file that shows its own unit uses it in place of the setting.
+    if (!fixture_start(&f)) return;
+    CHECK(test_write_file(&f.check, S(INDENT_FILE), S("a {\n  b\n}\n")));
+    CHECK(load_config(&f, "[editor]\nindent = 4\n"));
+    command(&f, "open " INDENT_FILE);
+    press(&f, "j A enter tab");
+    CHECK(text_is(&f, "a {\n  b\n    \n}\n"));
+    press(&f, "esc g g >");
+    CHECK(text_is(&f, "  a {\n  b\n    \n}\n"));
+    test_remove_file(&f.check, S(INDENT_FILE));
+    fixture_end(&f);
+}
+
+// Brackets and quotes are typed in pairs, at every cursor.
+static void test_auto_pairs(void) {
+    static Fixture f; // too big for the stack
+    if (!start_with(&f, "")) return;
+    press(&f, "i");
+    type(&f, "(");
+    CHECK(text_is(&f, "()") && sel_is(&f, "1-1"));
+    press(&f, "backspace");
+    CHECK(text_is(&f, "") && sel_is(&f, "0-0"));
+    type(&f, "f(x) \"a\" don't (y");
+    CHECK(text_is(&f, "f(x) \"a\" don't (y)") && sel_is(&f, "17-17"));
+    press(&f, "esc");
+    fixture_end(&f);
+
+    if (!start_with(&f, "a\nb\n")) return;
+    press(&f, "% A-s A");
+    type(&f, "[");
+    CHECK(text_is(&f, "a[]\nb[]\n") && sel_is(&f, "2-2* 6-6"));
+    type(&f, "]");
+    CHECK(text_is(&f, "a[]\nb[]\n") && sel_is(&f, "3-3* 7-7"));
+    press(&f, "left backspace");
+    CHECK(text_is(&f, "a\nb\n") && sel_is(&f, "1-1* 3-3"));
+    press(&f, "esc");
+    fixture_end(&f);
+
+    if (!start_with(&f, "")) return;
+    CHECK(load_config(&f, "[editor]\nauto-pairs = false\n") && f.ed.config.total == 0);
+    press(&f, "i");
+    type(&f, "(");
+    CHECK(text_is(&f, "("));
+    type(&f, ")");
+    press(&f, "left backspace");
+    CHECK(text_is(&f, ")"));
+    press(&f, "esc");
+    fixture_end(&f);
 }
 
 static void test_history_keys(void) {
@@ -437,6 +696,16 @@ static void test_history_keys(void) {
     CHECK(text_is(&f, "ac"));
     press(&f, "2 u");
     CHECK(text_is(&f, ""));
+    command(&f, "later");
+    CHECK(text_is(&f, "a"));
+    command(&f, "later 2");
+    CHECK(text_is(&f, "ac"));
+    command(&f, "earlier 2");
+    CHECK(text_is(&f, "a"));
+    command(&f, "earlier");
+    CHECK(text_is(&f, ""));
+    command(&f, "earlier 0");
+    CHECK(f.ed.message_is_error);
     fixture_end(&f);
 }
 
@@ -536,11 +805,46 @@ static void test_word_steps_arrive(void) {
     CHECK(stuck == 0);
 }
 
+// Comments, with the tokens of the buffer's language.
+static void test_comments(void) {
+    static Fixture f; // too big for the stack
+    if (!start_with(&f, "line\n  a\n\n    b\n")) return;
+    press(&f, "x C-c");
+    CHECK(f.ed.message_is_error && message_text(&f, "no language"));
+    CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
+    document_set_language(f.ed.doc, languages_by_name(&f.ed.languages, S("c")));
+    press(&f, "C-c");
+    CHECK(text_is(&f, "// line\n  a\n\n    b\n"));
+    press(&f, "C-c");
+    CHECK(text_is(&f, "line\n  a\n\n    b\n"));
+    // A mixed block: every line that is not blank is commented, at the
+    // smallest indentation.
+    press(&f, "C-c % space c");
+    CHECK(text_is(&f, "// // line\n//   a\n\n//     b\n"));
+    press(&f, "space A-c");
+    CHECK(text_is(&f, "// line\n  a\n\n    b\n"));
+    // A block comment wraps what is selected, without the line break.
+    press(&f, "g g x space C");
+    CHECK(text_is(&f, "/* // line */\n  a\n\n    b\n"));
+    press(&f, "space C");
+    CHECK(text_is(&f, "// line\n  a\n\n    b\n"));
+    // With no line comment, C-c makes a block one; with no token at all, it
+    // says so and changes nothing.
+    document_set_language(f.ed.doc, languages_by_name(&f.ed.languages, S("css")));
+    press(&f, "g g x C-c");
+    CHECK(text_is(&f, "/* // line */\n  a\n\n    b\n"));
+    document_set_language(f.ed.doc, languages_by_name(&f.ed.languages, S("json")));
+    press(&f, "space C");
+    CHECK(f.ed.message_is_error && message_text(&f, "json has no block comment token"));
+    CHECK(text_is(&f, "/* // line */\n  a\n\n    b\n"));
+    fixture_end(&f);
+}
+
 // Keys that belong to features not built yet say so, rather than doing
 // nothing or, worse, something else.
 static void test_keys_to_come(void) {
-    static const char *const KEYS[] = {"space '", "A-J", "&", "space j", "g m", "space k", "C-w", "] p",
-                                       "C-x", "A-(", "$", "|", "C-a"};
+    static const char *const KEYS[] = {"space g", "space s", "g m", "space k",
+                                       "] x",     "[ e",     "$",   "|"};
     static Fixture f; // too big for the stack
     usize i;
     if (!start_with(&f, "text\n")) return;
@@ -557,6 +861,139 @@ static void test_keys_to_come(void) {
     CHECK(message_text(&f, "saved to the jump list") && !f.ed.quit && text_is(&f, "text\n"));
     press(&f, "C-q");
     CHECK(!f.ed.quit && f.ed.message[0] == 0); // not bound at all
+    // Suspending is for the application to do; the editor only asks.
+    CHECK(!f.ed.suspend);
+    press(&f, "C-z");
+    CHECK(f.ed.suspend && !f.ed.quit && text_is(&f, "text\n"));
+    fixture_end(&f);
+}
+
+// Selects every match of `pattern` in the whole text.
+static void select_all_matching(Fixture *f, const char *pattern) {
+    press(f, "% s");
+    type(f, pattern);
+    press(f, "enter");
+}
+
+// What is in the selections, rather than where they are.
+static void test_selection_contents(void) {
+    static Fixture f; // too big for the stack
+
+    // Rotating the texts round the selections, which stay on them.
+    if (!start_with(&f, "a bb ccc\n")) return;
+    select_all_matching(&f, "\\w+");
+    press(&f, "A-)");
+    CHECK(text_is(&f, "ccc a bb\n") && sel_is(&f, "0-3* 4-5 6-8"));
+    press(&f, "A-( A-(");
+    CHECK(text_is(&f, "bb ccc a\n"));
+    fixture_end(&f);
+
+    // Merging the selections that touch.
+    if (!start_with(&f, "ab cd\n")) return;
+    select_all_matching(&f, "\\w");
+    press(&f, "A-_");
+    CHECK(sel_is(&f, "0-2* 3-5"));
+    fixture_end(&f);
+
+    // Aligning: each selection is padded to the widest start, column by column.
+    if (!start_with(&f, "a=1\nbbb=2\n")) return;
+    select_all_matching(&f, "=");
+    press(&f, "&");
+    CHECK(text_is(&f, "a  =1\nbbb=2\n") && sel_is(&f, "3-4* 9-10"));
+    fixture_end(&f);
+    if (!start_with(&f, "a,b,c\nddd,e,ffff\n")) return;
+    select_all_matching(&f, ",");
+    press(&f, "&");
+    CHECK(text_is(&f, "a  ,b,c\nddd,e,ffff\n"));
+    press(&f, "% &"); // a selection over two lines cannot be aligned
+    CHECK(f.ed.message_is_error && message_text(&f, "within one line"));
+    fixture_end(&f);
+
+    // Joining and selecting the spaces put in.
+    if (!start_with(&f, "a\n  b\nc\n")) return;
+    press(&f, "x x A-J");
+    CHECK(text_is(&f, "a b\nc\n") && sel_is(&f, "1-2"));
+    fixture_end(&f);
+}
+
+static void test_paragraphs_and_blank_lines(void) {
+    static Fixture f; // too big for the stack
+    if (!start_with(&f, "a\nb\n\nc\n")) return;
+
+    // To the next paragraph and back, selecting what is crossed.
+    press(&f, "] p");
+    CHECK(sel_is(&f, "0-5"));
+    press(&f, "] p");
+    CHECK(sel_is(&f, "5-7"));
+    press(&f, "[ p");
+    CHECK(sel_is(&f, "7-5"));
+    press(&f, "[ p");
+    CHECK(sel_is(&f, "5-0"));
+
+    // Empty lines below and above, the selection staying on its text.
+    press(&f, "g g j ] space");
+    CHECK(text_is(&f, "a\nb\n\n\nc\n") && sel_is(&f, "2-3"));
+    press(&f, "2 [ space");
+    CHECK(text_is(&f, "a\n\n\nb\n\n\nc\n") && sel_is(&f, "4-5"));
+    fixture_end(&f);
+}
+
+static void test_numbers(void) {
+    static Fixture f; // too big for the stack
+    if (!start_with(&f, "x = 9, y = 0x0f\n")) return;
+    press(&f, "4 l C-a");
+    CHECK(text_is(&f, "x = 10, y = 0x0f\n") && sel_is(&f, "4-6"));
+    press(&f, "1 1 C-x");
+    CHECK(text_is(&f, "x = -1, y = 0x0f\n"));
+    press(&f, "g l C-a");
+    CHECK(text_is(&f, "x = -1, y = 0x10\n") && sel_is(&f, "12-16"));
+    press(&f, "g g C-a"); // no number under the cursor
+    CHECK(text_is(&f, "x = -1, y = 0x10\n") && sel_is(&f, "0-1"));
+    fixture_end(&f);
+}
+
+static void test_last_modification(void) {
+    static Fixture f; // too big for the stack
+    if (!fixture_start(&f)) return;
+    press(&f, "g .");
+    CHECK(!f.ed.message_is_error && message_text(&f, "No changes"));
+    fixture_end(&f);
+
+    if (!start_with(&f, "one\ntwo\n")) return;
+    press(&f, "j i");
+    type(&f, "XY");
+    press(&f, "esc g g g .");
+    CHECK(sel_is(&f, "5-6"));
+    press(&f, "C-o"); // recorded as a jump
+    CHECK(sel_is(&f, "0-1"));
+    fixture_end(&f);
+}
+
+// The view mode keys: what Helix has under "z" that is also found elsewhere,
+// and centring the cursor's column.
+static void test_view_keys(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    int i;
+    if (!fixture_start(&f)) return;
+    press(&f, "i");
+    for (i = 0; i < 20; i++) type(&f, "line\n");
+    type(&f, "0123456789012345678901234567890123456789012345678901234567890");
+    press(&f, "esc g g");
+    f.ed.scrolloff = 0;
+    press(&f, "z space");
+    CHECK(sel_is(&f, "15-16"));
+    press(&f, "z backspace");
+    CHECK(sel_is(&f, "0-1"));
+
+    // The text is 25 columns wide beside the gutter: column 40 goes to 12 of them.
+    press(&f, "G 4 1 g |");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->left_column == 16);
+    press(&f, "z m");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->left_column == 28);
+    press(&f, "g h z m"); // the start of the line cannot be passed
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->left_column == 0);
     fixture_end(&f);
 }
 
@@ -607,17 +1044,70 @@ static void test_escape(void) {
     fixture_end(&f);
 }
 
+static void test_sort_and_reflow(void) {
+    static Fixture f; // too big for the stack
+    if (!start_with(&f, "pear\napple\nfig\nbanana\n")) return;
+
+    // One selection: its lines, in place, as one undo step.
+    press(&f, "3 x");
+    command(&f, "sort");
+    CHECK(text_is(&f, "apple\nfig\npear\nbanana\n") && sel_is(&f, "0-15"));
+    press(&f, "u");
+    CHECK(text_is(&f, "pear\napple\nfig\nbanana\n"));
+    command(&f, "rsort");
+    CHECK(text_is(&f, "pear\nfig\napple\nbanana\n"));
+    press(&f, "u");
+
+    // Several selections: their texts are reordered among them, byte-wise.
+    press(&f, "% s");
+    type(&f, "\\w+");
+    press(&f, "enter");
+    command(&f, "sort");
+    CHECK(text_is(&f, "apple\nbanana\nfig\npear\n"));
+    CHECK(sel_is(&f, "0-5* 6-12 13-16 17-21"));
+    press(&f, "u");
+    CHECK(text_is(&f, "pear\napple\nfig\nbanana\n"));
+
+    // A cursor on one line has nothing to sort.
+    press(&f, "g g");
+    command(&f, "sort");
+    CHECK(message_text(&f, "Nothing to sort") && text_is(&f, "pear\napple\nfig\nbanana\n"));
+    fixture_end(&f);
+
+    if (!start_with(&f, "aa bb cc dd ee\nff\n\n  gg hh ii\n")) return;
+    press(&f, "%");
+    command(&f, "reflow 8");
+    CHECK(text_is(&f, "aa bb cc\ndd ee ff\n\n  gg hh\n  ii\n"));
+    press(&f, "u %");
+    command(&f, "reflow");
+    CHECK(text_is(&f, "aa bb cc dd ee ff\n\n  gg hh ii\n"));
+    command(&f, "reflow 0");
+    CHECK(f.ed.message_is_error && message_text(&f, "reflow needs a width"));
+    fixture_end(&f);
+}
+
 void test_editor_commands(void) {
+    test_sort_and_reflow();
     test_escape();
     test_yank_and_paste();
     test_find_character();
     test_case_and_lines();
     test_selection_shapes();
     test_goto_and_scrolling();
+    test_soft_wrap_moves();
     test_brackets();
     test_insert_mode_keys();
+    test_new_line_indentation();
+    test_indent_unit();
+    test_comments();
+    test_auto_pairs();
     test_history_keys();
     test_one_character_words();
     test_word_steps_arrive();
     test_keys_to_come();
+    test_selection_contents();
+    test_paragraphs_and_blank_lines();
+    test_numbers();
+    test_last_modification();
+    test_view_keys();
 }

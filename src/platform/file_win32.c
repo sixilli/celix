@@ -43,8 +43,10 @@ Status win32_status(DWORD error) {
     case ERROR_FILE_NOT_FOUND:
     case ERROR_PATH_NOT_FOUND:
     case ERROR_INVALID_DRIVE:
-    case ERROR_BAD_NETPATH:
-    case ERROR_INVALID_NAME: return CX_ERR_NOT_FOUND;
+    case ERROR_BAD_NETPATH: return CX_ERR_NOT_FOUND;
+    case ERROR_INVALID_NAME:
+    case ERROR_BAD_PATHNAME:
+    case ERROR_FILENAME_EXCED_RANGE: return CX_ERR_BAD_NAME;
     case ERROR_ACCESS_DENIED:
     case ERROR_WRITE_PROTECT:
     case ERROR_PRIVILEGE_NOT_HELD: return CX_ERR_ACCESS;
@@ -106,13 +108,21 @@ void file_close(File *f) {
     *f = (File){0};
 }
 
+void file_stdin(File *out) {
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    *out = (File){(i64)(intptr_t)in, true};
+}
+
 Status file_read(File *f, u8 *buf, isize cap, isize *out_len) {
     DWORD want = cap > 0x40000000 ? 0x40000000U : (DWORD)cap;
     DWORD got = 0;
     *out_len = 0;
     ASSERT(f->open && cap >= 0);
     if (!ReadFile((HANDLE)(intptr_t)f->handle, buf, want, &got, NULL)) {
-        return win32_status(GetLastError());
+        DWORD error = GetLastError();
+        // The writing end of a pipe closing is its end of file.
+        if (error == ERROR_BROKEN_PIPE) return CX_OK;
+        return win32_status(error);
     }
     *out_len = (isize)got;
     return CX_OK;

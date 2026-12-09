@@ -44,7 +44,8 @@ typedef enum LanguageState {
 typedef enum LanguagePredicateKind {
     LANGUAGE_PREDICATE_EQ,     // the text of two captures is the same
     LANGUAGE_PREDICATE_ANY_OF, // a capture's text is one of some strings
-    LANGUAGE_PREDICATE_MATCH   // a capture's text matches a pattern
+    LANGUAGE_PREDICATE_MATCH,  // a capture's text matches a pattern
+    LANGUAGE_PREDICATE_NEVER   // one the editor does not know, or cannot use: never holds
 } LanguagePredicateKind;
 
 typedef struct LanguagePredicate {
@@ -70,6 +71,15 @@ typedef enum LanguageObject {
     LANGUAGE_OBJECT_COUNT
 } LanguageObject;
 
+// How a language is indented, where it says. `tab_width` is how many
+// columns a tab is for it, 0 if it does not say. `unit_known`: `unit` is
+// one level of indentation, 0 for a tab, else that many spaces.
+typedef struct LanguageIndent {
+    i32 tab_width;
+    i32 unit;
+    bool unit_known;
+} LanguageIndent;
+
 typedef struct Language {
     const char *name;       // "c": names its grammar and its query directory
     const char *file_types; // file name extensions, separated by spaces: "c h"
@@ -85,10 +95,28 @@ typedef struct Language {
     // program and its arguments. None if `server_count` is 0.
     Str *server;
     isize server_count;
+    // What starts a comment that runs to the end of the line ("//"), and
+    // what starts and ends one that is closed ("/*", "*/"); each empty if
+    // the language has none or it is not known.
+    Str comment_token;
+    Str block_comment_start;
+    Str block_comment_end;
+    // Whole file names (not paths) and interpreters of "#!" lines that mark
+    // a file as this language, each a list of words separated by spaces.
+    Str file_names;
+    Str shebangs;
+    // What a language server is told the language is called; the name if
+    // the language says nothing else.
+    Str id;
+    LanguageIndent indent;
     bool missing_noted; // see language_note_missing
 
     // Everything below is filled in by language_load.
     LanguageState state;
+    // What loading left out of the queries and why, in a line for the
+    // person to read; NULL if nothing. See language_note_problems.
+    const char *problems;
+    bool problems_noted;
     Dylib lib;
     const TSLanguage *grammar;
     TSQuery *highlights; // NULL if the language has no highlight query
@@ -135,6 +163,13 @@ typedef struct LanguageInfo {
     Str inherits;
     const Str *server; // the language server's program and arguments; may be none
     isize server_count;
+    Str comment_token;
+    Str block_comment_start; // given with block_comment_end, or neither is
+    Str block_comment_end;
+    Str file_names; // whole names, separated by single spaces: "Makefile"
+    Str shebangs;   // interpreters, separated by single spaces: "sh bash"
+    Str id;         // empty for the name
+    LanguageIndent indent;
 } LanguageInfo;
 
 // Makes a language known, or says something new of one that is: its name
@@ -144,6 +179,10 @@ MUST_CHECK Status languages_add(Languages *l, const LanguageInfo *info);
 // True the first time it is asked of a language that turned out to have
 // no grammar installed: for telling the user so once, not at every frame.
 bool language_note_missing(Language *language);
+// The first time it is asked of a language whose load left something out
+// of its queries (`problems`), that text; NULL after, and when there is
+// nothing: for telling the user once.
+const char *language_note_problems(Language *language);
 // Forgets that a language's grammar was missing or would not load, so
 // that the next language_load looks again: for after one is installed.
 void language_retry(Language *language);
@@ -157,9 +196,14 @@ void languages_destroy(Languages *l);
 // copied. CX_ERR_OVERFLOW if there are LANGUAGES_RUNTIME_DIRS_MAX already.
 MUST_CHECK Status languages_add_runtime_dir(Languages *l, Str dir);
 
-// The language of a file, going by its name. NULL if it is not one the
-// editor knows.
-Language *languages_for_path(Languages *l, Str path);
+// The language of a file: by its whole name, else by its extension (the
+// exact case first, then without regard to case, so that FOO.C is C unless
+// a language lists "C" for itself), else by the interpreter named on the
+// text's first line (`first_line`, without its line break; empty if there
+// is none). The caller reads the line: this module reads no files. NULL if
+// it is not one the editor knows. A version after an interpreter's name is
+// not counted: "python3.11" is "python".
+Language *languages_for_path(Languages *l, Str path, Str first_line);
 // NULL if there is no language of that name.
 Language *languages_by_name(Languages *l, Str name);
 
@@ -167,9 +211,16 @@ Language *languages_by_name(Languages *l, Str name);
 // later calls do nothing. Look at `language->state` for the outcome:
 // a language with no grammar installed is LANGUAGE_MISSING, and that is
 // not an error. An error, with the reason in `err`, is returned once, by
-// the call that finds the grammar or its queries unusable; the language is
-// then LANGUAGE_BROKEN for the rest of the session. Uses `scratch` and
-// leaves it as it found it.
+// the call that finds the grammar unusable (or memory runs out); the
+// language is then LANGUAGE_BROKEN for the rest of the session. A query
+// that is wrong is not that: what compiles is kept (a pattern that does
+// not is left out, a query that cannot be read at all is left off, a
+// condition the editor does not know makes its pattern match nothing),
+// the language is READY, and `problems` says what was left out. Uses
+// `scratch` and leaves it as it found it.
+//
+// A language that `inherits` another has the other's query, and that
+// one's, ahead of its own: all the way up.
 MUST_CHECK Status language_load(Languages *l, Language *language, Arena *scratch, Err *err);
 
 #endif

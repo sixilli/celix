@@ -2,8 +2,11 @@
 // they are built from the others.
 #include "platform/os.h"
 
+#include <uv.h>
+
 #include "core/path.h"
 #include "core/str.h"
+#include "platform/uv_status.h"
 
 // The endings of the programs that can be started, as opposed to opened
 // with something else (.vbs, .js, .py are in PATHEXT on many machines).
@@ -82,6 +85,30 @@ Status os_find_program(Arena *a, Str name, Str *out) {
         arena_rewind(mark);
     }
     return CX_ERR_NOT_FOUND;
+}
+
+Status os_env_set(Arena *scratch, Str name, Str value, Err *err) {
+    ArenaMark mark = arena_mark(scratch);
+    char *cname = NULL, *cvalue = NULL;
+    Status st = str_to_cstr(scratch, name, &cname);
+    if (st == CX_OK) st = str_to_cstr(scratch, value, &cvalue);
+    if (st == CX_OK) {
+        st = uv_fail(err, uv_os_setenv(cname, cvalue), "cannot set an environment variable");
+    } else {
+        st = ERR(err, st, "cannot use that environment variable");
+    }
+    arena_rewind(mark);
+    return st;
+}
+
+Status os_chdir(Arena *scratch, Str path, Err *err) {
+    ArenaMark mark = arena_mark(scratch);
+    char *text;
+    Status st = str_to_cstr(scratch, path, &text);
+    if (st != CX_OK) return ERR(err, st, "cannot use that directory name");
+    st = uv_fail(err, uv_chdir(text), "cannot change directory");
+    arena_rewind(mark);
+    return st;
 }
 
 Status os_full_path(Arena *a, Str path, Str *out) {

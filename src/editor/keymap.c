@@ -16,9 +16,23 @@ static i32 find_child(const Keymap *km, i32 parent, Key key) {
     return n;
 }
 
-Status keymap_bind(Keymap *km, Arena *a, const Key *keys, isize count, i32 command) {
+// How many nodes at and below the siblings starting at `first` run a command.
+static isize count_bound(const Keymap *km, i32 first) {
+    isize bound = 0;
+    i32 n;
+    for (n = first; n != 0; n = km->items[n].next_sibling) {
+        if (km->items[n].command != KEYMAP_NO_COMMAND) bound++;
+        bound += count_bound(km, km->items[n].first_child);
+    }
+    return bound;
+}
+
+Status keymap_bind(Keymap *km, Arena *a, const Key *keys, isize count, i32 command,
+                   KeymapDisplaced *out) {
+    KeymapDisplaced lost = {0, 0};
     i32 node = 0;
     isize i;
+    if (out) *out = lost;
     if (count < 1 || count > KEYMAP_MAX_SEQUENCE) return CX_ERR_INVALID_ARG;
 
     for (i = 0; i < count; i++) {
@@ -30,29 +44,30 @@ Status keymap_bind(Keymap *km, Arena *a, const Key *keys, isize count, i32 comma
             child = (i32)(km->len - 1);
             km->items[node].first_child = child;
         }
-        // A key on the way to a longer sequence cannot also run a command.
-        if (i + 1 < count) km->items[child].command = KEYMAP_NO_COMMAND;
+        if (i + 1 < count && km->items[child].command != KEYMAP_NO_COMMAND) {
+            lost.prefix = i + 1;
+            km->items[child].command = KEYMAP_NO_COMMAND;
+        }
         node = child;
     }
+    lost.below = count_bound(km, km->items[node].first_child);
     km->items[node].command = command;
-    // And a key that runs a command leads nowhere further. The nodes cut
-    // loose stay in the arena, unreachable.
+    // A key that runs a command leads nowhere further. The nodes cut loose
+    // stay in the arena, unreachable.
     km->items[node].first_child = 0;
+    if (out) *out = lost;
     return CX_OK;
 }
 
 Status keymap_bind_text(Keymap *km, Arena *a, Str keys, i32 command) {
     Key sequence[KEYMAP_MAX_SEQUENCE];
-    isize count = 0, at = 0;
+    isize count;
+    Str bad;
+    Status st = key_parse_sequence(keys, 0, sequence, KEYMAP_MAX_SEQUENCE, &count, &bad);
 
-    for (;;) {
-        Str word = str_next_word(keys, &at);
-        if (word.len == 0) break;
-        if (count == KEYMAP_MAX_SEQUENCE) return CX_ERR_INVALID_ARG;
-        TRY(key_parse(word, &sequence[count]));
-        count++;
-    }
-    return keymap_bind(km, a, sequence, count, command);
+    if (st == CX_ERR_OVERFLOW) return CX_ERR_INVALID_ARG;
+    TRY(st);
+    return keymap_bind(km, a, sequence, count, command, NULL);
 }
 
 KeymapStep keymap_step(const Keymap *km, i32 *state, Key key, i32 *out_command) {
@@ -70,6 +85,34 @@ KeymapStep keymap_step(const Keymap *km, i32 *state, Key key, i32 *out_command) 
     if (km->items[child].command == KEYMAP_NO_COMMAND) return KEYMAP_UNBOUND; // unbound on purpose
     *out_command = km->items[child].command;
     return KEYMAP_MATCHED;
+}
+
+Status keymap_keys_of(const Keymap *km, i32 command, isize max, StrBuf *out) {
+    Key path[KEYMAP_MAX_SEQUENCE];
+    i32 at[KEYMAP_MAX_SEQUENCE]; // the node being looked at, at each depth
+    isize depth = 0, found = 0;
+
+    at[0] = km->items[0].first_child;
+    while (depth >= 0 && found < max) {
+        i32 n = at[depth];
+        const KeymapNode *node = &km->items[n];
+        if (n == 0) {
+            depth--;
+            if (depth >= 0) at[depth] = km->items[at[depth]].next_sibling;
+            continue;
+        }
+        path[depth] = node->key;
+        if (node->command == command) {
+            if (found++ > 0) TRY(strbuf_append(out, S(", ")));
+            TRY(key_format_sequence(path, depth + 1, out));
+            at[depth] = node->next_sibling;
+        } else if (node->first_child != 0 && depth + 1 < KEYMAP_MAX_SEQUENCE) {
+            at[++depth] = node->first_child;
+        } else {
+            at[depth] = node->next_sibling;
+        }
+    }
+    return CX_OK;
 }
 
 isize keymap_children(const Keymap *km, i32 state, const KeymapNode **out, isize cap) {

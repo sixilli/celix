@@ -13,6 +13,12 @@ static inline bool path_is_sep(u8 c) {
 // with one. An empty `dir` yields a copy of `name`.
 MUST_CHECK Status path_join(Arena *a, Str dir, Str name, Str *out);
 
+// `path` with a leading "~" (alone, or followed by a separator) replaced by
+// `home`, as a shell does. "~user/x", a "~" anywhere else and an empty `home`
+// leave the path as it is. Where nothing is replaced, `out` is `path`
+// itself, not a copy; otherwise it is allocated in `a`.
+MUST_CHECK Status path_expand_home(Arena *a, Str path, Str home, Str *out);
+
 // True if the path says where it is by itself, whatever the current
 // directory: it starts with a separator or, where there are drives, with
 // a drive ("C:").
@@ -40,11 +46,33 @@ Str path_dir(Str path);
 Str path_base(Str path);
 Str path_extension(Str path);
 
+// The program a script's first line names, as a view into it: "sh" for
+// "#!/bin/sh", and "node" for "#!/usr/bin/env -S FOO=1 node --inspect" (env's
+// options and assignments are passed over). Empty if `line` is not a "#!"
+// line or names nothing. Any version in the name stays: "python3.11".
+Str path_interpreter(Str line);
+
 // The last `count` steps of a path (`count` > 0), as a view into it:
 // "src/core/rope.c" is "rope.c" for 1 and "core/rope.c" for 2. A path with
 // no more steps than that is returned whole. The step after a trailing
 // separator is empty, as with path_base.
 Str path_tail(Str path, isize count);
+
+// Whether `path` is `base` or lies inside it, comparing whole steps, any
+// separator matching any other and a run of them after `base` skipped. If
+// so, `out` is the part of `path` below `base` as a view into it ("." when
+// they are the same place);
+// otherwise `out` is `path` itself. Text only: neither is made plain first
+// (path_normalize does that), and where the system ignores the case of ASCII
+// letters (Windows), so does this. An empty `base` contains nothing.
+bool path_relative(Str path, Str base, Str *out);
+
+// The run of path-like characters in `line` that holds the byte at `at`, as
+// a view into `line`; empty if that byte is not one. Path-like are ASCII
+// letters and digits, any byte of a multi-byte character, a separator, and
+// `_ - . ~ + @ % #`. So "see ./src/a.c, then" around the `s` of "src" is
+// "./src/a.c". Requires 0 <= at < line.len.
+Str path_around(Str line, isize at);
 
 // Iterates the entries of a PATH-style list (separated by CX_PATH_LIST_SEP),
 // skipping empty entries. Start with *cursor = 0. Returns false when there

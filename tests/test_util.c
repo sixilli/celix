@@ -91,7 +91,7 @@ bool test_remove_tree(Arena *a, const char *const *entries, usize n) {
 }
 
 bool test_languages_add(struct Languages *l) {
-    LanguageInfo c = {S_INIT("c"), S_INIT("c h"), {0}, {0}, {0}, {0}, NULL, 0};
-    LanguageInfo rust = {S_INIT("rust"), S_INIT("rs"), {0}, {0}, {0}, {0}, NULL, 0};
+    LanguageInfo c = {S_INIT("c"), S_INIT("c h"), {0}, {0}, {0}, {0}, NULL, 0, {0}, {0}, {0}, {0}, {0}, {0}, {0}};
+    LanguageInfo rust = {S_INIT("rust"), S_INIT("rs"), {0}, {0}, {0}, {0}, NULL, 0, {0}, {0}, {0}, {0}, {0}, {0}, {0}};
     return languages_add(l, &c) == CX_OK && languages_add(l, &rust) == CX_OK;
 }

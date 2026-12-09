@@ -4,13 +4,29 @@
 
 #include "base/base.h"
 #include "core/array.h"
+#include "core/autopair.h"
+#include "core/base64.h"
+#include "core/comment.h"
 #include "core/fuzzy.h"
 #include "core/grapheme.h"
+#include "core/layout.h"
+#include "core/line_edit.h"
+#include "core/line_history.h"
+#include "core/number.h"
+#include "core/reflow.h"
 #include "core/regex.h"
 #include "core/rope.h"
+#include "core/str.h"
 #include "core/strbuf.h"
+#include "core/text.h"
+#include "core/textobject.h"
 #include "core/utf8.h"
+#include "core/wrap.h"
+#include "editor/diagnostics.h"
+#include "editor/document.h"
 #include "editor/editor.h"
+#include "editor/theme.h"
+#include "editor/view.h"
 #include "editor/file_walk.h"
 #include "editor/picker.h"
 #include "editor/health.h"
@@ -21,6 +37,7 @@
 #include "platform/file.h"
 #include "port/clock.h"
 #include "syntax/syntax.h"
+#include "term/encode.h"
 
 typedef struct BenchCtx {
     Arena perm;
@@ -305,9 +322,9 @@ static bool bench_picker_fill(Picker *picker, int items) {
 }
 
 static bool bench_picker_query(Picker *picker, const char *text, isize len) {
-    memcpy(picker->query, text, (usize)len);
-    picker->query_len = len;
-    return picker_filter(picker) == CX_OK;
+    line_edit_clear(&picker->query);
+    return line_edit_insert(&picker->query, (Str){(const u8 *)text, len}) == CX_OK &&
+           picker_filter(picker) == CX_OK;
 }
 
 // Matching all 50,000 against a whole query: what a key press costs when
@@ -389,7 +406,7 @@ static Rope bench_source(BenchCtx *ctx, Str path) {
 
 // C, as the list of languages would have made it known.
 static bool bench_languages_add(Languages *languages) {
-    LanguageInfo c = {S_INIT("c"), S_INIT("c h"), {0}, {0}, {0}, {0}, NULL, 0};
+    LanguageInfo c = {S_INIT("c"), S_INIT("c h"), {0}, {0}, {0}, {0}, NULL, 0, {0}, {0}, {0}, {0}, {0}, {0}, {0}};
     return languages_add(languages, &c) == CX_OK;
 }
 
@@ -542,7 +559,7 @@ static double bench_file_walk(BenchCtx *ctx) {
     for (i = 0; i < N; i++) {
         ArenaMark mark = arena_mark(&ctx->perm);
         FileWalk walk;
-        if (file_walk(&ctx->perm, &ctx->scratch, S(BENCH_REPO_ROOT), 50000, NULL, NULL, &walk, NULL) != CX_OK) {
+        if (file_walk(&ctx->perm, &ctx->scratch, S(BENCH_REPO_ROOT), 50000, false, NULL, NULL, &walk, NULL) != CX_OK) {
             return -1.0;
         }
         count = walk.count;
@@ -624,6 +641,101 @@ static double bench_rope_line_lookup(BenchCtx *ctx) {
     g_sink = acc;
     rope_release(&r);
     return (double)(end - start) / (double)N;
+}
+
+// Judging the unit of indentation of a source file, as each file load does.
+// Per file.
+static double bench_detect_indent(BenchCtx *ctx) {
+    enum { N = 1000 };
+    Rope r = bench_source(ctx, S(BENCH_REPO_ROOT "/src/editor/command.c"));
+    u64 start, end;
+    usize acc = 0;
+    int i;
+    if (r.len == 0) return -1.0;
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        i32 indent;
+        acc += text_detect_indent(r, &indent) ? (usize)indent + 1 : 0;
+    }
+    end = clock_now_ns();
+    g_sink = acc;
+    rope_release(&r);
+    return (double)(end - start) / (double)N;
+}
+
+// Finding where the trailing blanks of each line start, as saving with the
+// trim setting on does. Per line.
+static double bench_trailing_start(BenchCtx *ctx) {
+    enum { N = 100 };
+    Rope r = bench_source(ctx, S(BENCH_REPO_ROOT "/src/editor/command.c"));
+    u64 start, end;
+    usize acc = 0, lines = 0;
+    int i;
+    if (r.len == 0) return -1.0;
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        isize at = 0;
+        while (at < r.len) {
+            acc += (usize)text_trailing_start(r, at);
+            at = text_next_line_start(r, at);
+            lines++;
+        }
+    }
+    end = clock_now_ns();
+    g_sink = acc;
+    rope_release(&r);
+    return (double)(end - start) / (double)lines;
+}
+
+// Encoding the text of a yank for the terminal's clipboard. Per input byte.
+static double bench_base64(BenchCtx *ctx) {
+    enum { N = 100, BYTES = 64 * 1024 };
+    u64 start, end;
+    StrBuf out;
+    u8 *in;
+    usize acc = 0;
+    isize i;
+    int run;
+    arena_reset(&ctx->scratch);
+    in = arena_push(&ctx->scratch, BYTES, 1);
+    if (!in) return -1.0;
+    for (i = 0; i < BYTES; i++) in[i] = (u8)(i * 31 + 7);
+    strbuf_init(&out, &ctx->scratch);
+    start = clock_now_ns();
+    for (run = 0; run < N; run++) {
+        strbuf_clear(&out);
+        if (base64_encode((Str){in, BYTES}, &out) != CX_OK) return -1.0;
+        acc += (usize)out.len;
+    }
+    end = clock_now_ns();
+    g_sink = acc;
+    return (double)(end - start) / ((double)N * (double)BYTES);
+}
+
+// The partner of a bracket at the far end of the most text a frame looks
+// through for it (VIEW_HIGHLIGHT_MAX_BYTES), as the worst frame does. Per byte.
+static double bench_matching_bracket(BenchCtx *ctx) {
+    enum { N = 20 };
+    isize len = (isize)VIEW_HIGHLIGHT_MAX_BYTES, partner = 0;
+    u8 *buf;
+    Rope r;
+    u64 start, end;
+    int i;
+    arena_reset(&ctx->scratch);
+    buf = arena_push(&ctx->scratch, (usize)len, 1);
+    if (!buf) return -1.0;
+    memset(buf, 'x', (usize)len);
+    buf[0] = '(';
+    buf[len - 1] = ')';
+    if (rope_from_str(&ctx->ropes, (Str){buf, len}, &r) != CX_OK) return -1.0;
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        if (!textobject_matching_bracket(r, 0, 0, r.len, &partner)) return -1.0;
+    }
+    end = clock_now_ns();
+    g_sink = (usize)partner;
+    rope_release(&r);
+    return (double)(end - start) / ((double)N * (double)len);
 }
 
 // --- Editor startup pieces -----------------------------------------------------
@@ -745,6 +857,407 @@ static double bench_lsp_position(BenchCtx *ctx) {
     return (double)(end - start) / (double)N;
 }
 
+// Breaking a 64 KB line of prose into rows of 80 columns, as a frame with
+// soft wrap does for each row it draws: the cost per row.
+static double bench_wrap_rows(BenchCtx *ctx) {
+    enum { N = 20 };
+    StrBuf line;
+    Rope text;
+    u64 start, end;
+    isize rows = 0;
+    int i;
+    arena_reset(&ctx->scratch);
+    strbuf_init(&line, &ctx->scratch);
+    while (line.len < (isize)KB(64)) {
+        if (strbuf_append(&line, S("the quick brown fox jumps over\tthe lazy d\xC3\xB6g ")) != CX_OK) {
+            return -1.0;
+        }
+    }
+    if (rope_from_str(&ctx->ropes, strbuf_str(&line), &text) != CX_OK) return -1.0;
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        isize row = 0;
+        i32 room = 80, continued = 80 - wrap_prefix(text, 0, 80, 4);
+        while (wrap_row(text, row, text.len, room, 4, &row)) {
+            room = continued;
+            rows++;
+        }
+    }
+    end = clock_now_ns();
+    rope_release(&text);
+    g_sink = (usize)rows;
+    return rows > 0 ? (double)(end - start) / (double)rows : -1.0;
+}
+
+// Finding the number under a cursor in a line of code and adding one to it:
+// what C-a costs per selection.
+static double bench_number_add(BenchCtx *ctx) {
+    enum { N = 100000 };
+    Str line = S("    static const u32 table[] = {0x00ff, 0b1010, 1234567, -42};");
+    u64 start, end;
+    usize acc = 0;
+    int i;
+    arena_reset(&ctx->scratch);
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        ArenaMark m = arena_mark(&ctx->scratch);
+        isize from, to;
+        Str sum;
+        if (!number_find(line, 52, &from, &to)) return -1.0;
+        if (number_add(&ctx->scratch, (Str){line.ptr + from, to - from}, 1, &sum) != CX_OK) {
+            return -1.0;
+        }
+        acc += (usize)sum.len;
+        arena_rewind(m);
+    }
+    end = clock_now_ns();
+    g_sink = acc;
+    return (double)(end - start) / (double)N;
+}
+
+// Placing 16 windows, half side by side and half stacked, on a 200 by 60
+// screen: what a frame, a click or a scrolling command with splits pays.
+static double bench_layout_place(BenchCtx *ctx) {
+    enum { N = 100000, WINDOWS = 16 };
+    static Layout l;
+    static LayoutRect rects[LAYOUT_NODES_MAX];
+    i32 window = layout_init(&l), added, k;
+    u64 start, end;
+    usize acc = 0;
+    int i;
+    (void)ctx;
+    for (k = 1; k < WINDOWS; k++) {
+        if (layout_split(&l, window, k % 2 == 0, &added) != CX_OK) return -1.0;
+        window = added;
+    }
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        acc += layout_place(&l, (LayoutRect){0, 0, 200, 60}, 2, rects) ? 1U : 0U;
+        acc += (usize)rects[window].width;
+    }
+    end = clock_now_ns();
+    g_sink = acc;
+    return (double)(end - start) / (double)N;
+}
+
+// Commenting out 50 lines of code with a line token and then with a block
+// pair: what a toggle costs per call.
+static double bench_comment_toggle(BenchCtx *ctx) {
+    enum { N = 2000, LINES = 50 };
+    Str line = S("    if (x > 0) { y = table[x] + 1; }\n");
+    Rope text;
+    u64 start, end;
+    usize acc = 0;
+    int i;
+    arena_reset(&ctx->scratch);
+    {
+        RopeBuilder b;
+        rope_builder_init(&b, &ctx->ropes);
+        for (i = 0; i < LINES; i++) {
+            if (rope_builder_append(&b, line) != CX_OK) {
+                Status ignored = rope_builder_finish(&b, &text);
+                (void)ignored;
+                return -1.0;
+            }
+        }
+        if (rope_builder_finish(&b, &text) != CX_OK) return -1.0;
+    }
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        ArenaMark m = arena_mark(&ctx->scratch);
+        TextEdits edits = {0};
+        if (comment_toggle_lines(&ctx->scratch, text, 0, LINES - 1, S("//"), &edits) != CX_OK) {
+            rope_release(&text);
+            return -1.0;
+        }
+        acc += (usize)edits.len;
+        edits = (TextEdits){0};
+        if (comment_toggle_block(&ctx->scratch, text, 0, text.len, S("/*"), S("*/"), &edits) !=
+            CX_OK) {
+            rope_release(&text);
+            return -1.0;
+        }
+        acc += (usize)edits.len;
+        arena_rewind(m);
+    }
+    end = clock_now_ns();
+    rope_release(&text);
+    g_sink = acc;
+    return (double)(end - start) / (double)N;
+}
+
+// Typing a short line with a word in the middle replaced: insert, move,
+// delete by word. Per keystroke.
+static double bench_line_edit(BenchCtx *ctx) {
+    enum { N = 100000 };
+    u8 buf[256];
+    LineEdit e;
+    Str word = S("word ");
+    u64 start, end;
+    int i;
+    (void)ctx;
+    line_edit_init(&e, buf, (isize)sizeof buf);
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        if (line_edit_insert(&e, word) != CX_OK) return -1.0;
+        if (i % 8 == 7) {
+            line_edit_move(&e, LINE_EDIT_START);
+            line_edit_move(&e, LINE_EDIT_END);
+            line_edit_delete(&e, LINE_EDIT_WORD_BACK);
+            line_edit_delete(&e, LINE_EDIT_WORD_BACK);
+            line_edit_delete(&e, LINE_EDIT_WORD_BACK);
+            line_edit_delete(&e, LINE_EDIT_WORD_BACK);
+            line_edit_delete(&e, LINE_EDIT_WORD_BACK);
+            line_edit_delete(&e, LINE_EDIT_WORD_BACK);
+            line_edit_delete(&e, LINE_EDIT_WORD_BACK);
+            line_edit_delete(&e, LINE_EDIT_WORD_BACK);
+            (void)line_edit_fit(&e, 80);
+        }
+    }
+    end = clock_now_ns();
+    g_sink = (usize)e.len;
+    return (double)(end - start) / (double)N;
+}
+
+// Adding a line to a full history, which drops the oldest, and reading one back.
+static double bench_line_history(BenchCtx *ctx) {
+    enum { N = 100000 };
+    u8 buf[4096];
+    LineHistory h;
+    u64 start, end;
+    usize acc = 0;
+    int i;
+    (void)ctx;
+    line_history_init(&h, buf, (isize)sizeof buf);
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        line_history_add(&h, S("set-language c"));
+        line_history_add(&h, S("w"));
+        acc += (usize)line_history_get(&h, h.count - 1).len;
+    }
+    end = clock_now_ns();
+    g_sink = acc;
+    return (double)(end - start) / (double)(N * 2);
+}
+
+// Per byte of a paragraph wrapped to 72 columns.
+static double bench_reflow(BenchCtx *ctx) {
+    enum { N = 2000 };
+    Str para = S("The quick brown fox jumps over the lazy dog, again and again, until the "
+                 "line is long enough that it has to be broken in several places.\n"
+                 "A second paragraph follows, with tabs\tand  doubled spaces in it.\n");
+    u64 start, end;
+    usize acc = 0;
+    int i;
+    arena_reset(&ctx->scratch);
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        ArenaMark m = arena_mark(&ctx->scratch);
+        Str out;
+        if (reflow_text(&ctx->scratch, para, 72, 4, S("\n"), &out) != CX_OK) return -1.0;
+        acc += (usize)out.len;
+        arena_rewind(m);
+    }
+    end = clock_now_ns();
+    g_sink = acc;
+    return (double)(end - start) / (double)(N * para.len);
+}
+
+// Per byte of a pasted text whose LF line breaks become CRLF.
+static double bench_convert_line_breaks(BenchCtx *ctx) {
+    enum { N = 20000 };
+    Str text = S("int main(void) {\n    return parse(buffer, length);\n}\n\n"
+                 "static int count = 0; /* a line of ordinary length */\n");
+    u64 start, end;
+    usize acc = 0;
+    int i;
+    arena_reset(&ctx->scratch);
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        ArenaMark m = arena_mark(&ctx->scratch);
+        Str out;
+        if (text_convert_line_breaks(&ctx->scratch, text, TEXT_LINE_ENDING_CRLF, &out) != CX_OK) {
+            return -1.0;
+        }
+        acc += (usize)out.len;
+        arena_rewind(m);
+    }
+    end = clock_now_ns();
+    g_sink = acc;
+    return (double)(end - start) / (double)(N * text.len);
+}
+
+// One typed character against its neighbours.
+static double bench_autopair(BenchCtx *ctx) {
+    enum { N = 1000000 };
+    static const u32 typed[] = {'(', ')', '"', 'a', '[', '\'', '{', '}'};
+    u64 start, end;
+    usize acc = 0;
+    int i;
+    (void)ctx;
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        u32 c = typed[i % (int)ARRAY_COUNT(typed)];
+        AutoPairAction action = autopair_typed('a', c, ')');
+        acc += (usize)action + (usize)autopair_closer(c);
+    }
+    end = clock_now_ns();
+    g_sink = acc;
+    return (double)(end - start) / (double)N;
+}
+
+// An 80x24 screen of syntax-coloured text, one line retyped between frames:
+// the work of deciding what to send, alternating between two such screens.
+static double bench_encode_frame(BenchCtx *ctx) {
+    enum { N = 20000, W = 80, H = 24 };
+    static const char *const LINES[2] = {"static int count = parse(buffer, length);",
+                                         "static int total = 0;"};
+    const TermCaps caps = {COLOR_LEVEL_TRUE, true, false, COLOR_DEFAULT};
+    const Style plain = {COLOR_DEFAULT, COLOR_DEFAULT, 0};
+    const Style keyword = {color_rgb(198, 120, 221), COLOR_DEFAULT, ATTR_BOLD};
+    Grid grids[2];
+    StrBuf out;
+    u64 start, end;
+    usize acc = 0;
+    int i, row, g;
+    arena_reset(&ctx->scratch);
+    strbuf_init(&out, &ctx->scratch);
+    for (g = 0; g < 2; g++) {
+        if (grid_init(&grids[g], &ctx->scratch, W, H) != CX_OK) return -1.0;
+        for (row = 0; row < H; row++) {
+            Str line = str_from_cstr(row == 10 ? LINES[g] : LINES[0]);
+            if (grid_put_text(&grids[g], 4, row, line, plain, NULL) != CX_OK ||
+                grid_put_text(&grids[g], 4, row, S("static int"), keyword, NULL) != CX_OK) {
+                return -1.0;
+            }
+        }
+    }
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        strbuf_clear(&out);
+        if (term_encode_frame(&grids[i % 2], &grids[1 - i % 2], &caps, &out) != CX_OK) return -1.0;
+        acc += (usize)out.len;
+    }
+    end = clock_now_ns();
+    g_sink = acc;
+    return (double)(end - start) / (double)N;
+}
+
+// --- Per-frame work that grows with the document -----------------------------------
+
+// One frame of 80x24 drawn 90,000 lines down a document of 100,000 lines
+// with a cursor on each: what the view costs before it reaches the cursors
+// that are on screen.
+static double bench_view_many_selections(BenchCtx *ctx) {
+    enum { N = 200, LINES = 100000, TOP = 90000, W = 80, H = 24 };
+    static const Str LINE = S_INIT("x = 1;\n");
+    static Document d;
+    const Theme theme = theme_default();
+    const ViewOptions options = {.tab_width = 4};
+    View view = {TOP, 0, 0};
+    ViewCursor cursor;
+    Status highlight;
+    Selection sel;
+    Range *ranges;
+    StrBuf text;
+    Grid grid;
+    u64 start, end;
+    double ns;
+    int i;
+    arena_reset(&ctx->scratch);
+    strbuf_init(&text, &ctx->scratch);
+    ranges = arena_push(&ctx->scratch, (usize)LINES * sizeof *ranges, 8);
+    if (!ranges) return -1.0;
+    for (i = 0; i < LINES; i++) {
+        if (strbuf_append(&text, LINE) != CX_OK) return -1.0;
+        ranges[i] = range_point((isize)i * LINE.len + 2);
+    }
+    if (selection_from_ranges(&ctx->scratch, ranges, LINES, 0, &sel) != CX_OK ||
+        grid_init(&grid, &ctx->scratch, W, H) != CX_OK ||
+        document_init(&d, &ctx->ropes, MB(1), 0) != CX_OK) {
+        return -1.0;
+    }
+    rope_release(&d.text);
+    if (rope_from_str(&ctx->ropes, (Str){text.ptr, text.len}, &d.text) != CX_OK) {
+        document_destroy(&d);
+        return -1.0;
+    }
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        ArenaMark mark = arena_mark(&ctx->perm);
+        if (view_render(&view, &d, &sel, &theme, &ctx->perm, options, &grid, 0, 0, W, H, &cursor,
+                        &highlight) != CX_OK) {
+            document_destroy(&d);
+            return -1.0;
+        }
+        arena_rewind(mark);
+    }
+    end = clock_now_ns();
+    ns = (double)(end - start) / (double)N;
+    document_destroy(&d);
+    return ns;
+}
+
+// The worst diagnostic of one row, among 100,000 diagnostics one to a line,
+// for the rows of a screen 90,000 lines down. Per row.
+static double bench_diagnostics_row(BenchCtx *ctx) {
+    enum { N = 20000, COUNT = 100000, TOP = 90000, H = 24, LINE = 7 };
+    static Diagnostics diagnostics;
+    Diagnostic *items;
+    u64 start, end;
+    usize acc = 0;
+    int i, row;
+    arena_reset(&ctx->scratch);
+    items = arena_push(&ctx->scratch, (usize)COUNT * sizeof *items, 8);
+    if (!items) return -1.0;
+    for (i = 0; i < COUNT; i++) {
+        items[i] = (Diagnostic){i * LINE, i * LINE + 3, (DiagnosticSeverity)(i % 4), {0}, {0}};
+    }
+    if (diagnostics_set(&diagnostics, items, COUNT, COUNT * LINE) != CX_OK) return -1.0;
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        for (row = 0; row < H; row++) {
+            isize from = (TOP + row) * LINE;
+            DiagnosticSeverity worst = diagnostics_worst_in(&diagnostics, from, from + LINE);
+            acc += (usize)worst;
+        }
+    }
+    end = clock_now_ns();
+    diagnostics_destroy(&diagnostics);
+    g_sink = acc;
+    return (double)(end - start) / ((double)N * H);
+}
+
+// The URI a language server knows a buffer by, asked for once a frame by
+// each open buffer. Per call.
+static double bench_document_uri(BenchCtx *ctx) {
+    enum { N = 20000 };
+    static Document d;
+    u64 start, end;
+    usize acc = 0;
+    int i;
+    arena_reset(&ctx->scratch);
+    if (document_init(&d, &ctx->ropes, MB(1), 0) != CX_OK ||
+        document_set_path(&d, S("src/editor/view.c")) != CX_OK) {
+        return -1.0;
+    }
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        Str uri;
+        ArenaMark mark = arena_mark(&ctx->scratch);
+        if (document_uri(&d, &ctx->scratch, &uri) != CX_OK) {
+            document_destroy(&d);
+            return -1.0;
+        }
+        acc += (usize)uri.len;
+        arena_rewind(mark);
+    }
+    end = clock_now_ns();
+    document_destroy(&d);
+    g_sink = acc;
+    return (double)(end - start) / (double)N;
+}
+
 static const struct {
     const char *name;
     BenchFn fn;
@@ -777,11 +1290,28 @@ static const struct {
     {"rope insert char, random pos", bench_rope_insert_char},
     {"rope insert char, typing", bench_rope_insert_typing},
     {"rope line -> byte lookup", bench_rope_line_lookup},
+    {"text_detect_indent, command.c", bench_detect_indent},
+    {"text_trailing_start, command.c (per line)", bench_trailing_start},
+    {"base64_encode 64 KiB (per byte)", bench_base64},
+    {"matching bracket, 256 KB apart (per byte)", bench_matching_bracket},
     {"editor_init (keymaps, document)", bench_editor_init},
     {"config load, typical file", bench_config_load},
     {"health_probe (PATH walk)", bench_health_probe},
     {"lsp frame, 1 KB messages, per message", bench_lsp_frame},
     {"lsp position <-> offset, UTF-16, 200 cols", bench_lsp_position},
+    {"soft wrap, 64 KB line, 80 cols (per row)", bench_wrap_rows},
+    {"number find + add one", bench_number_add},
+    {"layout place, 16 windows", bench_layout_place},
+    {"comment toggle, 50 lines, both", bench_comment_toggle},
+    {"line edit insert/move/delete", bench_line_edit},
+    {"line history add + get", bench_line_history},
+    {"reflow to 72 columns (per byte)", bench_reflow},
+    {"line breaks LF -> CRLF (per byte)", bench_convert_line_breaks},
+    {"autopair typed + closer", bench_autopair},
+    {"encode frame, 80x24, one line", bench_encode_frame},
+    {"view frame, 100000 selections", bench_view_many_selections},
+    {"diagnostics worst in row, 100000", bench_diagnostics_row},
+    {"document uri, per buffer per frame", bench_document_uri},
 };
 
 int main(void) {

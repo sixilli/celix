@@ -21,7 +21,7 @@ static void test_languages_file_shipped(void) {
     static Languages l;
     Arena scratch;
     LanguagesFileReport report = {0};
-    Language *cpp, *ts;
+    Language *cpp, *ts, *py;
     isize i;
 
     CHECK(arena_init(&scratch, MB(8)) == CX_OK);
@@ -49,17 +49,23 @@ static void test_languages_file_shipped(void) {
             CHECK(languages_by_name(&l, str_from_cstr(lang->inherits)));
         }
     }
-    CHECK(languages_for_path(&l, S("a/b/main.c")) == languages_by_name(&l, S("c")));
-    CHECK(languages_for_path(&l, S("lib.rs")) == languages_by_name(&l, S("rust")));
-    CHECK(languages_for_path(&l, S("x.py")) == languages_by_name(&l, S("python")));
+    CHECK(languages_for_path(&l, S("a/b/main.c"), (Str){0}) == languages_by_name(&l, S("c")));
+    CHECK(languages_for_path(&l, S("lib.rs"), (Str){0}) == languages_by_name(&l, S("rust")));
+    CHECK(languages_for_path(&l, S("x.py"), (Str){0}) == languages_by_name(&l, S("python")));
     cpp = languages_by_name(&l, S("cpp"));
     ts = languages_by_name(&l, S("typescript"));
-    CHECK(cpp && strcmp(cpp->inherits, "c") == 0 && languages_for_path(&l, S("x.hpp")) == cpp);
+    CHECK(cpp && strcmp(cpp->inherits, "c") == 0 && languages_for_path(&l, S("x.hpp"), (Str){0}) == cpp);
     CHECK(ts && strcmp(ts->path, "typescript") == 0 && strcmp(ts->inherits, "javascript") == 0);
     // Each comes with the language server usually used for it.
     for (i = 0; i < l.count; i++) CHECK(l.items[i].server_count >= 1 && l.items[i].server[0].len > 0);
     CHECK(cpp && cpp->server_count == 1 && str_eq(cpp->server[0], S("clangd")));
     CHECK(ts && ts->server_count == 2 && str_eq(ts->server[1], S("--stdio")));
+    // And its comment tokens, where it has them.
+    CHECK(cpp && str_eq(cpp->comment_token, S("//")));
+    CHECK(cpp && str_eq(cpp->block_comment_start, S("/*")) &&
+          str_eq(cpp->block_comment_end, S("*/")));
+    py = languages_by_name(&l, S("python"));
+    CHECK(py && str_eq(py->comment_token, S("#")) && py->block_comment_start.len == 0);
     // Reading it again changes nothing.
     i = l.count;
     CHECK(languages_file_load(&l, &scratch, &report) == CX_OK && l.count == i);
@@ -116,7 +122,7 @@ static void test_languages_file_problems(void) {
     good = languages_by_name(&l, S("good"));
     CHECK(l.count == 2 && good && languages_by_name(&l, S("bare")));
     CHECK(good && strcmp(good->file_types, "gd good") == 0 && strcmp(good->rev, "0123") == 0);
-    CHECK(languages_for_path(&l, S("x.good")) == good && languages_for_path(&l, S("x.wk")) == NULL);
+    CHECK(languages_for_path(&l, S("x.good"), (Str){0}) == good && languages_for_path(&l, S("x.wk"), (Str){0}) == NULL);
     CHECK(strcmp(languages_by_name(&l, S("bare"))->source, "") == 0);
 
     // Not TOML at all; not a table.
@@ -144,6 +150,66 @@ static void test_languages_file_problems(void) {
     // Said again without one, it has none.
     CHECK(apply(&l, &scratch, "[served]\nfile-types = [\"sv\"]\n", &report) && report.problems == 0);
     CHECK(good && good->server_count == 0 && good->server == NULL);
+
+    // Comment tokens: a string that is not empty, and a table of two.
+    CHECK(apply(&l, &scratch,
+                "[commented]\n"
+                "comment-token = \"--\"\n"
+                "block-comment-tokens = { start = \"{-\", end = \"-}\" }\n"
+                "[uncommented-a]\n"
+                "comment-token = \"\"\n" // 5: empty
+                "[uncommented-b]\n"
+                "block-comment-tokens = { start = \"/*\" }\n" // no end
+                "[uncommented-c]\n"
+                "block-comment-tokens = { start = \"/*\", end = \"*/\", middle = \"*\" }\n"
+                "[uncommented-d]\n"
+                "block-comment-tokens = [\"/*\", \"*/\"]\n",
+                &report));
+    CHECK(report.problems == 4 && strstr(report.first, "line 5") &&
+          strstr(report.first, "comment-token must not be empty"));
+    good = languages_by_name(&l, S("commented"));
+    CHECK(good && str_eq(good->comment_token, S("--")));
+    CHECK(good && str_eq(good->block_comment_start, S("{-")) &&
+          str_eq(good->block_comment_end, S("-}")));
+    CHECK(!languages_by_name(&l, S("uncommented-a")) && !languages_by_name(&l, S("uncommented-b")));
+    CHECK(!languages_by_name(&l, S("uncommented-c")) && !languages_by_name(&l, S("uncommented-d")));
+
+    // How files are told: names, interpreters, the id a server is given,
+    // the indentation.
+    CHECK(apply(&l, &scratch,
+                "[told]\n"
+                "file-names = [\"Tellfile\"]\n"
+                "shebangs = [\"tell\"]\n"
+                "language-id = \"tell-script\"\n"
+                "indent = { tab-width = 8, unit = \"\\t\" }\n"
+                "[plain]\n"
+                "indent = { unit = \"  \" }\n"
+                "[bad-names]\n"
+                "file-names = [\"a b\"]\n" // 9
+                "[bad-id]\n"
+                "language-id = \"\"\n"
+                "[bad-unit-a]\n"
+                "indent = { unit = \" \\t\" }\n"
+                "[bad-unit-b]\n"
+                "indent = { unit = \"                 \" }\n"
+                "[bad-width]\n"
+                "indent = { tab-width = 0 }\n"
+                "[bad-key]\n"
+                "indent = { width = 2 }\n",
+                &report));
+    CHECK(report.problems == 6 && strstr(report.first, "line 9") &&
+          strstr(report.first, "file-names holds"));
+    good = languages_by_name(&l, S("told"));
+    CHECK(good && languages_for_path(&l, S("a/Tellfile"), (Str){0}) == good);
+    CHECK(languages_for_path(&l, S("x"), S("#!/usr/bin/env tell")) == good);
+    CHECK(good && str_eq(good->id, S("tell-script")) && good->indent.tab_width == 8 &&
+          good->indent.unit == 0 && good->indent.unit_known);
+    good = languages_by_name(&l, S("plain"));
+    CHECK(good && str_eq(good->id, S("plain")) && good->indent.tab_width == 0 &&
+          good->indent.unit == 2 && good->indent.unit_known);
+    CHECK(!languages_by_name(&l, S("bad-names")) && !languages_by_name(&l, S("bad-id")));
+    CHECK(!languages_by_name(&l, S("bad-unit-a")) && !languages_by_name(&l, S("bad-unit-b")));
+    CHECK(!languages_by_name(&l, S("bad-width")) && !languages_by_name(&l, S("bad-key")));
     languages_destroy(&l);
     arena_destroy(&scratch);
 }

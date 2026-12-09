@@ -13,6 +13,7 @@
 #include "base/base.h"
 #include "core/rope.h"
 #include "core/utf8.h"
+#include "mem/arena.h"
 
 // --- Code points -----------------------------------------------------------
 
@@ -51,12 +52,63 @@ isize text_line_start(Rope r, isize at);
 isize text_line_end(Rope r, isize at);
 // Start of the next line; r.len if `at` is on the last line.
 isize text_next_line_start(Rope r, isize at);
+// End of the indentation of the line containing `at`: the run of spaces and
+// tabs it begins with, which is [text_line_start, text_indent_end). That is
+// the first character that is not blank, or the end of the line if there is
+// none.
+isize text_indent_end(Rope r, isize at);
+// Start of the run of spaces and tabs the line containing `at` ends with,
+// before its line break: [text_trailing_start, text_line_end). The end of
+// the line if it ends in neither; its start if it holds nothing else.
+isize text_trailing_start(Rope r, isize at);
+// True if the line containing `at` has nothing on it but characters of
+// class CHAR_SPACE (see text_char_class), or nothing at all.
+bool text_line_is_blank(Rope r, isize at);
+
+// The unit of indentation the text is written with, judged from its first
+// TEXT_INDENT_SAMPLE_LINES lines: 0 for a tab, or a number of spaces from 1
+// to TEXT_INDENT_DETECT_MAX. False, with `*out_indent` 0, when those lines
+// give no evidence. A tab wins if more lines begin with one than with a
+// space; otherwise the step by which a line most often goes deeper in spaces
+// than the one before it, the smaller on a tie. Blank lines, lines that
+// begin with spaces and then a tab, and lines whose first character that is
+// not blank is `*` (the middle of a block comment) are not counted.
+#define TEXT_INDENT_SAMPLE_LINES 500
+#define TEXT_INDENT_DETECT_MAX 8
+bool text_detect_indent(Rope r, i32 *out_indent);
+
+// True if a NUL byte is among the first TEXT_BINARY_SAMPLE bytes: the text
+// is most likely not text at all.
+#define TEXT_BINARY_SAMPLE 8192
+bool text_is_binary(Rope r);
+
+// --- Line endings ---------------------------------------------------------------
+
+// How a text ends its lines. A lone carriage return in a text is not a line
+// break (lines are counted by line feeds); in text coming in from outside it
+// is one (text_convert_line_breaks).
+typedef enum TextLineEnding { TEXT_LINE_ENDING_LF, TEXT_LINE_ENDING_CRLF } TextLineEnding;
+
+// What a text with no line break to go by uses: "\r\n" on Windows, "\n"
+// elsewhere, as Helix and Neovim do.
+#define TEXT_LINE_ENDING_NATIVE (CX_CRLF_NATIVE ? TEXT_LINE_ENDING_CRLF : TEXT_LINE_ENDING_LF)
+
+// The line ending of the text's first line break; `none` if it has none.
+TextLineEnding text_detect_line_ending(Rope r, TextLineEnding none);
+// The bytes of a line break: "\n" or "\r\n".
+Str text_line_ending_str(TextLineEnding ending);
+// `s` with every line break in it, "\r\n", "\n" or a lone "\r", written as
+// `ending`: `s` itself when there is none to change, otherwise a copy built
+// in `a`.
+MUST_CHECK Status text_convert_line_breaks(Arena *a, Str s, TextLineEnding ending, Str *out);
 
 // --- Display columns -----------------------------------------------------------
 
 // Columns the cluster [from, to) takes when drawn starting at `column`: its
 // display width, except that a tab reaches to the next multiple of
-// `tab_width`.
+// `tab_width`, and a cluster with no width of its own (a control character,
+// a byte order mark, a stray combining mark) takes one, where a stand-in
+// for it is drawn.
 isize text_cluster_columns(Rope r, isize from, isize to, isize column, i32 tab_width);
 
 // Column of `at` within its line, counting from 0, with wide characters

@@ -64,7 +64,8 @@ typedef struct ServerQuestion {
     LspLocationKind kind;
     LspEncoding encoding; // how the server asked counts along a line
     u64 sequence;         // which of all the questions asked this one was
-    i32 buffer;           // the id of the buffer asked from
+    i32 window;           // the id of the window asked from
+    i32 buffer;           // the id of the buffer it showed
     isize revision;       // the revision of its text then
     isize history_drops;  // and the document's `history_drops`, which give it meaning
 } ServerQuestion;
@@ -110,15 +111,18 @@ MUST_CHECK Status language_servers_stop(Editor *ed);
 
 // Asks the server for the places of `kind` for the thing under the cursor
 // (where it is defined, where it is used), and goes there when it
-// answers: straight there if it is one place, through a picker if
-// several. The answer is dropped if by then the text has changed, another
-// buffer is shown, or another such question has been asked. Says in the
-// message line why not, if it cannot ask.
+// answers, in the window that asked: straight there if it is one place,
+// leaving the window being edited as it is, or through a picker if several,
+// for which the window that asked becomes the one being edited. The answer
+// is dropped if by then that window has closed, shows another buffer, or
+// its text has changed, if the editor is not in normal or select mode, or if
+// another such question has been asked. Says in the message line why not,
+// if it cannot ask.
 MUST_CHECK Status language_servers_goto(Editor *ed, LspLocationKind kind);
 
-// The name of the server of the document being edited and how it is
-// doing ("clangd: starting"), for the status line; empty if it has none,
-// or if it is ready, which is the usual case and not worth the room.
-Str language_servers_status(Editor *ed);
+// The name of the server of `b`'s document and how it is doing ("clangd:
+// starting"), for the status line; empty if it has none, or if it is ready,
+// which is the usual case and not worth the room.
+Str language_servers_status(Editor *ed, const Buffer *b);
 
 #endif

@@ -12,12 +12,20 @@
 #include "mem/arena.h"
 #include "term/encode.h"
 
+typedef struct InputEvent InputEvent;
+
 typedef struct Screen {
     Arena grids; // both grids; reset on resize
     Arena out;   // the bytes of the frame being sent; reset every frame
     Grid frames[2];
     i32 drawing;      // index of the grid being drawn into
     bool shown_valid; // the other grid holds what the terminal is showing
+    // The cursor as the terminal has it, once a present has set it.
+    bool cursor_shown_valid;
+    i32 cursor_shown_x;
+    i32 cursor_shown_y;
+    CursorShape cursor_shown_shape;
+    bool cursor_shown_visible;
     i32 width;
     i32 height;
     TermCaps caps;
@@ -37,7 +45,9 @@ typedef struct Screen {
 
 // What can be told about the terminal without asking it: colour depth from
 // the COLORTERM and TERM environment variables, and whether this is Windows
-// Terminal. Pass empty strings for variables that are not set.
+// Terminal. Pass empty strings for variables that are not set. Terminals
+// known to draw 24-bit colour by name count as such, "dumb" has none, a few
+// old console types have 16, and any other name is taken to have 256.
 TermCaps term_caps_from_environment(Str colorterm, Str term, bool windows_terminal);
 
 MUST_CHECK Status screen_init(Screen *s, TermCaps caps, TermModes modes, bool dry_run);
@@ -51,6 +61,19 @@ MUST_CHECK Status screen_resize(Screen *s, i32 width, i32 height);
 MUST_CHECK Status screen_enter(Screen *s);
 void screen_leave(Screen *s);
 
+// Asks the terminal what it can do (term_encode_query). Meant for once the
+// first frame is up; the answers arrive as input, for screen_take_reply.
+// Nothing waits for them: until one comes, frames are sent as before.
+MUST_CHECK Status screen_query(Screen *s);
+
+// Takes the terminal's answer to a query: a report that it has synchronised
+// output brackets every frame from the next on; a report of keyboard flags
+// switches the kitty keyboard protocol on at once (if the screen is
+// entered), and off again on leaving or if the program dies; a bracket left
+// open by a crash in mid-frame is closed too. Any other
+// reply changes nothing. An answer may come at any time, more than once.
+MUST_CHECK Status screen_take_reply(Screen *s, const InputEvent *reply);
+
 // Says what colour lies behind everything the frames draw, so that the
 // parts of the window no frame can reach (the terminal's margin, a strip
 // at the edge) are that colour too and not the terminal's own. Takes
@@ -59,11 +82,23 @@ void screen_leave(Screen *s);
 // undone on leaving, and if the program dies.
 void screen_set_background(Screen *s, Color background);
 
+// Changes the colour depth frames are encoded at. A different depth makes
+// the next present redraw everything, as what the terminal shows was sent
+// in the old one; the same depth changes nothing.
+void screen_set_color_level(Screen *s, ColorLevel level);
+
+// Turns mouse reporting on or off. Before the screen is entered it only
+// sets what entering will do; after, the terminal is told at once, and what a
+// crash must undo follows. The same setting changes nothing.
+MUST_CHECK Status screen_set_mouse(Screen *s, bool on);
+
 // The grid to draw the next frame into.
 Grid *screen_grid(Screen *s);
 
 // Shows what was drawn, with the cursor at (x, y) in the given shape, or
-// hidden.
+// hidden. Only what differs from the last present is sent: a present of an
+// unchanged grid and cursor writes nothing, so a blinking cursor is not
+// restarted.
 MUST_CHECK Status screen_present(Screen *s, i32 cursor_x, i32 cursor_y, CursorShape shape,
                                  bool cursor_visible);
 

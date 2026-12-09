@@ -30,17 +30,6 @@ bool textobject_word(Rope r, isize pos, bool big, bool around, isize *out_from, 
 
 // --- Paragraphs --------------------------------------------------------------------
 
-// True if the line starting at `line_start` has nothing on it but blanks.
-static bool line_is_empty(Rope r, isize line_start) {
-    isize end = text_line_end(r, line_start), at = line_start;
-    while (at < end) {
-        Utf8Decoded d = text_codepoint_at(r, at);
-        if (text_char_class(d.codepoint) != CHAR_SPACE) return false;
-        at += d.len;
-    }
-    return true;
-}
-
 // Where the run of lines that are all empty, or all not, around the line
 // at `line_start` begins and ends: the start of its first line, and the
 // start of the line after its last.
@@ -48,10 +37,10 @@ static void lines_alike(Rope r, isize line_start, bool empty, isize *out_from, i
     isize from = line_start, to = line_start;
     while (from > 0) {
         isize before = text_line_start(r, from - 1);
-        if (line_is_empty(r, before) != empty) break;
+        if (text_line_is_blank(r, before) != empty) break;
         from = before;
     }
-    while (to < r.len && line_is_empty(r, to) == empty) {
+    while (to < r.len && text_line_is_blank(r, to) == empty) {
         isize next = text_next_line_start(r, to);
         if (next == to) break;
         to = next;
@@ -69,9 +58,9 @@ bool textobject_paragraph(Rope r, isize pos, bool around, isize *out_from, isize
     // The end of a text that ends with a line break is a line with
     // nothing on it and nothing to select.
     if (line >= r.len) return false;
-    empty = line_is_empty(r, line);
+    empty = text_line_is_blank(r, line);
     lines_alike(r, line, empty, &from, &to);
-    if (around && !empty && to < r.len && line_is_empty(r, to)) {
+    if (around && !empty && to < r.len && text_line_is_blank(r, to)) {
         lines_alike(r, to, true, &more_from, &more_to);
         to = more_to;
     }
@@ -194,5 +183,33 @@ bool textobject_any_pair(Rope r, isize from, isize to, bool around, isize *out_f
     if (best_from < 0) return false;
     *out_from = around ? best_from : best_from + 1;
     *out_to = around ? best_to : best_to - 1;
+    return true;
+}
+
+bool textobject_matching_bracket(Rope r, isize pos, isize from, isize to, isize *out) {
+    u32 open, close;
+    isize at, depth = 0;
+    u8 here;
+    ASSERT(from >= 0 && to <= r.len);
+    *out = pos;
+    if (pos < from || pos >= to) return false;
+    here = rope_byte_at(r, pos);
+    if (!textobject_delimiters(here, &open, &close) || open == close) return false;
+    if (here == open) {
+        for (at = pos; at < to; at++) {
+            u8 b = rope_byte_at(r, at);
+            if (b == open) depth++;
+            if (b == close && --depth == 0) break;
+        }
+        if (at == to) return false;
+    } else {
+        for (at = pos; at >= from; at--) {
+            u8 b = rope_byte_at(r, at);
+            if (b == close) depth++;
+            if (b == open && --depth == 0) break;
+        }
+        if (at < from) return false;
+    }
+    *out = at;
     return true;
 }

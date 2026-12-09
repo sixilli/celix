@@ -18,7 +18,7 @@ A-k = ["extend_line_below", "yank", "paste_before"]
 minus = "collapse_selection"
 "\\" = "keep_primary_selection"
 g = { a = "select_all", q = ":quit", w = ":write", x = ":write-quit" }
-space = { w = ":write", q = ":quit", x = ":write-quit", r = ":config-reload", u = "undo", U = "redo" }
+space = { W = ":write", q = ":quit", x = ":write-quit", r = ":config-reload", u = "undo", U = "redo" }
 z = { h = "goto_line_start", l = "goto_line_end" }
 "[" = { b = "page_up", l = "scroll_up" }
 "]" = { b = "page_down", l = "scroll_down" }

@@ -1,6 +1,7 @@
 #include <stdio.h>
 
 #include "base/base.h"
+#include "core/args.h"
 #include "core/input.h"
 #include "core/path.h"
 #include "core/str.h"
@@ -18,27 +19,14 @@
 #define CELIX_VERSION "0.0.0-dev"
 #endif
 
-// How long a lone ESC waits for the rest of an escape sequence before it is
-// taken to be the Escape key.
-#define ESCAPE_WAIT_MS 25
-
-typedef struct Options {
-    bool help;
-    bool version;
-    bool health;
-    bool startup_time;
-    bool exit_when_ready; // for benchmarks: stop once the first frame is up
-    Str grammar;          // --grammar's verb: fetch, build or install
-    char **files;         // the files to open (or with --grammar, the languages)
-    int file_count;
-    Str config;           // a configuration file to use instead of the usual one
-} Options;
+// The most text that is taken from standard input.
+#define STDIN_TEXT_MAX MB(256)
 
 // The whole program hangs off this one struct.
 typedef struct App {
     Arena perm;    // lives for the whole session
     Arena scratch; // reset before every key and every frame
-    Options opt;
+    Args opt;
     Err err;
 
     Health health;
@@ -52,50 +40,23 @@ typedef struct App {
     u64 last_input_ms;
 
     Screen screen;
+    ColorLevel detected_colors; // what the environment says; `true-color` overrides it
     Editor editor;
     bool editor_ready;
     bool screen_ready;
     Status failure; // something went wrong inside a callback
 } App;
 
-// The names of files to open are gathered at the front of `argv` itself,
-// in order, as they are found; `out->files` points there.
-static Status parse_args(int argc, char **argv, Options *out, Err *err) {
-    int i;
-    *out = (Options){0};
-    out->files = argv + 1;
-    for (i = 1; i < argc; i++) {
-        const char *arg = argv[i];
-        if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
-            out->help = true;
-        } else if (strcmp(arg, "--version") == 0 || strcmp(arg, "-V") == 0) {
-            out->version = true;
-        } else if (strcmp(arg, "--health") == 0) {
-            out->health = true;
-        } else if (strcmp(arg, "--startup-time") == 0) {
-            out->startup_time = true;
-        } else if (strcmp(arg, "--grammar") == 0) {
-            if (i + 1 >= argc) return ERR(err, CX_ERR_INVALID_ARG, "%s needs fetch, build or install", arg);
-            i++;
-            out->grammar = str_from_cstr(argv[i]);
-        } else if (strcmp(arg, "--exit-when-ready") == 0) {
-            out->exit_when_ready = true;
-        } else if (strcmp(arg, "--config") == 0 || strcmp(arg, "-c") == 0) {
-            if (i + 1 >= argc) return ERR(err, CX_ERR_INVALID_ARG, "%s needs a file name", arg);
-            i++;
-            out->config = str_from_cstr(argv[i]);
-        } else if (arg[0] == '-' && arg[1] != 0) {
-            return ERR(err, CX_ERR_INVALID_ARG, "unknown option '%s' (try --help)", arg);
-        } else {
-            // Never ahead of `i`: what is overwritten has been read.
-            out->files[out->file_count++] = argv[i];
-        }
-    }
-    return CX_OK;
-}
-
 static void print_help(void) {
-    puts("usage: celix [options] [file...]\n"
+    puts("usage: celix [options] [+N] [file[:line[:column]]...]\n"
+         "\n"
+         "  +N                  start on line N of the first file\n"
+         "  file:line:column    start there, when no file has the whole name\n"
+         "  -                   read text from standard input (as does piping into celix\n"
+         "                      with no file named); keys are then read from the terminal\n"
+         "  --                  end the options: every argument after it is a file\n"
+         "      --vsplit        open each file in a window of its own, side by side\n"
+         "      --hsplit        open each file in a window of its own, one above the other\n"
          "\n"
          "  -h, --help          show this help\n"
          "  -V, --version       show the version\n"
@@ -192,6 +153,11 @@ static void print_syntax_report(App *app) {
         if (languages->items[i].state != LANGUAGE_BROKEN) continue;
         printf("  broken   %s: %s\n", languages->items[i].name, problems[i].msg);
     }
+    for (i = 0; i < languages->count; i++) {
+        if (languages->items[i].problems) {
+            printf("  queries  %s: %s\n", languages->items[i].name, languages->items[i].problems);
+        }
+    }
     // The languages known that have no grammar yet, and how to get one.
     if (ready < languages->count) {
         isize missing = print_language_names(languages, LANGUAGE_MISSING, "  missing  ", "none");
@@ -257,22 +223,35 @@ static Status draw(App *app) {
     ViewCursor cursor = {0, 0, false};
     Status st = CX_OK;
     PROF_ZONE("draw");
+    // What the editor asked of the terminal itself (a yank, by OSC 52)
+    // goes out before the frame.
+    if (app->editor.terminal_out.len > 0) {
+        st = tty_write(strbuf_str(&app->editor.terminal_out));
+        strbuf_clear(&app->editor.terminal_out);
+    }
     // The terminal says when its size changes, but that word can go
     // missing (it is a signal, or on Windows a console event that not
     // every host passes on). Asking costs a few microseconds: so ask, and
     // a frame is never drawn for a size the window no longer has.
-    if (tty_size(&size) == CX_OK &&
+    if (st == CX_OK && tty_size(&size) == CX_OK &&
         (size.columns != app->screen.width || size.rows != app->screen.height)) {
         st = fit_to_terminal(app);
     }
+    screen_set_color_level(&app->screen,
+                           app->editor.true_color ? COLOR_LEVEL_TRUE : app->detected_colors);
+    if (st == CX_OK && app->screen.modes.mouse != app->editor.mouse) {
+        st = screen_set_mouse(&app->screen, app->editor.mouse);
+        if (st == CX_OK && app->tty.saved) st = tty_set_mouse(&app->tty, app->editor.mouse, NULL);
+    }
     if (st == CX_OK) st = editor_render(&app->editor, screen_grid(&app->screen), &cursor);
-    // The editor asks for the terminal's own cursor only where a bar is
-    // wanted: in insert mode and on the command line. Elsewhere the cursor
-    // is a styled cell in the frame.
+    // The editor asks for the terminal's own cursor only where its mode's
+    // shape is not a block, in insert mode and on the command line.
+    // Elsewhere the cursor is a styled cell in the frame.
     if (st == CX_OK) {
         // What the frame cannot reach is to be the theme's colour too.
         screen_set_background(&app->screen, app->editor.theme.text.bg);
-        st = screen_present(&app->screen, cursor.x, cursor.y, CURSOR_BAR, cursor.visible);
+        st = screen_present(&app->screen, cursor.x, cursor.y, editor_cursor_shape(&app->editor),
+                            cursor.visible);
     }
     PROF_ZONE_END();
     PROF_FRAME();
@@ -298,29 +277,64 @@ static Status fit_to_terminal(App *app) {
 // Input
 // ---------------------------------------------------------------------------
 
-static void handle_event(App *app, const InputEvent *e) {
+// Acts on one event. Returns whether it went to the editor, and so may have
+// changed what is to be shown. The terminal's answers to the queries sent
+// after the first frame go to the screen: they change how frames are sent,
+// not what is in them.
+static bool handle_event(App *app, const InputEvent *e) {
     switch (e->kind) {
-    case INPUT_KEY: editor_handle_key(&app->editor, e->key); break;
-    case INPUT_PASTE: editor_paste_piece(&app->editor, e->text, e->paste_end); break;
-    case INPUT_MOUSE:
+    case INPUT_KEY: editor_handle_key(&app->editor, e->key); return true;
+    case INPUT_PASTE: editor_paste_piece(&app->editor, e->text, e->paste_end); return true;
+    case INPUT_MOUSE: editor_handle_mouse(&app->editor, e); return true;
+    case INPUT_REPLY: fail(app, screen_take_reply(&app->screen, e)); return false;
     case INPUT_FOCUS_IN:
     case INPUT_FOCUS_OUT:
-    case INPUT_REPLY:
-    case INPUT_UNKNOWN: break; // not acted on yet
+    case INPUT_UNKNOWN: return false; // not acted on yet
     }
+    return false;
 }
 
-static void after_input(App *app) {
+// Hands the terminal back and stops, as a shell's Ctrl-Z would; when the
+// shell continues the editor, takes the terminal again and redraws all of
+// it, at whatever size the window has by then. Where there is no job
+// control, says so and carries on.
+static Status suspend_session(App *app) {
+    Err err = {0};
+    Status stopped;
+
+    if (!tty_can_suspend()) {
+        editor_message(&app->editor, true, "Suspending is not possible on this system");
+        return CX_OK;
+    }
+    screen_leave(&app->screen);
+    tty_raw_leave(&app->tty);
+    stopped = tty_suspend();
+    TRY(tty_raw_enter(&app->tty, &err));
+    TRY(screen_enter(&app->screen));
+    if (stopped != CX_OK) {
+        editor_message(&app->editor, true, "Cannot suspend: %s", status_name(stopped));
+    }
+    return fit_to_terminal(app);
+}
+
+// Draws a frame if anything may have changed; ends the session if the user
+// has quit.
+static void after_input(App *app, bool changed) {
     if (app->editor.quit) {
         loop_stop(app->loop);
         return;
     }
-    fail(app, draw(app));
+    if (app->editor.suspend) {
+        app->editor.suspend = false;
+        fail(app, suspend_session(app));
+        if (app->failure != CX_OK) return;
+    }
+    if (changed) fail(app, draw(app));
 }
 
 // The editor changed something by itself (search results came in).
 static void on_editor_wake(void *user) {
-    after_input(user);
+    after_input(user, true);
 }
 
 static void on_escape_timer(void *user);
@@ -330,36 +344,47 @@ static void on_escape_timer(void *user);
 static void arm_escape_timer(App *app) {
     Err err = {0};
     if (app->escape_timer || !input_parser_has_pending(&app->parser)) return;
-    fail(app, loop_timer_start(app->loop, ESCAPE_WAIT_MS, 0, on_escape_timer, app,
-                               &app->escape_timer, &err));
+    fail(app, loop_timer_start(app->loop, (u64)app->editor.escape_delay_ms, 0, on_escape_timer,
+                               app, &app->escape_timer, &err));
 }
 
 static void on_escape_timer(void *user) {
     App *app = user;
     InputEvent e;
+    bool changed = false;
     loop_timer_cancel(app->escape_timer);
     app->escape_timer = NULL;
     // More input may have arrived since the timer was set; wait out the
     // remainder rather than cut a sequence in two.
-    if (loop_now_ms(app->loop) - app->last_input_ms < ESCAPE_WAIT_MS) {
+    if (loop_now_ms(app->loop) - app->last_input_ms < (u64)app->editor.escape_delay_ms) {
         arm_escape_timer(app);
         return;
     }
     app->editor.now_ms = (i64)loop_now_ms(app->loop);
-    while (input_parser_flush(&app->parser, &e)) handle_event(app, &e);
-    after_input(app);
+    while (input_parser_flush(&app->parser, &e)) {
+        if (handle_event(app, &e)) changed = true;
+    }
+    after_input(app, changed);
 }
 
+// A reply to a query arrives in one piece or in several; the parser holds
+// the start of one until the rest comes, as it does for a key. A reply cut
+// after its ESC, with the rest later than the Escape delay, is read as the
+// Escape key and typing, as a key's sequence would be. Replies are marked
+// with '?', so a whole one is never taken for a key.
 static void on_input(void *user, Str bytes) {
     App *app = user;
     InputEvent e;
+    bool changed = false;
     PROF_ZONE("input");
     app->last_input_ms = loop_now_ms(app->loop);
     app->editor.now_ms = (i64)app->last_input_ms;
-    while (input_parser_next(&app->parser, &bytes, &e)) handle_event(app, &e);
+    while (input_parser_next(&app->parser, &bytes, &e)) {
+        if (handle_event(app, &e)) changed = true;
+    }
     arm_escape_timer(app);
     // A paste changes nothing on screen until its last piece is in.
-    if (!app->parser.in_paste) after_input(app);
+    after_input(app, changed && !app->parser.in_paste);
     PROF_ZONE_END();
 }
 
@@ -386,42 +411,117 @@ static TermCaps detect_caps(App *app) {
 // Everything up to the first frame. Nothing here may use the event loop:
 // it is still being set up on another thread (see README, Performance).
 static Status start_editor(App *app, Err *err) {
-    const TermModes modes = {false, false, true}; // bracketed paste only, for now
-    bool have_terminal = tty_is_terminal();
+    const TermModes modes = {false, false, true}; // mouse is decided by the configuration
+    Arena piped = {0};
+    Str piped_text = {0};
+    bool have_piped_text = false;
+    bool have_terminal;
     Status st;
 
+    if (tty_input_is_piped()) {
+        File in;
+        have_piped_text = app->opt.read_stdin || app->opt.file_count == 0;
+        if (have_piped_text) {
+            file_stdin(&in);
+            st = arena_init(&piped, GB(1));
+            if (st == CX_OK) st = file_read_to_end(&piped, &in, STDIN_TEXT_MAX, &piped_text);
+            if (st != CX_OK) {
+                arena_destroy(&piped);
+                return ERR(err, st, "cannot read the text given on standard input: %s",
+                           st == CX_ERR_OVERFLOW ? "it is too long" : status_name(st));
+            }
+        }
+        st = tty_reopen_input(err);
+        if (st != CX_OK) {
+            arena_destroy(&piped);
+            return st;
+        }
+    }
+    have_terminal = tty_is_terminal();
     if (!have_terminal && !app->opt.exit_when_ready) {
+        arena_destroy(&piped);
         return ERR(err, CX_ERR_UNSUPPORTED, "celix needs a terminal to run in");
     }
     if (have_terminal) TRY(tty_raw_enter(&app->tty, err));
     prof_mark("terminal in raw mode");
 
     st = screen_init(&app->screen, detect_caps(app), modes, !have_terminal);
+    app->detected_colors = app->screen.caps.colors;
     if (st != CX_OK) return ERR(err, st, "cannot set up the screen");
     app->screen_ready = true;
     TRY(editor_init(&app->editor, &app->perm, &app->scratch, err));
     app->editor_ready = true;
     app->editor.use_system_clipboard = true;
+    app->editor.terminal_clipboard = have_terminal;
     app->editor.use_language_servers = true;
     prof_mark("editor ready");
     TRY(editor_load_config(&app->editor, app->opt.config, err));
     prof_mark("configuration loaded");
+    // What entering turns on; a later change of the setting is applied by
+    // each frame.
+    app->screen.modes.mouse = app->editor.mouse;
+    if (have_terminal) TRY(tty_set_mouse(&app->tty, app->editor.mouse, err));
 
+    if (have_piped_text) TRY(editor_open_text(&app->editor, piped_text, err));
+    arena_destroy(&piped);
+    // Before the files open: the windows of --vsplit and --hsplit must fit
+    // the terminal's size, not the default.
+    st = fit_to_terminal(app);
+    if (st != CX_OK) return ERR(err, st, "cannot set up the screen");
     {
-        int i;
+        // One that does not open does not stop the others; the first
+        // failure is what the first frame shows. With a split asked for,
+        // each file but the first (and that too, after piped text) opens in
+        // a new window, or where the last one opened when there is no room
+        // for another; a window whose file does not open closes again.
+        Window *first = app->editor.window;
+        Err first_failure = {0};
+        int failures = 0, i;
         for (i = 0; i < app->opt.file_count; i++) {
-            const char *name = app->opt.files[i];
-            TRY(editor_open(&app->editor, str_from_cstr(name), err));
+            Str name = str_from_cstr(app->opt.files[i]);
+            Str file = name;
+            i32 line = i == 0 ? app->opt.line : 0, column = 0;
+            Err failure = {0};
+            Window *made = NULL;
+            if (app->opt.split != ARGS_SPLIT_NONE && (i > 0 || have_piped_text)) {
+                Window *before = app->editor.window;
+                TRY(editor_split(&app->editor, app->opt.split == ARGS_SPLIT_VERTICAL));
+                if (app->editor.window != before) made = app->editor.window;
+            }
+            if (!file_exists(&app->scratch, name) && !dir_exists(&app->scratch, name)) {
+                Str stripped;
+                i32 at_line, at_column;
+                if (args_split_position(name, &stripped, &at_line, &at_column)) {
+                    file = stripped;
+                    line = at_line;
+                    column = at_column;
+                }
+            }
+            st = line > 0 ? editor_open_at(&app->editor, file, line, column, &failure)
+                          : editor_open(&app->editor, file, &failure);
+            if (st == CX_OK) continue;
+            if (made) TRY(editor_close_window(&app->editor, made));
+            if (failure.msg[0] == 0) {
+                st = ERR(&failure, st, "cannot open '%s': %s", app->opt.files[i], status_name(st));
+            }
+            if (failures++ == 0) first_failure = failure;
+        }
+        if (failures == 1) {
+            editor_message(&app->editor, true, "%s", first_failure.msg);
+        } else if (failures > 1) {
+            editor_message(&app->editor, true, "%s (and %d more could not be opened)",
+                           first_failure.msg, failures - 1);
         }
         // Each was shown as it opened; the first is the one to start on.
-        if (app->opt.file_count > 1) {
+        if (app->editor.layout.window_count > 1) {
+            TRY(editor_focus_window(&app->editor, first));
+        } else if (app->editor.buffer_count > 1) {
             TRY(editor_show_buffer(&app->editor, app->editor.buffers[0]));
         }
     }
     prof_mark("file loaded");
 
-    st = fit_to_terminal(app);
-    if (st == CX_OK) st = screen_enter(&app->screen);
+    st = screen_enter(&app->screen);
     if (st == CX_OK) st = draw(app);
     if (st != CX_OK) return ERR(err, st, "cannot draw the first frame");
     prof_mark("first frame");
@@ -445,6 +545,10 @@ static Status run_editor(App *app, Err *err) {
     input_parser_init(&app->parser);
     TRY(tty_input_start(app->loop, &app->perm, on_input, on_resize, app, &app->input, err));
     prof_mark("reading input");
+    // With the frames up and input being read, ask what the terminal can
+    // do. Its answers come in as input, whenever they come.
+    st = screen_query(&app->screen);
+    if (st != CX_OK) return ERR(err, st, "cannot ask the terminal what it can do");
 
     TRY(loop_run(app->loop));
     if (app->failure != CX_OK) return ERR(err, app->failure, "the session ended on an error");
@@ -610,6 +714,9 @@ static Status app_run(App *app, Err *err) {
     if (st == CX_OK && !app->opt.exit_when_ready) st = run_editor(app, err);
     stop_editor(app);
     prof_mark("terminal restored");
+    // A session joined it when it made its loop; one that stopped before that
+    // must not let the process end under a thread still inside the library.
+    loop_warmup_finish(&app->loop_warmup);
     return st;
 }
 
@@ -619,7 +726,16 @@ int main(int argc, char **argv) {
 
     prof_mark("main");
 
-    st = parse_args(argc, argv, &app.opt, &app.err);
+    st = arena_init(&app.perm, GB(1));
+    if (st == CX_OK) st = arena_init(&app.scratch, GB(1));
+    if (st != CX_OK) {
+        fprintf(stderr, "celix: cannot reserve memory: %s\n", status_name(st));
+        return 1;
+    }
+    prof_mark("arenas ready");
+
+    st = os_args(&app.perm, &argc, &argv, &app.err);
+    if (st == CX_OK) st = args_parse(argc, argv, &app.opt, &app.err);
     if (st != CX_OK) {
         fprintf(stderr, "celix: %s\n", app.err.msg);
         return 2;
@@ -632,14 +748,6 @@ int main(int argc, char **argv) {
         puts("celix " CELIX_VERSION);
         return 0;
     }
-
-    st = arena_init(&app.perm, GB(1));
-    if (st == CX_OK) st = arena_init(&app.scratch, GB(1));
-    if (st != CX_OK) {
-        fprintf(stderr, "celix: cannot reserve memory: %s\n", status_name(st));
-        return 1;
-    }
-    prof_mark("arenas ready");
 
     st = app_run(&app, &app.err);
     if (st != CX_OK) {

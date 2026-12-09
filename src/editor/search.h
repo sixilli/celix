@@ -45,4 +45,12 @@ MUST_CHECK Status search_remember(Editor *ed, Str pattern);
 // word boundary must also match on one.
 MUST_CHECK Status search_use_selection(Editor *ed, bool whole_words);
 
+// The last pattern searched for, compiled, for drawing its matches: NULL if
+// nothing has been searched for, the pattern is not valid or longer than
+// any search takes, the `search-highlight` setting is off, or the matches
+// have been dismissed (`search_hidden`) since the last search command. It is compiled again only when the pattern has changed,
+// and stays valid until then or search_shown_destroy.
+MUST_CHECK Status search_shown_pattern(Editor *ed, Regex **out);
+void search_shown_destroy(Editor *ed);
+
 #endif

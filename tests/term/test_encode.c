@@ -1,6 +1,7 @@
 #include "term/encode.h"
 
 #include "core/grapheme.h"
+#include "core/input.h"
 #include "term/screen.h"
 
 #include "test.h"
@@ -130,6 +131,13 @@ static void emu_feed(Emu *e, Str bytes) {
                 if (!e->cursor_known) e->bad = 6; // relative move from an unknown place
                 e->x += count > 0 && params[0] > 0 ? params[0] : 1;
                 if (e->x >= e->grid.width) e->bad = 7;
+            } else if (final == 'K') {
+                // Erase to the end of the row, in the current style.
+                i32 cx;
+                if (!e->cursor_known || count > 0) e->bad = 11;
+                for (cx = e->x; cx < e->grid.width && !e->bad; cx++) {
+                    if (grid_put_cluster(&e->grid, cx, e->y, S(" "), 1, e->style) != CX_OK) e->bad = 12;
+                }
             } else if (final == 'm') {
                 emu_sgr(e, params, count);
             } else {
@@ -218,8 +226,8 @@ static bool grids_equal(const Grid *a, const Grid *b) {
 // ---------------------------------------------------------------------------
 
 static void test_encode_frames(Arena *a) {
-    const TermCaps caps = {COLOR_LEVEL_TRUE, false, false};
-    const TermCaps caps_sync = {COLOR_LEVEL_TRUE, true, false};
+    const TermCaps caps = {COLOR_LEVEL_TRUE, false, false, COLOR_DEFAULT};
+    const TermCaps caps_sync = {COLOR_LEVEL_TRUE, true, false, COLOR_DEFAULT};
     u64 seed = 31337;
     int round, bad = 0;
 
@@ -275,7 +283,7 @@ static void test_encode_frames(Arena *a) {
 }
 
 static void test_encode_small_change(Arena *a) {
-    const TermCaps caps = {COLOR_LEVEL_TRUE, false, false};
+    const TermCaps caps = {COLOR_LEVEL_TRUE, false, false, COLOR_DEFAULT};
     Style plain = {COLOR_DEFAULT, COLOR_DEFAULT, 0};
     Grid prev, next, other;
     StrBuf out;
@@ -290,11 +298,12 @@ static void test_encode_small_change(Arena *a) {
     CHECK(term_encode_frame(&prev, &next, &caps, &out) == CX_OK);
     CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[6;7HW")));
 
-    // Two changes close together on a row: the second move is relative.
+    // Two changes two cells apart on a row: the cells between are written
+    // again, which is shorter than moving over them.
     strbuf_clear(&out);
     CHECK(grid_put_text(&next, 9, 5, S("L"), plain, NULL) == CX_OK);
     CHECK(term_encode_frame(&prev, &next, &caps, &out) == CX_OK);
-    CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[6;7HW\x1B[2CL")));
+    CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[6;7HWorL")));
 
     // Adjacent changed cells are written as one run, with one style change.
     strbuf_clear(&out);
@@ -302,20 +311,138 @@ static void test_encode_small_change(Arena *a) {
                         NULL) == CX_OK);
     CHECK(grid_put_text(&prev, 0, 5, S("hello WorLd"), plain, NULL) == CX_OK);
     CHECK(term_encode_frame(&prev, &next, &caps, &out) == CX_OK);
-    CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[1;1H\x1B[0;1;31mabc\x1B[0m")));
+    CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[1;1H\x1B[1;31mabc\x1B[0m")));
 
-    // A previous frame of another size cannot be diffed against: full redraw.
+    // A previous frame of another size cannot be diffed against: the whole
+    // of `next` is drawn over whatever the screen held.
+    {
+        Emu emu = {0};
+        strbuf_clear(&out);
+        CHECK(grid_init(&other, a, 79, 24) == CX_OK);
+        CHECK(grid_init(&emu.grid, a, 80, 24) == CX_OK);
+        CHECK(grid_put_text(&emu.grid, 3, 10, S("junk"), plain, NULL) == CX_OK);
+        CHECK(term_encode_frame(&other, &next, &caps, &out) == CX_OK);
+        emu_feed(&emu, strbuf_str(&out));
+        CHECK(!emu.bad && grids_equal(&emu.grid, &next));
+    }
+}
+
+// What the encoder guarantees about where the cursor is, and how few bytes
+// it spends. The two pull against each other: positioning is repeated after
+// a cell whose width terminals may disagree on, and saved everywhere else.
+static void test_encode_volume(Arena *a) {
+    const TermCaps caps = {COLOR_LEVEL_TRUE, false, false, COLOR_DEFAULT};
+    const Style plain = {COLOR_DEFAULT, COLOR_DEFAULT, 0};
+    Grid prev, next;
+    StrBuf out;
+
+    strbuf_init(&out, a);
+    CHECK(grid_init(&prev, a, 6, 1) == CX_OK);
+    CHECK(grid_init(&next, a, 6, 1) == CX_OK);
+
+    // Width disagreement: the cell after one that is not a single printable
+    // ASCII byte is positioned absolutely, even when it is adjacent.
+    CHECK(grid_put_text(&next, 0, 0, S(CJK "a"), plain, NULL) == CX_OK);
+    CHECK(term_encode_frame(&prev, &next, &caps, &out) == CX_OK);
+    CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[1;1H" CJK "\x1B[1;3Ha")));
+
+    // Cells that are one printable ASCII byte each follow without moving.
+    // A gap of up to three such cells is written again; a longer one is
+    // jumped over.
     strbuf_clear(&out);
-    CHECK(grid_init(&other, a, 79, 24) == CX_OK);
-    CHECK(term_encode_frame(&other, &next, &caps, &out) == CX_OK);
-    CHECK(out.len > (isize)80 * 24);
+    CHECK(grid_init(&next, a, 6, 1) == CX_OK);
+    CHECK(grid_put_text(&next, 0, 0, S("a"), plain, NULL) == CX_OK);
+    CHECK(grid_put_text(&next, 4, 0, S("b"), plain, NULL) == CX_OK);
+    CHECK(term_encode_frame(&prev, &next, &caps, &out) == CX_OK);
+    CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[1;1Ha   b")));
+    strbuf_clear(&out);
+    CHECK(grid_init(&next, a, 6, 1) == CX_OK);
+    CHECK(grid_put_text(&next, 0, 0, S("a"), plain, NULL) == CX_OK);
+    CHECK(grid_put_text(&next, 5, 0, S("b"), plain, NULL) == CX_OK);
+    CHECK(term_encode_frame(&prev, &next, &caps, &out) == CX_OK);
+    CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[1;1Ha\x1B[4Cb")));
+
+    // A style change sends what differs. Taking an attribute away takes a
+    // reset, which then names everything the new style has.
+    strbuf_clear(&out);
+    CHECK(grid_init(&next, a, 3, 1) == CX_OK);
+    CHECK(grid_init(&prev, a, 3, 1) == CX_OK);
+    CHECK(grid_put_cluster(&next, 0, 0, S("a"), 1, (Style){0, 0, ATTR_BOLD}) == CX_OK);
+    CHECK(grid_put_cluster(&next, 1, 0, S("b"), 1, (Style){0, 0, ATTR_BOLD | ATTR_ITALIC}) == CX_OK);
+    CHECK(grid_put_cluster(&next, 2, 0, S("c"), 1, (Style){color_indexed(1), 0, 0}) == CX_OK);
+    CHECK(term_encode_frame(&prev, &next, &caps, &out) == CX_OK);
+    CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[1;1H\x1B[1ma\x1B[3mb\x1B[0;31mc\x1B[0m")));
+    strbuf_clear(&out);
+    CHECK(grid_put_cluster(&prev, 2, 0, S("z"), 1, plain) == CX_OK);
+    CHECK(grid_put_cluster(&next, 0, 0, S("a"), 1, (Style){color_indexed(1), 0, 0}) == CX_OK);
+    CHECK(grid_put_cluster(&next, 1, 0, S("b"), 1, (Style){color_indexed(4), 0, 0}) == CX_OK);
+    CHECK(grid_put_cluster(&next, 2, 0, S("c"), 1, plain) == CX_OK);
+    CHECK(term_encode_frame(&prev, &next, &caps, &out) == CX_OK);
+    CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[1;1H\x1B[31ma\x1B[34mb\x1B[39mc")));
+
+    // A blank tail is erased, once it is long enough to be worth it, in the
+    // style the blanks have; a whole blank screen is one erase per row.
+    CHECK(grid_init(&prev, a, 20, 2) == CX_OK);
+    CHECK(grid_init(&next, a, 20, 2) == CX_OK);
+    CHECK(grid_put_text(&prev, 0, 0, S("hello world"), plain, NULL) == CX_OK);
+    CHECK(grid_put_text(&prev, 0, 1, S("hello wor"), plain, NULL) == CX_OK);
+    CHECK(grid_put_text(&next, 0, 0, S("hello"), plain, NULL) == CX_OK);
+    CHECK(grid_put_text(&next, 0, 1, S("hello"), plain, NULL) == CX_OK);
+    strbuf_clear(&out);
+    CHECK(term_encode_frame(&prev, &next, &caps, &out) == CX_OK);
+    CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[1;7H\x1B[K\x1B[2;7H   ")));
+    strbuf_clear(&out);
+    grid_clear(&next, (Style){0, color_indexed(4), 0});
+    CHECK(term_encode_frame(NULL, &next, &caps, &out) == CX_OK);
+    CHECK(str_eq(strbuf_str(&out),
+                 S("\x1B[0m\x1B[1;1H\x1B[44m\x1B[K\x1B[2;1H\x1B[K\x1B[0m")));
+    // Blanks that show more than a background are written, not erased.
+    strbuf_clear(&out);
+    grid_clear(&next, (Style){0, 0, ATTR_UNDERLINE});
+    CHECK(term_encode_frame(NULL, &next, &caps, &out) == CX_OK);
+    CHECK(out.len > 40);
+}
+
+// A screen sends the cursor only when it changed or a frame moved it.
+static void test_encode_cursor_changes(void) {
+    const TermCaps caps = {COLOR_LEVEL_TRUE, false, false, COLOR_DEFAULT};
+    const TermModes modes = {false, false, false};
+    Screen s;
+    isize first;
+
+    CHECK(screen_init(&s, caps, modes, true) == CX_OK);
+    CHECK(screen_resize(&s, 10, 3) == CX_OK && screen_enter(&s) == CX_OK);
+    grid_clear(screen_grid(&s), (Style){0});
+    CHECK(screen_present(&s, 2, 1, CURSOR_BAR, true) == CX_OK);
+    first = s.bytes_last_frame;
+    CHECK(first > 0);
+
+    grid_clear(screen_grid(&s), (Style){0});
+    CHECK(screen_present(&s, 2, 1, CURSOR_BAR, true) == CX_OK);
+    CHECK(s.bytes_last_frame == 0);
+
+    grid_clear(screen_grid(&s), (Style){0});
+    CHECK(screen_present(&s, 3, 1, CURSOR_BAR, true) == CX_OK);
+    CHECK(s.bytes_last_frame == 6 + 5 + 6); // position, shape, show
+
+    grid_clear(screen_grid(&s), (Style){0});
+    CHECK(grid_put_text(screen_grid(&s), 0, 0, S("x"), (Style){0}, NULL) == CX_OK);
+    CHECK(screen_present(&s, 3, 1, CURSOR_BAR, true) == CX_OK);
+    CHECK(s.bytes_last_frame > 6 + 5 + 6); // hidden, drawn, and put back
+
+    CHECK(screen_resize(&s, 10, 3) == CX_OK);
+    grid_clear(screen_grid(&s), (Style){0});
+    CHECK(screen_present(&s, 3, 1, CURSOR_BAR, true) == CX_OK);
+    CHECK(s.bytes_last_frame > 0);
+    screen_leave(&s);
+    screen_destroy(&s);
 }
 
 static void test_encode_colors(Arena *a) {
     Style style = {color_rgb(255, 0, 0), color_rgb(0, 0, 255), 0};
     Grid g;
     StrBuf out;
-    TermCaps caps = {COLOR_LEVEL_TRUE, false, false};
+    TermCaps caps = {COLOR_LEVEL_TRUE, false, false, COLOR_DEFAULT};
 
     // Downgrading on its own.
     CHECK(term_color_downgrade(COLOR_DEFAULT, COLOR_LEVEL_16) == COLOR_DEFAULT);
@@ -338,24 +465,69 @@ static void test_encode_colors(Arena *a) {
     CHECK(grid_put_cluster(&g, 0, 0, S("x"), 1, style) == CX_OK);
 
     CHECK(term_encode_frame(NULL, &g, &caps, &out) == CX_OK);
-    CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[1;1H\x1B[0;38;2;255;0;0;48;2;0;0;255mx\x1B[0m")));
+    CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[1;1H\x1B[38;2;255;0;0;48;2;0;0;255mx\x1B[0m")));
     strbuf_clear(&out);
     caps.colors = COLOR_LEVEL_256;
     CHECK(term_encode_frame(NULL, &g, &caps, &out) == CX_OK);
-    CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[1;1H\x1B[0;38;5;196;48;5;21mx\x1B[0m")));
+    CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[1;1H\x1B[38;5;196;48;5;21mx\x1B[0m")));
     strbuf_clear(&out);
     caps.colors = COLOR_LEVEL_16;
     CHECK(term_encode_frame(NULL, &g, &caps, &out) == CX_OK);
-    CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[1;1H\x1B[0;91;44mx\x1B[0m")));
+    CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[1;1H\x1B[91;44mx\x1B[0m")));
     strbuf_clear(&out);
     caps.colors = COLOR_LEVEL_NONE;
     CHECK(term_encode_frame(NULL, &g, &caps, &out) == CX_OK);
-    CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[1;1H\x1B[0mx\x1B[0m")));
+    CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[1;1H\x1B[7mx\x1B[0m")));
+}
+
+// A background the palette loses is shown as reverse video; one that is
+// the theme's own, or already reversed, is left alone.
+static void test_encode_lost_background(Arena *a) {
+    const Style selected = {COLOR_DEFAULT, color_rgb(50, 56, 66), 0};
+    const Style text = {COLOR_DEFAULT, color_rgb(40, 44, 52), 0};
+    const Style reversed = {COLOR_DEFAULT, color_rgb(50, 56, 66), ATTR_REVERSE};
+    TermCaps caps = {COLOR_LEVEL_NONE, false, false, COLOR_DEFAULT};
+    Grid g;
+    StrBuf out;
+
+    strbuf_init(&out, a);
+    CHECK(grid_init(&g, a, 1, 1) == CX_OK);
+    CHECK(grid_put_cluster(&g, 0, 0, S("a"), 1, selected) == CX_OK);
+    CHECK(term_encode_frame(NULL, &g, &caps, &out) == CX_OK);
+    CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[1;1H\x1B[7ma\x1B[0m")));
+
+    strbuf_clear(&out);
+    CHECK(grid_put_cluster(&g, 0, 0, S("a"), 1, reversed) == CX_OK);
+    CHECK(term_encode_frame(NULL, &g, &caps, &out) == CX_OK);
+    CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[1;1H\x1B[7ma\x1B[0m")));
+
+    caps.colors = COLOR_LEVEL_16;
+    caps.base_background = text.bg;
+    strbuf_clear(&out);
+    CHECK(grid_put_cluster(&g, 0, 0, S("a"), 1, text) == CX_OK);
+    CHECK(term_encode_frame(NULL, &g, &caps, &out) == CX_OK);
+    CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[1;1H\x1B[40ma\x1B[0m")));
+    strbuf_clear(&out);
+    CHECK(grid_put_cluster(&g, 0, 0, S("a"), 1, selected) == CX_OK);
+    CHECK(term_encode_frame(NULL, &g, &caps, &out) == CX_OK);
+    CHECK(str_eq(strbuf_str(&out), S("\x1B[0m\x1B[1;1H\x1B[7;40ma\x1B[0m")));
+}
+
+static void test_caps_from_environment(void) {
+    CHECK(term_caps_from_environment(S(""), S("xterm-kitty"), false).colors == COLOR_LEVEL_TRUE);
+    CHECK(term_caps_from_environment(S(""), S("alacritty"), false).colors == COLOR_LEVEL_TRUE);
+    CHECK(term_caps_from_environment(S("truecolor"), S("xterm"), false).colors == COLOR_LEVEL_TRUE);
+    CHECK(term_caps_from_environment(S(""), S("xterm"), false).colors == COLOR_LEVEL_256);
+    CHECK(term_caps_from_environment(S(""), S("screen"), false).colors == COLOR_LEVEL_256);
+    CHECK(term_caps_from_environment(S(""), S(""), false).colors == COLOR_LEVEL_256);
+    CHECK(term_caps_from_environment(S(""), S("linux"), false).colors == COLOR_LEVEL_16);
+    CHECK(term_caps_from_environment(S(""), S("dumb"), false).colors == COLOR_LEVEL_NONE);
+    CHECK(term_caps_from_environment(S(""), S("xterm"), true).colors == COLOR_LEVEL_TRUE);
 }
 
 static void test_encode_session(Arena *a) {
-    const TermCaps plain_caps = {COLOR_LEVEL_TRUE, false, false};
-    const TermCaps kitty_caps = {COLOR_LEVEL_TRUE, true, true};
+    const TermCaps plain_caps = {COLOR_LEVEL_TRUE, false, false, COLOR_DEFAULT};
+    const TermCaps kitty_caps = {COLOR_LEVEL_TRUE, true, true, COLOR_DEFAULT};
     const TermModes none = {false, false, false};
     const TermModes all = {true, true, true};
     StrBuf out;
@@ -387,8 +559,14 @@ static void test_encode_session(Arena *a) {
     strbuf_clear(&out);
     CHECK(term_encode_leave(&kitty_caps, &all, &out) == CX_OK);
     CHECK(str_eq(strbuf_str(&out),
-                 S("\x1B[<u\x1B[?1006l\x1B[?1002l\x1B[?1000l\x1B[?1004l\x1B[?2004l"
+                 S("\x1B[?2026l\x1B[<u\x1B[?1006l\x1B[?1002l\x1B[?1000l\x1B[?1004l\x1B[?2004l"
                    "\x1B[0m\x1B[0 q\x1B[?7h\x1B[?25h\x1B[?1049l")));
+
+    // The questions, with device attributes last: every terminal answers
+    // that one, so its answer says that no other is still to come.
+    strbuf_clear(&out);
+    CHECK(term_encode_query(&out) == CX_OK);
+    CHECK(str_eq(strbuf_str(&out), S("\x1B[?2026$p\x1B[?u\x1B[c")));
 }
 
 // The terminal's own background: what lies behind and around the cells.
@@ -416,7 +594,7 @@ static void test_encode_background(Arena *a) {
     // so that this can run with no terminal: what it would have sent is
     // told by how long each frame was.)
     {
-        TermCaps caps = {COLOR_LEVEL_TRUE, false, false};
+        TermCaps caps = {COLOR_LEVEL_TRUE, false, false, COLOR_DEFAULT};
         TermModes modes = {false, false, false};
         CHECK(screen_init(&s, caps, modes, true) == CX_OK);
         CHECK(screen_resize(&s, 10, 3) == CX_OK && screen_enter(&s) == CX_OK);
@@ -425,7 +603,7 @@ static void test_encode_background(Arena *a) {
         CHECK(!s.background_touched);
         grid_clear(screen_grid(&s), (Style){0});
         CHECK(screen_present(&s, 0, 0, CURSOR_BAR, false) == CX_OK);
-        plain_frame = s.bytes_last_frame; // nothing changed: the cursor alone
+        plain_frame = s.bytes_last_frame; // nothing changed: nothing sent
 
         screen_set_background(&s, color_rgb(0x28, 0x2c, 0x34));
         grid_clear(screen_grid(&s), (Style){0});
@@ -461,13 +639,135 @@ static void test_encode_background(Arena *a) {
     }
 }
 
+static void test_encode_clipboard(Arena *a) {
+    StrBuf out;
+    strbuf_init(&out, a);
+    CHECK(term_encode_clipboard(false, S("hello\nw\xC3\xB6rld"), &out) == CX_OK);
+    CHECK(str_eq(strbuf_str(&out), S("\x1B]52;c;aGVsbG8Kd8O2cmxk\x1B\\")));
+    strbuf_clear(&out);
+    CHECK(term_encode_clipboard(true, S("a"), &out) == CX_OK);
+    CHECK(str_eq(strbuf_str(&out), S("\x1B]52;p;YQ==\x1B\\")));
+    strbuf_clear(&out);
+    CHECK(term_encode_clipboard(false, S(""), &out) == CX_OK);
+    CHECK(str_eq(strbuf_str(&out), S("\x1B]52;c;\x1B\\")));
+}
+
+// Feeds `bytes` to a fresh parser and hands every reply in them to `s`.
+static bool screen_takes(Screen *s, Str bytes) {
+    InputParser p;
+    InputEvent e;
+    bool ok = true;
+    input_parser_init(&p);
+    while (input_parser_next(&p, &bytes, &e)) {
+        ok = ok && e.kind == INPUT_REPLY && screen_take_reply(s, &e) == CX_OK;
+    }
+    return ok;
+}
+
+// What the terminal answers to the queries is used from then on, and
+// nothing else changes anything.
+static void test_screen_replies(void) {
+    const TermCaps caps = {COLOR_LEVEL_TRUE, false, false, COLOR_DEFAULT};
+    const TermModes modes = {false, false, false};
+    const Style plain = {COLOR_DEFAULT, COLOR_DEFAULT, 0};
+    Screen s;
+    isize unbracketed;
+
+    CHECK(screen_init(&s, caps, modes, true) == CX_OK);
+    CHECK(screen_resize(&s, 10, 3) == CX_OK && screen_enter(&s) == CX_OK);
+    CHECK(screen_query(&s) == CX_OK);
+    grid_clear(screen_grid(&s), plain);
+    CHECK(screen_present(&s, 0, 0, CURSOR_BAR, false) == CX_OK);
+    grid_clear(screen_grid(&s), plain);
+    CHECK(grid_put_text(screen_grid(&s), 0, 0, S("a"), plain, NULL) == CX_OK);
+    CHECK(screen_present(&s, 0, 0, CURSOR_BAR, false) == CX_OK);
+    unbracketed = s.bytes_last_frame;
+
+    // Mode 2026 not recognised, device attributes: still nothing known.
+    CHECK(screen_takes(&s, S("\x1B[?2026;0$y\x1B[?62;22c\x1B[?1049;1$y")));
+    CHECK(!s.caps.sync_output && !s.caps.kitty_keyboard);
+
+    // Synchronised output is reported (reset, as it is between frames): the
+    // next frame is bracketed. Keyboard flags are reported: the protocol is
+    // in use.
+    CHECK(screen_takes(&s, S("\x1B[?2026;2$y\x1B[?0u\x1B[?62;22c")));
+    CHECK(s.caps.sync_output && s.caps.kitty_keyboard);
+    grid_clear(screen_grid(&s), plain);
+    CHECK(grid_put_text(screen_grid(&s), 0, 0, S("b"), plain, NULL) == CX_OK);
+    CHECK(screen_present(&s, 0, 0, CURSOR_BAR, false) == CX_OK);
+    CHECK(s.bytes_last_frame == unbracketed + 16); // CSI ? 2026 h and l
+    screen_leave(&s);
+    screen_destroy(&s);
+}
+
+// The mouse reporting modes follow the setting during the session: turned on
+// and off with the screen entered, and only noted before that.
+static void test_screen_mouse(void) {
+    const TermCaps caps = {COLOR_LEVEL_TRUE, false, false, COLOR_DEFAULT};
+    const TermModes modes = {false, false, false};
+    Screen s;
+
+    CHECK(screen_init(&s, caps, modes, true) == CX_OK);
+    CHECK(screen_set_mouse(&s, true) == CX_OK);
+    CHECK(s.modes.mouse && s.bytes_last_frame == 0);
+    CHECK(screen_resize(&s, 10, 3) == CX_OK && screen_enter(&s) == CX_OK);
+    s.bytes_last_frame = 0;
+    CHECK(screen_set_mouse(&s, true) == CX_OK);
+    CHECK(s.bytes_last_frame == 0);
+
+    CHECK(screen_set_mouse(&s, false) == CX_OK);
+    CHECK(!s.modes.mouse && s.bytes_last_frame == (isize)strlen("\x1B[?1006l\x1B[?1002l\x1B[?1000l"));
+    CHECK(screen_set_mouse(&s, true) == CX_OK);
+    CHECK(s.modes.mouse && s.bytes_last_frame == (isize)strlen("\x1B[?1000h\x1B[?1002h\x1B[?1006h"));
+    screen_leave(&s);
+    screen_destroy(&s);
+}
+
+// A change of colour depth in mid-session repaints the whole screen, since
+// what the terminal shows was drawn in the old one.
+static void test_screen_color_level(void) {
+    TermCaps caps = {COLOR_LEVEL_256, false, false, COLOR_DEFAULT};
+    TermModes modes = {false, false, false};
+    Screen s;
+    isize steady;
+
+    CHECK(screen_init(&s, caps, modes, true) == CX_OK);
+    CHECK(screen_resize(&s, 10, 3) == CX_OK && screen_enter(&s) == CX_OK);
+    grid_clear(screen_grid(&s), (Style){color_rgb(1, 2, 3), COLOR_DEFAULT, 0});
+    CHECK(screen_present(&s, 0, 0, CURSOR_BAR, false) == CX_OK);
+    grid_clear(screen_grid(&s), (Style){color_rgb(1, 2, 3), COLOR_DEFAULT, 0});
+    CHECK(screen_present(&s, 0, 0, CURSOR_BAR, false) == CX_OK);
+    steady = s.bytes_last_frame;
+
+    screen_set_color_level(&s, COLOR_LEVEL_256);
+    grid_clear(screen_grid(&s), (Style){color_rgb(1, 2, 3), COLOR_DEFAULT, 0});
+    CHECK(screen_present(&s, 0, 0, CURSOR_BAR, false) == CX_OK);
+    CHECK(s.bytes_last_frame == steady);
+
+    screen_set_color_level(&s, COLOR_LEVEL_TRUE);
+    CHECK(s.caps.colors == COLOR_LEVEL_TRUE);
+    grid_clear(screen_grid(&s), (Style){color_rgb(1, 2, 3), COLOR_DEFAULT, 0});
+    CHECK(screen_present(&s, 0, 0, CURSOR_BAR, false) == CX_OK);
+    CHECK(s.bytes_last_frame > steady);
+    screen_leave(&s);
+    screen_destroy(&s);
+}
+
 void test_encode(void) {
     Arena a;
     CHECK(arena_init(&a, MB(32)) == CX_OK);
+    test_encode_clipboard(&a);
     test_encode_background(&a);
+    test_screen_color_level();
+    test_screen_mouse();
     test_encode_frames(&a);
     test_encode_small_change(&a);
+    test_encode_volume(&a);
+    test_encode_cursor_changes();
     test_encode_colors(&a);
+    test_encode_lost_background(&a);
+    test_caps_from_environment();
     test_encode_session(&a);
+    test_screen_replies();
     arena_destroy(&a);
 }

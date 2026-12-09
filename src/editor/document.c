@@ -2,12 +2,16 @@
 
 #include "core/str.h"
 #include "core/strbuf.h"
+#include "core/text.h"
 #include "core/utf8.h"
 #include "editor/cursor.h"
+#include "lsp/uri.h"
 #include "platform/file.h"
 #include "platform/os.h"
 
 #define DOCUMENT_READ_CHUNK KB(64)
+// The most of a first line that is looked at for a "#!".
+#define DOCUMENT_SHEBANG_MAX 256
 
 Status document_init(Document *d, RopePool *ropes, usize history_size, i64 now_ms) {
     Status st;
@@ -16,6 +20,7 @@ Status document_init(Document *d, RopePool *ropes, usize history_size, i64 now_m
     d->text = rope_empty(ropes);
     d->pending_base = rope_empty(ropes);
     d->untold_base = rope_empty(ropes);
+    d->line_ending = TEXT_LINE_ENDING_NATIVE;
     syntax_init(&d->syntax, NULL);
 
     st = arena_init(&d->meta, KB(64));
@@ -64,6 +69,7 @@ Status document_load(Document *d, Arena *scratch, Str path, i64 now_ms, Err *err
     // The path first, so that a missing file can still be created on save.
     d->disk_known = false;
     arena_reset(&d->meta);
+    d->uri = (Str){0};
     st = str_copy(&d->meta, path, &d->path);
     if (st != CX_OK) return ERR(err, st, "cannot remember the path");
 
@@ -111,6 +117,9 @@ Status document_load(Document *d, Arena *scratch, Str path, i64 now_ms, Err *err
     }
     rope_release(&d->text);
     d->text = text;
+    d->language_detected_known = false;
+    d->indent_known = text_detect_indent(text, &d->indent);
+    d->line_ending = text_detect_line_ending(text, TEXT_LINE_ENDING_NATIVE);
     syntax_reset(&d->syntax); // nothing of the old tree holds for this text
     diagnostics_clear(&d->diagnostics); // nor of what was wrong with it
     if (d->untold_tracking) {
@@ -133,19 +142,58 @@ void document_set_language(Document *d, Language *language) {
     syntax_init(&d->syntax, language);
 }
 
+Language *document_detect_language(Document *d, Languages *l) {
+    if (!d->language_detected_known) {
+        u8 line[DOCUMENT_SHEBANG_MAX];
+        isize len = rope_line_to_byte(d->text, 1);
+        if (len > DOCUMENT_SHEBANG_MAX) len = DOCUMENT_SHEBANG_MAX;
+        rope_copy(d->text, 0, len, line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) len--;
+        d->language_detected = languages_for_path(l, d->path, (Str){line, len});
+        d->language_detected_known = true;
+    }
+    return d->language_detected;
+}
+
 Status document_set_path(Document *d, Str path) {
     Str copy;
+    d->language_detected_known = false;
     // Copy before resetting: `path` may be the document's own.
     {
         Arena *idle = &d->selection_arena[1 - d->selection_slot];
         arena_reset(idle);
         TRY(str_copy(idle, path, &copy));
         arena_reset(&d->meta);
+        d->uri = (Str){0};
         TRY(str_copy(&d->meta, copy, &d->path));
         arena_reset(idle);
     }
     d->saved_revision = -1; // no revision is known to match the new file
     d->disk_known = false;
+    return CX_OK;
+}
+
+Status document_uri(Document *d, Arena *scratch, Str *out) {
+    ArenaMark mark = arena_mark(scratch);
+    Str full = {0}, uri = {0};
+    Status st = CX_OK;
+    if (d->uri.len == 0) {
+        st = os_full_path(scratch, d->path, &full);
+        if (st == CX_OK) st = lsp_uri_from_path(scratch, full, &uri);
+        if (st == CX_OK) st = str_copy(&d->meta, uri, &d->uri);
+        if (st != CX_OK) d->uri = (Str){0};
+    }
+    *out = d->uri;
+    arena_rewind(mark);
+    return st;
+}
+
+Status document_respell_path(Document *d, Str path) {
+    isize saved = d->saved_revision;
+    bool known = d->disk_known;
+    TRY(document_set_path(d, path));
+    d->saved_revision = saved;
+    d->disk_known = known;
     return CX_OK;
 }
 
@@ -207,6 +255,28 @@ static Arena *idle_selection_arena(Document *d) {
     return a;
 }
 
+// Carries each parked selection through `changes` into its `mapped`, in its
+// idle arena. Nothing is adopted: a failure here leaves every one as it was.
+static Status map_parked(Document *d, const ChangeSet *changes) {
+    DocumentSelection *s;
+    for (s = d->parked; s; s = s->next_parked) {
+        Arena *idle = &s->arena[1 - s->slot];
+        arena_reset(idle);
+        TRY(changeset_map_selection(idle, changes, &s->selection, &s->mapped));
+    }
+    return CX_OK;
+}
+
+// Makes each parked selection's `mapped` (map_parked) its selection.
+static void adopt_parked(Document *d) {
+    DocumentSelection *s;
+    for (s = d->parked; s; s = s->next_parked) {
+        s->slot = 1 - s->slot;
+        s->selection = s->mapped;
+        s->mapped = (Selection){0};
+    }
+}
+
 Status document_apply(Document *d, const Transaction *t) {
     Rope next = rope_empty(d->ropes);
     Selection selection;
@@ -222,6 +292,11 @@ Status document_apply(Document *d, const Transaction *t) {
     // Fold the change into the undo step being gathered. Everything that
     // can fail happens before the document is touched.
     if (changes_text) {
+        st = map_parked(d, &t->changes);
+        if (st != CX_OK) {
+            rope_release(&next);
+            return st;
+        }
         arena_reset(pending_idle);
         if (d->has_pending) {
             st = changeset_compose(pending_idle, &d->pending, &t->changes, &merged);
@@ -242,6 +317,7 @@ Status document_apply(Document *d, const Transaction *t) {
         d->pending = merged;
         d->pending_slot = 1 - d->pending_slot;
         note_change(d, &t->changes);
+        adopt_parked(d);
     }
 
     rope_release(&d->text);
@@ -256,6 +332,39 @@ Status document_set_selection(Document *d, const Selection *selection) {
     TRY(selection_copy(idle_selection_arena(d), selection, &copy));
     adopt_selection(d, copy);
     return CX_OK;
+}
+
+Status document_park_selection(Document *d, DocumentSelection *s) {
+    if (!s->arena[0].base) TRY(arena_init(&s->arena[0], MB(64)));
+    if (!s->arena[1].base) TRY(arena_init(&s->arena[1], MB(64)));
+    arena_reset(&s->arena[0]);
+    s->slot = 0;
+    TRY(selection_copy(&s->arena[0], &d->selection, &s->selection));
+    s->next_parked = d->parked;
+    d->parked = s;
+    return CX_OK;
+}
+
+Status document_unpark_selection(Document *d, DocumentSelection *s) {
+    TRY(document_set_selection(d, &s->selection));
+    document_forget_selection(d, s);
+    return CX_OK;
+}
+
+void document_forget_selection(Document *d, DocumentSelection *s) {
+    DocumentSelection **link = &d->parked;
+    while (*link != s) {
+        ASSERT(*link); // `s` is parked here
+        link = &(*link)->next_parked;
+    }
+    *link = s->next_parked;
+    s->next_parked = NULL;
+}
+
+void document_selection_destroy(DocumentSelection *s) {
+    if (s->arena[0].base) arena_destroy(&s->arena[0]);
+    if (s->arena[1].base) arena_destroy(&s->arena[1]);
+    *s = (DocumentSelection){0};
 }
 
 // A history with no room left for the step is dropped and started again
@@ -314,9 +423,11 @@ static Status move_to(Document *d, Arena *scratch, isize target) {
                                          &selection);
         }
     }
+    if (st == CX_OK) st = map_parked(d, &changes);
     if (st == CX_OK) {
         history_move_to(&d->history, target);
         note_change(d, &changes);
+        adopt_parked(d);
         rope_release(&d->text);
         d->text = next;
         adopt_selection(d, selection);
@@ -410,6 +521,9 @@ Status document_reload(Document *d, Arena *scratch, i64 now_ms, Err *err) {
                        (const char *)d->path.ptr, status_name(st));
         }
         diagnostics_clear(&d->diagnostics);
+        d->language_detected_known = false;
+        d->indent_known = text_detect_indent(d->text, &d->indent);
+        d->line_ending = text_detect_line_ending(d->text, TEXT_LINE_ENDING_NATIVE);
     }
     arena_rewind(mark);
     d->saved_revision = d->history.current;

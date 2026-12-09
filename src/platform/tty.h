@@ -22,6 +22,17 @@
 // True if both standard input and standard output are a terminal.
 bool tty_is_terminal(void);
 
+// True if standard output is a terminal and standard input is not: the
+// program was handed text to edit, as `cmd | celix` does.
+bool tty_input_is_piped(void);
+
+// Makes standard input the terminal again, so that keys can be read from
+// it after what was piped in has been taken: the controlling terminal
+// (/dev/tty) on POSIX systems, the console (CONIN$) on Windows. What
+// standard input was is closed. CX_ERR_UNSUPPORTED if there is no
+// terminal to open, and then standard input is as it was.
+MUST_CHECK Status tty_reopen_input(Err *err);
+
 // The terminal's settings as they were found, for putting back.
 typedef struct TtyState {
     u64 storage[16];
@@ -35,6 +46,27 @@ typedef struct TtyState {
 MUST_CHECK Status tty_raw_enter(TtyState *state, Err *err);
 // Puts the settings back. Does nothing if `state` was never entered.
 void tty_raw_leave(TtyState *state);
+// Tells the terminal's mode whether the program is to be sent mouse reports
+// (the escape sequences that ask for them are the screen's). On Windows the
+// console's own selection (quick-edit mode) would take the mouse away, so
+// tty_raw_enter switches it off and this puts it back as it was found when
+// `reporting` is false; with it true it stays off. Call it after
+// tty_raw_enter; the settings put back by tty_raw_leave, or if the program
+// dies, are those from before either. Does nothing on POSIX systems.
+MUST_CHECK Status tty_set_mouse(TtyState *state, bool reporting, Err *err);
+
+// --- Suspending ----------------------------------------------------------------
+
+// Whether tty_suspend can do anything here: not on Windows, which has no job
+// control.
+bool tty_can_suspend(void);
+
+// Stops the process, as a shell's Ctrl-Z would, and returns when it is
+// continued (`fg`). The caller puts the terminal back as it found it first
+// (tty_raw_leave) and sets it up again afterwards: nothing is done to it
+// here. CX_ERR_UNSUPPORTED, doing nothing, where tty_can_suspend is false;
+// CX_ERR_IO if the signal could not be sent.
+MUST_CHECK Status tty_suspend(void);
 
 // --- If the program dies -------------------------------------------------------
 //

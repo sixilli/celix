@@ -59,7 +59,9 @@ const Diagnostic *diagnostics_at(const Diagnostics *d, isize pos);
 const Diagnostic *diagnostics_next(const Diagnostics *d, isize pos, bool backward);
 // The most severe of the diagnostics on the lines from `from` to `to` (byte
 // offsets of the starts of the first and of the line after the last):
-// those that start there. DIAGNOSTIC_SEVERITY_COUNT if none do.
+// those that start there. DIAGNOSTIC_SEVERITY_COUNT if none do. Binary
+// search over the items, which are kept sorted by start (diagnostics_set
+// sorts them, diagnostics_map preserves the order).
 DiagnosticSeverity diagnostics_worst_in(const Diagnostics *d, isize from, isize to);
 
 #endif

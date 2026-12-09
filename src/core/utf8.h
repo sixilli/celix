@@ -36,11 +36,6 @@ MUST_CHECK Status utf8_encode(u32 codepoint, u8 out[UTF8_MAX_BYTES], isize *out_
 // Requires 0 < at <= s.len.
 isize utf8_prev(Str s, isize at);
 
-// Appends `codepoint` to the `*len` bytes already in `buf`, which holds
-// `cap`. False, and nothing changes, if it does not fit or is not a code
-// point. For small fixed buffers that are typed into.
-bool utf8_append(u8 *buf, isize cap, isize *len, u32 codepoint);
-
 bool utf8_is_valid(Str s);
 
 // Number of code points, counting each ill-formed sequence as one.

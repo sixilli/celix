@@ -27,7 +27,7 @@ Range cursor_move(Rope text, Range r, isize pos, bool extend);
 
 // A range with something in it: an empty range becomes the character after
 // it (nothing can be done at the very end of the text, where it stays
-// empty). Other ranges are returned unchanged.
+// empty), keeping its goal. Other ranges are returned unchanged.
 Range cursor_widen(Rope text, Range r);
 
 #endif

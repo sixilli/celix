@@ -21,7 +21,14 @@ static const ScopeName NAMES[] = {
     {S_INIT("function.builtin"), SCOPE_FUNCTION_BUILTIN},
     {S_INIT("function.special"), SCOPE_FUNCTION_SPECIAL},
     {S_INIT("function.macro"), SCOPE_FUNCTION_SPECIAL},
+    {S_INIT("method"), SCOPE_FUNCTION},
     {S_INIT("keyword"), SCOPE_KEYWORD},
+    {S_INIT("conditional"), SCOPE_KEYWORD},
+    {S_INIT("repeat"), SCOPE_KEYWORD},
+    {S_INIT("preproc"), SCOPE_KEYWORD},
+    {S_INIT("import"), SCOPE_KEYWORD},
+    {S_INIT("include"), SCOPE_KEYWORD},
+    {S_INIT("exception"), SCOPE_KEYWORD},
     {S_INIT("label"), SCOPE_LABEL},
     {S_INIT("module"), SCOPE_MODULE},
     {S_INIT("namespace"), SCOPE_MODULE},
@@ -30,6 +37,7 @@ static const ScopeName NAMES[] = {
     {S_INIT("constant.numeric"), SCOPE_NUMBER},
     {S_INIT("operator"), SCOPE_OPERATOR},
     {S_INIT("property"), SCOPE_PROPERTY},
+    {S_INIT("field"), SCOPE_PROPERTY},
     {S_INIT("variable.member"), SCOPE_PROPERTY},
     {S_INIT("variable.other.member"), SCOPE_PROPERTY},
     {S_INIT("punctuation"), SCOPE_PUNCTUATION},
@@ -43,6 +51,7 @@ static const ScopeName NAMES[] = {
     {S_INIT("variable"), SCOPE_VARIABLE},
     {S_INIT("variable.builtin"), SCOPE_VARIABLE_BUILTIN},
     {S_INIT("variable.parameter"), SCOPE_VARIABLE_PARAMETER},
+    {S_INIT("parameter"), SCOPE_VARIABLE_PARAMETER},
 };
 
 Scope scope_from_exact_name(Str name) {

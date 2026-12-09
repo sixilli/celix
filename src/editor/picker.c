@@ -16,6 +16,8 @@
 // best PICKER_SORT_TOP are (see put_in_order).
 #define PICKER_SORT_ALL 20000
 #define PICKER_SORT_TOP 2000
+// Drawn in place of what an item is cut by at its start.
+#define PICKER_ELLIPSIS "\xE2\x80\xA6"
 // The clock is looked at once in this many items, plus one.
 #define PICKER_CLOCK_MASK 255
 
@@ -29,6 +31,7 @@ Status picker_begin(Picker *p, const char *title, PickerAcceptFn accept) {
     p->title = title;
     p->accept = accept;
     p->filtered_len = -1;
+    line_edit_init(&p->query, p->query_buf, PICKER_QUERY_MAX);
     return CX_OK;
 }
 
@@ -143,14 +146,14 @@ static Status put_in_order(Arena *scratch, PickerMatch *matches, isize count) {
 }
 
 bool picker_is_matching(const Picker *p) {
-    return p->working || p->filtered_len != p->query_len || p->filtered_count != p->count ||
-           (p->query_len != 0 && memcmp(p->filtered, p->query, (usize)p->query_len) != 0);
+    return p->working || p->filtered_len != p->query.len || p->filtered_count != p->count ||
+           (p->query.len != 0 && memcmp(p->filtered, p->query.buf, (usize)p->query.len) != 0);
 }
 
 // Sets out to make a new list of matches, for the query as it now is,
 // beside the one there is.
 static Status begin_work(Picker *p) {
-    Str query = {p->query, p->query_len};
+    Str query = line_edit_text(&p->query);
     Str filtered = {p->filtered, p->filtered_len > 0 ? p->filtered_len : 0};
     // If the query only grew, whatever matches it matched before: each of
     // its words is an old word, an old word with more on the end, or new.
@@ -163,8 +166,8 @@ static Status begin_work(Picker *p) {
     p->work = NULL;
     p->work_count = 0;
     p->work_cap = 0;
-    memcpy(p->work_query, p->query, (usize)p->query_len);
-    p->work_query_len = p->query_len;
+    memcpy(p->work_query, query.ptr, (usize)query.len);
+    p->work_query_len = query.len;
     p->work_same_query = narrowing && query.len == filtered.len;
     p->work_old_at = narrowing ? 0 : p->match_count; // from the old matches, or not
     p->work_item_at = narrowing ? p->filtered_count : 0;
@@ -216,8 +219,8 @@ Status picker_filter_for(Picker *p, u64 budget_ns, bool *out_done) {
         }
         // Work begun for a query that has since changed is thrown away:
         // the list it was being made from is still whole.
-        if (p->working && (p->work_query_len != p->query_len ||
-                           memcmp(p->work_query, p->query, (usize)p->query_len) != 0)) {
+        if (p->working && (p->work_query_len != p->query.len ||
+                           memcmp(p->work_query, p->query.buf, (usize)p->query.len) != 0)) {
             p->working = false;
         }
         if (!p->working) TRY(begin_work(p));
@@ -288,7 +291,7 @@ static Status draw_item(const Picker *p, const Theme *theme, Arena *scratch, Gri
     Style base = selected ? theme->picker_selected : theme->text;
     Style hit = base;
     Str terms[PICKER_MAX_TERMS];
-    isize term_count = split_terms(p->query, p->query_len, terms), t, i, at = 0;
+    isize term_count = split_terms(p->query.buf, p->query.len, terms), t, i, at = 0;
     ArenaMark mark = arena_mark(scratch);
     bool *marked = NULL;
     i32 column = 0;
@@ -303,6 +306,12 @@ static Status draw_item(const Picker *p, const Theme *theme, Arena *scratch, Gri
         isize positions[FUZZY_PATTERN_MAX];
         if (!fuzzy_positions(scratch, terms[t], item->text, positions)) continue;
         for (i = 0; i < terms[t].len; i++) marked[positions[i]] = true;
+    }
+    if (p->cut_left && grapheme_str_width(item->text) > width) {
+        Str tail = grapheme_fit_tail(item->text, width - 1);
+        at = item->text.len - tail.len;
+        TRY(grid_put_cluster(g, x, y, S(PICKER_ELLIPSIS), 1, base));
+        column = 1;
     }
     while (at < item->text.len && column < width) {
         isize next = grapheme_next(item->text, at);
@@ -323,9 +332,9 @@ Status picker_render(Picker *p, const Theme *theme, Arena *scratch, Grid *g, i32
                      i32 width, i32 height, ViewCursor *out_cursor) {
     Style border = theme->picker_border;
     Str bar = S("\xE2\x94\x82"); // a vertical line
-    isize rows = picker_list_rows(height), row;
+    isize rows = picker_list_rows(height), row, column;
     StrBuf counts;
-    i32 inner = width - 4, used = 0, i;
+    i32 inner = width - 4, i;
 
     *out_cursor = (ViewCursor){0, 0, false};
     if (width < 8 || height < PICKER_FRAME_ROWS + 1) return CX_OK; // no room to draw one
@@ -356,10 +365,11 @@ Status picker_render(Picker *p, const Theme *theme, Arena *scratch, Grid *g, i32
         TRY(grid_put_cluster(g, x + width - 1, y + i, bar, 1, border));
     }
 
-    // The query, with the cursor after it.
-    TRY(grid_put_text_within(g, x + 2, y + 1, inner, (Str){p->query, p->query_len}, theme->text,
-                             &used));
-    *out_cursor = (ViewCursor){x + 2 + (used < inner ? used : inner - 1), y + 1, true};
+    column = line_edit_fit(&p->query, inner);
+    TRY(grid_put_text_within(g, x + 2, y + 1, inner,
+                             (Str){p->query.buf + p->query.scroll, p->query.len - p->query.scroll},
+                             theme->text, NULL));
+    *out_cursor = (ViewCursor){x + 2 + (i32)column, y + 1, true};
 
     for (row = 0; row < rows && p->top + row < p->match_count; row++) {
         const PickerItem *item = &p->items[p->matches[p->top + row].item];

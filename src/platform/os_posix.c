@@ -131,6 +131,14 @@ i64 os_process_id(void) {
     return (i64)getpid();
 }
 
+Status os_args(Arena *a, int *argc, char ***argv, Err *err) {
+    (void)a;
+    (void)argc;
+    (void)argv;
+    (void)err;
+    return CX_OK;
+}
+
 Status os_cwd(Arena *a, Str *out) {
     usize cap = 512;
     *out = (Str){0};
@@ -198,9 +206,13 @@ void os_crash_for_testing(void) {
     (void)failed;
 }
 
+Status os_home_dir(Arena *a, Str *out) {
+    return os_env_get(a, S("HOME"), out);
+}
+
 Status os_config_dir(Arena *a, Str *out) {
     Str home;
     if (os_env_get(a, S("XDG_CONFIG_HOME"), out) == CX_OK) return CX_OK;
-    TRY(os_env_get(a, S("HOME"), &home));
+    TRY(os_home_dir(a, &home));
     return str_concat(a, home, S("/.config"), out);
 }

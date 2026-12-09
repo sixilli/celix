@@ -307,44 +307,104 @@ static void compile(GrammarInstall *g) {
     run(g, "the compiler", args, n, g->grammar_dir, PHASE_QUERIES);
 }
 
-// Puts the grammar's own highlight query where the editor looks, unless
-// one is there: a query the user has put in place, or changed, is theirs.
+// Writes a query file of the language into `dir`, with a copy of what was
+// written beside it (`name`.installed). A file that is there is replaced
+// only if it is still exactly that copy: one the user has put in place or
+// changed is theirs, and so is one that no earlier install left a copy of.
+static Status put_query(GrammarInstall *g, Str dir, Str name, Str text, Err *err) {
+    ArenaMark mark = arena_mark(&g->arena);
+    Str to, copy = {0}, copy_name = {0}, have = {0}, kept = {0};
+    Status st;
+    int i;
+
+    st = path_join(&g->arena, dir, name, &to);
+    if (st == CX_OK) st = str_concat(&g->arena, name, S(".installed"), &copy_name);
+    if (st == CX_OK) st = path_join(&g->arena, dir, copy_name, &copy);
+    if (st != CX_OK) goto done;
+    if (file_exists(&g->arena, to)) {
+        if (!file_exists(&g->arena, copy)) goto done;
+        st = file_read_all(&g->arena, to, QUERY_MAX_BYTES, &have, err);
+        if (st == CX_OK) st = file_read_all(&g->arena, copy, QUERY_MAX_BYTES, &kept, err);
+        if (st != CX_OK || !str_eq(have, kept) || str_eq(have, text)) goto done;
+    }
+    for (i = 0; i < 2 && st == CX_OK; i++) {
+        File file = {0};
+        st = file_open(&g->arena, i == 0 ? to : copy, FILE_CREATE, &file, err);
+        if (st == CX_OK) {
+            st = file_write(&file, text);
+            file_close(&file);
+        }
+    }
+done:
+    arena_rewind(mark);
+    return st;
+}
+
+// Puts the query files of the grammar's repository where the editor looks:
+// every "*.scm" in its queries directory, which is beside the grammar or,
+// for a repository of several grammars, at its top. The "highlights-*.scm"
+// files (a grammar's JSX or parameter queries) are added to the end of
+// highlights.scm, in the order of their names, since that is the one the
+// editor reads. See put_query for what is replaced.
 static void copy_queries(GrammarInstall *g) {
     const Language *language = g->language;
     Str name = {(const u8 *)language->name, (isize)strlen(language->name)};
-    Str from = {0}, queries = {0}, dir = {0}, to = {0}, text = {0};
-    File file = {0};
+    Str from = {0}, queries = {0}, dir = {0}, highlights = {0};
+    DirList list = {0};
     Err err = {0};
     Status st;
+    isize i, j, wanted = 0;
+    int pass;
 
     g->phase = PHASE_DONE;
     st = path_join(&g->arena, g->runtime, S("queries"), &queries);
     if (st == CX_OK) st = path_join(&g->arena, queries, name, &dir);
-    if (st == CX_OK) st = path_join(&g->arena, dir, S("highlights.scm"), &to);
-    // Beside the grammar, or for a repository of several grammars, at its top.
-    if (st == CX_OK) st = path_join(&g->arena, g->grammar_dir, S("queries/highlights.scm"), &from);
-    if (st == CX_OK && !file_exists(&g->arena, from)) {
-        st = path_join(&g->arena, g->source_dir, S("queries/highlights.scm"), &from);
+    if (st == CX_OK) st = path_join(&g->arena, g->grammar_dir, S("queries"), &from);
+    if (st == CX_OK && !dir_exists(&g->arena, from)) {
+        st = path_join(&g->arena, g->source_dir, S("queries"), &from);
+    }
+    if (st == CX_OK && dir_exists(&g->arena, from)) st = dir_read(&g->arena, from, &list, &err);
+    for (i = 0; st == CX_OK && i < list.len; i++) {
+        wanted += !list.items[i].is_dir && str_eq(path_extension(list.items[i].name), S("scm"));
+    }
+    if (st == CX_OK && wanted > 0) {
+        st = ensure_dir(g, queries);
+        if (st == CX_OK) st = ensure_dir(g, dir);
+    }
+    for (i = 1; st == CX_OK && i < list.len; i++) {
+        DirEntry entry = list.items[i];
+        for (j = i; j > 0 && str_compare(list.items[j - 1].name, entry.name) > 0; j--) {
+            list.items[j] = list.items[j - 1];
+        }
+        list.items[j] = entry;
+    }
+    for (pass = 0; st == CX_OK && wanted > 0 && pass < 2; pass++) {
+        for (i = 0; st == CX_OK && i < list.len; i++) {
+            Str entry = list.items[i].name, path = {0}, text = {0};
+            bool extra = str_starts_with(entry, S("highlights-"));
+            if (list.items[i].is_dir || !str_eq(path_extension(entry), S("scm"))) continue;
+            if (extra != (pass == 1)) continue;
+            st = path_join(&g->arena, from, entry, &path);
+            if (st == CX_OK) st = file_read_all(&g->arena, path, QUERY_MAX_BYTES, &text, &err);
+            if (st != CX_OK) break;
+            if (extra && highlights.len == 0) {
+                highlights = text;
+            } else if (extra) {
+                Str parts[3] = {highlights, S("\n"), text};
+                st = str_join(&g->arena, parts, 3, S(""), &highlights);
+            } else if (str_eq(entry, S("highlights.scm"))) {
+                highlights = text;
+            } else {
+                st = put_query(g, dir, entry, text, &err);
+            }
+        }
+    }
+    if (st == CX_OK && highlights.len > 0) {
+        st = put_query(g, dir, S("highlights.scm"), highlights, &err);
     }
     if (st != CX_OK) {
-        finish(g, st, "%s: out of memory", language->name);
-        return;
-    }
-    if (file_exists(&g->arena, to) || !file_exists(&g->arena, from)) {
-        advance(g);
-        return;
-    }
-    st = ensure_dir(g, queries);
-    if (st == CX_OK) st = ensure_dir(g, dir);
-    if (st == CX_OK) st = file_read_all(&g->arena, from, QUERY_MAX_BYTES, &text, &err);
-    if (st == CX_OK) st = file_open(&g->arena, to, FILE_CREATE, &file, &err);
-    if (st == CX_OK) {
-        st = file_write(&file, text);
-        file_close(&file);
-    }
-    if (st != CX_OK) {
-        finish(g, st, "%s: built, but its highlight query could not be put in place: %s",
-               language->name, err.msg[0] ? err.msg : status_name(st));
+        finish(g, st, "%s: built, but its queries could not be put in place: %s", language->name,
+               err.msg[0] ? err.msg : status_name(st));
         return;
     }
     advance(g);

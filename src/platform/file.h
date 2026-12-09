@@ -33,8 +33,16 @@ MUST_CHECK Status file_open(Arena *scratch, Str path, FileMode mode, File *out, 
 // Safe on a file that is not open.
 void file_close(File *f);
 
-// Reads up to `cap` bytes. `*out_len` is 0 at the end of the file.
+// Reads up to `cap` bytes. `*out_len` is 0 at the end of the file (of a
+// pipe, when the other end is closed).
 MUST_CHECK Status file_read(File *f, u8 *buf, isize cap, isize *out_len);
+
+// Standard input as a file to read from. Closing it closes standard input.
+void file_stdin(File *out);
+
+// Reads what is left of `f` into `a`, which gets nothing on failure.
+// CX_ERR_OVERFLOW if it is longer than `max_bytes`.
+MUST_CHECK Status file_read_to_end(Arena *a, File *f, isize max_bytes, Str *out);
 // Writes all of `bytes`.
 MUST_CHECK Status file_write(File *f, Str bytes);
 // Asks the operating system to put what has been written on the disk.

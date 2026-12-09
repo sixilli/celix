@@ -1,6 +1,8 @@
 // Several documents open at once.
+#include "core/path.h"
 #include "core/str.h"
 #include "platform/file.h"
+#include "platform/os.h"
 
 #include "editor_fixture.h"
 
@@ -21,7 +23,8 @@ static bool on_disk(Fixture *f, const char *path, const char *want) {
 static bool showing(Fixture *f, const char *path, isize count) {
     Str want = {(const u8 *)path, (isize)strlen(path)};
     bool ok = str_eq(f->ed.doc->path, want) && f->ed.buffer_count == count &&
-              f->ed.doc == &f->ed.buffer->doc && f->ed.view == &f->ed.buffer->view;
+              f->ed.doc == &f->ed.buffer->doc && f->ed.window->buffer == f->ed.buffer &&
+              f->ed.view == &f->ed.window->view;
     if (!ok) {
         fprintf(stderr, "  showing \"%.*s\", %d buffers\n", (int)f->ed.doc->path.len,
                 (const char *)f->ed.doc->path.ptr, (int)f->ed.buffer_count);
@@ -40,7 +43,7 @@ static void test_open_and_switch(void) {
     CHECK(test_write_file(&f.check, S(FILE_B), S("beta\n")));
 
     // One buffer to begin with: a scratch one, with nothing to go back to.
-    CHECK(showing(&f, "", 1) && f.ed.last_buffer == NULL);
+    CHECK(showing(&f, "", 1) && f.ed.window->last_buffer == NULL);
     press(&f, "g a");
     CHECK(f.ed.message_is_error && message_text(&f, "No other buffer"));
     press(&f, "g n g p");
@@ -134,7 +137,7 @@ static void test_close_and_quit(void) {
     command(&f, "o " FILE_B);
     press(&f, "g a");
     command(&f, "bc!");
-    CHECK(showing(&f, FILE_B, 1) && f.ed.last_buffer == NULL);
+    CHECK(showing(&f, FILE_B, 1) && f.ed.window->last_buffer == NULL);
     // Closing the only buffer leaves a scratch one.
     command(&f, "buffer-close");
     CHECK(showing(&f, "", 1) && text_is(&f, ""));
@@ -144,7 +147,7 @@ static void test_close_and_quit(void) {
     command(&f, "o " FILE_A);
     command(&f, "o " FILE_B);
     CHECK(editor_show_buffer(&f.ed, f.ed.buffers[0]) == CX_OK);
-    f.ed.last_buffer = NULL;
+    f.ed.window->last_buffer = NULL;
     command(&f, "bc");
     CHECK(showing(&f, FILE_B, 1));
 
@@ -178,6 +181,31 @@ static void test_close_and_quit(void) {
     press(&f, "i y esc");
     command(&f, "qa!");
     CHECK(f.ed.quit);
+
+    // Closing the others: refused while any has unsaved changes, naming
+    // them but not the buffer shown.
+    f.ed.quit = false;
+    command(&f, "w");
+    CHECK(editor_show_buffer(&f.ed, f.ed.buffers[0]) == CX_OK);
+    press(&f, "i z esc");
+    CHECK(editor_show_buffer(&f.ed, f.ed.buffers[2]) == CX_OK);
+    command(&f, "bco");
+    CHECK(f.ed.buffer_count == 3 && f.ed.message_is_error);
+    CHECK(message_text(&f, "Unsaved changes in 1 buffer (" FILE_B "): add ! to close them anyway"));
+    command(&f, "bco!");
+    CHECK(showing(&f, FILE_NEW, 1));
+    command(&f, "o " FILE_A);
+    command(&f, "buffer-close-others");
+    CHECK(showing(&f, FILE_A, 1));
+
+    // "~" is the home directory.
+    {
+        Str home, want;
+        CHECK(os_home_dir(f.ed.scratch, &home) == CX_OK);
+        CHECK(path_join(f.ed.scratch, home, S("celix_test_home.txt"), &want) == CX_OK);
+        command(&f, "o ~/celix_test_home.txt");
+        CHECK(str_eq(f.ed.doc->path, want) && f.ed.buffer_count == 2);
+    }
 
     remove_files(&f);
     fixture_end(&f);
@@ -366,6 +394,27 @@ static void test_switch_while_inserting(void) {
     fixture_end(&f);
 }
 
+// The window shows a buffer it comes back to scrolled as it left it.
+static void test_view_kept_per_buffer(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    isize top;
+    int i;
+    if (!fixture_start(&f)) return;
+    editor_resize(&f.ed, 80, 8);
+    press(&f, "i");
+    for (i = 0; i < 30; i++) type(&f, "line\n");
+    press(&f, "esc");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line > 0);
+    top = f.ed.view->top_line;
+    command(&f, "new");
+    CHECK(f.ed.view->top_line == 0);
+    press(&f, "g a");
+    CHECK(f.ed.view->top_line == top);
+    fixture_end(&f);
+}
+
 // The row of buffers' names at the top: when it is shown, what it says, and
 // that the text and its cursor move down a row under it.
 static void test_bufferline(void) {
@@ -442,11 +491,116 @@ static void test_bufferline(void) {
     fixture_end(&f);
 }
 
+// Closing a buffer by the name the buffer line gives it, or its path.
+static void test_close_by_name(void) {
+    static Fixture f; // too big for the stack
+    if (!fixture_start(&f)) return;
+    remove_files(&f);
+    CHECK(test_write_file(&f.check, S(FILE_A), S("alpha\n")));
+    CHECK(test_write_file(&f.check, S(FILE_B), S("beta\n")));
+    command(&f, "o " FILE_A);
+    command(&f, "o " FILE_B);
+
+    command(&f, "bc nothing");
+    CHECK(f.ed.message_is_error && message_text(&f, "no buffer called 'nothing'"));
+    CHECK(f.ed.buffer_count == 2);
+
+    command(&f, "o " FILE_A);
+    press(&f, "i x esc");
+    command(&f, "o " FILE_B);
+    command(&f, "bc " FILE_A);
+    CHECK(f.ed.message_is_error && message_text(&f, "Unsaved changes in " FILE_A));
+    CHECK(f.ed.buffer_count == 2);
+    command(&f, "bc! ./" FILE_A);
+    CHECK(f.ed.buffer_count == 1 && showing(&f, FILE_B, 1));
+
+    command(&f, "o " FILE_A);
+    command(&f, "bc " FILE_B);
+    CHECK(f.ed.buffer_count == 1 && showing(&f, FILE_A, 1));
+    remove_files(&f);
+    fixture_end(&f);
+}
+
+// What cannot be opened says why, and one that cannot does not change what is shown.
+static void test_open_problems(void) {
+    static Fixture f; // too big for the stack
+    Err err = {0};
+    isize i;
+    if (!fixture_start(&f)) return;
+    remove_files(&f);
+
+    CHECK(editor_open(&f.ed, S("."), &err) == CX_ERR_IS_DIR && strstr(err.msg, "is a directory"));
+    CHECK(f.ed.buffer_count == 1 && f.ed.doc->path.len == 0);
+
+    CHECK(editor_open(&f.ed, S("celix_no_such_dir/x.txt"), &err) == CX_OK);
+    CHECK(f.ed.message_level == MESSAGE_WARNING && message_text(&f, "celix_no_such_dir does not exist"));
+    CHECK(f.ed.buffer_count == 1 && f.ed.doc->path.len > 0);
+
+    if (CX_BACKSLASH_IS_SEP) {
+        CHECK(editor_open(&f.ed, S("bad<name"), &err) == CX_ERR_BAD_NAME);
+        CHECK(f.ed.buffer_count == 1);
+    }
+
+    for (i = f.ed.buffer_count; i < EDITOR_BUFFERS_MAX; i++) CHECK(editor_new_buffer(&f.ed) == CX_OK);
+    CHECK(editor_open(&f.ed, S(FILE_A), &err) == CX_ERR_OVERFLOW && strstr(err.msg, "1024"));
+    fixture_end(&f);
+}
+
+// The cursor goes where it was asked to, and text with no file is unsaved text.
+static void test_open_at_and_text(void) {
+    static Fixture f; // too big for the stack
+    Err err = {0};
+    if (!fixture_start(&f)) return;
+    remove_files(&f);
+    CHECK(test_write_file(&f.check, S(FILE_A), S("alpha\nline two\nthird\n")));
+
+    CHECK(editor_open_at(&f.ed, S(FILE_A), 2, 3, &err) == CX_OK);
+    CHECK(sel_is(&f, "8-9"));
+    CHECK(editor_open_at(&f.ed, S(FILE_A), 99, 0, &err) == CX_OK && sel_is(&f, "21-21"));
+
+    CHECK(editor_open_text(&f.ed, S("x\ny\n"), &err) == CX_OK);
+    CHECK(f.ed.doc->path.len == 0 && text_is(&f, "x\ny\n") &&document_is_modified(f.ed.doc));
+    CHECK(sel_is(&f, "0-0") && f.ed.buffer_count == 2);
+    remove_files(&f);
+    fixture_end(&f);
+}
+
+// :cd and :pwd; a buffer's relative name becomes a full path, so that it
+// is still the same file.
+static void test_change_directory(void) {
+    static Fixture f; // too big for the stack
+    Str before, wanted, now;
+    char *shown = NULL;
+
+    if (!fixture_start(&f)) return;
+    CHECK(os_cwd(&f.check, &before) == CX_OK);
+    command(&f, "o celix_cd_probe.txt");
+    CHECK(path_join(&f.check, before, S("celix_cd_probe.txt"), &wanted) == CX_OK);
+
+    command(&f, "cd celix-no-such-directory");
+    CHECK(f.ed.message_is_error && message_text(&f, "cannot change directory"));
+    CHECK(str_eq(f.ed.doc->path, S("celix_cd_probe.txt")));
+
+    command(&f, "cd ..");
+    CHECK(!f.ed.message_is_error && str_eq(f.ed.doc->path, wanted));
+    CHECK(!document_is_modified(f.ed.doc));
+    command(&f, "pwd");
+    CHECK(os_cwd(&f.check, &now) == CX_OK && str_to_cstr(&f.check, now, &shown) == CX_OK);
+    CHECK(!str_eq(now, before) && message_text(&f, shown));
+    CHECK(os_chdir(&f.check, before, &(Err){0}) == CX_OK);
+    fixture_end(&f);
+}
+
 void test_buffers(void) {
+    test_change_directory();
     test_open_and_switch();
     test_close_and_quit();
     test_write_guards();
     test_update_reload_read_only();
     test_switch_while_inserting();
+    test_view_kept_per_buffer();
     test_bufferline();
+    test_close_by_name();
+    test_open_problems();
+    test_open_at_and_text();
 }

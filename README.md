@@ -201,8 +201,10 @@ repository or are written here, never from Helix (see Licensing).
   commit therefore does not update its query.
 - **One install at a time in the editor**; from a shell, one after
   another, not side by side.
-- **Languages are told apart by file extension only**: no shebang lines,
-  no file names such as `Makefile`.
+- **Languages are told apart** by a whole file name, then the extension
+  (exact case first, then any case), then the interpreter named on a
+  `#!` first line: `file-names`, `file-types` and `shebangs` in
+  `languages.toml`.
 - **Markdown is not in the list**: its grammar is two grammars that work
   together, which needs nested languages.
 - **Nothing checks what was fetched** beyond git's own check that it is
@@ -310,8 +312,11 @@ first-class feature and not a layer added on top.
 - A binding in `config.toml` can map a key or a key sequence to: a command;
   a typed command with arguments (`:write`, `:set ...`); a list of commands
   run in order; a nested table of further keys (a custom minor mode); a
-  macro of raw keys; or a command registered by a plugin. It can also unbind
-  a default.
+  macro of raw keys, written `"@j j d"` (pressed as if typed; in a list it
+  can only be last); or a command registered by a plugin. It can also unbind
+  a default. A binding that makes others unreachable is reported, and
+  stands; `:config-problems` lists what was reported, and `enter` on one
+  opens the file at that line.
 - User bindings are merged over the defaults per mode, key by key, so
   changing one key does not mean restating the rest.
 - One documented key notation (`C-x`, `A-left`, `S-tab`, `space`, ...) is
@@ -377,7 +382,10 @@ Selection first, as in Helix and Kakoune: select something, then act on it.
 
 A register is a named place for text, named by one character. `"` followed
 by a name chooses the register for the next command: `"ay` yanks into `a`,
-`"ap` pastes from it. In insert mode `C-r` and a name inserts one.
+`"ap` pastes from it. In insert mode `C-r` and a name inserts one; on the
+command line and in a picker it inserts the register's first value, up to
+its first line break. While a name is awaited the registers that hold
+something are listed, as `:reg` lists them.
 
 - A register holds a list: one value per selection when it was written.
   Pasting gives each selection its own value, repeating the last if there
@@ -396,6 +404,7 @@ by a name chooses the register for the next command: `"ay` yanks into `a`,
   | `%` | Read-only: the document's file name |
   | `#` | Read-only: 1, 2, 3... one per selection |
   | `.` | Read-only: the selected text |
+  | `:` | Read-only: the last command line run |
   | `@` | Where a macro is recorded when no register is chosen |
 
 - The clipboard holds one piece of text, so several values are joined with
@@ -407,7 +416,9 @@ by a name chooses the register for the next command: `"ay` yanks into `a`,
   and with none, `+` and `*` behave as ordinary registers.
 - A helper program that hangs is given two seconds and then killed; the
   editor never waits longer on the clipboard.
-- Line endings are passed through as they are in both directions.
+- Text put into a document, from a register, the clipboard or the
+  terminal's paste, takes the document's line ending. Text going out to
+  the clipboard is as it was yanked.
 
 ### Default keys
 
@@ -458,6 +469,117 @@ again, exactly as if typed.
 - A macro may use `.`. A macro may not replay a macro: one that replayed
   itself would never end.
 - Pasted text is not part of what is recorded.
+
+### Indentation
+
+```toml
+[editor]
+indent = 0   # the default: one level is a tab; 1 to 16 makes it that many spaces
+```
+
+- `tab` in insert mode and `>` add one level; `<` removes one.
+- A new line (`enter`, `o`, `O`) starts with the indentation of the line it
+  was opened from, and one level more after an opening bracket.
+- `backspace` in indentation made of spaces goes back to the previous
+  stop.
+- A file's own indentation is detected when it is read and used for that
+  buffer in place of `indent`; `:indent-style tabs` or `:indent-style 4`
+  sets it for the buffer by hand.
+- `S-tab` in insert mode removes one level.
+
+### Auto-pairs
+
+```toml
+[editor]
+auto-pairs = true   # the default
+```
+
+- Typing `(`, `[`, `{`, a quote or a backtick in insert mode also inserts
+  its closer, when what follows is the end of the text, blank, or a
+  closing bracket. A quote straight after a word character stays single.
+- Typing a closer that is already the next character moves over it;
+  `backspace` between an empty pair removes both.
+- Pasted text is never paired.
+
+### What is drawn over the text
+
+```toml
+[editor]
+cursorline = false    # the default; true draws the cursor's line in ui.cursorline
+rulers = [80, 100]    # columns drawn in ui.virtual.ruler; none by default, at most 8
+true-color = false    # the default; true sends 24-bit colour whatever the terminal says
+cursor-shape-normal = "block"   # or "underline", "bar"
+cursor-shape-insert = "bar"
+cursor-shape-select = "block"
+search-highlight = true   # the default: every match of the last search is drawn
+whitespace = "none"       # or "all", or "trailing": blanks drawn as marks
+indent-guides = false     # the default; true draws a line at each indent level
+mouse = true              # the default; false leaves the mouse to the terminal
+escape-delay = 25         # milliseconds a lone ESC waits for the rest of a sequence
+file-picker-show-hidden = false   # the default; true lists hidden files too
+soft-wrap = false         # the default; true continues long lines on the next row
+```
+
+- The bracket that pairs with the one under the cursor is drawn in
+  `ui.cursor.match`, and every match of the last search on screen in
+  `ui.search.match`.
+- A control character is drawn as its control picture, any other character
+  with no width of its own as a dotted circle, and bytes that are not
+  UTF-8 as U+FFFD, in `ui.virtual.control`. Each takes one column.
+- A line that runs off the view is marked `<` in the gutter or `>` at the
+  right edge, in `ui.virtual.overflow`.
+- While a command waits for a character (`r`, `f`, `"`), the cursor is an
+  underline.
+- Colour depth comes from `COLORTERM` and `TERM`: terminals known to draw
+  24-bit colour get it by name, `linux`, `vt100` and `ansi` get 16
+  colours, `dumb` none, and anything else 256. Where a background would be
+  lost at 16 colours or none, reverse video is used instead.
+- `:nohlsearch` (`:noh`), or `esc` in normal mode, hides the search matches
+  until the next search command.
+- `whitespace` draws a space as `·`, a tab as `→` and, with `"all"`, a line
+  break as `⏎`, in `ui.virtual.whitespace`. Indent guides are drawn in
+  `ui.virtual.indent-guide`, and continue through blank lines inside a
+  block.
+- The mouse: the wheel scrolls three lines, a click places the cursor, a
+  drag selects, and a click on a name in the buffer line shows that
+  buffer. A click in another window makes it the one edited; the wheel
+  scrolls the window under the pointer. `:set mouse` takes effect at once.
+- A document has a line ending, that of its file's first line break (a
+  new one has the system's), and every line break a command writes is
+  that one. The status line says `CRLF` when it is. `:line-ending lf` or
+  `crlf` changes it, rewriting the line breaks there are as one undo step.
+- Windows: `C-w v` and `C-w s` (`:vsplit`, `:hsplit`) split the window,
+  beside or below; the new one shows the same buffer with a selection of
+  its own. `C-w w` goes round them, `C-w h j k l` or the arrows go to the
+  one on that side, `C-w q` closes one and `C-w o` all the others.
+  `space w` is the same prefix. `:q` closes a window and quits only in
+  the last; `:qa` always quits. Closing a buffer closes the other windows
+  showing it. Windows share their row or column equally. `C-w H J K L`
+  swap the window with the one on that side. `:vsplit path`, `:hsplit
+  path`, `C-w f` and `C-w F` (the file under the cursor) open a file in a
+  new window; in a picker `C-v` and `C-s` open the choice in one;
+  `--vsplit` and `--hsplit` give each file named its own.
+- With `soft-wrap`, a line too long for its window goes on in the rows
+  below, broken after a space where one is near, each later row starting
+  with the line's indentation and `↪`. `j` and `k` still move by line;
+  `g j` and `g k` move by row. Scrolling counts rows, and nothing scrolls
+  sideways.
+- The file picker shows files as they are found.
+- `celix +N file` and `celix file:line:column` start there (the second
+  only when no file has the whole name); `--` ends the options. An
+  argument that cannot be opened does not stop the others: the first
+  failure is the message of the first frame. Text piped in
+  (`cmd | celix`, or `-` among the files) becomes an unsaved buffer, and
+  keys are read from the terminal.
+- After the first frame the terminal is asked whether it has synchronised
+  output and the kitty keyboard protocol; each is used once it says so.
+- `C-z` suspends celix where the system has job control (not on Windows).
+- With no clipboard program, `+` and `*` are yanked through the terminal
+  (OSC 52), which works over ssh; nothing can be pasted that way.
+- `:messages` lists the last 64 messages. A message does not replace a
+  more serious one still on the line.
+- The status line shows the path relative to the current directory, or
+  from `~`, and cuts it from the left when the row is short.
 
 ### Scrolling and line numbers
 
@@ -548,9 +670,15 @@ does; the typing, matching, scrolling, drawing and keys come with it.
   choose, `esc` to leave. Anything else typed goes into the query.
 - `space b` picks a buffer: the one shown before this one first.
 - `space f` picks a file of the project; `space F` one below the current
-  directory. Hidden files are left out, and so is whatever `.gitignore`
-  and `.ignore` files say, by git's rules for them. Links to directories
-  are not followed.
+  directory. Files open in a buffer come first. Hidden files are left out
+  unless `file-picker-show-hidden` is set or `A-h` is pressed in the
+  picker (`.git` never shows), and so is whatever `.gitignore` and
+  `.ignore` files say, by git's rules for them: those below, and inside a
+  repository those above up to its top, `.git/info/exclude` and the
+  user's `git/ignore`. Links to directories are not followed. A path too
+  long for the list is cut at its start.
+- In a picker `C-l` clears what was typed; in the buffer picker `C-x`
+  closes the buffer selected, unless it has unsaved changes.
 - **The project** is the nearest directory, going up from the current
   one, that holds `.git`, `.hg`, `.jj`, `.svn` or a `.celix` directory
   put there to say so; with none of those, the current directory.
@@ -727,8 +855,15 @@ tree-sitter, and is coloured from it.
 - **Lines of over 256 KB** are coloured for their first 256 KB.
 - **Documents of 2 GB or more** have no tree: tree-sitter counts in 32
   bits.
-- **File type is decided by the extension alone**, from
-  `languages.toml`. No shebang lines, no file names such as `Makefile`.
+- **File type is decided** from `languages.toml`: a file name, an
+  extension, or the interpreter of a `#!` line, in that order. A language
+  may also give `language-id` (what its server is told it is called) and
+  `indent = { tab-width, unit }`, used when the file's own indentation
+  cannot be told.
+- A query the grammar will not take whole loses the patterns at fault and
+  keeps the rest; `--health` names what was left out, and any condition
+  (`#name?`) celix does not know, whose patterns then draw nothing.
+  `#lua-match?` is read as `#match?`.
   `.h` is taken to be C.
 - **macOS is compile-checked only**, as elsewhere: loading a grammar there
   has not been run.
@@ -784,8 +919,14 @@ for the file picker, and global search (below).
 
 ### Global search
 
-`space /` asks for a pattern and looks for it in every file below the
-current directory, showing the lines that match in a picker.
+`space /` asks for a pattern and looks for it in every file of the
+project, showing the lines that match in a picker; `space .` looks below
+the current directory only.
+
+- The line may begin with `-F`, for a pattern taken literally, and with
+  `-g GLOB` (up to four) to keep to files matching it; `--` ends these.
+- Buffers with unsaved changes are searched as they are on disk, and the
+  picker says how many there are.
 
 - The looking is done by **ripgrep**, run as a child process. Without
   it the key says that ripgrep is needed and does nothing else.
@@ -1049,8 +1190,14 @@ selection = "#33415e"
   `function.builtin`, `type`, `constant`, `number`, `operator`,
   `punctuation`, `variable`, `property`, `label` and the rest). The
   editor's interface: `ui.text`, `ui.background`, `ui.selection`,
-  `ui.cursor`, `ui.cursor.primary`, `ui.linenr`, `ui.linenr.selected`,
-  `ui.past-end`, `ui.statusline`, `ui.statusline.mode`, `ui.message`,
+  `ui.cursor`, `ui.cursor.primary`, `ui.cursor.normal`,
+  `ui.cursor.select`, `ui.cursor.match`,
+  `ui.cursorline`, `ui.search.match`, `ui.virtual.ruler`,
+  `ui.virtual.control`, `ui.virtual.overflow`, `ui.virtual.whitespace`,
+  `ui.virtual.indent-guide`, `ui.linenr`,
+  `ui.linenr.selected`, `ui.past-end`, `ui.statusline`,
+  `ui.statusline.mode`, `ui.statusline.normal`, `ui.statusline.insert`,
+  `ui.statusline.select`, `ui.message`, `ui.message.warning`,
   `ui.message.error`, `ui.picker.border`, `ui.picker.selected`,
   `ui.picker.match`, `ui.popup.info` (the which-key box, and its keys
   with `ui.popup.info.key`), `ui.bufferline` (the buffer line, and its
@@ -1111,7 +1258,8 @@ selection = "#33415e"
   since nothing is drawn that finely. If the theme has no plain
   `keyword`, the built-in style for it stays.
 - **Helix's interface names that have no counterpart here** (`ui.menu`,
-  `ui.popup`, `ui.virtual`, the general `diagnostic`, and so on) are
+  `ui.popup`, other `ui.virtual` names, the general `diagnostic`, and so
+  on) are
   reported as unknown.
 - **Underline styles and colours** (curly, coloured) are not supported.
 

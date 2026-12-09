@@ -47,4 +47,11 @@ bool textobject_pair(Rope r, isize from, isize to, u32 open, u32 close, bool aro
 bool textobject_any_pair(Rope r, isize from, isize to, bool around, isize *out_from,
                          isize *out_to);
 
+// The partner of the bracket at `pos`, one of ( ) [ ] { } < >, found by
+// counting the brackets of its kind on the way. Only the bytes of
+// [from, to) are looked at, which bounds the cost on a large text: false,
+// and `*out` is `pos`, if `pos` is not a bracket within them or its partner
+// is not within them either.
+bool textobject_matching_bracket(Rope r, isize pos, isize from, isize to, isize *out);
+
 #endif

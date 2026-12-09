@@ -27,7 +27,8 @@ typedef struct Fixture {
 } Fixture;
 
 // Sets up the editor, 30 by 8, and records a failed check if it cannot. The
-// test returns when this is false; `fixture_end` is safe either way.
+// test returns when this is false; `fixture_end` is safe either way. The
+// first buffer's lines end in "\n" on every platform.
 static inline bool fixture_start(Fixture *f) {
     Err err = {0};
     memset(f, 0, sizeof *f);
@@ -35,6 +36,7 @@ static inline bool fixture_start(Fixture *f) {
                arena_init(&f->check, MB(64)) == CX_OK &&
                editor_init(&f->ed, &f->perm, &f->scratch, &err) == CX_OK;
     if (f->ready) editor_resize(&f->ed, 30, 8);
+    if (f->ready) f->ed.doc->line_ending = TEXT_LINE_ENDING_LF;
     CHECK(f->ready);
     return f->ready;
 }
@@ -107,11 +109,18 @@ static inline void type(Fixture *f, const char *text) {
 }
 
 // Starts an editor holding `text`, in normal mode with the cursor at the
-// top. False, with the failure recorded, if the editor cannot start.
+// top. False, with the failure recorded, if the editor cannot start. The
+// text goes in as it is, not typed, so that nothing typing does (carrying
+// indentation to a new line) changes it. The document's line ending is that
+// of the text's first line break, as for a file; "\n" if it has none.
 static inline bool start_with(Fixture *f, const char *text) {
+    const char *line_feed = strchr(text, '\n');
     if (!fixture_start(f)) return false;
+    if (line_feed && line_feed > text && line_feed[-1] == '\r') {
+        f->ed.doc->line_ending = TEXT_LINE_ENDING_CRLF;
+    }
     press(f, "i");
-    type(f, text);
+    CHECK(command_insert_text(&f->ed, str_from_cstr(text)) == CX_OK);
     press(f, "esc g g");
     return true;
 }

@@ -12,9 +12,17 @@ static Theme terminal_theme(void) {
     t.line_number = (Style){color_indexed(8), COLOR_DEFAULT, 0};
     t.line_number_current = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_BOLD};
     t.past_end = (Style){color_indexed(8), COLOR_DEFAULT, 0};
+    t.overflow = (Style){color_indexed(8), COLOR_DEFAULT, 0};
+    t.control = (Style){color_indexed(6), COLOR_DEFAULT, 0};
+    t.whitespace = (Style){color_indexed(8), COLOR_DEFAULT, 0};
+    t.indent_guide = (Style){color_indexed(8), COLOR_DEFAULT, 0};
     t.status = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_REVERSE};
     t.status_mode = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_REVERSE | ATTR_BOLD};
+    t.status_insert = t.status_mode;
+    t.status_select = t.status_mode;
+    t.cursor_select = t.cursor;
     t.message = (Style){COLOR_DEFAULT, COLOR_DEFAULT, 0};
+    t.message_warning = (Style){color_indexed(11), COLOR_DEFAULT, 0};
     t.message_error = (Style){color_indexed(9), COLOR_DEFAULT, ATTR_BOLD};
     t.picker_border = (Style){color_indexed(8), COLOR_DEFAULT, 0};
     t.picker_selected = (Style){COLOR_DEFAULT, color_indexed(8), 0};
@@ -25,6 +33,10 @@ static Theme terminal_theme(void) {
     t.diagnostic[DIAGNOSTIC_WARNING] = (Style){color_indexed(11), COLOR_DEFAULT, 0};
     t.diagnostic[DIAGNOSTIC_INFO] = (Style){color_indexed(12), COLOR_DEFAULT, 0};
     t.diagnostic[DIAGNOSTIC_HINT] = (Style){color_indexed(14), COLOR_DEFAULT, 0};
+    t.cursorline = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_UNDERLINE};
+    t.ruler = (Style){COLOR_DEFAULT, color_indexed(8), 0};
+    t.cursor_match = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_BOLD | ATTR_UNDERLINE};
+    t.search_match = (Style){color_indexed(0), color_indexed(11), 0};
 
     // Source text. Kinds not named here (variables, operators, punctuation)
     // are left as plain text: colour is for what stands apart.
@@ -80,9 +92,17 @@ static Theme one_dark_theme(void) {
     t.line_number = (Style){ONE_GUTTER, COLOR_DEFAULT, 0};
     t.line_number_current = (Style){ONE_FG, COLOR_DEFAULT, 0};
     t.past_end = (Style){ONE_MONO_4, COLOR_DEFAULT, 0};
+    t.overflow = (Style){ONE_MONO_3, COLOR_DEFAULT, 0};
+    t.control = (Style){ONE_CYAN, COLOR_DEFAULT, 0};
+    t.whitespace = (Style){ONE_MONO_4, COLOR_DEFAULT, 0};
+    t.indent_guide = (Style){ONE_MONO_4, COLOR_DEFAULT, 0};
     t.status = (Style){ONE_FG, ONE_CURSOR_LINE, 0};
     t.status_mode = (Style){ONE_BG, ONE_GREEN, ATTR_BOLD};
+    t.status_insert = (Style){ONE_BG, ONE_BLUE, ATTR_BOLD};
+    t.status_select = (Style){ONE_BG, ONE_PURPLE, ATTR_BOLD};
+    t.cursor_select = t.cursor;
     t.message = (Style){ONE_FG, COLOR_DEFAULT, 0};
+    t.message_warning = (Style){ONE_YELLOW, COLOR_DEFAULT, 0};
     t.message_error = (Style){ONE_RED, COLOR_DEFAULT, 0};
     t.picker_border = (Style){ONE_MONO_3, COLOR_DEFAULT, 0};
     t.picker_selected = (Style){COLOR_DEFAULT, ONE_VISUAL, 0};
@@ -93,6 +113,10 @@ static Theme one_dark_theme(void) {
     t.diagnostic[DIAGNOSTIC_WARNING] = (Style){ONE_YELLOW, COLOR_DEFAULT, 0};
     t.diagnostic[DIAGNOSTIC_INFO] = (Style){ONE_BLUE, COLOR_DEFAULT, 0};
     t.diagnostic[DIAGNOSTIC_HINT] = (Style){ONE_CYAN, COLOR_DEFAULT, 0};
+    t.cursorline = (Style){COLOR_DEFAULT, ONE_CURSOR_LINE, 0};
+    t.ruler = (Style){COLOR_DEFAULT, ONE_CURSOR_LINE, 0};
+    t.cursor_match = (Style){COLOR_DEFAULT, ONE_MONO_4, ATTR_BOLD};
+    t.search_match = (Style){ONE_BG, ONE_YELLOW, 0};
 
     // Variables, parameters and punctuation are left in the text's colour.
     t.syntax[SCOPE_COMMENT] = (Style){ONE_MONO_3, COLOR_DEFAULT, ATTR_ITALIC};
@@ -154,11 +178,27 @@ typedef struct UiKey {
     usize second; // 0 if it stands for one only: the text is never a second
 } UiKey;
 
+// The names that also set what a mode makes of the same thing: the cursor
+// and the mode's name in the status line are, by default, the same in all.
+// `insert` is 0 for what has no insert-mode style (the cursor).
+typedef struct UiModes {
+    const char *name;
+    usize insert;
+    usize select;
+} UiModes;
+
+static const UiModes UI_MODES[] = {
+    {"ui.cursor", 0, offsetof(Theme, cursor_select)},
+    {"ui.cursor.primary", 0, offsetof(Theme, cursor_select)},
+    {"ui.statusline", offsetof(Theme, status_insert), offsetof(Theme, status_select)},
+    {"ui.statusline.mode", offsetof(Theme, status_insert), offsetof(Theme, status_select)},
+};
+
 // The styles of Theme from `text` up to `diagnostic_text` lie in one run, which
 // is what theme_finish gives the background to.
 #define THEME_FINISH_END offsetof(Theme, diagnostic_text)
 _Static_assert(offsetof(Theme, text) == 0 &&
-                   THEME_FINISH_END == (18 + DIAGNOSTIC_SEVERITY_COUNT) * sizeof(Style),
+                   THEME_FINISH_END == (23 + DIAGNOSTIC_SEVERITY_COUNT) * sizeof(Style),
                "theme_finish walks the styles from text to diagnostic as one run");
 
 // A general name before the particular ones it covers.
@@ -168,12 +208,22 @@ static const UiKey UI_KEYS[] = {
     {"ui.selection", offsetof(Theme, selection), 0},
     {"ui.cursor", offsetof(Theme, cursor_secondary), offsetof(Theme, cursor)},
     {"ui.cursor.primary", offsetof(Theme, cursor), 0},
+    {"ui.cursor.normal", offsetof(Theme, cursor), 0},
+    {"ui.cursor.select", offsetof(Theme, cursor_select), 0},
     {"ui.linenr", offsetof(Theme, line_number), offsetof(Theme, line_number_current)},
     {"ui.linenr.selected", offsetof(Theme, line_number_current), 0},
     {"ui.past-end", offsetof(Theme, past_end), 0},
+    {"ui.virtual.overflow", offsetof(Theme, overflow), 0},
+    {"ui.virtual.control", offsetof(Theme, control), 0},
+    {"ui.virtual.whitespace", offsetof(Theme, whitespace), 0},
+    {"ui.virtual.indent-guide", offsetof(Theme, indent_guide), 0},
     {"ui.statusline", offsetof(Theme, status), offsetof(Theme, status_mode)},
     {"ui.statusline.mode", offsetof(Theme, status_mode), 0},
+    {"ui.statusline.normal", offsetof(Theme, status_mode), 0},
+    {"ui.statusline.insert", offsetof(Theme, status_insert), 0},
+    {"ui.statusline.select", offsetof(Theme, status_select), 0},
     {"ui.message", offsetof(Theme, message), 0},
+    {"ui.message.warning", offsetof(Theme, message_warning), 0},
     {"ui.message.error", offsetof(Theme, message_error), 0},
     {"ui.picker.border", offsetof(Theme, picker_border), 0},
     {"ui.picker.selected", offsetof(Theme, picker_selected), 0},
@@ -190,11 +240,15 @@ static const UiKey UI_KEYS[] = {
     {"diagnostic.warning", offsetof(Theme, diagnostic_text[DIAGNOSTIC_WARNING]), 0},
     {"diagnostic.info", offsetof(Theme, diagnostic_text[DIAGNOSTIC_INFO]), 0},
     {"diagnostic.hint", offsetof(Theme, diagnostic_text[DIAGNOSTIC_HINT]), 0},
+    {"ui.cursorline", offsetof(Theme, cursorline), 0},
+    {"ui.virtual.ruler", offsetof(Theme, ruler), 0},
+    {"ui.cursor.match", offsetof(Theme, cursor_match), 0},
+    {"ui.search.match", offsetof(Theme, search_match), 0},
 };
 
 ThemeKey theme_set(Theme *t, Str key, Style style) {
     Scope scope = scope_from_exact_name(key);
-    usize i;
+    usize i, k;
 
     if (scope != SCOPE_NONE) {
         t->syntax[scope] = style;
@@ -214,6 +268,11 @@ ThemeKey theme_set(Theme *t, Str key, Style style) {
         if (!str_eq(key, str_from_cstr(UI_KEYS[i].name))) continue;
         memcpy((u8 *)t + UI_KEYS[i].first, &style, sizeof style);
         if (UI_KEYS[i].second != 0) memcpy((u8 *)t + UI_KEYS[i].second, &style, sizeof style);
+        for (k = 0; k < ARRAY_COUNT(UI_MODES); k++) {
+            if (!str_eq(key, str_from_cstr(UI_MODES[k].name))) continue;
+            if (UI_MODES[k].insert != 0) memcpy((u8 *)t + UI_MODES[k].insert, &style, sizeof style);
+            memcpy((u8 *)t + UI_MODES[k].select, &style, sizeof style);
+        }
         if (UI_KEYS[i].first == offsetof(Theme, bufferline)) t->bufferline_given = 3;
         if (UI_KEYS[i].first == offsetof(Theme, bufferline_active)) t->bufferline_given |= 2;
         return THEME_KEY_SET;
@@ -262,11 +321,18 @@ bool theme_color_from_name(Str name, Color *out) {
             return true;
         }
     }
-    if (name.len == 7 && name.ptr[0] == '#') {
+    if ((name.len == 7 || name.len == 4) && name.ptr[0] == '#') {
         int digits[6];
-        for (k = 0; k < 6; k++) {
+        isize count = name.len - 1;
+        for (k = 0; k < count; k++) {
             digits[k] = str_hex_digit(name.ptr[k + 1]);
             if (digits[k] < 0) return false;
+        }
+        if (count == 3) {
+            for (k = 2; k >= 0; k--) {
+                digits[2 * k + 1] = digits[k];
+                digits[2 * k] = digits[k];
+            }
         }
         *out = color_rgb((u8)(digits[0] * 16 + digits[1]), (u8)(digits[2] * 16 + digits[3]),
                          (u8)(digits[4] * 16 + digits[5]));

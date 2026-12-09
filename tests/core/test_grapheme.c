@@ -1,4 +1,5 @@
 #include "core/grapheme.h"
+#include "core/str.h"
 
 #include "test.h"
 
@@ -112,4 +113,13 @@ void test_grapheme(void) {
     CHECK(grapheme_str_width(S("a" CJK "b")) == 4);
     CHECK(grapheme_str_width(S("x" E_ACUTE_COMBINING FAMILY FLAG_FR)) == 6);
     CHECK(grapheme_str_width(S("a\tb")) == 2);
+
+    CHECK(str_eq(grapheme_fit_head(S("hello"), 3), S("hel")));
+    CHECK(str_eq(grapheme_fit_head(S("hello"), 9), S("hello")));
+    CHECK(str_eq(grapheme_fit_head(S("a" CJK "b"), 2), S("a")));
+    CHECK(grapheme_fit_head(S("hello"), 0).len == 0);
+    CHECK(str_eq(grapheme_fit_tail(S("hello"), 3), S("llo")));
+    CHECK(str_eq(grapheme_fit_tail(S("hello"), 9), S("hello")));
+    CHECK(str_eq(grapheme_fit_tail(S("a" CJK "b"), 2), S("b")));
+    CHECK(grapheme_fit_tail(S("hello"), 0).len == 0);
 }

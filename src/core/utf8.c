@@ -120,12 +120,3 @@ isize utf8_count(Str s) {
     }
     return count;
 }
-
-bool utf8_append(u8 *buf, isize cap, isize *len, u32 codepoint) {
-    u8 encoded[UTF8_MAX_BYTES] = {0};
-    isize n = 0;
-    if (utf8_encode(codepoint, encoded, &n) != CX_OK || *len + n > cap) return false;
-    memcpy(buf + *len, encoded, (usize)n);
-    *len += n;
-    return true;
-}

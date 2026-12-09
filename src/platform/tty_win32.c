@@ -1,5 +1,7 @@
 #include "platform/tty.h"
 
+#include <fcntl.h>
+#include <io.h>
 #include <signal.h>
 #include <stdlib.h>
 
@@ -27,6 +29,38 @@ static HANDLE console_out(void) {
 bool tty_is_terminal(void) {
     DWORD mode;
     return GetConsoleMode(console_in(), &mode) && GetConsoleMode(console_out(), &mode);
+}
+
+bool tty_input_is_piped(void) {
+    DWORD mode;
+    return !GetConsoleMode(console_in(), &mode) && GetConsoleMode(console_out(), &mode);
+}
+
+Status tty_reopen_input(Err *err) {
+    HANDLE console = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    int fd;
+
+    if (console == INVALID_HANDLE_VALUE) {
+        return ERR(err, CX_ERR_UNSUPPORTED, "no console to read keys from");
+    }
+    // The C runtime's descriptor 0 is what the event loop reads, and the
+    // standard handle is what the rest of this file asks the console about.
+    fd = _open_osfhandle((intptr_t)console, _O_RDONLY);
+    if (fd < 0) {
+        CloseHandle(console);
+        return ERR(err, CX_ERR_IO, "cannot read keys from the console");
+    }
+    if (_dup2(fd, 0) != 0) {
+        _close(fd);
+        return ERR(err, CX_ERR_IO, "cannot read keys from the console");
+    }
+    _close(fd);
+    console = (HANDLE)(intptr_t)_get_osfhandle(0);
+    if (!SetStdHandle(STD_INPUT_HANDLE, console)) {
+        return ERR(err, CX_ERR_IO, "cannot read keys from the console");
+    }
+    return CX_OK;
 }
 
 Status tty_raw_enter(TtyState *state, Err *err) {
@@ -68,6 +102,32 @@ Status tty_raw_enter(TtyState *state, Err *err) {
     state->saved = true;
     tty_guard_arm(state);
     return CX_OK;
+}
+
+Status tty_set_mouse(TtyState *state, bool reporting, Err *err) {
+    TtySaved saved;
+    DWORD mode;
+
+    memcpy(&saved, state->storage, sizeof saved);
+    if (!GetConsoleMode(console_in(), &mode)) {
+        return ERR(err, CX_ERR_IO, "cannot read the console's input mode");
+    }
+    // Quick-edit takes the mouse for the console's own selection, so the
+    // program is sent no mouse reports while it is on.
+    mode &= ~(DWORD)ENABLE_QUICK_EDIT_MODE;
+    if (!reporting) mode |= saved.input_mode & ENABLE_QUICK_EDIT_MODE;
+    if (!SetConsoleMode(console_in(), mode)) {
+        return ERR(err, CX_ERR_IO, "cannot set the console's input mode");
+    }
+    return CX_OK;
+}
+
+bool tty_can_suspend(void) {
+    return false;
+}
+
+Status tty_suspend(void) {
+    return CX_ERR_UNSUPPORTED;
 }
 
 void tty_platform_restore(const TtyState *state) {

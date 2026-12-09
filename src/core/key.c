@@ -1,5 +1,6 @@
 #include "core/key.h"
 
+#include "core/str.h"
 #include "core/utf8.h"
 
 typedef struct KeyName {
@@ -25,6 +26,7 @@ static const KeyName KEY_NAMES[] = {
     {S_INIT("pagedown"), KEY_PAGE_DOWN},
     {S_INIT("insert"), KEY_INSERT},
     {S_INIT("del"), KEY_DELETE},
+    {S_INIT("begin"), KEY_BEGIN},
 };
 
 typedef struct KeyMod {
@@ -126,6 +128,26 @@ Status key_format(Key k, StrBuf *out) {
     }
     TRY(utf8_encode(k.code, encoded, &encoded_len));
     return strbuf_append(out, (Str){encoded, encoded_len});
+}
+
+Status key_parse_sequence(Str text, isize at, Key *out, isize cap, isize *out_count,
+                          Str *out_bad) {
+    *out_count = 0;
+    *out_bad = (Str){0};
+    for (;;) {
+        Str word = str_next_word(text, &at);
+        if (word.len == 0) return CX_OK;
+        if (*out_count == cap) {
+            *out_bad = word;
+            return CX_ERR_OVERFLOW;
+        }
+        if (key_parse(word, &out[*out_count]) != CX_OK) {
+            *out_bad = word;
+            *out_count = 0;
+            return CX_ERR_INVALID_ARG;
+        }
+        (*out_count)++;
+    }
 }
 
 Status key_format_sequence(const Key *keys, isize count, StrBuf *out) {

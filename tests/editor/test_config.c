@@ -2,8 +2,10 @@
 // wrong.
 #include "editor/config.h"
 
+#include "core/path.h"
 #include "core/str.h"
 #include "platform/file.h"
+#include "platform/os.h"
 
 #include "editor_fixture.h"
 
@@ -58,7 +60,6 @@ static void test_config_bindings(void) {
     CHECK(f.ed.config.total == 0 && f.ed.config.found);
     CHECK(str_eq(f.ed.config.path, S("test.toml")));
     CHECK(f.ed.tab_width == 8);
-    CHECK(f.ed.message[0] == 0); // nothing to report
 
     // A rebound key does the new thing.
     press(&f, "g h w");
@@ -106,6 +107,43 @@ static void test_config_bindings(void) {
     CHECK(sel_is(&f, "0-4"));
     press(&f, "i j esc");
     CHECK(text_is(&f, "jone two\nthree\n"));
+    fixture_end(&f);
+}
+
+// A binding that hides others is reported and stands; a string beginning
+// with "@" is a macro of keys; an empty string says to use no_op.
+static void test_config_binding_forms(void) {
+    static Fixture f; // too big for the stack
+    if (!fixture_start(&f)) return;
+
+    CHECK(load_config(&f, "[keys.normal]\n"
+                          "g = \"no_op\"\n"
+                          "x = { y = \"undo\" }\n"
+                          "\"A-m\" = \"@i h i esc\"\n"
+                          "\"A-n\" = [\"move_right\", \"@i y esc\"]\n"
+                          "\"A-o\" = [\"@i y esc\", \"move_right\"]\n"
+                          "\"A-p\" = \"@\"\n"
+                          "\"A-q\" = \"@C- x\"\n"
+                          "\"A-r\" = \"\"\n"
+                          "\"A-s\" = \"@A-s\"\n"));
+    CHECK(f.ed.config.total == 6);
+    CHECK(problem_is(&f, 0, 2, "replaces the longer bindings that start with it"));
+    CHECK(problem_is(&f, 1, 3, "the binding of 'x' is gone"));
+    CHECK(problem_is(&f, 2, 6, "a macro of keys is pressed after everything else"));
+    CHECK(problem_is(&f, 3, 7, "a macro is '@' and then keys"));
+    CHECK(problem_is(&f, 4, 8, "'C-' is not a key"));
+    CHECK(problem_is(&f, 5, 9, "bind the key to \"no_op\""));
+
+    press(&f, "g g");
+    CHECK(f.ed.key_state == 0 && f.ed.message[0] == 0);
+    press(&f, "x");
+    CHECK(f.ed.key_state != 0);
+    press(&f, "esc A-m");
+    CHECK(text_is(&f, "hi") && f.ed.mode == MODE_NORMAL);
+    press(&f, "A-n");
+    CHECK(f.ed.doc->text.len == 3);
+    press(&f, "A-s");
+    CHECK(f.ed.message_is_error && message_text(&f, "cannot replay a macro"));
     fixture_end(&f);
 }
 
@@ -203,7 +241,8 @@ static void test_config_files(void) {
 
     // A named file that does not exist: said so, defaults kept.
     CHECK(editor_load_config(&f.ed, S(CONFIG_FILE), &err) == CX_OK);
-    CHECK(!f.ed.config.found && str_eq(f.ed.config.path, S(CONFIG_FILE)));
+    CHECK(!f.ed.config.found && path_is_absolute(f.ed.config.path) &&
+          str_eq(path_base(f.ed.config.path), S(CONFIG_FILE)));
     CHECK(f.ed.message_is_error && message_text(&f, CONFIG_FILE));
     CHECK(f.ed.tab_width == 4);
 
@@ -231,6 +270,31 @@ static void test_config_files(void) {
     command(&f, "config-reload");
     CHECK(f.ed.message_is_error && message_text(&f, "config line 2"));
     CHECK(f.ed.tab_width == 4);
+
+    // The problems in a picker; choosing one opens the file at its line.
+    command(&f, "config-problems");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 1 &&
+          str_starts_with(f.ed.picker.items[0].text, S("line 2  tab-width must be")));
+    press(&f, "enter");
+    CHECK(f.ed.mode == MODE_NORMAL && str_eq(path_base(f.ed.doc->path), S(CONFIG_FILE)) &&
+          sel_is(&f, "9-10"));
+    CHECK(load_config(&f, ""));
+    command(&f, "config-problems");
+    CHECK(f.ed.mode == MODE_NORMAL && message_text(&f, "No configuration problems"));
+
+    // A name given relative to the directory at startup is the same file
+    // after :cd.
+    {
+        Str before;
+        CHECK(test_write_file(&f.check, S(CONFIG_FILE), S("[editor]\ntab-width = 2\n")));
+        CHECK(editor_load_config(&f.ed, S(CONFIG_FILE), &err) == CX_OK && f.ed.tab_width == 2);
+        CHECK(os_cwd(&f.check, &before) == CX_OK);
+        command(&f, "cd ..");
+        f.ed.tab_width = 4;
+        command(&f, "config-reload");
+        CHECK(f.ed.tab_width == 2 && message_text(&f, "Configuration reloaded"));
+        CHECK(os_chdir(&f.check, before, &err) == CX_OK);
+    }
 
     // The standard location can be worked out, and ends as expected.
     {
@@ -423,6 +487,14 @@ static void test_config_view(void) {
     // From the cursor's line, which is 0.
     CHECK(load_config(&f, "[editor]\nscrolloff = 0\nline-number = \"relative\"\n"));
     CHECK(f.ed.config.total == 0 && f.ed.scrolloff == 0);
+    CHECK(!f.ed.true_color);
+    CHECK(load_config(&f, "[editor]\ntrue-color = true\n"));
+    CHECK(f.ed.config.total == 0 && f.ed.true_color);
+    CHECK(f.ed.escape_delay_ms == 25);
+    CHECK(load_config(&f, "[editor]\nescape-delay = 200\n"));
+    CHECK(f.ed.config.total == 0 && f.ed.escape_delay_ms == 200);
+    CHECK(load_config(&f, "[editor]\nscrolloff = 0\nline-number = \"relative\"\n"));
+    CHECK(!f.ed.true_color);
     CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   2 a") && row_is(&g, 2, "   0 c"));
     CHECK(row_is(&g, 3, "   1 d"));
     // The same, but the cursor's line has its own number.
@@ -436,12 +508,76 @@ static void test_config_view(void) {
     CHECK(problem_is(&f, 1, 3, "scrolloff must be between 0 and 1000"));
     CHECK(load_config(&f, "[editor]\nline-number = 2\n"));
     CHECK(problem_is(&f, 0, 2, "line-number must be one of these"));
+    CHECK(load_config(&f, "[editor]\nrulers = [80, 0]\n") && f.ed.ruler_count == 0);
+    CHECK(problem_is(&f, 0, 2, "rulers must be a list of at most 8 whole numbers from 1 to 1000"));
+    fixture_end(&f);
+}
+
+// :set, :get, :toggle, :indent-style and :config-open over the settings.
+static void test_config_session(void) {
+    static Fixture f; // too big for the stack
+    bool which_key;
+
+    if (!fixture_start(&f)) return;
+    command(&f, "set tab-width 8");
+    CHECK(f.ed.tab_width == 8 && !f.ed.message_is_error && message_text(&f, "tab-width = 8"));
+    command(&f, "set tab-width 99");
+    CHECK(f.ed.tab_width == 8 && f.ed.message_is_error && message_text(&f, "between 1 and 16"));
+    command(&f, "set tab-width wide");
+    CHECK(f.ed.tab_width == 8 && message_text(&f, "whole number from 1 to 16"));
+    command(&f, "set line-number relative");
+    CHECK(f.ed.line_numbers == VIEW_NUMBERS_RELATIVE && message_text(&f, "line-number = relative"));
+    command(&f, "set line-number hybrid");
+    CHECK(f.ed.line_numbers == VIEW_NUMBERS_RELATIVE && message_text(&f, "absolute relative both"));
+    command(&f, "set which-key maybe");
+    CHECK(message_text(&f, "true or false"));
+    command(&f, "set nonesuch 1");
+    CHECK(f.ed.message_is_error && message_text(&f, "no setting called 'nonesuch' (tab-width"));
+    command(&f, "set scrolloff");
+    CHECK(f.ed.message_is_error && message_text(&f, "set needs"));
+    command(&f, "get scrolloff");
+    CHECK(!f.ed.message_is_error && message_text(&f, "scrolloff = "));
+    // A list: written plainly or as in the file; "[]" is none.
+    command(&f, "set rulers 80 120");
+    CHECK(f.ed.ruler_count == 2 && f.ed.rulers[1] == 120 && message_text(&f, "rulers = [80, 120]"));
+    command(&f, "set rulers [72]");
+    CHECK(f.ed.ruler_count == 1 && f.ed.rulers[0] == 72);
+    command(&f, "set rulers 1 2 3 4 5 6 7 8 9");
+    CHECK(f.ed.ruler_count == 1 && f.ed.message_is_error &&
+          message_text(&f, "rulers must be a list of at most 8 whole numbers from 1 to 1000"));
+    command(&f, "set rulers 0");
+    CHECK(f.ed.ruler_count == 1 && f.ed.message_is_error);
+    command(&f, "set rulers []");
+    CHECK(f.ed.ruler_count == 0 && message_text(&f, "rulers = []"));
+
+    which_key = f.ed.which_key.enabled;
+    command(&f, "toggle which-key");
+    CHECK(f.ed.which_key.enabled == !which_key && message_text(&f, which_key ? "false" : "true"));
+    command(&f, "toggle which-key");
+    CHECK(f.ed.which_key.enabled == which_key);
+    command(&f, "toggle tab-width");
+    CHECK(f.ed.message_is_error && f.ed.tab_width == 8 && message_text(&f, "cannot be toggled"));
+
+    command(&f, "indent-style 2");
+    CHECK(f.ed.doc->indent_known && f.ed.doc->indent == 2 && message_text(&f, "2 spaces"));
+    command(&f, "indent-style 99");
+    CHECK(f.ed.doc->indent == 2 && f.ed.message_is_error && message_text(&f, "from 1 to 16"));
+    command(&f, "indent-style tabs");
+    CHECK(f.ed.doc->indent == 0 && message_text(&f, "tabs"));
+    command(&f, "indent-style");
+    CHECK(!f.ed.message_is_error && message_text(&f, "tabs"));
+
+    CHECK(load_config(&f, ""));
+    command(&f, "config-open");
+    CHECK(str_eq(f.ed.doc->path, S("test.toml")));
     fixture_end(&f);
 }
 
 void test_config(void) {
+    test_config_session();
     test_config_view();
     test_config_bindings();
+    test_config_binding_forms();
     test_config_problems();
     test_config_files();
     test_config_theme();

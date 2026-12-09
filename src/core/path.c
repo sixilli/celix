@@ -9,6 +9,17 @@ Status path_join(Arena *a, Str dir, Str name, Str *out) {
     return str_join(a, parts, 2, need_sep ? (Str){&sep, 1} : (Str){0}, out);
 }
 
+Status path_expand_home(Arena *a, Str path, Str home, Str *out) {
+    bool tilde = path.len > 0 && path.ptr[0] == '~';
+    *out = path;
+    if (!tilde || home.len == 0 || (path.len > 1 && !path_is_sep(path.ptr[1]))) return CX_OK;
+    if (path.len == 1) {
+        *out = home;
+        return CX_OK;
+    }
+    return path_join(a, home, (Str){path.ptr + 2, path.len - 2}, out);
+}
+
 Status path_normalize(Arena *a, Str path, Str *out) {
     // At most the input's length, plus one for a relative path that comes
     // to "." from nothing.
@@ -104,11 +115,58 @@ Str path_extension(Str path) {
     return (Str){base.ptr + i, base.len - i};
 }
 
+Str path_interpreter(Str line) {
+    Str rest, word;
+    isize at = 0;
+    if (line.len < 2 || line.ptr[0] != '#' || line.ptr[1] != '!') return (Str){0};
+    rest = (Str){line.ptr + 2, line.len - 2};
+    word = path_base(str_next_word(rest, &at));
+    if (!str_eq(word, S("env"))) return word;
+    do {
+        word = str_next_word(rest, &at);
+    } while (word.len > 0 && (word.ptr[0] == '-' || memchr(word.ptr, '=', (usize)word.len)));
+    return path_base(word);
+}
+
+static bool is_path_byte(u8 c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c >= 0x80 || path_is_sep(c) || (c != 0 && strchr("_-.~+@%#", c) != NULL);
+}
+
+Str path_around(Str line, isize at) {
+    isize from = at, to = at;
+    ASSERT(at >= 0 && at < line.len);
+    if (!is_path_byte(line.ptr[at])) return (Str){0};
+    while (from > 0 && is_path_byte(line.ptr[from - 1])) from--;
+    while (to < line.len && is_path_byte(line.ptr[to])) to++;
+    return (Str){line.ptr + from, to - from};
+}
+
 Str path_tail(Str path, isize count) {
     isize start = path.len;
     ASSERT(count > 0);
     while (start > 0 && !(path_is_sep(path.ptr[start - 1]) && --count == 0)) start--;
     return (Str){path.ptr + start, path.len - start};
+}
+
+bool path_relative(Str path, Str base, Str *out) {
+    isize blen = base.len, i, rest;
+    *out = path;
+    while (blen > 0 && path_is_sep(base.ptr[blen - 1])) blen--;
+    if (base.len == 0 || path.len < blen) return false;
+    for (i = 0; i < blen; i++) {
+        u8 a = path.ptr[i], b = base.ptr[i];
+        if (CX_BACKSLASH_IS_SEP) {
+            a = str_ascii_lower(a);
+            b = str_ascii_lower(b);
+        }
+        if (a != b && !(path_is_sep(a) && path_is_sep(b))) return false;
+    }
+    if (blen < path.len && !path_is_sep(path.ptr[blen])) return false;
+    rest = blen;
+    while (rest < path.len && path_is_sep(path.ptr[rest])) rest++;
+    *out = rest < path.len ? (Str){path.ptr + rest, path.len - rest} : S(".");
+    return true;
 }
 
 bool path_list_next(Str list, isize *cursor, Str *out) {

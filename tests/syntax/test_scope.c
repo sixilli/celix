@@ -19,6 +19,14 @@ void test_scope(void) {
     CHECK(scope_from_name(S("function.macro")) == SCOPE_FUNCTION_SPECIAL);
     CHECK(scope_from_name(S("constant.numeric.integer")) == SCOPE_NUMBER);
     CHECK(scope_from_name(S("variable.other.member")) == SCOPE_PROPERTY);
+    CHECK(scope_from_name(S("conditional")) == SCOPE_KEYWORD);
+    CHECK(scope_from_name(S("repeat")) == SCOPE_KEYWORD);
+    CHECK(scope_from_name(S("preproc")) == SCOPE_KEYWORD);
+    CHECK(scope_from_name(S("import")) == SCOPE_KEYWORD);
+    CHECK(scope_from_name(S("field")) == SCOPE_PROPERTY);
+    CHECK(scope_from_name(S("method")) == SCOPE_FUNCTION);
+    CHECK(scope_from_name(S("method.call")) == SCOPE_FUNCTION);
+    CHECK(scope_from_name(S("parameter")) == SCOPE_VARIABLE_PARAMETER);
     // Nothing known in it at all.
     CHECK(scope_from_name(S("embedded")) == SCOPE_NONE);
     CHECK(scope_from_name(S("none.keyword")) == SCOPE_NONE);

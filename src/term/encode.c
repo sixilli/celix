@@ -1,5 +1,8 @@
 #include "term/encode.h"
 
+#include "core/base64.h"
+#include "core/str.h"
+
 #define CSI "\x1B["
 
 // ---------------------------------------------------------------------------
@@ -89,8 +92,26 @@ static Status append_color(StrBuf *out, Color c, bool background) {
                           (c >> 8) & 0xFF, c & 0xFF);
 }
 
-// Appends a sequence that sets exactly `style`, whatever was set before.
-static Status append_style(StrBuf *out, Style style, ColorLevel level) {
+// What the terminal is to be showing for `style`: colours the palette of
+// `caps` can draw, and a background that the palette cannot tell from the
+// base background replaced by reverse video, unless that is already asked
+// for.
+static Style effective_style(Style style, const TermCaps *caps) {
+    const ColorLevel level = caps->colors;
+    Style out = {term_color_downgrade(style.fg, level), term_color_downgrade(style.bg, level),
+                 style.attrs};
+    if (level <= COLOR_LEVEL_16 && style.bg != caps->base_background &&
+        !color_is_default(style.bg) && out.bg == term_color_downgrade(caps->base_background, level)) {
+        out.attrs |= ATTR_REVERSE;
+    }
+    return out;
+}
+
+// Appends the shortest sequence that turns a terminal showing `from` into
+// one showing `to`, both as effective_style gives them and different from
+// each other. An attribute can only be taken away by a reset, which then
+// puts back everything that `to` wants; otherwise only what differs is sent.
+static Status append_style_change(StrBuf *out, Style from, Style to) {
     static const struct {
         u32 attr;
         const char *code;
@@ -98,18 +119,23 @@ static Status append_style(StrBuf *out, Style style, ColorLevel level) {
         {ATTR_BOLD, ";1"},      {ATTR_DIM, ";2"},     {ATTR_ITALIC, ";3"},
         {ATTR_UNDERLINE, ";4"}, {ATTR_REVERSE, ";7"}, {ATTR_STRIKE, ";9"},
     };
-    Color fg = term_color_downgrade(style.fg, level);
-    Color bg = term_color_downgrade(style.bg, level);
+    const bool reset = (from.attrs & ~to.attrs) != 0;
+    const u32 attrs = reset ? to.attrs : to.attrs & ~from.attrs;
+    isize first;
     usize i;
 
-    // Reset, then add what is wanted. Simpler than tracking which
-    // attributes to turn off, and a few bytes at most.
-    TRY(strbuf_append(out, S(CSI "0")));
+    TRY(strbuf_append(out, S(CSI)));
+    if (reset) TRY(strbuf_append_byte(out, '0'));
+    first = out->len;
     for (i = 0; i < ARRAY_COUNT(ATTRS); i++) {
-        if (style.attrs & ATTRS[i].attr) TRY(strbuf_appendf(out, "%s", ATTRS[i].code));
+        if (attrs & ATTRS[i].attr) TRY(strbuf_append(out, str_from_cstr(ATTRS[i].code)));
     }
-    if (!color_is_default(fg)) TRY(append_color(out, fg, false));
-    if (!color_is_default(bg)) TRY(append_color(out, bg, true));
+    if (reset ? !color_is_default(to.fg) : to.fg != from.fg) TRY(append_color(out, to.fg, false));
+    if (reset ? !color_is_default(to.bg) : to.bg != from.bg) TRY(append_color(out, to.bg, true));
+    if (!reset) {
+        memmove(out->ptr + first, out->ptr + first + 1, (usize)(out->len - first - 1));
+        out->len--;
+    }
     return strbuf_append_byte(out, 'm');
 }
 
@@ -117,44 +143,118 @@ static Status append_style(StrBuf *out, Style style, ColorLevel level) {
 // Frames
 // ---------------------------------------------------------------------------
 
+// True for a cell holding one printable ASCII byte: the only kind whose
+// width every terminal agrees on.
+static bool cell_is_plain_ascii(const Cell *cell) {
+    return cell->width == 1 && cell->len == 1 && cell->text[0] >= 0x20 && cell->text[0] < 0x7F;
+}
+
+// Makes the terminal show `raw` (a cell's style), if it does not already.
+// `*raw` and `*shown` are the style asked for last and what it came to.
+static Status switch_style(StrBuf *out, Style *raw, Style *shown, Style want, const TermCaps *caps) {
+    if (!style_eq(want, *raw)) {
+        Style effective = effective_style(want, caps);
+        if (!style_eq(effective, *shown)) TRY(append_style_change(out, *shown, effective));
+        *raw = want;
+        *shown = effective;
+    }
+    return CX_OK;
+}
+
 Status term_encode_frame(const Grid *prev, const Grid *next, const TermCaps *caps, StrBuf *out) {
+    enum { MAX_REWRITTEN_GAP = 3, MIN_ERASED_CELLS = 4 };
     const Style plain = {COLOR_DEFAULT, COLOR_DEFAULT, 0};
     bool diff = prev && prev->width == next->width && prev->height == next->height;
     isize start_len = out->len;
-    // Where the terminal's cursor is, and the style it is writing in. The
+    // Where the terminal's cursor is, and the style it is writing in: the
+    // style last asked for, and what that came to on this terminal. The
     // cursor starts out unknown.
     i32 cursor_x = -1, cursor_y = -1, x, y;
-    Style current = plain;
+    Style raw = plain, shown = plain;
     bool changed = false;
 
     if (caps->sync_output) TRY(strbuf_append(out, S(CSI "?2026h")));
     TRY(strbuf_append(out, S(CSI "0m")));
 
     for (y = 0; y < next->height; y++) {
+        // The blank tail of the row: from `tail_from` on, every cell is a
+        // space in one style that a terminal erases to the right of the
+        // cursor as it draws it. `tail_last` is the last cell of the tail
+        // that differs from what is shown, found when first needed.
+        i32 tail_from = next->width, tail_last = -1;
+        Style tail_style = plain;
+
+        if (next->width >= MIN_ERASED_CELLS) {
+            const Cell *end = grid_cell_const(next, next->width - 1, y);
+            tail_style = end->style;
+            while (tail_from > 0) {
+                const Cell *c = grid_cell_const(next, tail_from - 1, y);
+                if (!cell_is_plain_ascii(c) || c->text[0] != ' ' || !style_eq(c->style, tail_style)) break;
+                tail_from--;
+            }
+            tail_style = effective_style(tail_style, caps);
+            if (next->width - tail_from < MIN_ERASED_CELLS ||
+                (tail_style.attrs & (ATTR_REVERSE | ATTR_UNDERLINE | ATTR_STRIKE))) {
+                tail_from = next->width;
+            }
+        }
+
         for (x = 0; x < next->width; x++) {
             const Cell *cell = grid_cell_const(next, x, y);
+            bool erase = false;
             if (cell->width == 0) continue; // drawn by the wide character to its left
             if (diff && grid_cell_eq(prev, grid_cell_const(prev, x, y), next, cell)) continue;
 
+            if (x >= tail_from) {
+                if (tail_last < 0) {
+                    tail_last = next->width - 1;
+                    while (diff && tail_last > x &&
+                           grid_cell_eq(prev, grid_cell_const(prev, tail_last, y), next,
+                                        grid_cell_const(next, tail_last, y))) {
+                        tail_last--;
+                    }
+                }
+                erase = tail_last - x + 1 >= MIN_ERASED_CELLS;
+            }
+
             if (cursor_y != y || cursor_x != x) {
-                if (cursor_y == y && cursor_x >= 0 && cursor_x < x) {
-                    TRY(strbuf_appendf(out, CSI "%dC", (int)(x - cursor_x)));
+                const bool same_row = cursor_y == y && cursor_x >= 0;
+                const i32 gap_len = same_row ? x - cursor_x : 0;
+                bool rewrite = same_row && gap_len <= MAX_REWRITTEN_GAP;
+                u8 gap[MAX_REWRITTEN_GAP];
+                i32 i;
+                for (i = 0; rewrite && i < gap_len; i++) {
+                    const Cell *skipped = grid_cell_const(next, cursor_x + i, y);
+                    rewrite = cell_is_plain_ascii(skipped) && style_eq(skipped->style, raw);
+                    gap[i] = skipped->text[0];
+                }
+                if (rewrite) {
+                    TRY(strbuf_append(out, (Str){gap, gap_len}));
+                } else if (same_row) {
+                    TRY(strbuf_appendf(out, CSI "%dC", (int)gap_len));
                 } else {
                     TRY(strbuf_appendf(out, CSI "%d;%dH", (int)y + 1, (int)x + 1));
                 }
             }
-            if (!style_eq(cell->style, current)) {
-                TRY(append_style(out, cell->style, caps->colors));
-                current = cell->style;
+
+            if (erase) {
+                TRY(switch_style(out, &raw, &shown, cell->style, caps));
+                TRY(strbuf_append(out, S(CSI "K")));
+                cursor_y = y;
+                cursor_x = x;
+                changed = true;
+                break;
             }
+            TRY(switch_style(out, &raw, &shown, cell->style, caps));
             TRY(strbuf_append(out, grid_cell_text(next, cell)));
             changed = true;
 
+            // Terminals disagree about where the cursor is after writing in
+            // the last column, and about the width of anything but plain
+            // ASCII; after those the next cell is positioned absolutely.
             cursor_y = y;
             cursor_x = x + cell->width;
-            // After writing in the last column terminals disagree about
-            // where the cursor is; treat it as unknown.
-            if (cursor_x >= next->width) cursor_x = -1;
+            if (cursor_x >= next->width || !cell_is_plain_ascii(cell)) cursor_x = -1;
         }
     }
 
@@ -162,7 +262,7 @@ Status term_encode_frame(const Grid *prev, const Grid *next, const TermCaps *cap
         out->len = start_len;
         return CX_OK;
     }
-    if (!style_eq(current, plain)) TRY(strbuf_append(out, S(CSI "0m")));
+    if (!style_eq(shown, plain)) TRY(strbuf_append(out, S(CSI "0m")));
     if (caps->sync_output) TRY(strbuf_append(out, S(CSI "?2026l")));
     return CX_OK;
 }
@@ -193,6 +293,12 @@ Status term_encode_background(Color background, StrBuf *out) {
     return strbuf_append(out, S("\x1B]111\x1B\\"));
 }
 
+Status term_encode_clipboard(bool primary, Str text, StrBuf *out) {
+    TRY(strbuf_append(out, primary ? S("\x1B]52;p;") : S("\x1B]52;c;")));
+    TRY(base64_encode(text, out));
+    return strbuf_append(out, S("\x1B\\"));
+}
+
 Status term_encode_enter(const TermCaps *caps, const TermModes *modes, StrBuf *out) {
     TRY(strbuf_append(out, S(CSI "?1049h"  // alternate screen
                              CSI "?25l"    // hide the cursor until the first frame
@@ -200,18 +306,34 @@ Status term_encode_enter(const TermCaps *caps, const TermModes *modes, StrBuf *o
                              CSI "0m" CSI "2J")));
     if (modes->bracketed_paste) TRY(strbuf_append(out, S(CSI "?2004h")));
     if (modes->focus) TRY(strbuf_append(out, S(CSI "?1004h")));
-    // Buttons, drags while a button is held, and coordinates in the SGR
-    // form, which has no limit on screen size.
-    if (modes->mouse) TRY(strbuf_append(out, S(CSI "?1000h" CSI "?1002h" CSI "?1006h")));
-    // Push keyboard flags: 1 = tell keys apart that otherwise send the same
-    // bytes, 4 = also report the shifted character.
-    if (caps->kitty_keyboard) TRY(strbuf_append(out, S(CSI ">5u")));
+    if (modes->mouse) TRY(term_encode_mouse(true, out));
+    if (caps->kitty_keyboard) TRY(term_encode_kitty_keyboard(true, out));
     return CX_OK;
 }
 
+Status term_encode_mouse(bool on, StrBuf *out) {
+    // Buttons, drags while a button is held, and coordinates in the SGR
+    // form, which has no limit on screen size.
+    return strbuf_append(out, on ? S(CSI "?1000h" CSI "?1002h" CSI "?1006h")
+                                 : S(CSI "?1006l" CSI "?1002l" CSI "?1000l"));
+}
+
+Status term_encode_kitty_keyboard(bool on, StrBuf *out) {
+    // Push keyboard flags: 1 = tell keys apart that otherwise send the same
+    // bytes, 4 = also report the shifted character. Pop them again.
+    return strbuf_append(out, on ? S(CSI ">5u") : S(CSI "<u"));
+}
+
+Status term_encode_query(StrBuf *out) {
+    // DECRQM for synchronised output (mode 2026), the kitty keyboard flags,
+    // and primary device attributes.
+    return strbuf_append(out, S(CSI "?2026$p" CSI "?u" CSI "c"));
+}
+
 Status term_encode_leave(const TermCaps *caps, const TermModes *modes, StrBuf *out) {
-    if (caps->kitty_keyboard) TRY(strbuf_append(out, S(CSI "<u")));
-    if (modes->mouse) TRY(strbuf_append(out, S(CSI "?1006l" CSI "?1002l" CSI "?1000l")));
+    if (caps->sync_output) TRY(strbuf_append(out, S(CSI "?2026l")));
+    if (caps->kitty_keyboard) TRY(term_encode_kitty_keyboard(false, out));
+    if (modes->mouse) TRY(term_encode_mouse(false, out));
     if (modes->focus) TRY(strbuf_append(out, S(CSI "?1004l")));
     if (modes->bracketed_paste) TRY(strbuf_append(out, S(CSI "?2004l")));
     return strbuf_append(out, S(CSI "0m"

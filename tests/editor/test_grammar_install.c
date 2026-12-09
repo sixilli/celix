@@ -119,6 +119,8 @@ static void test_grammar_build(Loop *loop, Arena *a, Languages *languages) {
     CHECK(test_make_tree(a, SOURCE_DIRS, ARRAY_COUNT(SOURCE_DIRS)));
     CHECK(write_file(a, SOURCES "/tiny/src/parser.c", PARSER));
     CHECK(write_file(a, SOURCES "/tiny/queries/highlights.scm", QUERY));
+    CHECK(write_file(a, SOURCES "/tiny/queries/highlights-extra.scm", "(string) @string\n"));
+    CHECK(write_file(a, SOURCES "/tiny/queries/textobjects.scm", "(comment) @comment.around\n"));
     CHECK(grammar_install_start(&g, loop, tiny, S(RUNTIME), S(SOURCES), GRAMMAR_BUILD, on_done, &o) ==
           CX_OK);
     if (o.calls == 1 && o.st == CX_ERR_NOT_FOUND && strstr(o.message, "C compiler")) {
@@ -137,8 +139,21 @@ static void test_grammar_build(Loop *loop, Arena *a, Languages *languages) {
     CHECK(dylib_open(a, S(RUNTIME "/grammars/tiny" CX_DYLIB_SUFFIX), &lib, &err) == CX_OK);
     CHECK(dylib_function(lib, "tree_sitter_tiny") != NULL);
     dylib_close(&lib);
+    // Every query file of the repository is put in place; the extra
+    // highlight queries are part of the highlight query.
     CHECK(test_read_file(a, S(RUNTIME "/queries/tiny/highlights.scm"), &text));
-    CHECK(str_eq(text, str_from_cstr(QUERY)));
+    CHECK(str_eq(text, S("(comment) @comment\n\n(string) @string\n")));
+    CHECK(test_file_is(a, S(RUNTIME "/queries/tiny/textobjects.scm"), S("(comment) @comment.around\n")));
+    CHECK(!exists(a, RUNTIME "/queries/tiny/highlights-extra.scm"));
+
+    // Built again from a newer grammar: the query is replaced, being as
+    // it was installed.
+    CHECK(write_file(a, SOURCES "/tiny/queries/highlights.scm", "(number) @number\n"));
+    o = (Outcome){0};
+    CHECK(grammar_install_start(&g, loop, tiny, S(RUNTIME), S(SOURCES), GRAMMAR_BUILD, on_done, &o) ==
+          CX_OK);
+    CHECK(loop_run(loop) == CX_OK && o.calls == 1 && o.st == CX_OK);
+    CHECK(test_file_is(a, S(RUNTIME "/queries/tiny/highlights.scm"), S("(number) @number\n\n(string) @string\n")));
 
     // Built again: the query that is there is the user's to keep.
     CHECK(write_file(a, RUNTIME "/queries/tiny/highlights.scm", "; mine\n"));
@@ -197,7 +212,8 @@ static void test_grammar_fetch(Loop *loop, Arena *a, Languages *languages) {
     static GrammarInstall g;
     Outcome o = {0};
     Str git, head = {0}, cwd = {0}, origin = {0};
-    LanguageInfo info = {S_INIT("fetched"), S_INIT("ftd"), {0}, {0}, S_INIT("inner"), {0}, NULL, 0};
+    LanguageInfo info = {S_INIT("fetched"), S_INIT("ftd"), {0}, {0}, S_INIT("inner"), {0}, NULL, 0,
+                         {0}, {0}, {0}, {0}, {0}, {0}, {0}};
     Language *fetched;
 
     if (os_find_program(a, S("git" CX_EXE_SUFFIX), &git) != CX_OK) {
@@ -289,8 +305,9 @@ void test_grammar_install(void) {
     Arena a, loop_arena;
     Loop *loop = NULL;
     Err err = {0};
-    LanguageInfo tiny = {S_INIT("tiny"), S_INIT("tiny"), {0}, {0}, {0}, {0}, NULL, 0};
-    LanguageInfo absent = {S_INIT("absent"), S_INIT("abs"), {0}, {0}, {0}, {0}, NULL, 0};
+    LanguageInfo tiny = {S_INIT("tiny"), S_INIT("tiny"), {0}, {0}, {0}, {0}, NULL, 0, {0}, {0}, {0}, {0}, {0}, {0}, {0}};
+    LanguageInfo absent = {S_INIT("absent"), S_INIT("abs"), {0}, {0}, {0}, {0}, NULL, 0,
+                           {0}, {0}, {0}, {0}, {0}, {0}, {0}};
 
     CHECK(arena_init(&a, MB(64)) == CX_OK && arena_init(&loop_arena, MB(4)) == CX_OK);
     CHECK(loop_create(&loop_arena, &loop, &err) == CX_OK);

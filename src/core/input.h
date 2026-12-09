@@ -66,9 +66,11 @@ typedef struct InputEvent {
 
     // INPUT_REPLY: the byte that identifies the kind of reply ('c' for
     // device attributes, 'u' for keyboard protocol flags, 'y' for a mode
-    // report, ...) and whether it carried the private marker '?'.
+    // report, ...) and whether it carried the private marker '?'; its first
+    // two parameters, 0 where absent.
     u8 reply_final;
     bool reply_private;
+    i32 reply_param[2];
 } InputEvent;
 
 typedef struct InputParser {

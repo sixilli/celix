@@ -16,7 +16,7 @@ static bool normalizes(Arena *a, const Range *in, isize in_count, isize in_prima
     return selection_is_valid(&s, 1000000);
 }
 
-#define R(anchor, head) {anchor, head}
+#define R(anchor, head) {anchor, head, -1}
 #define NORMALIZES(in_primary, want_primary, in, want)                         \
     normalizes(&a, in, (isize)ARRAY_COUNT(in), in_primary, want, (isize)ARRAY_COUNT(want),  \
                want_primary)
@@ -121,6 +121,17 @@ void test_selection(void) {
     // Validity is relative to the document length.
     CHECK(selection_is_valid(&s, 42));
     CHECK(!selection_is_valid(&s, 41));
+
+    // The first range ending at or after a position: ranges [0,3) [10,13) [20,20).
+    {
+        Range three[3] = {range_new(0, 3), range_new(13, 10), range_point(20)};
+        CHECK(selection_from_ranges(&a, three, 3, 0, &s) == CX_OK);
+        CHECK(selection_first_ending_at_or_after(&s, 0) == 0);
+        CHECK(selection_first_ending_at_or_after(&s, 3) == 0);
+        CHECK(selection_first_ending_at_or_after(&s, 4) == 1);
+        CHECK(selection_first_ending_at_or_after(&s, 14) == 2);
+        CHECK(selection_first_ending_at_or_after(&s, 21) == 3);
+    }
 
     arena_destroy(&a);
 }

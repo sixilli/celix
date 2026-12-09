@@ -38,6 +38,7 @@ static void drop_tree(Syntax *s) {
     if (s->tree) ts_tree_delete(s->tree);
     s->tree = NULL;
     s->stale = true;
+    s->generation++;
 }
 
 // Loses interest in the parse going on: it is told to stop, and whatever
@@ -56,6 +57,7 @@ void syntax_destroy(Syntax *s) {
     if (s->cursor) ts_query_cursor_delete(s->cursor);
     if (s->parser) ts_parser_delete(s->parser);
     if (s->edits_arena.base) arena_destroy(&s->edits_arena);
+    if (s->cache_arena.base) arena_destroy(&s->cache_arena);
     *s = (Syntax){0};
 }
 
@@ -103,6 +105,7 @@ void syntax_edit(Syntax *s, Rope before, const ChangeSet *changes) {
     bool open = false;
 
     s->stale = true;
+    s->generation++;
     if (!s->tree && !s->parse) return;
     if (before.len >= SYNTAX_MAX_BYTES || changes->len_after >= SYNTAX_MAX_BYTES) {
         abandon_parse(s);
@@ -222,13 +225,14 @@ static void parse_done(void *user, bool cancelled) {
     rope_release(&parse->text);
     pool_free(&languages->parses, parse);
     languages->parses_running--;
+    if (s) s->parse = NULL;
     if (!s || cancelled) {
         if (tree) ts_tree_delete(tree);
         return;
     }
-    s->parse = NULL;
     if (!tree) {
         // It ran and made nothing: out of memory, most likely.
+        drop_tree(s);
         s->gave_up = true;
     } else {
         // The tree is of the text as it was. It hears now of what has
@@ -325,12 +329,11 @@ Status syntax_update(Syntax *s, Languages *languages, Arena *scratch, Rope text,
         // this one will not be.
         ts_parser_reset(s->parser);
         // Too slow for here. In the background if there is one, from the
-        // tree there is, which the worker takes with it.
-        if (background) {
-            TSTree *old = s->tree;
-            s->tree = NULL;
-            return start_parse(s, languages, text, old, background, err);
-        }
+        // text alone: the tree there is stays, kept up with edits, and goes
+        // on colouring the screen until the worker's replaces it. The
+        // worker is not given a copy of it to start from, since a copy
+        // shares its nodes, and nothing here is shared between threads.
+        if (background) return start_parse(s, languages, text, NULL, background, err);
         drop_tree(s);
         s->gave_up = true;
         return ERR(err, CX_ERR_BUSY, "Too slow to parse as %s: no syntax highlighting here",
@@ -339,6 +342,7 @@ Status syntax_update(Syntax *s, Languages *languages, Arena *scratch, Rope text,
     if (s->tree) ts_tree_delete(s->tree);
     s->tree = tree;
     s->stale = false;
+    s->generation++;
     return CX_OK;
 }
 
@@ -379,6 +383,7 @@ static bool predicate_holds(LanguagePredicate *p, const TSQueryMatch *match, Are
     bool holds = false, found = false;
     isize i, from, to;
 
+    if (p->kind == LANGUAGE_PREDICATE_NEVER) return false;
     // A predicate about a capture the match does not have says nothing.
     if (!match_node(match, p->capture, &node)) return true;
     if (!node_text(scratch, text, node, &value)) return p->negated;
@@ -394,6 +399,7 @@ static bool predicate_holds(LanguagePredicate *p, const TSQueryMatch *match, Are
         // A pattern that gives up is taken not to match.
         holds = regex_find(&p->regex, value, 0, &found, &from, &to) == CX_OK && found;
         break;
+    case LANGUAGE_PREDICATE_NEVER: break;
     }
     return holds != p->negated;
 }
@@ -427,7 +433,15 @@ Status syntax_highlight(Syntax *s, Arena *a, Rope text, isize from, isize to, u8
 
     *out_scopes = NULL;
     ASSERT(from >= 0 && from <= to && to <= text.len);
-    if (!syntax_is_current(s) || !language->highlights || count == 0) return CX_OK;
+    if (!s->tree || !language->highlights || count == 0) return CX_OK;
+    if (s->cache && s->cache_generation == s->generation && s->cache_from == from &&
+        s->cache_to == to && s->cache_query == (const void *)language->highlights) {
+        scopes = arena_push(a, (usize)count, 1);
+        if (!scopes) return CX_ERR_OOM;
+        memcpy(scopes, s->cache, (usize)count);
+        *out_scopes = scopes;
+        return CX_OK;
+    }
     if (!s->cursor) {
         s->cursor = ts_query_cursor_new();
         if (!s->cursor) return CX_ERR_OOM;
@@ -471,6 +485,24 @@ Status syntax_highlight(Syntax *s, Arena *a, Rope text, isize from, isize to, u8
     }
     PROF_ZONE_END();
     arena_rewind(mark);
+    s->highlight_runs++;
+    s->cache = NULL;
+    if (count <= (isize)SYNTAX_CACHE_BYTES) {
+        if (!s->cache_arena.base && arena_init(&s->cache_arena, MB(1)) != CX_OK) {
+            s->cache_arena = (Arena){0};
+        }
+        if (s->cache_arena.base) {
+            arena_reset(&s->cache_arena);
+            s->cache = arena_push(&s->cache_arena, (usize)count, 1);
+        }
+        if (s->cache) {
+            memcpy(s->cache, scopes, (usize)count);
+            s->cache_from = from;
+            s->cache_to = to;
+            s->cache_generation = s->generation;
+            s->cache_query = language->highlights;
+        }
+    }
     *out_scopes = scopes;
     return CX_OK;
 }

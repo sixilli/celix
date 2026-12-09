@@ -3,6 +3,10 @@
 // A Range is a directed stretch of text from `anchor` (the end that stays
 // put) to `head` (the end that moves). Both are byte offsets between bytes,
 // so a range covers [min, max) and an empty range is a bare position.
+// `goal` is the column a run of vertical moves aims the head at, so that
+// each cursor keeps its own across shorter lines; negative when there is
+// none. It is only meaningful while such a run lasts, which the caller
+// keeps track of; ranges made anew have none.
 //
 // A Selection is one or more ranges, kept sorted and non-overlapping, one of
 // which is the primary (the one the view follows). Every editing command
@@ -19,15 +23,16 @@
 typedef struct Range {
     isize anchor;
     isize head;
+    isize goal;
 } Range;
 
 static inline Range range_new(isize anchor, isize head) {
-    Range r = {anchor, head};
+    Range r = {anchor, head, -1};
     return r;
 }
 
 static inline Range range_point(isize at) {
-    Range r = {at, at};
+    Range r = {at, at, -1};
     return r;
 }
 
@@ -84,6 +89,11 @@ MUST_CHECK Status selection_copy(Arena *a, const Selection *s, Selection *out);
 // separate. A merged range takes its direction from the primary if the
 // primary took part, otherwise from the earlier non-empty range.
 void selection_normalize(Selection *s);
+
+// The index of the first range that ends at or after `pos`, or `len` if
+// none does. Relies on the selection being normalised (ends increase with
+// the index), so it is a binary search.
+isize selection_first_ending_at_or_after(const Selection *s, isize pos);
 
 // True if the selection is normalised and lies within [0, doc_len].
 bool selection_is_valid(const Selection *s, isize doc_len);

@@ -115,17 +115,25 @@ graphemes). This is the heart of the editor and everything else depends on it.
 - [x] Line start / end, first non-blank
 - [ ] Sub-word motions (camelCase, snake_case parts)
 - [x] Find / till character, repeat
-- [ ] Paragraph motions
+- [x] Paragraph motions (`] p`, `[ p`)
 - [ ] Matching bracket
 - [ ] Text objects: word, paragraph, pairs, quotes
 - [ ] Surround: add, replace, delete
 
 **Text operations** (pure)
-- [ ] Indent, unindent, auto-indent heuristic (no syntax tree)
-- [ ] Toggle line and block comments
+- [x] A new line keeps the indentation of the one it came from, and goes
+      one level deeper after an opening bracket; an `indent` setting (a tab
+      or a number of spaces)
+- [x] Indentation detected from the file (`:indent-style` overrides it for
+      a buffer)
+- [ ] Indentation set per language
+- [x] Toggle line and block comments, with the tokens from
+      `languages.toml`
 - [x] Join lines, change case, indent and unindent
-- [ ] Increment / decrement numbers and dates
-- [ ] Auto-pairs
+- [x] Increment / decrement numbers (decimal, hex, binary, octal)
+- [ ] Increment / decrement dates
+- [x] Auto-pairs (`auto-pairs`, on by default)
+- [ ] Auto-pairs per language
 - [x] Regex matching (`core/regex`, on PCRE2 with its JIT), with a bound on
       the work one search may do
 - [ ] Regex matching straight over rope chunks, without copying the
@@ -142,7 +150,13 @@ Package: `editor/`. Needs: Text core. Turns key presses into transactions.
 - [ ] Command context (editor, view, document, count, register, scratch)
 - [x] Command line and typed commands: `:write [file]`, `:quit`, `:quit!`,
       `:write-quit`, with their short forms
-- [ ] Typed commands: completion, history, and the rest of the set
+- [x] Typed commands: `:<number>`, `:goto`, `:buffer-close-others`,
+      `:earlier`, `:later`; `~` in the paths given to `:open` and `:write`
+- [x] Typed commands: completion of names and file paths on `tab`,
+      history, the doc string shown while typing; `:set`, `:get`,
+      `:toggle`, `:config-open`, `:indent-style`, `:set-language`, `:cd`,
+      `:pwd`, `:sort`, `:rsort`, `:reflow`, `:reg`, `:bc name`
+- [ ] Typed commands: the rest of the set (`:line-ending` and others)
 
 **Keymaps and modes** (rebinding is a first-class feature; see README)
 - [x] Key notation: parse and print (`C-x`, `A-left`, `space`, ...), pure
@@ -175,7 +189,7 @@ Package: `editor/`. Needs: Text core. Turns key presses into transactions.
 - [x] Select regex within selections, split on regex
 - [x] Keep / remove selections matching a regex
 - [x] Copy selection to the line above / below
-- [ ] Rotate selection contents, align
+- [x] Rotate selection contents, align, merge consecutive selections
 
 **Editing commands**
 - [x] Insert, append, open line above / below
@@ -183,8 +197,9 @@ Package: `editor/`. Needs: Text core. Turns key presses into transactions.
 - [x] Replace with a character, replace with yanked
 - [x] Yank, paste before / after (one unnamed register)
 - [x] Named and special registers (`" _ / + * % # .`), system clipboard
-- [ ] Registers still to come: `:` (last command), history of yanks,
-      `C-r` on the command line, `:reg` to list them
+- [x] The `:` register (last command), `C-r` on the command line, `:reg`
+      to list the registers
+- [ ] A history of yanks
 - [x] Repeat last insert (`.`); repeat last find (`A-.`)
 - [x] Macros: record and replay, kept as text in a register
 - [ ] Macros and repeat: carry pasted text; let a macro replay another
@@ -207,7 +222,9 @@ Package: `editor/`, with pure parts in `core/`. Needs: Text core, Event loop.
 **Loading**
 - [x] Read a file into a rope (blocking; fine for ordinary files)
 - [ ] Read large files without blocking the UI
-- [ ] Detect line endings, BOM, and binary files
+- [x] Detect line endings (kept per document, `:line-ending`) and binary
+      files
+- [ ] Detect a BOM
 - [ ] Encoding detection and conversion for non-UTF-8 files (UTF-16 and
       legacy code pages are common on Windows)
 - [ ] Very large files: progressive load, bounded memory
@@ -230,12 +247,12 @@ Package: `editor/`, with pure parts in `core/`. Needs: Text core, Event loop.
       several files on the command line
 - [x] File identity: one buffer per file however the path is spelled (asked
       of the file system, so case, links and relative paths are all covered)
-- [ ] Read-only buffers; `:buffer-close-others`
+- [ ] Read-only buffers
 - [ ] Open the files named on the command line after the first frame,
       except the one shown (each costs about 0.3 ms before it today)
 - [ ] Detect change on disk, reload, and conflict prompt
-- [ ] Language detection: file name, extension, shebang, first line
-- [ ] Indentation detection (tabs versus spaces, width)
+- [x] Language detection: file name, extension, shebang
+- [x] Indentation detection (tabs versus spaces, width)
 - [ ] `.editorconfig` support
 
 **Workspace**
@@ -284,9 +301,12 @@ Package: `platform/` (vendors libuv). Needs: Foundation.
 - [ ] File watching
 - [x] Clipboard: the Windows API; `pbcopy` on macOS (unverified); helper
       programs on Linux (`wl-clipboard`, `xclip`, `xsel`; verified with `xsel`)
-- [ ] Clipboard: OSC 52 for remote sessions; Windows clipboard from inside
-      WSL; line-ending conversion to match the document
-- [ ] Signals and console events: resize, suspend / resume, terminate
+- [x] Clipboard: OSC 52 for remote sessions (yank only; not yet checked in
+      a real terminal)
+- [ ] Clipboard: Windows clipboard from inside WSL; line-ending conversion
+      to match the document
+- [x] Suspend / resume (`C-z`; not yet checked in a real terminal)
+- [ ] Signals and console events: resize, terminate
 - [ ] Standard directories per OS (config, data, cache, log)
 
 ---
@@ -354,24 +374,27 @@ Terminal. Runs headless, so it is testable without a terminal.
 - [x] Scrolling that follows the cursor; pages and half pages; centre / top /
       bottom alignment; line-by-line view scrolling
 - [x] Scroll-off margin (`scrolloff`, 5 by default)
-- [ ] Soft wrap, with wrap indicator and indent-aware continuation
+- [x] Soft wrap, with wrap indicator and indent-aware continuation
+      (`soft-wrap`; not yet tried in a real terminal)
 - [x] Horizontal scroll when wrap is off
 
 **Text decoration**
 - [ ] Style spans from several sources merged per line (syntax, selection,
       diagnostics, search matches)
 - [x] Selections and cursors, primary distinguished
-- [ ] Cursor line and column, rulers
+- [x] Cursor line (`cursorline`), rulers (`rulers`)
+- [ ] Cursor column
 - [x] Whitespace rendering, tab expansion
-- [ ] Indent guides
-- [ ] Matching-bracket highlight
+- [x] Indent guides (`indent-guides`); visible whitespace (`whitespace`)
+- [x] Matching-bracket highlight
 - [ ] Virtual text: inlay hints, inline diagnostics, end-of-line annotations
 
 **Chrome**
 - [x] Gutter: absolute line numbers
 - [x] Line numbers: absolute, relative, or both (`line-number`)
 - [ ] Gutters: diff, spacer, and which are shown
-- [x] Status line: mode, file, modified, pending keys, position
+- [x] Status line: mode, file, modified, pending keys, language,
+      position and line count; the path gives way when the row is short
 - [ ] Status line with configurable segments
 - [x] Buffer line (`bufferline`); a click on a name is still to come
 
@@ -401,8 +424,13 @@ description.
 
 **Framework**
 - [ ] Compositor: layer stack, focus, event routing, redraw requests
-- [ ] Layout: split tree (horizontal / vertical), resize, close, swap
-- [ ] Shared text-input widget (editing keys, history, completion)
+- [x] Layout: split tree (horizontal / vertical), focus, close
+- [x] Layout: swap; a file opened in a new window
+- [ ] Layout: resize
+- [x] Shared one-line input (`core/line_edit`) for the command line and
+      the picker's query: a cursor, the editing keys, long lines scrolled
+- [x] Shared one-line input: history, `C-r` and a register, completion
+      on the command line
 
 **Components**
 - [ ] Prompt / command line
@@ -457,8 +485,9 @@ Package: `syntax/` (vendors tree-sitter). Needs: Text core, Jobs.
 - [x] Language registry: `languages.toml` in the runtime directories,
       with name, file types, and the grammar's repository and commit;
       the user's own file laid over the one celix comes with
-- [ ] Language registry: comment tokens, indent settings; detection by
-      file name and shebang line
+- [x] Language registry: comment tokens
+- [x] Language registry: indent settings; detection by file name and
+      shebang line
 
 **Queries**
 - [x] Highlights, mapped to theme scopes; `#eq?`, `#match?`, `#any-of?`
@@ -535,9 +564,9 @@ components (picker, prompt), Jobs.
 - [x] Search for the selection, as whole words or not
 - [x] Smart case
 - [x] Search register (`/`)
-- [ ] History of patterns
+- [x] History of patterns
 - [ ] Settings: smart case on or off, wrap-around on or off
-- [ ] Highlight every match on screen
+- [x] Highlight every match on screen
 
 **Fuzzy matching**
 - [x] Fuzzy scorer (pure), with match positions for highlighting
@@ -548,14 +577,17 @@ components (picker, prompt), Jobs.
 - [x] File walker honouring `.gitignore`, `.ignore` and hidden-file rules
       (glob matching and the ignore rules are pure, in `core/`)
 - [x] File picker, from the current directory
-- [ ] File walker: in the background, with no limit; the user's global
-      ignore file and `.git/info/exclude`; an option to show hidden files
+- [x] File walker: the user's global ignore file, `.git/info/exclude` and
+      the ignore files above the root; an option to show hidden files
+- [x] File picker fills as the walk goes on
+- [ ] File walker: with no limit; `core.excludesFile`
 - [ ] Workspace root detection, so that `space f` starts from the project
       and `space F` from the current directory
 - [x] Global search through ripgrep, streamed into a picker (`space /`)
 - [x] Global search reads PCRE2 patterns when ripgrep's own engine cannot
-- [ ] Global search: in a chosen directory or file type, a preview of
-      the match
+- [x] Global search: from the project or the current directory, literal
+      (`-F`) and by glob (`-g`)
+- [ ] Global search: a preview of the match
 - [x] Workspace root: the nearest directory up with a version-control
       or `.celix` marker; `space f` lists from it, `space F` from the
       current directory
@@ -568,7 +600,9 @@ components (picker, prompt), Jobs.
 
 **Pickers built on the above**
 - [x] Buffers
-- [ ] Jump list, registers, commands (command palette)
+- [x] Jump list (`space j`), commands (`space ?`), the last picker again
+      (`space '`)
+- [ ] Registers
 - [ ] Symbols and diagnostics (with Language servers)
 - [ ] Changed files (with Version control)
 - [ ] File explorer *(later)*
@@ -613,9 +647,9 @@ Packages: `core/` for parsing, `editor/` for applying. Needs: Foundation.
 - [ ] `[plugins] paths`
 
 **Runtime**
-- [ ] `:set`, `:get`, `:toggle` for a session
+- [x] `:set`, `:get`, `:toggle` for a session
 - [x] `:config-reload`
-- [ ] `:config-open`
+- [x] `:config-open`
 - [ ] Generated settings reference from the schema table
 
 ---
@@ -659,12 +693,12 @@ Package: `app/`. Needs: Documents.
 
 - [x] `--help`, `--version`, `--health`, `--startup-time`
 - [x] Open one file
-- [ ] Several files, `file:line:column`, `+line`
-- [ ] Open in splits (`--vsplit`, `--hsplit`)
-- [ ] Read from standard input
+- [x] Several files, `file:line:column`, `+line`, `--`
+- [x] Open in splits (`--vsplit`, `--hsplit`)
+- [x] Read from standard input (not yet checked in a real terminal)
 - [x] `--config`
 - [ ] `--log`, verbosity
-- [ ] UTF-8 arguments on Windows
+- [x] UTF-8 arguments on Windows
 - [x] `:quit` refuses with unsaved changes; `:quit!` does not
 - [ ] Write-all, quit-all
 - [ ] Crash handling: restore the terminal, write a log, preserve unsaved
@@ -724,14 +758,17 @@ keys; `; A-; A-: , A-, ( ) % x X A-x A-s A-minus _ C A-C v`; `i a I A o O`;
 `d A-d c A-c r R ~` and backtick, `A-`backtick; `> < J`; `y p P`;
 `u U A-u A-U`; `/ ? n N * A-*`; `s S K A-K`; `"` and a register name;
 `space y Y p P R`; `g n p a`; `C-o C-i C-s`; `Q q .`; `space f F b`; `:` with `:w :q :q! :wq :x :wa :qa :wqa`,
-`:o :new :bn :bp :bc :bc!`; in insert mode `C-r`, `backspace C-h
+`:o :new :bn :bp :bc :bc! :bco :g :earlier :later :set :get :toggle
+:config-open :indent-style :lang :cd :pwd :sort :rsort :reflow :reg`;
+`& A-_ A-( A-) A-J`; `C-a C-x`; `] p`, `[ p`, `] space`, `[ space`;
+`g f`, `g .`, `z m`; `space j ' ?`; `C-c`, `space c C A-c`; in insert mode `C-r`, `backspace C-h
 del C-d C-w A-backspace A-d A-del C-u C-k enter C-j tab C-s` and the
 movement keys.
 
 **Bound to "not implemented yet"**, grouped by what they wait for:
 
-- [ ] Selection shaping still to come: `& A-_ A-( A-) A-J`
-- [ ] Increment and decrement: `C-a C-x`
+- [x] Selection shaping: `& A-_ A-( A-) A-J`
+- [x] Increment and decrement: `C-a C-x`
 - [ ] Shell: `| A-| ! A-! $`
 - [x] Text objects under `m a` and `m i`: words, paragraphs, pairs of
       brackets and quotes, the nearest pair; and from the syntax tree
@@ -742,12 +779,14 @@ movement keys.
 - [x] Language server: `g d D y r i`, `space d`, `] d D` and `[ d D`
 - [ ] Language server: `=`, `space k s S D r a h`,
       insert-mode `C-x`
-- [ ] Files and pickers: `g f m .`, `space j ' ?`
-- [ ] Comments: `C-c`, `space c C A-c`
+- [x] Files and pickers: `g f .`, `space j ' ?`
+- [ ] `g m`
+- [x] Comments: `C-c`, `space c C A-c`
 - [ ] Windows: `C-w`, `space w`
 - [ ] Version control: `] g G`, `[ g G`, `space g`
-- [ ] Paragraphs and blank lines: `] p`, `[ p`, `] space`, `[ space`
-- [ ] The rest: `g w`, `z m`, sticky view mode `Z`, debugging `space G`
+- [x] Paragraphs and blank lines: `] p`, `[ p`, `] space`, `[ space`
+- [x] `z m`
+- [ ] The rest: `g w`, sticky view mode `Z`, debugging `space G`
 
 **Known differences in behaviour** for keys that do work:
 

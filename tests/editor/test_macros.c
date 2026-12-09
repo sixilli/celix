@@ -154,10 +154,12 @@ static void test_repeat_insert(void) {
     press(&f, "o n e w x backspace esc .");
     CHECK(text_is(&f, "X X cc!!!!\nnew\nnew\n"));
 
-    // An insertion begun with a register and a count: the command that
-    // began it is repeated, the register and count are not.
+    // An insertion begun with a register or a count: both are repeated with
+    // the command they were given to.
     press(&f, "g g \" a c Y esc g g l l .");
-    CHECK(text_is(&f, "Y Y cc!!!!\nnew\nnew\n"));
+    CHECK(text_is(&f, "Y Y cc!!!!\nnew\nnew\n") && register_is(&f, '"', "cc"));
+    press(&f, "g e k 2 o z esc , .");
+    CHECK(text_is(&f, "Y Y cc!!!!\nnew\nnew\nz\nz\nz\nz\n"));
 
     // In the middle of an insertion there is nothing finished to repeat
     // (only a binding of the user's could ask).
@@ -165,7 +167,7 @@ static void test_repeat_insert(void) {
                                   S("[keys.insert]\nC-y = \"repeat_last_insert\"\n"),
                                   &(Err){0}) == CX_OK);
     press(&f, "g g i Z C-y esc");
-    CHECK(text_is(&f, "ZY Y cc!!!!\nnew\nnew\n"));
+    CHECK(text_is(&f, "ZY Y cc!!!!\nnew\nnew\nz\nz\nz\nz\n"));
     fixture_end(&f);
 }
 

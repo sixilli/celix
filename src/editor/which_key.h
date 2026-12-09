@@ -21,6 +21,7 @@ typedef struct WhichKey {
     i32 delay_ms;     // how long a sequence must be left half typed first
     bool shown;       // the hints are on screen (or will be at the next frame)
     LoopTimer *timer; // waiting out the delay
+    bool registers_listed; // `:reg` asked for the registers; until the next key
 } WhichKey;
 
 // After a key has been handled: shows the hints if it left a sequence half
@@ -29,7 +30,9 @@ typedef struct WhichKey {
 void which_key_after_key(Editor *ed);
 
 // Draws the hints over the text area (the rows above the status line), if
-// they are to be shown.
+// they are to be shown. While a command waits for the name of a register,
+// the hints are the registers that hold something, each with the start of
+// its first value; `:reg` shows the same list until the next key.
 MUST_CHECK Status which_key_render(Editor *ed, Grid *g);
 
 // Lets go of the timer, if one is waiting. For the editor's teardown.

@@ -1,6 +1,7 @@
 #include "core/grid.h"
 
 #include "core/grapheme.h"
+#include "core/utf8.h"
 
 static void cell_set_blank(Cell *c, Style style) {
     c->style = style;
@@ -66,6 +67,7 @@ Status grid_put_cluster(Grid *g, i32 x, i32 y, Str cluster, i32 width, Style sty
     Cell *c;
     if (width < 1 || width > 2 || cluster.len <= 0) return CX_ERR_INVALID_ARG;
     if (!in_bounds(g, x, y)) return CX_OK;
+    if (!utf8_is_valid(cluster)) cluster = S("\xEF\xBF\xBD");
 
     release_cell(g, x, y);
     c = grid_cell(g, x, y);

@@ -124,6 +124,25 @@ bool changeset_is_identity(const ChangeSet *cs) {
     return true;
 }
 
+bool changeset_last_change(const ChangeSet *cs, isize *out_from, isize *out_to) {
+    isize pos = 0, i;
+    bool found = false;
+    *out_from = *out_to = 0;
+    for (i = 0; i < cs->len; i++) {
+        ChangeOp op = cs->items[i];
+        if (op.kind == CHANGE_RETAIN) {
+            pos += op.len;
+            continue;
+        }
+        // An insert and a delete side by side are one place.
+        if (i == 0 || cs->items[i - 1].kind == CHANGE_RETAIN) *out_from = pos;
+        if (op.kind == CHANGE_INSERT) pos += op.len;
+        *out_to = pos;
+        found = true;
+    }
+    return found;
+}
+
 // ---------------------------------------------------------------------------
 // Apply, invert
 // ---------------------------------------------------------------------------

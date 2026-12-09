@@ -38,6 +38,18 @@ void test_path(void) {
     CHECK(str_eq(path_extension(S(".config.toml")), S("toml")));
     CHECK(path_extension(S("v1.2/readme")).len == 0); // the dot is in a directory's name
     CHECK(path_extension(S("name.")).len == 0);
+    CHECK(str_eq(path_interpreter(S("#!/bin/sh")), S("sh")));
+    CHECK(str_eq(path_interpreter(S("#! /usr/bin/python3.11 -u")), S("python3.11")));
+    CHECK(str_eq(path_interpreter(S("#!/usr/bin/env -S FOO=1 node --flag")), S("node")));
+    CHECK(path_interpreter(S("#!/usr/bin/env")).len == 0 && path_interpreter(S("#!")).len == 0);
+    CHECK(path_interpreter(S("# not a shebang")).len == 0 && path_interpreter(S("")).len == 0);
+
+    // The path-like run around a byte.
+    CHECK(str_eq(path_around(S("see ./src/a.c, then"), 9), S("./src/a.c")));
+    CHECK(str_eq(path_around(S("see ./src/a.c, then"), 4), S("./src/a.c")));
+    CHECK(str_eq(path_around(S("(a_b-c.h)"), 1), S("a_b-c.h")));
+    CHECK(path_around(S("a b"), 1).len == 0);
+    CHECK(str_eq(path_around(S("\"\xC3\xA9.txt\""), 2), S("\xC3\xA9.txt")));
     CHECK(path_dir((Str){0}).len == 0 && path_base((Str){0}).len == 0);
     CHECK(path_extension((Str){0}).len == 0);
     if (CX_BACKSLASH_IS_SEP) {
@@ -57,6 +69,20 @@ void test_path(void) {
     CHECK(str_eq(path_tail(S("rope.c"), 1), S("rope.c")) && path_tail(S("src/"), 1).len == 0);
     CHECK(path_tail((Str){0}, 1).len == 0);
     if (CX_BACKSLASH_IS_SEP) CHECK(str_eq(path_tail(S("C:\\src\\rope.c"), 2), S("src\\rope.c")));
+
+    // Inside a base, step by step; "/" is a base like any other.
+    CHECK(path_relative(S("/a/b/c.c"), S("/a/b"), &out) && str_eq(out, S("c.c")));
+    CHECK(path_relative(S("/a/b/c.c"), S("/a/b/"), &out) && str_eq(out, S("c.c")));
+    CHECK(path_relative(S("/a/b//c/d"), S("/a/b"), &out) && str_eq(out, S("c/d")));
+    CHECK(path_relative(S("/a/b"), S("/a/b"), &out) && str_eq(out, S(".")));
+    CHECK(path_relative(S("/a/b.c"), S("/"), &out) && str_eq(out, S("a/b.c")));
+    CHECK(!path_relative(S("/a/bc/d"), S("/a/b"), &out) && str_eq(out, S("/a/bc/d")));
+    CHECK(!path_relative(S("/a"), S("/a/b"), &out) && str_eq(out, S("/a")));
+    CHECK(!path_relative(S("x/y"), S("/"), &out));
+    CHECK(!path_relative(S("/a/b"), S(""), &out) && str_eq(out, S("/a/b")));
+    if (CX_BACKSLASH_IS_SEP) {
+        CHECK(path_relative(S("C:\\Src\\a.c"), S("c:/src"), &out) && str_eq(out, S("a.c")));
+    }
 
     // No doubled separator, and '/' counts as one on every platform.
     CHECK(path_join(&a, S("dir/"), S("file"), &out) == CX_OK);
@@ -124,6 +150,28 @@ void test_path(void) {
     } else {
         // A backslash is part of a name.
         CHECK(path_normalize(&a, S("a\\b/./c"), &out) == CX_OK && str_eq(out, S("a\\b/c")));
+    }
+
+    {
+        u8 want[8] = {'h', 'o', 'm', 'e', sep, 'x'};
+        CHECK(path_expand_home(&a, S("~"), S("home"), &out) == CX_OK && str_eq(out, S("home")));
+        CHECK(path_expand_home(&a, S("~/x"), S("home"), &out) == CX_OK &&
+              str_eq(out, (Str){want, 6}));
+        CHECK(path_expand_home(&a, S("~/x"), (Str){want, 5}, &out) == CX_OK &&
+              str_eq(out, (Str){want, 6}));
+        CHECK(path_expand_home(&a, S("~user/x"), S("home"), &out) == CX_OK &&
+              str_eq(out, S("~user/x")));
+        CHECK(path_expand_home(&a, S("a/~/x"), S("home"), &out) == CX_OK &&
+              str_eq(out, S("a/~/x")));
+        CHECK(path_expand_home(&a, S("~/x"), S(""), &out) == CX_OK && str_eq(out, S("~/x")));
+        CHECK(path_expand_home(&a, S(""), S("home"), &out) == CX_OK && out.len == 0);
+        if (CX_BACKSLASH_IS_SEP) {
+            CHECK(path_expand_home(&a, S("~\\x"), S("home"), &out) == CX_OK &&
+                  str_eq(out, (Str){want, 6}));
+        } else {
+            CHECK(path_expand_home(&a, S("~\\x"), S("home"), &out) == CX_OK &&
+                  str_eq(out, S("~\\x")));
+        }
     }
 
     arena_destroy(&a);

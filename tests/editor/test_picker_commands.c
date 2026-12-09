@@ -1,0 +1,106 @@
+// The commands that open pickers of the editor's own state: the jump list,
+// the commands, the picker last used; and "g f", which opens named files.
+#include "core/str.h"
+#include "platform/file.h"
+
+#include "editor_fixture.h"
+
+#define GOTO_FILE "celix_test_goto_file.txt"
+
+static bool screen_has(Fixture *f, const char *part) {
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    char row[512];
+    i32 y;
+    if (!draw(f, &g, &cursor)) return false;
+    for (y = 0; y < g.height; y++) {
+        if (row_text(&g, y, row) && strstr(row, part)) return true;
+    }
+    return false;
+}
+
+static bool picker_has(const Fixture *f, const char *prefix) {
+    isize i;
+    for (i = 0; i < f->ed.picker.count; i++) {
+        if (str_starts_with(f->ed.picker.items[i].text, str_from_cstr(prefix))) return true;
+    }
+    return false;
+}
+
+static void test_jump_picker(void) {
+    static Fixture f; // too big for the stack
+    if (!start_with(&f, "one\ntwo\n  three\n")) return;
+    f.ed.window->jumps.len = 0;
+    f.ed.window->jumps.current = 0;
+    press(&f, "space j");
+    CHECK(f.ed.mode == MODE_NORMAL && message_text(&f, "No jumps recorded"));
+
+    press(&f, "3 G");
+    CHECK(sel_is(&f, "8-9"));
+    press(&f, "space j");
+    CHECK(f.ed.mode == MODE_PICKER && screen_has(&f, "[scratch]:1  one"));
+    press(&f, "enter");
+    CHECK(f.ed.mode == MODE_NORMAL && sel_is(&f, "0-1") && f.ed.window->jumps.len == 2);
+    fixture_end(&f);
+}
+
+static void test_command_palette(void) {
+    static Fixture f;
+    if (!start_with(&f, "abc")) return;
+    press(&f, "space ?");
+    CHECK(f.ed.mode == MODE_PICKER && picker_has(&f, "command_palette  [space ?]  "));
+    CHECK(picker_has(&f, "to_uppercase  ") && !picker_has(&f, "picker_") &&
+          !picker_has(&f, "prompt_") && !picker_has(&f, "input_") && !picker_has(&f, "no_op"));
+    type(&f, "to_uppercase");
+    press(&f, "enter");
+    CHECK(f.ed.mode == MODE_NORMAL && text_is(&f, "Abc"));
+    fixture_end(&f);
+}
+
+static void test_last_picker(void) {
+    static Fixture f;
+    const PickerItem *item;
+    if (!fixture_start(&f)) return;
+    press(&f, "space '");
+    CHECK(f.ed.mode == MODE_NORMAL && message_text(&f, "No picker to reopen"));
+
+    command(&f, "o celix_pc_b1.txt");
+    command(&f, "o celix_pc_b2.txt");
+    command(&f, "o celix_pc_b3.txt");
+    press(&f, "space b");
+    type(&f, "b2");
+    press(&f, "enter");
+    CHECK(f.ed.mode == MODE_NORMAL && str_eq(f.ed.doc->path, S("celix_pc_b2.txt")));
+
+    press(&f, "space '");
+    item = picker_selected(&f.ed.picker);
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 3 &&
+          str_eq(line_edit_text(&f.ed.picker.query), S("b2")));
+    CHECK(item && str_eq(item->text, S("celix_pc_b2.txt")) && f.ed.picker.match_count == 1);
+    fixture_end(&f);
+}
+
+static void test_goto_file(void) {
+    static Fixture f;
+    if (!start_with(&f, "see " GOTO_FILE " ok\nnope.txt\n")) return;
+    test_remove_file(&f.check, S(GOTO_FILE));
+    CHECK(test_write_file(&f.check, S(GOTO_FILE), S("alpha\n")));
+
+    cursor_at(&f, 6);
+    press(&f, "g f");
+    CHECK(str_eq(f.ed.doc->path, S(GOTO_FILE)) && f.ed.buffer_count == 2 && text_is(&f, "alpha\n"));
+
+    press(&f, "g a j");
+    press(&f, "g f");
+    CHECK(f.ed.message_is_error && message_text(&f, "No such file: nope.txt") &&
+          f.ed.buffer_count == 2 && f.ed.doc->path.len == 0);
+    test_remove_file(&f.check, S(GOTO_FILE));
+    fixture_end(&f);
+}
+
+void test_picker_commands(void) {
+    test_jump_picker();
+    test_command_palette();
+    test_last_picker();
+    test_goto_file();
+}

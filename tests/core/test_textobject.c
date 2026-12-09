@@ -197,6 +197,15 @@ static void test_pairs(Ctx *ctx) {
         CHECK(!textobject_pair(r, 5, 3, '(', ')', true, &a, &b));
         CHECK(!textobject_pair(r, 0, r.len + 1, '(', ')', true, &a, &b));
         CHECK(!textobject_pair(r, 3, 4, 0x65E5, 0x65E5, true, &a, &b));
+
+        // The partner of a bracket, either way, within the bytes allowed.
+        at = strstr(code, "g(");
+        CHECK(textobject_matching_bracket(r, at - code + 1, 0, r.len, &a));
+        CHECK(a == strstr(code, "), d") - code);
+        CHECK(textobject_matching_bracket(r, a, 0, r.len, &b) && b == at - code + 1);
+        CHECK(!textobject_matching_bracket(r, a, a - 2, r.len, &b) && b == a);
+        CHECK(!textobject_matching_bracket(r, 0, 0, r.len, &b)); // not a bracket
+        CHECK(!textobject_matching_bracket(r, strchr(code, '"') - code, 0, r.len, &b));
         rope_release(&r);
     }
 }

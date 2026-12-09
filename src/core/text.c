@@ -3,6 +3,8 @@
 #include <utf8proc.h>
 
 #include "core/grapheme.h"
+#include "core/num.h"
+#include "core/strbuf.h"
 
 #define TEXT_WINDOW_FIRST 64
 #define TAB_BYTE 0x09
@@ -155,18 +157,132 @@ isize text_line_end(Rope r, isize at) {
     return end;
 }
 
+isize text_indent_end(Rope r, isize at) {
+    isize end = text_line_end(r, at);
+    at = text_line_start(r, at);
+    while (at < end) {
+        u8 c = rope_byte_at(r, at);
+        if (c != ' ' && c != TAB_BYTE) break;
+        at++;
+    }
+    return at;
+}
+
+isize text_trailing_start(Rope r, isize at) {
+    isize start = text_line_start(r, at), end = text_line_end(r, at);
+    while (end > start) {
+        isize chunk_start;
+        Str chunk = rope_chunk_at(r, end - 1, &chunk_start);
+        isize stop = num_max(chunk_start, start);
+        while (end > stop) {
+            u8 c = chunk.ptr[end - 1 - chunk_start];
+            if (c != ' ' && c != TAB_BYTE) return end;
+            end--;
+        }
+    }
+    return start;
+}
+
+bool text_detect_indent(Rope r, i32 *out_indent) {
+    isize votes[TEXT_INDENT_DETECT_MAX + 1] = {0};
+    isize tab_lines = 0, space_lines = 0, prev = 0, line, lines = rope_line_count(r);
+    i32 best = 0, width;
+    *out_indent = 0;
+    if (lines > TEXT_INDENT_SAMPLE_LINES) lines = TEXT_INDENT_SAMPLE_LINES;
+    for (line = 0; line < lines; line++) {
+        isize start = rope_line_to_byte(r, line), first = text_indent_end(r, start), spaces = 0;
+        if (first == text_line_end(r, start) || rope_byte_at(r, first) == '*') continue;
+        if (rope_byte_at(r, start) == TAB_BYTE) {
+            tab_lines++;
+            continue;
+        }
+        while (start + spaces < first && rope_byte_at(r, start + spaces) == ' ') spaces++;
+        if (start + spaces < first) continue;
+        if (spaces > 0) space_lines++;
+        if (spaces > prev && spaces - prev <= TEXT_INDENT_DETECT_MAX) votes[spaces - prev]++;
+        prev = spaces;
+    }
+    if (tab_lines > space_lines) return true;
+    for (width = 1; width <= TEXT_INDENT_DETECT_MAX; width++) {
+        if (votes[width] > votes[best]) best = width;
+    }
+    *out_indent = best;
+    return best > 0;
+}
+
+bool text_line_is_blank(Rope r, isize at) {
+    isize end = text_line_end(r, at);
+    at = text_line_start(r, at);
+    while (at < end) {
+        Utf8Decoded d = text_codepoint_at(r, at);
+        if (text_char_class(d.codepoint) != CHAR_SPACE) return false;
+        at += d.len;
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Display columns
 // ---------------------------------------------------------------------------
 
 isize text_cluster_columns(Rope r, isize from, isize to, isize column, i32 tab_width) {
+    u8 buf[64];
     if (to - from == 1 && rope_byte_at(r, from) == TAB_BYTE) {
         return tab_width > 0 ? tab_width - column % tab_width : 1;
     }
     // The width is settled by the first few code points, so a prefix is
     // enough for a cluster too long for the buffer.
-    u8 buf[64];
-    return grapheme_width(text_slice(r, from, to, buf, (isize)sizeof buf));
+    return num_max(grapheme_width(text_slice(r, from, to, buf, (isize)sizeof buf)), 1);
+}
+
+bool text_is_binary(Rope r) {
+    RopeIter it;
+    Str chunk;
+    isize start;
+    rope_iter_init(&it, r, 0);
+    while (rope_iter_next(&it, &chunk, &start) && start < TEXT_BINARY_SAMPLE) {
+        isize len = num_min(chunk.len, TEXT_BINARY_SAMPLE - start);
+        if (memchr(chunk.ptr, 0, (usize)len)) return true;
+    }
+    return false;
+}
+
+TextLineEnding text_detect_line_ending(Rope r, TextLineEnding none) {
+    isize line_feed;
+    if (r.newlines == 0) return none;
+    line_feed = rope_line_to_byte(r, 1) - 1;
+    return line_feed > 0 && rope_byte_at(r, line_feed - 1) == '\r' ? TEXT_LINE_ENDING_CRLF
+                                                                   : TEXT_LINE_ENDING_LF;
+}
+
+Str text_line_ending_str(TextLineEnding ending) {
+    return ending == TEXT_LINE_ENDING_CRLF ? S("\r\n") : S("\n");
+}
+
+Status text_convert_line_breaks(Arena *a, Str s, TextLineEnding ending, Str *out) {
+    Str eol = text_line_ending_str(ending);
+    StrBuf buf;
+    isize at = 0, i;
+    *out = s;
+    for (i = 0; i < s.len; i++) {
+        bool before_lf = i + 1 < s.len && s.ptr[i + 1] == '\n';
+        bool after_cr = i > 0 && s.ptr[i - 1] == '\r';
+        if (s.ptr[i] == '\r' && (!before_lf || ending == TEXT_LINE_ENDING_LF)) break;
+        if (s.ptr[i] == '\n' && !after_cr && ending == TEXT_LINE_ENDING_CRLF) break;
+    }
+    if (i == s.len) return CX_OK;
+    *out = (Str){0};
+    strbuf_init(&buf, a);
+    while (at < s.len) {
+        isize end = at;
+        while (end < s.len && s.ptr[end] != '\r' && s.ptr[end] != '\n') end++;
+        TRY(strbuf_append(&buf, (Str){s.ptr + at, end - at}));
+        if (end == s.len) break;
+        TRY(strbuf_append(&buf, eol));
+        at = end + (s.ptr[end] == '\r' && end + 1 < s.len && s.ptr[end + 1] == '\n' ? 2 : 1);
+    }
+    *out = strbuf_str(&buf);
+    return CX_OK;
 }
 
 isize text_column_at(Rope r, isize at, i32 tab_width) {

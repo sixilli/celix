@@ -98,6 +98,20 @@ void test_key(void) {
         CHECK(key_format_sequence(seq, 0, &buf) == CX_OK && buf.len == 0);
     }
 
+    // Whole sequences.
+    {
+        Key seq[3];
+        isize count;
+        Str bad;
+        CHECK(key_parse_sequence(S("@g C-q  up"), 1, seq, 3, &count, &bad) == CX_OK && count == 3);
+        CHECK(seq[1].code == 'q' && seq[1].mods == KEY_MOD_CTRL && seq[2].code == KEY_UP);
+        CHECK(key_parse_sequence(S(""), 0, seq, 3, &count, &bad) == CX_OK && count == 0);
+        CHECK(key_parse_sequence(S("g nosuch"), 0, seq, 3, &count, &bad) == CX_ERR_INVALID_ARG);
+        CHECK(count == 0 && str_eq(bad, S("nosuch")));
+        CHECK(key_parse_sequence(S("a b c d"), 0, seq, 3, &count, &bad) == CX_ERR_OVERFLOW);
+        CHECK(str_eq(bad, S("d")));
+    }
+
     // Normalising on its own.
     CHECK(key_eq(key_normalize(key_new('q', KEY_MOD_SHIFT)), key_new('Q', 0)));
     CHECK(key_eq(key_normalize(key_new(KEY_UP, KEY_MOD_SHIFT)), key_new(KEY_UP, KEY_MOD_SHIFT)));

@@ -78,9 +78,21 @@ void test_keymap(void) {
 
     // Binding a key that led to sequences removes them; binding a sequence
     // through a key that ran a command takes the command off that key.
-    CHECK(keymap_bind_text(&km, &a, S("g"), 60) == CX_OK);
+    // Each says what it made unreachable.
+    {
+        KeymapDisplaced lost;
+        keys[0] = key_new('g', 0);
+        CHECK(keymap_bind(&km, &a, keys, 1, 60, &lost) == CX_OK);
+        CHECK(lost.below == 2 && lost.prefix == 0); // "g g" and "g e"
+        CHECK(keymap_bind(&km, &a, keys, 1, 61, &lost) == CX_OK);
+        CHECK(lost.below == 0 && lost.prefix == 0); // a plain rebinding
+        CHECK(keymap_bind(&km, &a, keys, 1, 60, NULL) == CX_OK);
+        keys[0] = key_new('x', 0);
+        keys[1] = key_new('y', 0);
+        CHECK(keymap_bind(&km, &a, keys, 2, 70, &lost) == CX_OK);
+        CHECK(lost.below == 0 && lost.prefix == 1); // "x" ran a command
+    }
     CHECK(feed(&km, &state, "g", &command) == KEYMAP_MATCHED && command == 60);
-    CHECK(keymap_bind_text(&km, &a, S("x y"), 70) == CX_OK);
     CHECK(feed(&km, &state, "x", &command) == KEYMAP_PENDING);
     CHECK(feed(&km, &state, "y", &command) == KEYMAP_MATCHED && command == 70);
 
@@ -96,8 +108,8 @@ void test_keymap(void) {
     CHECK(keymap_bind_text(&km, &a, S("   "), 1) == CX_ERR_INVALID_ARG);
     CHECK(keymap_bind_text(&km, &a, S("g nosuchkey"), 1) == CX_ERR_INVALID_ARG);
     CHECK(keymap_bind_text(&km, &a, S("a b c d e f g h i"), 1) == CX_ERR_INVALID_ARG);
-    CHECK(keymap_bind(&km, &a, keys, 0, 1) == CX_ERR_INVALID_ARG);
-    CHECK(keymap_bind(&km, &a, keys, KEYMAP_MAX_SEQUENCE + 1, 1) == CX_ERR_INVALID_ARG);
+    CHECK(keymap_bind(&km, &a, keys, 0, 1, NULL) == CX_ERR_INVALID_ARG);
+    CHECK(keymap_bind(&km, &a, keys, KEYMAP_MAX_SEQUENCE + 1, 1, NULL) == CX_ERR_INVALID_ARG);
     CHECK(feed(&km, &state, "C-w v", &command) == KEYMAP_MATCHED && command == 30);
 
     arena_destroy(&a);

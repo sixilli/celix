@@ -83,6 +83,9 @@ static isize questions_waiting(Fixture *f) {
 static bool one_question_waits(Fixture *f) {
     return questions_waiting(f) == 1;
 }
+static bool no_question_waits(Fixture *f) {
+    return questions_waiting(f) == 0;
+}
 static bool in_picker(Fixture *f) {
     return f->ed.mode == MODE_PICKER;
 }
@@ -306,6 +309,37 @@ static void test_language_servers_late(void) {
     close_probe(&f);
 }
 
+// An answer goes to the window that asked, even when another is being edited
+// by then, and is dropped if that window has closed.
+static void test_language_servers_windows(void) {
+    static Fixture f;
+    Waiting w = {0};
+    Window *asker;
+    char server[600];
+
+    snprintf(server, sizeof server, "language-server = ['%s', 'slow']", TEST_LSP_SERVER_PATH);
+    if (!open_probe(&f, &w, server)) return;
+    editor_resize(&f.ed, 90, 24);
+    f.ed.use_language_servers = true;
+    CHECK(await(&f, &w, is_ready) && await(&f, &w, has_two_diagnostics));
+
+    // Saving tells the server something, which brings the answer.
+    press(&f, "j g d");
+    asker = f.ed.window;
+    press(&f, "C-w v");
+    command(&f, "w");
+    CHECK(await(&f, &w, no_question_waits));
+    CHECK(f.ed.window != asker && !on_line_seven(&f) && f.ed.mode == MODE_NORMAL);
+    press(&f, "C-w w");
+    CHECK(f.ed.window == asker && on_line_seven(&f));
+
+    press(&f, "g g j g d C-w q");
+    CHECK(f.ed.layout.window_count == 1);
+    command(&f, "w");
+    CHECK(await(&f, &w, no_question_waits) && !on_line_seven(&f));
+    close_probe(&f);
+}
+
 static void test_language_servers_missing(void) {
     static Fixture f;
     Waiting w = {0};
@@ -347,4 +381,5 @@ void test_language_servers(void) {
     test_language_servers_missing();
     test_language_servers_conversation();
     test_language_servers_late();
+    test_language_servers_windows();
 }

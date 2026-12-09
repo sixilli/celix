@@ -34,14 +34,6 @@ static const struct {
 
 // --- Finding things --------------------------------------------------------------
 
-// The name the server knows the document by, in `a`.
-static Status document_uri(Arena *a, const Document *d, Str *out) {
-    Str full;
-    *out = (Str){0};
-    TRY(os_full_path(a, d->path, &full));
-    return lsp_uri_from_path(a, full, out);
-}
-
 // The buffer whose document the server calls `uri` and has open, or NULL.
 static Buffer *buffer_for_uri(Editor *ed, const LanguageServer *s, Str uri) {
     ArenaMark mark = arena_mark(ed->scratch);
@@ -51,7 +43,7 @@ static Buffer *buffer_for_uri(Editor *ed, const LanguageServer *s, Str uri) {
         Buffer *b = ed->buffers[i];
         Str have;
         if (b->server.server != s || b->server.opened != s->generation) continue;
-        if (document_uri(ed->scratch, &b->doc, &have) == CX_OK && str_eq(have, uri)) found = b;
+        if (document_uri(&b->doc, ed->scratch, &have) == CX_OK && str_eq(have, uri)) found = b;
     }
     arena_rewind(mark);
     return found;
@@ -321,14 +313,13 @@ static void sync_buffer(Editor *ed, Buffer *b) {
         return;
     }
     mark = arena_mark(ed->scratch);
-    if (document_uri(ed->scratch, d, &uri) != CX_OK) {
+    if (document_uri(d, ed->scratch, &uri) != CX_OK) {
         arena_rewind(mark);
         return;
     }
     if (bs->opened != s->generation) {
-        Str id = {(const u8 *)s->language->name, (isize)strlen(s->language->name)};
         bs->version = 1;
-        if (lsp_did_open(&s->client, uri, id, bs->version, d->text) == CX_OK &&
+        if (lsp_did_open(&s->client, uri, s->language->id, bs->version, d->text) == CX_OK &&
             document_track_changes(d) == CX_OK) {
             bs->opened = s->generation;
         }
@@ -350,7 +341,7 @@ void language_servers_saved(Editor *ed, Buffer *b) {
     LanguageServer *s = b->server.server;
     Str uri;
     if (!s || b->server.opened != s->generation || s->client.state != LSP_READY) return;
-    if (document_uri(ed->scratch, &b->doc, &uri) == CX_OK) {
+    if (document_uri(&b->doc, ed->scratch, &uri) == CX_OK) {
         // The server must know the text before it hears it was saved.
         Status ignored = send_changes(ed, b, uri);
         if (ignored == CX_OK) ignored = lsp_did_save(&s->client, uri);
@@ -364,7 +355,7 @@ void language_servers_closing(Editor *ed, Buffer *b) {
     LanguageServer *s = b->server.server;
     Str uri;
     if (s && b->server.opened == s->generation && s->client.state == LSP_READY &&
-        document_uri(ed->scratch, &b->doc, &uri) == CX_OK) {
+        document_uri(&b->doc, ed->scratch, &uri) == CX_OK) {
         Status ignored = lsp_did_close(&s->client, uri); // a server gone is no matter
         (void)ignored;
     }
@@ -528,6 +519,8 @@ static void on_places(void *user, Status st, const LspLocation *items, isize cou
     Editor *ed = q.ed;
     LanguageServers *all = &ed->language_servers;
     const char *thing = PLACES[q.kind].thing;
+    Window *asker, *edited = ed->window;
+    const Document *d;
     ArenaMark mark;
     isize i;
     Status done = CX_OK;
@@ -537,10 +530,13 @@ static void on_places(void *user, Status st, const LspLocation *items, isize cou
     // nobody is waiting any more. And an answer to a question asked
     // before the last one is not what the user is waiting for.
     if (st == CX_ERR_CANCELLED || q.sequence != all->asked) return;
-    // Nor is one that comes after they have gone on to something else:
-    // another buffer, a change to the text, typing, a prompt or a picker.
-    if (ed->buffer->id != q.buffer || ed->doc->has_pending ||
-        ed->doc->history.current != q.revision || ed->doc->history_drops != q.history_drops ||
+    // Nor is one that comes after they have gone on to something else: the
+    // window closed or showing another buffer, a change to the text, typing,
+    // a prompt or a picker.
+    asker = editor_window_by_id(ed, q.window);
+    if (!asker || asker->buffer->id != q.buffer) return;
+    d = &asker->buffer->doc;
+    if (d->has_pending || d->history.current != q.revision || d->history_drops != q.history_drops ||
         (ed->mode != MODE_NORMAL && ed->mode != MODE_SELECT)) {
         return;
     }
@@ -571,9 +567,18 @@ static void on_places(void *user, Status st, const LspLocation *items, isize cou
     } else if (all->place_count == 0) {
         editor_message(ed, false, "No %s found", thing);
     } else if (all->place_count == 1) {
-        done = go_to_place(ed, &all->places[0]);
+        // In the window that asked, which is edited for that only.
+        done = editor_focus_window(ed, asker);
+        if (done == CX_OK) {
+            Status back;
+            done = go_to_place(ed, &all->places[0]);
+            back = editor_focus_window(ed, edited);
+            if (done == CX_OK) done = back;
+        }
     } else {
-        done = pick_place(ed, PLACES[q.kind].title);
+        // The choice is made in the window that asked.
+        done = editor_focus_window(ed, asker);
+        if (done == CX_OK) done = pick_place(ed, PLACES[q.kind].title);
     }
     if (done != CX_OK) editor_message(ed, true, "Go to %s: %s", thing, status_name(done));
     arena_rewind(mark);
@@ -599,7 +604,7 @@ Status language_servers_goto(Editor *ed, LspLocationKind kind) {
     for (i = 0; i < LANGUAGE_SERVERS_QUESTIONS_MAX && !q; i++) {
         if (!all->questions[i].ed) q = &all->questions[i];
     }
-    TRY(document_uri(ed->scratch, ed->doc, &uri));
+    TRY(document_uri(ed->doc, ed->scratch, &uri));
     // The server must know the text the cursor is in.
     TRY(send_changes(ed, b, uri));
     position =
@@ -614,7 +619,7 @@ Status language_servers_goto(Editor *ed, LspLocationKind kind) {
         return CX_OK;
     }
     TRY(st);
-    *q = (ServerQuestion){ed, kind, s->client.encoding, ++all->asked, b->id,
+    *q = (ServerQuestion){ed, kind, s->client.encoding, ++all->asked, ed->window->id, b->id,
                           ed->doc->history.current, ed->doc->history_drops};
     return CX_OK;
 }
@@ -633,8 +638,8 @@ static const char *state_word(const LanguageServer *s) {
     return NULL;
 }
 
-Str language_servers_status(Editor *ed) {
-    LanguageServer *s = ed->buffer->server.server;
+Str language_servers_status(Editor *ed, const Buffer *b) {
+    LanguageServer *s = b->server.server;
     const char *state = s ? state_word(s) : NULL;
     Str name;
     StrBuf out;

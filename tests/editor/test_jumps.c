@@ -110,8 +110,8 @@ static void test_jump_commands(void) {
     for (i = 0; i < 9; i++) type(&f, "line\n"); // lines start at 0, 5, 10...
     type(&f, "needle\n");
     press(&f, "esc g g");
-    f.ed.jumps.len = 0; // start the record from here
-    f.ed.jumps.current = 0;
+    f.ed.window->jumps.len = 0; // start the record from here
+    f.ed.window->jumps.current = 0;
 
     press(&f, "C-o");
     CHECK(message_text(&f, "No older jump") && !f.ed.message_is_error && sel_is(&f, "0-1"));
@@ -128,9 +128,9 @@ static void test_jump_commands(void) {
     CHECK(sel_is(&f, "52-52"));
     press(&f, "g g /");
     type(&f, "needle");
-    CHECK(f.ed.jumps.len == 3); // previewing a search records nothing
+    CHECK(f.ed.window->jumps.len == 3); // previewing a search records nothing
     press(&f, "enter");
-    CHECK(sel_is(&f, "45-51") && f.ed.jumps.len == 4);
+    CHECK(sel_is(&f, "45-51") && f.ed.window->jumps.len == 4);
 
     press(&f, "C-o");
     CHECK(sel_is(&f, "0-1"));
@@ -211,8 +211,8 @@ static void test_jumps_between_buffers(void) {
     // Closing a buffer takes its jumps with it: nothing leads back there.
     command(&f, "bc!");
     CHECK(f.ed.buffer_count == 1 && text_is(&f, "first buffer"));
-    for (int i = 0; i < f.ed.jumps.len; i++) {
-        CHECK(f.ed.jumps.items[i].buffer_id == f.ed.buffer->id);
+    for (int i = 0; i < f.ed.window->jumps.len; i++) {
+        CHECK(f.ed.window->jumps.items[i].buffer_id == f.ed.buffer->id);
     }
     press(&f, "9 C-o 9 C-i C-o");
     CHECK(f.ed.buffer_count == 1 && text_is(&f, "first buffer"));

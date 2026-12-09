@@ -47,6 +47,10 @@ void test_grid(void) {
     CHECK(color_is_rgb(color_rgb(0, 0, 0)) && !color_is_default(color_rgb(0, 0, 0)));
     CHECK(color_rgb(1, 2, 3) != color_rgb(3, 2, 1));
     CHECK(style_eq(red, red) && !style_eq(red, blue));
+    // Laid over: the default colours leave what is beneath, attributes add up.
+    CHECK(style_eq(style_over(blue, red),
+                   (Style){color_rgb(255, 0, 0), color_indexed(7), ATTR_BOLD}));
+    CHECK(style_eq(style_over(red, plain), red));
 
     CHECK(grid_init(&g, &a, 10, 3) == CX_OK);
     CHECK(g.width == 10 && g.height == 3);
@@ -77,6 +81,9 @@ void test_grid(void) {
     grid_clear(&g, plain);
     CHECK(grid_put_text(&g, 0, 0, S("a\tb\nc"), plain, &columns) == CX_OK);
     CHECK(columns == 3 && row_is(&scratch, &g, 0, S("abc       ")));
+    // Bytes that are not UTF-8 are kept as U+FFFD.
+    CHECK(grid_put_text(&g, 0, 1, S("a\xFF" "b"), plain, &columns) == CX_OK);
+    CHECK(columns == 3 && row_is(&scratch, &g, 1, S("a\xEF\xBF\xBD" "b       ")));
 
     // Overwriting half of a wide character blanks the other half.
     grid_clear(&g, plain);

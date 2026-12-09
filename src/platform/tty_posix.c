@@ -2,7 +2,9 @@
 #include "platform/tty.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
@@ -14,6 +16,25 @@ _Static_assert(sizeof(struct termios) <= sizeof(((TtyState *)0)->storage),
 
 bool tty_is_terminal(void) {
     return isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
+}
+
+bool tty_input_is_piped(void) {
+    return !isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
+}
+
+Status tty_reopen_input(Err *err) {
+    int fd;
+    do {
+        fd = open("/dev/tty", O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return ERR(err, CX_ERR_UNSUPPORTED, "no terminal to read keys from: %s", strerror(errno));
+    if (dup2(fd, STDIN_FILENO) < 0) {
+        int error = errno;
+        (void)close(fd); // the failure to report is the dup2's
+        return ERR(err, CX_ERR_IO, "cannot read keys from the terminal: %s", strerror(error));
+    }
+    (void)close(fd); // standard input is a copy of it now
+    return CX_OK;
 }
 
 Status tty_raw_enter(TtyState *state, Err *err) {
@@ -43,6 +64,23 @@ Status tty_raw_enter(TtyState *state, Err *err) {
     state->saved = true;
     tty_guard_arm(state);
     return CX_OK;
+}
+
+Status tty_set_mouse(TtyState *state, bool reporting, Err *err) {
+    // A POSIX terminal hands the mouse to the program that asks for reports
+    // and keeps it otherwise; there is no mode of the terminal to change.
+    (void)state;
+    (void)reporting;
+    (void)err;
+    return CX_OK;
+}
+
+bool tty_can_suspend(void) {
+    return true;
+}
+
+Status tty_suspend(void) {
+    return raise(SIGTSTP) == 0 ? CX_OK : CX_ERR_IO;
 }
 
 void tty_platform_restore(const TtyState *state) {

@@ -10,6 +10,9 @@
 #define PROBE "celix_highlight_probe.c"
 #define PROBE_TXT "celix_highlight_probe.txt"
 #define PROBE_C2 "celix_highlight_probe_2.c"
+#define PROBE_SCRIPT "celix_highlight_script"
+#define PROBE_UPPER "celix_highlight_upper.C"
+#define PROBE_INDENTED "celix_highlight_indented.py"
 #define BAD_RUNTIME "celix_highlight_runtime"
 
 static const char SOURCE[] = "// note\n"
@@ -236,11 +239,15 @@ static void test_highlight_out_of_memory(void) {
     command(&f, "o " PROBE);
     CHECK(draw(&f, &g, &cursor) && cells_are(&f, &g, TEXT_X + 1, 0, 2, SCOPE_TYPE));
 
+    // An edit, so that the colours of the last frame cannot be given again.
+    press(&f, "i");
+    type(&f, "x");
+    press(&f, "esc");
     CHECK(arena_init(&small, KB(64)) == CX_OK);
     f.ed.scratch = &small;
     f.ed.message[0] = 0;
     CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "int a; int a;"));
-    CHECK(cells_are(&f, &g, TEXT_X + 1, 0, 2, SCOPE_NONE) && message_text(&f, "colour"));
+    CHECK(cells_are(&f, &g, TEXT_X + 3, 0, 2, SCOPE_NONE) && message_text(&f, "colour"));
     f.ed.scratch = &f.scratch;
     arena_destroy(&small);
 
@@ -311,7 +318,86 @@ static void test_highlight_background(void) {
     fixture_end(&f);
 }
 
+// :set-language gives a buffer a language its file name does not, and it
+// stays when the file is saved under another name.
+static void test_highlight_chosen_language(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+
+    if (!fixture_start(&f)) return;
+    editor_resize(&f.ed, 60, 10);
+    CHECK(test_write_file(&f.check, S(PROBE_TXT), str_from_cstr(SOURCE)));
+    CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
+    command(&f, "o " PROBE_TXT);
+    CHECK(draw(&f, &g, &cursor) && f.ed.doc->syntax.language == NULL);
+    command(&f, "lang");
+    CHECK(message_text(&f, "Language: none"));
+    command(&f, "set-language nonesuch");
+    CHECK(f.ed.message_is_error && message_text(&f, "no language called 'nonesuch'"));
+
+    command(&f, "set-language c");
+    CHECK(message_text(&f, "Language: c") && f.ed.doc->syntax.language != NULL);
+    CHECK(draw(&f, &g, &cursor) && cells_are(&f, &g, TEXT_X + 4, 2, 6, SCOPE_KEYWORD));
+    command(&f, "set-language auto");
+    CHECK(message_text(&f, "Language: none") && f.ed.doc->language_chosen == NULL);
+    CHECK(draw(&f, &g, &cursor) && f.ed.doc->syntax.language == NULL);
+    command(&f, "set-language c");
+    CHECK(draw(&f, &g, &cursor) && f.ed.doc->syntax.language != NULL);
+    command(&f, "set-language");
+    CHECK(message_text(&f, "Language: none") && f.ed.doc->language_chosen == NULL);
+    command(&f, "set-language c");
+    CHECK(draw(&f, &g, &cursor));
+    command(&f, "w! " PROBE_C2);
+    CHECK(draw(&f, &g, &cursor) && f.ed.doc->syntax.language != NULL);
+    command(&f, "set-language");
+    CHECK(message_text(&f, "Language: c"));
+
+    remove_file(&f, PROBE_TXT);
+    remove_file(&f, PROBE_C2);
+    fixture_end(&f);
+}
+
+// A file with no extension is in the language its first line names, a
+// capital extension is still the language's, and the language's indentation
+// is the one in force unless the file has its own.
+static void test_highlight_detected_language(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+
+    if (!fixture_start(&f)) return;
+    editor_resize(&f.ed, 60, 10);
+    CHECK(test_write_file(&f.check, S(PROBE_SCRIPT), S("#!/usr/bin/env python3\nx = 1\n")));
+    CHECK(test_write_file(&f.check, S(PROBE_UPPER), str_from_cstr(SOURCE)));
+    CHECK(test_write_file(&f.check, S(PROBE_INDENTED), S("def f():\n  return 1\n")));
+    CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
+
+    command(&f, "o " PROBE_SCRIPT);
+    CHECK(draw(&f, &g, &cursor) && f.ed.doc->syntax.language);
+    CHECK(f.ed.doc->syntax.language && strcmp(f.ed.doc->syntax.language->name, "python") == 0);
+    CHECK(f.ed.doc->language_detected_known && editor_indent(&f.ed) == 4);
+    CHECK(editor_indent_width(&f.ed) == 4);
+
+    // The first line is not looked at again until the file or its name changes.
+    f.ed.doc->language_detected = NULL;
+    CHECK(draw(&f, &g, &cursor) && f.ed.doc->syntax.language == NULL);
+    CHECK(document_set_path(f.ed.doc, S(PROBE_UPPER)) == CX_OK && !f.ed.doc->language_detected_known);
+    CHECK(draw(&f, &g, &cursor) && f.ed.doc->syntax.language &&
+          strcmp(f.ed.doc->syntax.language->name, "c") == 0);
+
+    command(&f, "o " PROBE_INDENTED);
+    CHECK(draw(&f, &g, &cursor) && f.ed.doc->indent_known && editor_indent(&f.ed) == 2);
+
+    remove_file(&f, PROBE_SCRIPT);
+    remove_file(&f, PROBE_UPPER);
+    remove_file(&f, PROBE_INDENTED);
+    fixture_end(&f);
+}
+
 void test_highlight(void) {
+    test_highlight_detected_language();
+    test_highlight_chosen_language();
     test_highlight_background();
     test_highlight_frames();
     test_highlight_scrolled();

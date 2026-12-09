@@ -3,19 +3,32 @@
 #include <stdio.h>
 
 #include "core/array.h"
+#include "core/autopair.h"
+#include "core/comment.h"
+#include "core/grapheme.h"
 #include "core/motion.h"
 #include "core/num.h"
+#include "core/number.h"
+#include "core/path.h"
+#include "core/reflow.h"
 #include "core/sort.h"
 #include "core/str.h"
 #include "core/strbuf.h"
 #include "core/text.h"
 #include "core/textobject.h"
 #include "core/utf8.h"
+#include "core/wrap.h"
 #include "editor/cursor.h"
 #include "editor/file_picker.h"
 #include "editor/global_search.h"
+#include "editor/goto_file.h"
+#include "editor/jump_picker.h"
+#include "editor/palette.h"
 #include "editor/search.h"
+#include "editor/workspace.h"
 #include "platform/clipboard.h"
+#include "platform/file.h"
+#include "platform/os.h"
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -31,7 +44,7 @@ static bool extending(const Editor *ed) {
 
 // Rewrites every range through `fn` and makes the result the selection.
 // `arg` is passed through to `fn` untouched.
-typedef Range (*RangeFn)(Editor *ed, Rope text, Range r, bool primary, const void *arg);
+typedef Range (*RangeFn)(Editor *ed, Rope text, Range r, const void *arg);
 
 static Status map_ranges(Editor *ed, RangeFn fn, const void *arg) {
     const Selection *sel = &ed->doc->selection;
@@ -39,7 +52,7 @@ static Status map_ranges(Editor *ed, RangeFn fn, const void *arg) {
     isize i;
     if (!ranges) return CX_ERR_OOM;
     for (i = 0; i < sel->len; i++) {
-        ranges[i] = fn(ed, ed->doc->text, sel->items[i], i == sel->primary, arg);
+        ranges[i] = fn(ed, ed->doc->text, sel->items[i], arg);
     }
     return editor_select(ed, ranges, sel->len, sel->primary);
 }
@@ -54,21 +67,20 @@ static Status apply_edits(Editor *ed, const TextEdit *edits, isize count) {
 }
 
 // The same, with the selection that is to stand afterwards given: `ranges`
-// are positions in the text as the edits leave it.
+// are positions in the text as the edits leave it, `primary` the index of
+// the primary one among them. With no edits, only the selection changes.
 static Status apply_edits_select(Editor *ed, const TextEdit *edits, isize count,
-                                 const Range *ranges, isize range_count) {
+                                 const Range *ranges, isize range_count, isize primary) {
     Transaction t = {0};
-    if (count == 0) return CX_OK;
+    if (count == 0) return editor_select(ed, ranges, range_count, primary);
     TRY(changeset_from_edits(ed->scratch, ed->doc->text.len, edits, count, &t.changes));
-    TRY(selection_from_ranges(
-        ed->scratch, ranges, range_count,
-        ed->doc->selection.primary < range_count ? ed->doc->selection.primary : 0, &t.selection));
+    TRY(selection_from_ranges(ed->scratch, ranges, range_count, primary, &t.selection));
     return document_apply(ed->doc, &t);
 }
 
-// The same, for a list with one replacement per selection range, in order:
-// afterwards each range selects the text that replaced it.
-static Status apply_edits_reselect(Editor *ed, const TextEdit *edits, isize count) {
+// The same, with a range afterwards for each replacement, selecting the text
+// that replaced it; the one for edits[primary] is the primary.
+static Status apply_edits_reselect(Editor *ed, const TextEdit *edits, isize count, isize primary) {
     Range *ranges = ARENA_ARRAY(ed->scratch, Range, count);
     isize i, shift = 0;
     if (count == 0) return CX_OK;
@@ -78,7 +90,7 @@ static Status apply_edits_reselect(Editor *ed, const TextEdit *edits, isize coun
         ranges[i] = range_new(start, start + edits[i].text.len);
         shift += edits[i].text.len - (edits[i].to - edits[i].from);
     }
-    return apply_edits_select(ed, edits, count, ranges, count);
+    return apply_edits_select(ed, edits, count, ranges, count, primary);
 }
 
 static void set_mode(Editor *ed, Mode mode) {
@@ -120,17 +132,17 @@ Status command_normalize_selection(Editor *ed) {
 // ---------------------------------------------------------------------------
 
 // Movement commands differ only in where the cursor goes.
-typedef isize (*TargetFn)(Editor *ed, Rope text, isize cursor, bool primary);
+typedef isize (*TargetFn)(Editor *ed, Rope text, isize cursor);
 
 typedef struct MoveArg {
     TargetFn target;
 } MoveArg;
 
-static Range move_range(Editor *ed, Rope text, Range r, bool primary, const void *arg) {
+static Range move_range(Editor *ed, Rope text, Range r, const void *arg) {
     const MoveArg *move = arg;
     // In insert mode the cursor is a bar between characters and stays one.
-    if (ed->mode == MODE_INSERT) return range_point(move->target(ed, text, r.head, primary));
-    return cursor_move(text, r, move->target(ed, text, cursor_pos(text, r), primary), extending(ed));
+    if (ed->mode == MODE_INSERT) return range_point(move->target(ed, text, r.head));
+    return cursor_move(text, r, move->target(ed, text, cursor_pos(text, r)), extending(ed));
 }
 
 static Status move_cursors(Editor *ed, TargetFn target) {
@@ -138,110 +150,87 @@ static Status move_cursors(Editor *ed, TargetFn target) {
     return map_ranges(ed, move_range, &move);
 }
 
-static isize target_left(Editor *ed, Rope text, isize c, bool primary) {
-    (void)primary;
+static isize target_left(Editor *ed, Rope text, isize c) {
     return motion_left(text, c, count_or_one(ed));
 }
 
-static isize target_right(Editor *ed, Rope text, isize c, bool primary) {
-    (void)primary;
+static isize target_right(Editor *ed, Rope text, isize c) {
     return motion_right(text, c, count_or_one(ed));
 }
 
-// Vertical movement by `lines` (negative for up). Only the primary cursor
-// remembers its column across a run of moves.
-static isize move_vertically(Editor *ed, Rope text, isize c, bool primary, isize lines) {
-    isize fresh = -1;
-    isize *goal = primary ? &ed->goal_column : &fresh;
-    if (lines >= 0) return motion_down(text, c, lines, ed->tab_width, goal);
-    return motion_up(text, c, -lines, ed->tab_width, goal);
-}
-
-static isize target_down(Editor *ed, Rope text, isize c, bool primary) {
-    return move_vertically(ed, text, c, primary, count_or_one(ed));
-}
-
-static isize target_up(Editor *ed, Rope text, isize c, bool primary) {
-    return move_vertically(ed, text, c, primary, -count_or_one(ed));
-}
-
-static isize target_line_start(Editor *ed, Rope text, isize c, bool primary) {
+static isize target_line_start(Editor *ed, Rope text, isize c) {
     (void)ed;
-    (void)primary;
     return text_line_start(text, c);
 }
 
 // The last character of the line, rather than the line break after it. In
 // insert mode, where the cursor sits between characters, the end itself.
-static isize target_line_end(Editor *ed, Rope text, isize c, bool primary) {
+static isize target_line_end(Editor *ed, Rope text, isize c) {
     isize start = text_line_start(text, c), end = text_line_end(text, c);
-    (void)primary;
     if (ed->mode == MODE_INSERT) return end;
     return end > start ? text_prev_grapheme(text, end) : end;
 }
 
-static isize target_first_nonblank(Editor *ed, Rope text, isize c, bool primary) {
+static isize target_first_nonblank(Editor *ed, Rope text, isize c) {
     (void)ed;
-    (void)primary;
-    return motion_first_nonblank(text, c);
+    return text_indent_end(text, c);
 }
 
 // With a count, the start of that line; otherwise the first line.
-static isize target_file_start(Editor *ed, Rope text, isize c, bool primary) {
+static isize target_file_start(Editor *ed, Rope text, isize c) {
     (void)c;
-    (void)primary;
     if (ed->count > 0) return rope_line_to_byte(text, ed->count - 1);
     return 0;
 }
 
-static isize target_last_line(Editor *ed, Rope text, isize c, bool primary) {
+static isize target_last_line(Editor *ed, Rope text, isize c) {
     (void)ed;
     (void)c;
-    (void)primary;
     return rope_line_to_byte(text, text.newlines);
 }
 
 // With a count, that line; otherwise the last line.
-static isize target_line_number(Editor *ed, Rope text, isize c, bool primary) {
-    if (ed->count > 0) return target_file_start(ed, text, c, primary);
-    return target_last_line(ed, text, c, primary);
+static isize target_line_number(Editor *ed, Rope text, isize c) {
+    if (ed->count > 0) return target_file_start(ed, text, c);
+    return target_last_line(ed, text, c);
 }
 
 // The column given as a count, on the cursor's line.
-static isize target_column(Editor *ed, Rope text, isize c, bool primary) {
-    (void)primary;
+static isize target_column(Editor *ed, Rope text, isize c) {
     return text_at_column(text, text_line_start(text, c), count_or_one(ed) - 1, ed->tab_width);
 }
 
-// The start of the line `offset` from the top of the window, or of the last line if the text
-// ends sooner; a negative `offset` counts from the bottom of the window.
-static isize window_line_start(Editor *ed, Rope text, isize offset) {
-    isize line = ed->view->top_line + (offset < 0 ? editor_view_height(ed) + offset : offset);
-    return rope_line_to_byte(text, line > text.newlines ? text.newlines : line);
+// The rows of text in the window being edited.
+static i32 window_rows(const Editor *ed) {
+    return editor_window_area(ed, ed->window).height;
 }
 
-static isize target_window_top(Editor *ed, Rope text, isize c, bool primary) {
+// The start of the row `offset` rows from the top of the window, or of the text's last row if
+// the text ends sooner; a negative `offset` counts from the bottom of the window.
+static isize window_row_start(Editor *ed, Rope text, isize offset) {
+    return view_row_start(ed->view, text, offset < 0 ? window_rows(ed) + offset : offset,
+                          editor_window_area(ed, ed->window).width, ed->tab_width, ed->soft_wrap);
+}
+
+static isize target_window_top(Editor *ed, Rope text, isize c) {
     (void)c;
-    (void)primary;
     // As near the top as the cursor may be without the view scrolling.
-    if (ed->view->top_line == 0) return window_line_start(ed, text, 0);
-    return window_line_start(ed, text, view_margin(editor_view_height(ed), ed->scrolloff));
+    if (window_row_start(ed, text, 0) == 0) return 0;
+    return window_row_start(ed, text, view_margin(window_rows(ed), ed->scrolloff));
 }
 
-static isize target_window_center(Editor *ed, Rope text, isize c, bool primary) {
+static isize target_window_center(Editor *ed, Rope text, isize c) {
     (void)c;
-    (void)primary;
-    return window_line_start(ed, text, editor_view_height(ed) / 2);
+    return window_row_start(ed, text, window_rows(ed) / 2);
 }
 
-static isize target_window_bottom(Editor *ed, Rope text, isize c, bool primary) {
+static isize target_window_bottom(Editor *ed, Rope text, isize c) {
     (void)c;
-    (void)primary;
     // As near the bottom as the cursor may be without the view scrolling.
-    if (ed->view->top_line + editor_view_height(ed) > text.newlines) {
-        return window_line_start(ed, text, -1);
+    if (window_row_start(ed, text, -1) == window_row_start(ed, text, window_rows(ed))) {
+        return window_row_start(ed, text, -1);
     }
-    return window_line_start(ed, text, -1 - view_margin(editor_view_height(ed), ed->scrolloff));
+    return window_row_start(ed, text, -1 - view_margin(window_rows(ed), ed->scrolloff));
 }
 
 static Status cmd_move_left(Editor *ed) { return move_cursors(ed, target_left); }
@@ -260,18 +249,67 @@ static Status cmd_goto_file_start(Editor *ed) { return jump_move(ed, target_file
 static Status cmd_goto_last_line(Editor *ed) { return jump_move(ed, target_last_line); }
 static Status cmd_goto_line(Editor *ed) { return jump_move(ed, target_line_number); }
 static Status cmd_goto_column(Editor *ed) { return move_cursors(ed, target_column); }
+
+Status command_goto_line(Editor *ed, isize line) {
+    Status st;
+    ed->count = line;
+    st = cmd_goto_line(ed);
+    ed->count = 0;
+    return st;
+}
+
 static Status cmd_goto_window_top(Editor *ed) { return move_cursors(ed, target_window_top); }
 static Status cmd_goto_window_center(Editor *ed) { return move_cursors(ed, target_window_center); }
 static Status cmd_goto_window_bottom(Editor *ed) { return move_cursors(ed, target_window_bottom); }
 
-static Status cmd_move_down(Editor *ed) {
-    ed->vertical_move = true;
-    return move_cursors(ed, target_down);
+// --- Lines: each cursor keeps the column it aims for across a run of moves ---
+
+typedef struct LinesArg {
+    isize lines; // negative for up
+    // By rows on the screen as soft wrap draws them (core/wrap), each
+    // `width` columns of text, rather than by lines of the text.
+    bool rows;
+    i32 width;
+} LinesArg;
+
+static Range lines_range(Editor *ed, Rope text, Range r, const void *arg) {
+    const LinesArg *by = arg;
+    isize c = ed->mode == MODE_INSERT ? r.head : cursor_pos(text, r);
+    isize goal = ed->goals_live ? r.goal : -1;
+    isize target = by->rows        ? wrap_move(text, c, by->lines, by->width, ed->tab_width, &goal)
+                   : by->lines >= 0 ? motion_down(text, c, by->lines, ed->tab_width, &goal)
+                                    : motion_up(text, c, -by->lines, ed->tab_width, &goal);
+    Range moved = ed->mode == MODE_INSERT ? range_point(target)
+                                          : cursor_move(text, r, target, extending(ed));
+    moved.goal = goal;
+    return moved;
 }
 
-static Status cmd_move_up(Editor *ed) {
+// How to move `lines` rows on the screen of the window being edited: by
+// rows under soft wrap, where they differ from lines, else by lines.
+static LinesArg screen_rows(const Editor *ed, isize lines) {
+    return (LinesArg){lines, ed->soft_wrap,
+                      view_wrap_width(ed->doc->text, editor_window_area(ed, ed->window).width)};
+}
+
+// Moves every cursor as `by` says; the goals the cursors aim for stay live
+// after the command.
+static Status move_vertically(Editor *ed, LinesArg by) {
     ed->vertical_move = true;
-    return move_cursors(ed, target_up);
+    return map_ranges(ed, lines_range, &by);
+}
+
+static Status cmd_move_down(Editor *ed) {
+    return move_vertically(ed, (LinesArg){count_or_one(ed), false, 0});
+}
+static Status cmd_move_up(Editor *ed) {
+    return move_vertically(ed, (LinesArg){-count_or_one(ed), false, 0});
+}
+static Status cmd_move_visual_line_down(Editor *ed) {
+    return move_vertically(ed, screen_rows(ed, count_or_one(ed)));
+}
+static Status cmd_move_visual_line_up(Editor *ed) {
+    return move_vertically(ed, screen_rows(ed, -count_or_one(ed)));
 }
 
 // --- Words: the selection becomes what the cursor crossed --------------------
@@ -335,12 +373,11 @@ static Range word_step(Rope text, Range r, const WordMove *w) {
     return target == start ? r : range_new(start, target);
 }
 
-static Range word_range(Editor *ed, Rope text, Range r, bool primary, const void *arg) {
+static Range word_range(Editor *ed, Rope text, Range r, const void *arg) {
     const WordMove *word = arg;
     isize n = count_or_one(ed), i;
     Range stepped = extending(ed) ? cursor_move(text, r, cursor_pos(text, r), false) : r;
     isize cursor;
-    (void)primary;
 
     for (i = 0; i < n; i++) stepped = word_step(text, stepped, word);
     if (!extending(ed)) return stepped;
@@ -364,34 +401,64 @@ static Status cmd_next_long_word_start(Editor *ed) { return move_word(ed, 0, tru
 static Status cmd_prev_long_word_start(Editor *ed) { return move_word(ed, 1, true); }
 static Status cmd_next_long_word_end(Editor *ed) { return move_word(ed, 2, true); }
 
+// --- Paragraphs: the selection becomes what the cursor crossed ------------------
+
+// As with words, a step carries on from the far end of a selection left by
+// a step the same way. Extending puts the cursor on the last character
+// crossed.
+static Range paragraph_range(Editor *ed, Rope text, Range r, const void *arg) {
+    bool forward = *(const bool *)arg;
+    isize c = cursor_pos(text, r), after = text_next_grapheme(text, c);
+    bool wide = range_len(r) > after - c;
+    bool onward = wide && (forward ? r.head > r.anchor : r.head < r.anchor);
+    isize from = onward ? r.head : c, target;
+    target = forward ? motion_next_paragraph(text, from, count_or_one(ed))
+                     : motion_prev_paragraph(text, from, count_or_one(ed));
+    if (target == from) return r;
+    if (extending(ed)) {
+        return cursor_move(text, r, forward ? text_prev_grapheme(text, target) : target, true);
+    }
+    if (forward) return range_new(from, target);
+    return range_new(onward ? from : after, target);
+}
+
+static Status move_paragraph(Editor *ed, bool forward) {
+    return map_ranges(ed, paragraph_range, &forward);
+}
+
+static Status cmd_goto_next_paragraph(Editor *ed) { return move_paragraph(ed, true); }
+static Status cmd_goto_prev_paragraph(Editor *ed) { return move_paragraph(ed, false); }
+
 // --- Find a character: f, t, F, T ----------------------------------------------
 
-// The `count`-th occurrence of `ch` after the character at `from`
-// (forwards) or before it (backwards), or -1.
+// The start of the cluster holding the `count`-th occurrence of `ch` after
+// the character at `from` (forwards) or before it (backwards), or -1. So a
+// line feed is found as the "\r\n" it ends.
 static isize find_occurrence(Rope text, isize from, u32 ch, bool forward, isize count) {
     isize pos = from;
     if (forward) {
         pos = text_next_grapheme(text, from);
         while (pos < text.len) {
             Utf8Decoded d = text_codepoint_at(text, pos);
-            if (d.codepoint == ch && --count == 0) return pos;
+            if (d.codepoint == ch && --count == 0) return text_cluster_start(text, pos);
             pos += d.len;
         }
         return -1;
     }
     while (pos > 0) {
         pos = text_prev_codepoint(text, pos);
-        if (text_codepoint_at(text, pos).codepoint == ch && --count == 0) return pos;
+        if (text_codepoint_at(text, pos).codepoint == ch && --count == 0) {
+            return text_cluster_start(text, pos);
+        }
     }
     return -1;
 }
 
 // Selects from the cursor to the character found (or to just short of it).
-static Range find_range(Editor *ed, Rope text, Range r, bool primary, const void *arg) {
+static Range find_range(Editor *ed, Rope text, Range r, const void *arg) {
     isize c = cursor_pos(text, r);
     isize found = find_occurrence(text, c, ed->find_char, ed->find_forward, count_or_one(ed));
     isize pos;
-    (void)primary;
     (void)arg;
     if (found < 0) return r;
     if (ed->find_forward) {
@@ -442,35 +509,19 @@ static Status cmd_repeat_last_motion(Editor *ed) {
 
 // --- Matching bracket ---------------------------------------------------------
 
-static isize target_matching_bracket(Editor *ed, Rope text, isize c, bool primary) {
-    static const char OPEN[] = "([{<", CLOSE[] = ")]}>";
-    const char *open_at, *close_at;
-    isize pos = c, depth = 0;
-    u8 here, open, close;
+// The partner of the bracket under the cursor; off a bracket, the closing one of the
+// innermost pair around it. The cursor stays where it is if there is none.
+static isize target_matching_bracket(Editor *ed, Rope text, isize c) {
+    isize partner, pair_from, pair_to;
+    u32 open, close;
     (void)ed;
-    (void)primary;
     if (c >= text.len) return c;
-    here = rope_byte_at(text, c);
-    open_at = here ? strchr(OPEN, here) : NULL;
-    close_at = here ? strchr(CLOSE, here) : NULL;
-    if (open_at) {
-        open = here;
-        close = (u8)CLOSE[open_at - OPEN];
-        for (; pos < text.len; pos++) {
-            u8 b = rope_byte_at(text, pos);
-            if (b == open) depth++;
-            if (b == close && --depth == 0) return pos;
-        }
-    } else if (close_at) {
-        close = here;
-        open = (u8)OPEN[close_at - CLOSE];
-        for (; pos >= 0; pos--) {
-            u8 b = rope_byte_at(text, pos);
-            if (b == close) depth++;
-            if (b == open && --depth == 0) return pos;
-        }
+    if (textobject_matching_bracket(text, c, 0, text.len, &partner)) return partner;
+    if (textobject_delimiters(rope_byte_at(text, c), &open, &close) && open != close) return c;
+    if (textobject_any_pair(text, c, text_next_grapheme(text, c), true, &pair_from, &pair_to)) {
+        return pair_to - 1;
     }
-    return c; // not on a bracket, or it has no partner
+    return c;
 }
 
 static Status cmd_match_brackets(Editor *ed) { return move_cursors(ed, target_matching_bracket); }
@@ -479,37 +530,20 @@ static Status cmd_match_brackets(Editor *ed) { return move_cursors(ed, target_ma
 // Scrolling
 // ---------------------------------------------------------------------------
 
-static isize clamp_top(const Editor *ed, isize top) {
-    return num_clamp(top, 0, ed->doc->text.newlines);
-}
-
-typedef struct LinesArg {
-    isize lines;
-} LinesArg;
-
-static Range lines_range(Editor *ed, Rope text, Range r, bool primary, const void *arg) {
-    const LinesArg *by = arg;
-    isize c = ed->mode == MODE_INSERT ? r.head : cursor_pos(text, r);
-    isize target = move_vertically(ed, text, c, primary, by->lines);
-    if (ed->mode == MODE_INSERT) return range_point(target);
-    return cursor_move(text, r, target, extending(ed));
-}
-
-// Scrolls the view by `lines` and takes the cursors along.
+// Scrolls the view by `lines` rows and takes the cursors along.
 static Status page(Editor *ed, isize lines) {
-    LinesArg by = {lines};
-    ed->view->top_line = clamp_top(ed, ed->view->top_line + lines);
-    ed->vertical_move = true;
-    return map_ranges(ed, lines_range, &by);
+    view_scroll(ed->view, ed->doc->text, lines, editor_window_area(ed, ed->window).width,
+                ed->tab_width, ed->soft_wrap);
+    return move_vertically(ed, screen_rows(ed, lines));
 }
 
 static isize page_size(const Editor *ed) {
-    i32 height = editor_view_height(ed);
+    i32 height = window_rows(ed);
     return height > 1 ? height : 1;
 }
 
 static isize half_page_size(const Editor *ed) {
-    i32 half = editor_view_height(ed) / 2;
+    i32 half = window_rows(ed) / 2;
     return half > 1 ? half : 1;
 }
 
@@ -518,39 +552,45 @@ static Status cmd_page_up(Editor *ed) { return page(ed, -page_size(ed) * count_o
 static Status cmd_half_page_down(Editor *ed) { return page(ed, half_page_size(ed) * count_or_one(ed)); }
 static Status cmd_half_page_up(Editor *ed) { return page(ed, -half_page_size(ed) * count_or_one(ed)); }
 
-// The line the primary cursor is on.
-static isize cursor_line(const Editor *ed) {
-    Range primary = selection_primary(&ed->doc->selection);
-    return rope_byte_to_line(ed->doc->text, cursor_pos(ed->doc->text, primary));
+// Where the primary cursor's character is.
+static isize primary_cursor(const Editor *ed) {
+    return cursor_pos(ed->doc->text, selection_primary(&ed->doc->selection));
 }
 
-static Status cmd_align_view_center(Editor *ed) {
-    ed->view->top_line = clamp_top(ed, cursor_line(ed) - editor_view_height(ed) / 2);
+// Scrolls the view so that the primary cursor is `row` rows from its top.
+static Status align_view(Editor *ed, isize row) {
+    view_align(ed->view, ed->doc->text, primary_cursor(ed), row,
+               editor_window_area(ed, ed->window).width, ed->tab_width, ed->soft_wrap);
     return CX_OK;
 }
 
-static Status cmd_align_view_top(Editor *ed) {
-    ed->view->top_line = clamp_top(ed, cursor_line(ed));
-    return CX_OK;
-}
+static Status cmd_align_view_center(Editor *ed) { return align_view(ed, window_rows(ed) / 2); }
+static Status cmd_align_view_top(Editor *ed) { return align_view(ed, 0); }
+static Status cmd_align_view_bottom(Editor *ed) { return align_view(ed, window_rows(ed) - 1); }
 
-static Status cmd_align_view_bottom(Editor *ed) {
-    ed->view->top_line = clamp_top(ed, cursor_line(ed) - editor_view_height(ed) + 1);
+static Status cmd_align_view_middle(Editor *ed) {
+    Rope text = ed->doc->text;
+    view_center_column(ed->view, text, cursor_pos(text, selection_primary(&ed->doc->selection)),
+                       editor_window_area(ed, ed->window).width, ed->tab_width);
     return CX_OK;
 }
 
 // Scrolls the view without moving the cursor, unless that would leave the
 // cursor nearer the top or bottom row than it is kept (view_scroll_to),
-// in which case it is brought back to that distance.
+// in which case it is brought back to that distance. Under soft wrap the
+// rows are screen rows.
 static Status scroll_view(Editor *ed, isize lines) {
-    isize line = cursor_line(ed), height = editor_view_height(ed), top;
-    isize margin = view_margin(editor_view_height(ed), ed->scrolloff);
-    isize last = ed->doc->text.newlines;
-    LinesArg by = {0};
-    ed->view->top_line = top = clamp_top(ed, ed->view->top_line + lines);
-    if (top > num_max(line - margin, 0)) by.lines = top + margin - line;
-    if (line + num_min(margin, last - line) > top + height - 1) {
-        by.lines = top + height - 1 - margin - line;
+    Rope text = ed->doc->text;
+    i32 width = editor_window_area(ed, ed->window).width;
+    isize height = window_rows(ed), margin = view_margin(window_rows(ed), ed->scrolloff), row;
+    LinesArg by = screen_rows(ed, 0);
+    view_scroll(ed->view, text, lines, width, ed->tab_width, ed->soft_wrap);
+    row = view_row_of(ed->view, text, primary_cursor(ed), text.len + 1, width, ed->tab_width,
+                      ed->soft_wrap);
+    if (row < margin && window_row_start(ed, text, 0) > 0) by.lines = margin - row;
+    if (row >= 0 && view_row_of(ed->view, text, text.len, row + margin, width, ed->tab_width,
+                                ed->soft_wrap) > height - 1) {
+        by.lines = height - 1 - margin - row;
     }
     if (by.lines == 0) return CX_OK;
     return map_ranges(ed, lines_range, &by);
@@ -563,26 +603,23 @@ static Status cmd_scroll_up(Editor *ed) { return scroll_view(ed, -count_or_one(e
 // Selection
 // ---------------------------------------------------------------------------
 
-static Range range_collapse(Editor *ed, Rope text, Range r, bool primary, const void *arg) {
+static Range range_collapse(Editor *ed, Rope text, Range r, const void *arg) {
     (void)arg;
     (void)ed;
-    (void)primary;
     return cursor_move(text, r, cursor_pos(text, r), false);
 }
 
-static Range range_flip(Editor *ed, Rope text, Range r, bool primary, const void *arg) {
+static Range range_flip(Editor *ed, Rope text, Range r, const void *arg) {
     (void)arg;
     (void)ed;
     (void)text;
-    (void)primary;
     return range_new(r.head, r.anchor);
 }
 
-static Range range_forward(Editor *ed, Rope text, Range r, bool primary, const void *arg) {
+static Range range_forward(Editor *ed, Rope text, Range r, const void *arg) {
     (void)arg;
     (void)ed;
     (void)text;
-    (void)primary;
     return range_new(range_from(r), range_to(r));
 }
 
@@ -595,33 +632,30 @@ static Range whole_lines(Rope text, Range r) {
 
 // Whole lines: the lines the range touches, or one line more if it already
 // covers exactly those.
-static Range range_extend_line(Editor *ed, Rope text, Range r, bool primary, const void *arg) {
+static Range range_extend_line(Editor *ed, Rope text, Range r, const void *arg) {
     isize from = range_from(r), to = range_to(r), n = count_or_one(ed), i;
     Range lines = whole_lines(text, range_new(from, to));
     (void)arg;
-    (void)primary;
     // Reaching the line bounds counts as the first step.
     if (range_from(lines) != from || range_to(lines) != to) n--;
     for (i = 0; i < n; i++) lines.head = text_next_line_start(text, lines.head);
     return lines;
 }
 
-static Range range_to_line_bounds(Editor *ed, Rope text, Range r, bool primary, const void *arg) {
+static Range range_to_line_bounds(Editor *ed, Rope text, Range r, const void *arg) {
     (void)arg;
     (void)ed;
-    (void)primary;
     return whole_lines(text, r);
 }
 
 // The whole lines that lie inside the range; the range itself if there are
 // none.
-static Range range_shrink_to_lines(Editor *ed, Rope text, Range r, bool primary, const void *arg) {
+static Range range_shrink_to_lines(Editor *ed, Rope text, Range r, const void *arg) {
     isize from = range_from(r), to = range_to(r);
     isize first = text_line_start(text, from) == from ? from : text_next_line_start(text, from);
     isize last = to == text.len || text_line_start(text, to) == to ? to : text_line_start(text, to);
     (void)arg;
     (void)ed;
-    (void)primary;
     if (first >= last) return r;
     return range_is_forward(r) ? range_new(first, last) : range_new(last, first);
 }
@@ -672,6 +706,98 @@ static Status cmd_merge_selections(Editor *ed) {
     const Selection *sel = &ed->doc->selection;
     Range all = range_new(range_from(sel->items[0]), range_to(sel->items[sel->len - 1]));
     return editor_select(ed, &all, 1, 0);
+}
+
+// Selections that touch or overlap become one; the others stay as they are.
+static Status cmd_merge_consecutive_selections(Editor *ed) {
+    const Selection *sel = &ed->doc->selection;
+    Range *ranges = ARENA_ARRAY(ed->scratch, Range, sel->len);
+    isize i, n = 0, primary = 0;
+    if (!ranges) return CX_ERR_OOM;
+    for (i = 0; i < sel->len; i++) {
+        Range r = sel->items[i];
+        if (n > 0 && range_to(ranges[n - 1]) >= range_from(r)) {
+            ranges[n - 1] = range_new(range_from(ranges[n - 1]), range_to(r));
+        } else {
+            ranges[n++] = r;
+        }
+        if (i == sel->primary) primary = n - 1;
+    }
+    return editor_select(ed, ranges, n, primary);
+}
+
+// Moves the text of each selection to the selection `by` places on (back, if
+// negative), going round the end; each selection then holds the text moved
+// into it.
+static Status rotate_contents(Editor *ed, isize by) {
+    const Selection *sel = &ed->doc->selection;
+    TextEdit *edits = ARENA_ARRAY(ed->scratch, TextEdit, sel->len);
+    Str *texts = ARENA_ARRAY(ed->scratch, Str, sel->len);
+    isize i;
+    if (!edits || !texts) return CX_ERR_OOM;
+    for (i = 0; i < sel->len; i++) {
+        TRY(rope_slice(ed->scratch, ed->doc->text, range_from(sel->items[i]),
+                       range_to(sel->items[i]), &texts[i]));
+    }
+    for (i = 0; i < sel->len; i++) {
+        isize from = ((i - by) % sel->len + sel->len) % sel->len;
+        edits[i] = (TextEdit){range_from(sel->items[i]), range_to(sel->items[i]), texts[from]};
+    }
+    return apply_edits_reselect(ed, edits, sel->len, sel->primary);
+}
+
+static Status cmd_rotate_selection_contents_forward(Editor *ed) {
+    return rotate_contents(ed, count_or_one(ed));
+}
+static Status cmd_rotate_selection_contents_backward(Editor *ed) {
+    return rotate_contents(ed, -count_or_one(ed));
+}
+
+// Puts spaces before selections so that they start in the same column: the
+// first selection on each line with the first on the others, then the
+// second with the second, and so on. Columns are display columns, counted
+// with the spaces already put before a selection on its line.
+static Status cmd_align_selections(Editor *ed) {
+    const Selection *sel = &ed->doc->selection;
+    Rope text = ed->doc->text;
+    isize *line = ARENA_ARRAY(ed->scratch, isize, sel->len);
+    isize *column = ARENA_ARRAY(ed->scratch, isize, sel->len);
+    isize *place = ARENA_ARRAY(ed->scratch, isize, sel->len); // which on its line, from 0
+    isize *pad = ARENA_ARRAY(ed->scratch, isize, sel->len);
+    TextEdit *edits = ARENA_ARRAY(ed->scratch, TextEdit, sel->len);
+    isize i, k, n = 0, places = 0;
+    if (!line || !column || !place || !pad || !edits) return CX_ERR_OOM;
+    for (i = 0; i < sel->len; i++) {
+        Range r = sel->items[i];
+        line[i] = rope_byte_to_line(text, range_from(r));
+        if (rope_byte_to_line(text, last_char(text, r)) != line[i]) {
+            editor_message(ed, true, "Only selections within one line can be aligned");
+            return CX_OK;
+        }
+        column[i] = text_column_at(text, range_from(r), ed->tab_width);
+        place[i] = i > 0 && line[i - 1] == line[i] ? place[i - 1] + 1 : 0;
+        places = num_max(places, place[i] + 1);
+    }
+    for (k = 0; k < places; k++) {
+        isize target = 0;
+        for (i = 0; i < sel->len; i++) {
+            if (place[i] == k) target = num_max(target, column[i]);
+        }
+        for (i = 0; i < sel->len; i++) {
+            isize j;
+            if (place[i] != k) continue;
+            pad[i] = target - column[i];
+            for (j = i; j < sel->len && line[j] == line[i]; j++) column[j] += pad[i];
+        }
+    }
+    for (i = 0; i < sel->len; i++) {
+        isize at = range_from(sel->items[i]);
+        if (pad[i] == 0) continue;
+        edits[n] = (TextEdit){at, at, {0}};
+        TRY(str_repeat(ed->scratch, S(" "), pad[i], &edits[n].text));
+        n++;
+    }
+    return apply_edits(ed, edits, n);
 }
 
 // One selection per line of each selection, without the line breaks.
@@ -731,26 +857,27 @@ static Status copy_selection_on_line(Editor *ed, isize direction) {
 
     for (i = 0; i < sel->len; i++) {
         Range r = sel->items[i];
-        isize anchor_line = rope_byte_to_line(text, r.anchor);
-        isize head_line = rope_byte_to_line(text, r.head);
-        isize anchor_column = text_column_at(text, r.anchor, (i32)tab);
-        isize head_column = text_column_at(text, r.head, (i32)tab);
-        isize height = (head_line > anchor_line ? head_line - anchor_line : anchor_line - head_line) + 1;
+        isize first = range_from(r), last = last_char(text, r);
+        isize first_line = rope_byte_to_line(text, first);
+        isize last_line = rope_byte_to_line(text, last);
+        isize first_column = text_column_at(text, first, (i32)tab);
+        isize last_column = text_column_at(text, last, (i32)tab);
         isize step;
         TRY(ARRAY_PUSH(ed->scratch, &out, &r));
-        for (step = height;; step++) {
-            isize a_line = anchor_line + direction * step, h_line = head_line + direction * step;
-            isize a, h;
-            if (a_line < 0 || h_line < 0 || a_line > text.newlines || h_line > text.newlines) break;
-            a = text_at_column(text, rope_line_to_byte(text, a_line), anchor_column, (i32)tab);
-            h = text_at_column(text, rope_line_to_byte(text, h_line), head_column, (i32)tab);
+        for (step = last_line - first_line + 1;; step++) {
+            isize f_line = first_line + direction * step, l_line = last_line + direction * step;
+            isize f, l;
+            if (f_line < 0 || l_line < 0 || f_line > text.newlines || l_line > text.newlines) break;
+            f = text_at_column(text, rope_line_to_byte(text, f_line), first_column, (i32)tab);
+            l = text_at_column(text, rope_line_to_byte(text, l_line), last_column, (i32)tab);
             // Only a line that reaches both columns can hold the copy.
-            if (text_column_at(text, a, (i32)tab) != anchor_column ||
-                text_column_at(text, h, (i32)tab) != head_column || a == h) {
+            if (text_column_at(text, f, (i32)tab) != first_column ||
+                text_column_at(text, l, (i32)tab) != last_column) {
                 continue;
             }
             {
-                Range copy = range_new(a, h);
+                Range copy = range_is_forward(r) ? range_new(f, text_next_grapheme(text, l))
+                                                 : range_new(text_next_grapheme(text, l), f);
                 if (i == sel->primary) primary = out.len;
                 TRY(ARRAY_PUSH(ed->scratch, &out, &copy));
             }
@@ -780,14 +907,13 @@ typedef enum InsertAt {
     INSERT_LINE_START
 } InsertAt;
 
-static Range insert_point_range(Editor *ed, Rope text, Range r, bool primary, const void *arg) {
+static Range insert_point_range(Editor *ed, Rope text, Range r, const void *arg) {
     isize at = range_from(r);
     (void)ed;
-    (void)primary;
     switch (*(const InsertAt *)arg) {
     case INSERT_BEFORE: break;
     case INSERT_AFTER: at = range_to(r); break;
-    case INSERT_FIRST_NONBLANK: at = motion_first_nonblank(text, cursor_pos(text, r)); break;
+    case INSERT_FIRST_NONBLANK: at = text_indent_end(text, cursor_pos(text, r)); break;
     case INSERT_LINE_END: at = text_line_end(text, cursor_pos(text, r)); break;
     case INSERT_LINE_START: at = text_line_start(text, cursor_pos(text, r)); break;
     }
@@ -808,18 +934,20 @@ static Status cmd_append_at_line_end(Editor *ed) { return enter_insert(ed, INSER
 
 // Escape. From insert or select mode it returns to normal mode. Pressed in
 // normal mode, where there is no mode left to leave, it drops the
-// selection: each one shrinks to its cursor.
+// selection (each one shrinks to its cursor) and hides the search matches
+// until the next search.
 static Status cmd_normal_mode(Editor *ed) {
     bool already_normal = ed->mode == MODE_NORMAL;
     set_mode(ed, MODE_NORMAL);
     ed->count = 0;
+    if (already_normal) ed->search_hidden = true;
     return already_normal ? map_ranges(ed, range_collapse, NULL) : CX_OK;
 }
 
 // --- The command line -----------------------------------------------------------
 
 static Status cmd_prompt_cancel(Editor *ed) {
-    ed->prompt_len = 0;
+    line_edit_clear(&ed->prompt);
     set_mode(ed, ed->prompt_return);
     return prompt_kind_previews(ed->prompt_kind) ? search_prompt_cancel(ed) : CX_OK;
 }
@@ -829,8 +957,10 @@ static Status cmd_prompt_cancel(Editor *ed) {
 static Status open_prompt(Editor *ed, PromptKind kind) {
     if (ed->mode == MODE_PROMPT) TRY(cmd_prompt_cancel(ed));
     ed->prompt_return = ed->mode;
-    ed->prompt_len = 0;
+    line_edit_clear(&ed->prompt);
     ed->prompt_kind = kind;
+    ed->prompt_recalled = 0;
+    ed->complete_count = 0;
     set_mode(ed, MODE_PROMPT);
     return prompt_kind_previews(kind) ? search_prompt_begin(ed) : CX_OK;
 }
@@ -843,13 +973,40 @@ static Status cmd_split_selection(Editor *ed) { return open_prompt(ed, PROMPT_SP
 static Status cmd_keep_selections(Editor *ed) { return open_prompt(ed, PROMPT_KEEP); }
 static Status cmd_remove_selections(Editor *ed) { return open_prompt(ed, PROMPT_REMOVE); }
 static Status cmd_global_search(Editor *ed) { return open_prompt(ed, PROMPT_GLOBAL_SEARCH); }
+static Status cmd_global_search_in_current_directory(Editor *ed) {
+    return open_prompt(ed, PROMPT_GLOBAL_SEARCH_HERE);
+}
 
+// Starts the global search typed as `line`, in the project that holds the
+// current directory, or in the current directory itself if `here`. A line
+// that cannot be understood is said so in the message line.
+static Status accept_global_search(Editor *ed, Str line, bool here) {
+    GlobalSearchOptions options;
+    Str pattern, root = S("."), cwd;
+    Err err = {0};
+
+    if (global_search_parse(line, &options, &pattern, &err) != CX_OK) {
+        editor_message(ed, true, "%s", err.msg);
+        return CX_OK;
+    }
+    if (!here) {
+        TRY(os_cwd(ed->scratch, &cwd));
+        TRY(workspace_root(ed->scratch, ed->scratch, cwd, &root));
+        if (str_eq(root, cwd)) root = S(".");
+    }
+    return global_search_start(ed, pattern, root, &options);
+}
+
+// Runs the line, which is kept in its kind's history first.
 static Status cmd_prompt_accept(Editor *ed) {
-    Str line = {ed->prompt, ed->prompt_len};
+    Str line = line_edit_text(&ed->prompt);
+    line_history_add(&ed->prompt_history[prompt_kind_history(ed->prompt_kind)], line);
     set_mode(ed, ed->prompt_return);
     switch (ed->prompt_kind) {
     case PROMPT_COMMAND: return typed_command_run(ed, line);
-    case PROMPT_GLOBAL_SEARCH: return global_search_start(ed, line, S("."));
+    case PROMPT_GLOBAL_SEARCH:
+    case PROMPT_GLOBAL_SEARCH_HERE:
+        return accept_global_search(ed, line, ed->prompt_kind == PROMPT_GLOBAL_SEARCH_HERE);
     case PROMPT_SEARCH:
     case PROMPT_SEARCH_BACKWARD:
     case PROMPT_SELECT:
@@ -877,6 +1034,24 @@ static Status cmd_goto_previous_buffer(Editor *ed) {
 static Status cmd_jump_backward(Editor *ed) { return editor_jump(ed, false, count_or_one(ed)); }
 static Status cmd_jump_forward(Editor *ed) { return editor_jump(ed, true, count_or_one(ed)); }
 
+// To where the change that made the text what it is happened: the last
+// character it put in, or where it took text out. The cursors become that
+// one, or in select mode the primary is extended there.
+static Status cmd_goto_last_modification(Editor *ed) {
+    const History *h = &ed->doc->history;
+    Rope text = ed->doc->text;
+    Range to;
+    isize from, end;
+    if (!changeset_last_change(&h->items[h->current].forward, &from, &end)) {
+        editor_message(ed, false, "No changes to go to");
+        return CX_OK;
+    }
+    TRY(editor_record_jump(ed));
+    to = cursor_move(text, selection_primary(&ed->doc->selection),
+                     end > from ? text_prev_grapheme(text, end) : from, extending(ed));
+    return editor_select(ed, &to, 1, 0);
+}
+
 static Status cmd_save_selection(Editor *ed) {
     TRY(editor_record_jump(ed));
     editor_message(ed, false, "Selection saved to the jump list");
@@ -884,12 +1059,12 @@ static Status cmd_save_selection(Editor *ed) {
 }
 
 static Status cmd_goto_last_accessed_file(Editor *ed) {
-    if (!ed->last_buffer) {
+    if (!ed->window->last_buffer) {
         editor_message(ed, true, "No other buffer has been shown");
         return CX_OK;
     }
     TRY(editor_record_jump(ed));
-    return editor_show_buffer(ed, ed->last_buffer);
+    return editor_show_buffer(ed, ed->window->last_buffer);
 }
 
 // --- Search ----------------------------------------------------------------------
@@ -905,18 +1080,181 @@ static Status cmd_search_prev(Editor *ed) {
 static Status cmd_search_selection(Editor *ed) { return search_use_selection(ed, false); }
 static Status cmd_search_selection_words(Editor *ed) { return search_use_selection(ed, true); }
 
-// Removes the last character typed; backing out of an empty line leaves it.
+// Removes the character before the cursor; backing out of an empty line
+// leaves it.
 static Status cmd_prompt_delete_char(Editor *ed) {
-    Str line = {ed->prompt, ed->prompt_len};
-    if (ed->prompt_len == 0) return cmd_prompt_cancel(ed);
-    ed->prompt_len = (i32)utf8_prev(line, ed->prompt_len);
+    if (ed->prompt.len == 0) return cmd_prompt_cancel(ed);
+    line_edit_delete(&ed->prompt, LINE_EDIT_CLUSTER_BACK);
     return CX_OK;
 }
 
 static Status cmd_prompt_clear(Editor *ed) {
-    ed->prompt_len = 0;
+    line_edit_clear(&ed->prompt);
     return CX_OK;
 }
+
+// Shows the line entered `by` places older (positive) or newer than the one
+// shown, from the history of this kind of line. Past the newest is the line
+// that was being typed, as it was left; past either end nothing changes.
+static Status prompt_recall(Editor *ed, isize by) {
+    const LineHistory *h = &ed->prompt_history[prompt_kind_history(ed->prompt_kind)];
+    isize to = ed->prompt_recalled + by;
+    Str line;
+    if (to < 0 || to > h->count) return CX_OK;
+    if (ed->prompt_recalled == 0) {
+        memcpy(ed->prompt_draft, ed->prompt.buf, (usize)ed->prompt.len);
+        ed->prompt_draft_len = ed->prompt.len;
+    }
+    line = to == 0 ? (Str){ed->prompt_draft, ed->prompt_draft_len}
+                   : line_history_get(h, h->count - to);
+    ed->prompt_recalled = to;
+    return line_edit_replace(&ed->prompt, 0, ed->prompt.len, line);
+}
+
+static Status cmd_prompt_history_older(Editor *ed) { return prompt_recall(ed, 1); }
+static Status cmd_prompt_history_newer(Editor *ed) { return prompt_recall(ed, -1); }
+
+static int by_str(const void *a, const void *b, void *ctx) {
+    (void)ctx;
+    return str_compare(*(const Str *)a, *(const Str *)b);
+}
+
+// Works out, into the `complete_*` fields, what tab offers for the command
+// line as it stands, from its start to the cursor. In the first word: the
+// names and aliases of the typed commands that start as it does. In the
+// argument of a command that takes a file: the entries of the directory it
+// names whose names start as its last step does, a directory's with "/"
+// after it; those whose names start with a dot only if that step does. In
+// name order.
+static Status find_completions(Editor *ed) {
+    Str before = {ed->prompt.buf, ed->prompt.cursor}, word, typed;
+    isize split = 0, i;
+    ARRAY_OF(Str) found = {0};
+    Arena *a = &ed->complete_arena;
+
+    if (!a->base) TRY(arena_init(a, MB(64)));
+    arena_reset(a);
+    ed->complete_count = 0;
+    ed->complete_at = -1;
+    word = str_next_word(before, &split);
+    if (split == before.len) {
+        typed = word;
+        ed->complete_from = split - word.len;
+        for (i = 0; i < typed_command_count(); i++) {
+            const TypedCommand *c = typed_command_at(i);
+            Str lists[2] = {str_from_cstr(c->name), str_from_cstr(c->aliases)}, name;
+            isize k, at;
+            for (k = 0; k < 2; k++) {
+                at = 0;
+                while ((name = str_next_word(lists[k], &at)).len > 0) {
+                    if (str_starts_with(name, typed)) TRY(ARRAY_PUSH(a, &found, &name));
+                }
+            }
+        }
+    } else {
+        isize command = typed_command_find(word);
+        Str dir, step, listed, home;
+        DirList list;
+        Status st;
+        if (command < 0 || !typed_command_takes_path(command)) return CX_OK;
+        while (split < before.len && before.ptr[split] == ' ') split++;
+        typed = (Str){before.ptr + split, before.len - split};
+        ed->complete_from = split;
+        step = path_base(typed);
+        dir = (Str){typed.ptr, typed.len - step.len};
+        if (os_home_dir(a, &home) != CX_OK) home = (Str){0};
+        TRY(path_expand_home(a, dir.len > 0 ? dir : S("."), home, &listed));
+        st = dir_read(a, listed, &list, NULL);
+        if (st == CX_ERR_OOM) return st;
+        for (i = 0; st == CX_OK && i < list.len; i++) {
+            const DirEntry *e = &list.items[i];
+            Str full;
+            bool is_dir = e->is_dir;
+            StrBuf candidate;
+            if (!str_starts_with(e->name, step)) continue;
+            if (e->name.ptr[0] == '.' && (step.len == 0 || step.ptr[0] != '.')) continue;
+            if (e->is_link) {
+                TRY(path_join(a, listed, e->name, &full));
+                is_dir = dir_exists(a, full);
+            }
+            strbuf_init(&candidate, a);
+            TRY(strbuf_append(&candidate, dir));
+            TRY(strbuf_append(&candidate, e->name));
+            if (is_dir) TRY(strbuf_append_byte(&candidate, '/'));
+            full = strbuf_str(&candidate);
+            TRY(ARRAY_PUSH(a, &found, &full));
+        }
+    }
+    sort_array(found.items, found.len, sizeof found.items[0], by_str, NULL);
+    TRY(str_copy(a, typed, &ed->complete_typed));
+    ed->complete_items = found.items;
+    ed->complete_count = found.len;
+    return CX_OK;
+}
+
+// Tab and shift-tab on the command line: put the next (or previous)
+// candidate in place of the word being completed, round and back to the
+// word as typed. A tab on a line other than the last tab left starts again
+// from the line as it now is. Only the typed command line completes.
+static Status prompt_complete(Editor *ed, bool forward) {
+    Str old, text;
+    isize at, n;
+    Status st;
+    if (ed->prompt_kind != PROMPT_COMMAND) return CX_OK;
+    if (ed->complete_count == 0 || !str_eq(line_edit_text(&ed->prompt), ed->complete_line)) {
+        TRY(find_completions(ed));
+        if (ed->complete_count == 0) {
+            editor_message(ed, false, "Nothing to complete");
+            return CX_OK;
+        }
+    }
+    n = ed->complete_count;
+    at = ed->complete_at + (forward ? 1 : -1);
+    if (at >= n) at = -1;
+    if (at < -1) at = n - 1;
+    if (n == 1) at = 0;
+    old = ed->complete_at < 0 ? ed->complete_typed : ed->complete_items[ed->complete_at];
+    text = at < 0 ? ed->complete_typed : ed->complete_items[at];
+    st = line_edit_replace(&ed->prompt, ed->complete_from, ed->complete_from + old.len, text);
+    if (st == CX_ERR_OVERFLOW) {
+        editor_message(ed, true, "Line full: %d bytes", EDITOR_PROMPT_MAX);
+        return CX_OK;
+    }
+    TRY(st);
+    ed->complete_at = at;
+    TRY(str_copy(&ed->complete_arena, line_edit_text(&ed->prompt), &ed->complete_line));
+    if (at >= 0 && n > 1) editor_message(ed, false, "%d of %d", (int)at + 1, (int)n);
+    return CX_OK;
+}
+
+static Status cmd_prompt_complete(Editor *ed) { return prompt_complete(ed, true); }
+static Status cmd_prompt_complete_previous(Editor *ed) { return prompt_complete(ed, false); }
+
+// --- Editing the line typed in: the command line, or a picker's query -----------
+
+static Status input_move(Editor *ed, LineEditTarget target) {
+    line_edit_move(editor_input(ed), target);
+    return CX_OK;
+}
+
+static Status input_delete(Editor *ed, LineEditTarget target) {
+    line_edit_delete(editor_input(ed), target);
+    return CX_OK;
+}
+
+static Status cmd_input_cursor_left(Editor *ed) { return input_move(ed, LINE_EDIT_CLUSTER_BACK); }
+static Status cmd_input_cursor_right(Editor *ed) {
+    return input_move(ed, LINE_EDIT_CLUSTER_FORWARD);
+}
+static Status cmd_input_cursor_start(Editor *ed) { return input_move(ed, LINE_EDIT_START); }
+static Status cmd_input_cursor_end(Editor *ed) { return input_move(ed, LINE_EDIT_END); }
+static Status cmd_input_delete_char_forward(Editor *ed) {
+    return input_delete(ed, LINE_EDIT_CLUSTER_FORWARD);
+}
+static Status cmd_input_delete_word_backward(Editor *ed) {
+    return input_delete(ed, LINE_EDIT_WORD_BACK);
+}
+static Status cmd_input_delete_to_end(Editor *ed) { return input_delete(ed, LINE_EDIT_END); }
 
 // ---------------------------------------------------------------------------
 // Registers
@@ -931,6 +1269,7 @@ static Status cmd_prompt_clear(Editor *ed) {
 #define REGISTER_PATH '%'       // read-only: the document's file name
 #define REGISTER_INDICES '#'    // read-only: 1, 2, 3... one per selection
 #define REGISTER_SELECTIONS '.' // read-only: the selected text
+#define REGISTER_COMMAND ':'    // read-only: the last typed command line run
 
 // The register the command being run is to use.
 static u32 chosen_register(const Editor *ed) {
@@ -958,13 +1297,14 @@ static ClipboardKind clipboard_kind(u32 name) {
 // A failure has been explained in the message line.
 //
 // The clipboard holds one piece of text, so several values go to it joined
-// by line breaks. They are also kept here as they were, and handed back in
+// by the document's line break. They are also kept here as they were, and handed back in
 // pieces if the clipboard still holds that same text when it is read.
 // Where there is no clipboard to reach, "+" and "*" are plain registers.
 static Status register_write(Editor *ed, u32 name, const Str *values, isize count) {
     char label[24];
     if (name == REGISTER_BLACK_HOLE) return CX_OK;
-    if (name == REGISTER_PATH || name == REGISTER_INDICES || name == REGISTER_SELECTIONS) {
+    if (name == REGISTER_PATH || name == REGISTER_INDICES || name == REGISTER_SELECTIONS ||
+        name == REGISTER_COMMAND) {
         editor_message(ed, true, "%s cannot be written to", register_label(name, label));
         return CX_ERR_UNSUPPORTED;
     }
@@ -978,15 +1318,40 @@ static Status register_write(Editor *ed, u32 name, const Str *values, isize coun
         editor_message(ed, true, "Out of memory writing %s", register_label(name, label));
         return set;
     }
-    if (is_clipboard_register(name) && ed->use_system_clipboard) {
+    if (is_clipboard_register(name) && (ed->use_system_clipboard || ed->terminal_clipboard)) {
         Err err = {0};
         Str joined;
-        Status st;
-        TRY(str_join(ed->scratch, values, count, S("\n"), &joined));
-        st = clipboard_set(ed->scratch, clipboard_kind(name), joined, &err);
-        if (st != CX_OK && st != CX_ERR_UNSUPPORTED) {
-            editor_message(ed, true, "%s", err.msg);
-            return st;
+        Status st = CX_ERR_UNSUPPORTED;
+        TRY(str_join(ed->scratch, values, count, text_line_ending_str(ed->doc->line_ending),
+                     &joined));
+        if (ed->use_system_clipboard) {
+            st = clipboard_set(ed->scratch, clipboard_kind(name), joined, &err);
+            if (st != CX_OK && st != CX_ERR_UNSUPPORTED) {
+                editor_message(ed, true, "%s", err.msg);
+                return st;
+            }
+        }
+        if (st == CX_ERR_UNSUPPORTED && ed->terminal_clipboard) {
+            if (joined.len > (isize)EDITOR_TERMINAL_CLIPBOARD_MAX) {
+                editor_message(ed, true, "Too much text for the terminal's clipboard (%d KB at most)",
+                               (int)(EDITOR_TERMINAL_CLIPBOARD_MAX / 1024));
+                return CX_ERR_OVERFLOW;
+            }
+            if (!ed->terminal_arena.base) {
+                st = arena_init(&ed->terminal_arena, MB(1));
+                if (st != CX_OK) {
+                    editor_message(ed, true, "Out of memory copying to the terminal's clipboard");
+                    return st;
+                }
+                strbuf_init(&ed->terminal_out, &ed->terminal_arena);
+            }
+            isize queued = ed->terminal_out.len;
+            st = term_encode_clipboard(name == REGISTER_PRIMARY, joined, &ed->terminal_out);
+            if (st != CX_OK) {
+                ed->terminal_out.len = queued;
+                editor_message(ed, true, "Out of memory copying to the terminal's clipboard");
+                return st;
+            }
         }
     }
     return CX_OK;
@@ -1003,10 +1368,13 @@ static Status register_read(Editor *ed, u32 name, const Str **out_values, isize 
     *out_values = NULL;
     *out_count = 0;
     if (name == REGISTER_BLACK_HOLE) return CX_OK;
-    if (name == REGISTER_PATH) {
+    if (name == REGISTER_PATH || name == REGISTER_COMMAND) {
+        const LineHistory *commands = &ed->prompt_history[PROMPT_HISTORY_COMMANDS];
+        if (name == REGISTER_COMMAND && commands->count == 0) return CX_OK;
         made = ARENA_ARRAY(ed->scratch, Str, 1);
         if (!made) return CX_ERR_OOM;
-        made[0] = editor_buffer_name(ed->buffer);
+        made[0] = name == REGISTER_PATH ? editor_buffer_name(ed->buffer)
+                                        : line_history_get(commands, commands->count - 1);
         *out_values = made;
         *out_count = 1;
         return CX_OK;
@@ -1042,7 +1410,8 @@ static Status register_read(Editor *ed, u32 name, const Str **out_values, isize 
             return st;
         }
         // Still what was put there from here? Then in the pieces it had.
-        TRY(str_join(ed->scratch, *out_values, *out_count, S("\n"), &joined));
+        TRY(str_join(ed->scratch, *out_values, *out_count,
+                     text_line_ending_str(ed->doc->line_ending), &joined));
         if (*out_count > 0 && str_eq(now, joined)) return CX_OK;
         made = ARENA_ARRAY(ed->scratch, Str, 1);
         if (!made) return CX_ERR_OOM;
@@ -1079,9 +1448,11 @@ static Str value_for(const Str *values, isize count, isize i) {
 }
 
 // Copies the selected text into register `name`: every selection, or only
-// the primary one.
+// the primary one. Lines taken up to the end of a text that lacks a final line break are
+// copied with one, as lines are everywhere else, so that pasting them makes lines.
 static Status yank_selections(Editor *ed, u32 name, bool primary_only) {
     const Selection *sel = &ed->doc->selection;
+    Rope text = ed->doc->text;
     isize count = primary_only ? 1 : sel->len, i;
     Str *values;
     if (name == REGISTER_BLACK_HOLE) return CX_OK; // nothing to copy for
@@ -1089,7 +1460,13 @@ static Status yank_selections(Editor *ed, u32 name, bool primary_only) {
     if (!values) return CX_ERR_OOM;
     for (i = 0; i < count; i++) {
         Range r = primary_only ? selection_primary(sel) : sel->items[i];
-        TRY(rope_slice(ed->scratch, ed->doc->text, range_from(r), range_to(r), &values[i]));
+        isize from = range_from(r), to = range_to(r);
+        TRY(rope_slice(ed->scratch, text, from, to, &values[i]));
+        if (to > from && to == text.len && from == text_line_start(text, from) &&
+            rope_byte_at(text, to - 1) != '\n') {
+            TRY(str_concat(ed->scratch, values[i], text_line_ending_str(ed->doc->line_ending),
+                           &values[i]));
+        }
     }
     return register_write(ed, name, values, count);
 }
@@ -1118,31 +1495,47 @@ static Status cmd_yank_main_selection_to_clipboard(Editor *ed) {
 }
 
 static bool ends_with_line_break(Str s) {
-    return s.len > 0 && s.ptr[s.len - 1] == '\n';
+    return s.len > 0 && is_line_break(s.ptr[s.len - 1]);
 }
 
 typedef enum PutWhere { PUT_AFTER, PUT_BEFORE, PUT_REPLACE, PUT_AT_HEAD } PutWhere;
 
 // Puts one of `values` at each selection, as one edit: after it, before it, in place of it, or
-// at its head. Text that ends in a line break goes on the line before or after instead of in
-// the middle of one. Except at the head, the put text ends up selected.
+// at its head. Every line break in the values ("\r\n", "\n" or a lone "\r") goes in as the
+// document's. Except at the head, the count repeats the text. When every value ends in a line
+// break the paste is by lines: it goes on the line before or after instead of in the middle of
+// one, and after a last line that has no line break it starts a new line. Except at the head,
+// the put text ends up selected.
 static Status put_values(Editor *ed, const Str *values, isize count, PutWhere where) {
     const Selection *sel = &ed->doc->selection;
     Rope text = ed->doc->text;
+    Str eol = text_line_ending_str(ed->doc->line_ending);
     TextEdit *edits = ARENA_ARRAY(ed->scratch, TextEdit, sel->len);
+    bool linewise = where == PUT_AFTER || where == PUT_BEFORE;
+    isize times = where == PUT_AT_HEAD ? 1 : count_or_one(ed);
     isize i;
     if (!edits) return CX_ERR_OOM;
+    for (i = 0; linewise && i < sel->len; i++) {
+        linewise = ends_with_line_break(value_for(values, count, i));
+    }
     for (i = 0; i < sel->len; i++) {
         Range r = sel->items[i];
-        Str value = value_for(values, count, i);
+        Str value;
         isize from = range_from(r), to = range_to(r);
+        TRY(text_convert_line_breaks(ed->scratch, value_for(values, count, i), ed->doc->line_ending,
+                                     &value));
+        if (times > 1) TRY(str_repeat(ed->scratch, value, times, &value));
         if (where == PUT_AT_HEAD) {
             from = to = r.head;
         } else if (where != PUT_REPLACE) {
             bool after = where == PUT_AFTER;
-            if (ends_with_line_break(value)) {
+            if (linewise) {
                 from = after ? text_next_line_start(text, last_char(text, r))
                              : text_line_start(text, from);
+                if (from == text.len && from > 0 && rope_byte_at(text, from - 1) != '\n') {
+                    TRY(str_concat(ed->scratch, eol, (Str){value.ptr, value.len - eol.len},
+                                   &value));
+                }
             } else {
                 from = after ? to : from;
             }
@@ -1151,7 +1544,7 @@ static Status put_values(Editor *ed, const Str *values, isize count, PutWhere wh
         edits[i] = (TextEdit){from, to, value};
     }
     return where == PUT_AT_HEAD ? apply_edits(ed, edits, sel->len)
-                                : apply_edits_reselect(ed, edits, sel->len);
+                                : apply_edits_reselect(ed, edits, sel->len, sel->primary);
 }
 
 static Status put_register(Editor *ed, u32 name, PutWhere where) {
@@ -1199,6 +1592,29 @@ static Status cmd_insert_register(Editor *ed) {
     return CX_OK;
 }
 
+// Inserts the first value of the register named by the next key into the
+// line being typed in, as far as a paste there would go.
+static Status input_insert_register_next_key(Editor *ed, Key key) {
+    u32 name = key_as_char(key);
+    const Str *values;
+    isize count;
+    bool some;
+    if (name == 0) return CX_OK; // cancelled
+    TRY(register_read_some(ed, name, &values, &count, &some));
+    if (some) editor_input_insert(ed, values[0]);
+    return CX_OK;
+}
+
+static Status cmd_input_insert_register(Editor *ed) {
+    ed->next_key = input_insert_register_next_key;
+    return CX_OK;
+}
+
+bool command_awaits_register(const Editor *ed) {
+    return ed->next_key == select_register_next_key || ed->next_key == insert_register_next_key ||
+           ed->next_key == input_insert_register_next_key;
+}
+
 // ---------------------------------------------------------------------------
 // Editing
 // ---------------------------------------------------------------------------
@@ -1207,25 +1623,121 @@ Status command_insert_text(Editor *ed, Str text) {
     return put_values(ed, &text, 1, PUT_AT_HEAD);
 }
 
-static Status cmd_open_below(Editor *ed) {
-    TRY(enter_insert(ed, INSERT_LINE_END));
-    return command_insert_text(ed, S("\n"));
+Status command_insert_char(Editor *ed, u32 codepoint) {
+    const Selection *sel = &ed->doc->selection;
+    Rope text = ed->doc->text;
+    u32 closer = autopair_closer(codepoint);
+    u8 bytes[2 * UTF8_MAX_BYTES];
+    isize len, closer_len = 0, i, count = 0, shift = 0;
+    TextEdit *edits;
+    Range *ranges;
+    TRY(utf8_encode(codepoint, bytes, &len));
+    if (!ed->auto_pairs) return command_insert_text(ed, (Str){bytes, len});
+    if (closer != 0) TRY(utf8_encode(closer, bytes + len, &closer_len));
+    edits = ARENA_ARRAY(ed->scratch, TextEdit, sel->len);
+    ranges = ARENA_ARRAY(ed->scratch, Range, sel->len);
+    if (!edits || !ranges) return CX_ERR_OOM;
+    for (i = 0; i < sel->len; i++) {
+        isize at = sel->items[i].head;
+        u32 before = at > 0 ? text_codepoint_at(text, text_prev_codepoint(text, at)).codepoint : 0;
+        u32 after = at < text.len ? text_codepoint_at(text, at).codepoint : 0;
+        AutoPairAction action = autopair_typed(before, codepoint, after);
+        isize added = action == AUTOPAIR_OVER ? 0 : action == AUTOPAIR_PAIR ? len + closer_len : len;
+        ranges[i] = range_point(at + shift + len);
+        if (added > 0) edits[count++] = (TextEdit){at, at, {bytes, added}};
+        shift += added;
+    }
+    return apply_edits_select(ed, edits, count, ranges, sel->len, sel->primary);
 }
 
-static Range range_step_left(Editor *ed, Rope text, Range r, bool primary, const void *arg) {
-    (void)arg;
-    (void)ed;
-    (void)primary;
-    return range_point(text_prev_grapheme(text, r.head));
+// One level of indentation: a tab, or that many spaces.
+static Str indent_unit(const Editor *ed) {
+    static const char SPACES[] = "                ";
+    i32 indent = editor_indent(ed);
+    _Static_assert(sizeof SPACES == EDITOR_INDENT_MAX + 1, "SPACES must hold the widest indent");
+    _Static_assert(TEXT_INDENT_DETECT_MAX <= EDITOR_INDENT_MAX, "a detected indent must fit");
+    return indent == 0 ? S("\t") : (Str){(const u8 *)SPACES, indent};
 }
 
-static Status cmd_open_above(Editor *ed) {
-    TRY(enter_insert(ed, INSERT_LINE_START));
-    TRY(command_insert_text(ed, S("\n")));
-    // The cursors followed the new line break; they belong before it, on
-    // the empty line just made.
-    return map_ranges(ed, range_step_left, NULL);
+// Appends the indentation for a line opened from position `at`: that of the
+// line holding `at`, as far as `at` reaches into it; and, if `deeper`, one
+// level more when the last character before `at` on its line that is not
+// blank opens a bracket.
+static Status append_new_line_indent(const Editor *ed, Rope text, isize at, bool deeper,
+                                     StrBuf *out) {
+    isize start = text_line_start(text, at), end = text_indent_end(text, at), last = at, p;
+    if (end > at) end = at;
+    for (p = start; p < end; p++) TRY(strbuf_append_byte(out, rope_byte_at(text, p)));
+    while (last > start && is_blank(rope_byte_at(text, last - 1))) last--;
+    if (deeper && last > start) {
+        u8 c = rope_byte_at(text, last - 1);
+        if (c == '(' || c == '[' || c == '{') TRY(strbuf_append(out, indent_unit(ed)));
+    }
+    return CX_OK;
 }
+
+// Opens new lines below or above the line of each cursor, as many as the
+// count asks for, and enters insert mode with a cursor on each. A new line
+// starts with the indentation of the line it was opened from; below, one
+// level more after an opening bracket. The primary becomes the cursor on the
+// last line opened from the old primary.
+static Status open_lines(Editor *ed, bool below) {
+    const Selection *sel;
+    TextEdit *edits;
+    Range *ranges;
+    Str eol = text_line_ending_str(ed->doc->line_ending);
+    isize n = count_or_one(ed), i, k, shift = 0;
+    TRY(enter_insert(ed, below ? INSERT_LINE_END : INSERT_LINE_START));
+    sel = &ed->doc->selection;
+    edits = ARENA_ARRAY(ed->scratch, TextEdit, sel->len);
+    ranges = ARENA_ARRAY(ed->scratch, Range, sel->len * n);
+    if (!edits || !ranges) return CX_ERR_OOM;
+    for (i = 0; i < sel->len; i++) {
+        isize at = sel->items[i].head;
+        isize from = below ? at : text_indent_end(ed->doc->text, at);
+        StrBuf indent, lines;
+        strbuf_init(&indent, ed->scratch);
+        strbuf_init(&lines, ed->scratch);
+        TRY(append_new_line_indent(ed, ed->doc->text, from, below, &indent));
+        for (k = 0; k < n; k++) {
+            if (below) TRY(strbuf_append(&lines, eol));
+            TRY(strbuf_append(&lines, strbuf_str(&indent)));
+            ranges[i * n + k] = range_point(at + shift + lines.len);
+            if (!below) TRY(strbuf_append(&lines, eol));
+        }
+        edits[i] = (TextEdit){at, at, strbuf_str(&lines)};
+        shift += lines.len;
+    }
+    return apply_edits_select(ed, edits, sel->len, ranges, sel->len * n, sel->primary * n + n - 1);
+}
+
+static Status cmd_open_below(Editor *ed) { return open_lines(ed, true); }
+static Status cmd_open_above(Editor *ed) { return open_lines(ed, false); }
+
+// Puts as many empty lines as the count asks for below (or above) the
+// lines of each selection, once per line however many selections it holds.
+// The selections stay on the text they held.
+static Status add_blank_lines(Editor *ed, bool below) {
+    const Selection *sel = &ed->doc->selection;
+    Rope text = ed->doc->text;
+    TextEdit *edits = ARENA_ARRAY(ed->scratch, TextEdit, sel->len);
+    Str lines;
+    isize i, n = 0;
+    if (!edits) return CX_ERR_OOM;
+    TRY(str_repeat(ed->scratch, text_line_ending_str(ed->doc->line_ending), count_or_one(ed),
+                   &lines));
+    for (i = 0; i < sel->len; i++) {
+        Range r = sel->items[i];
+        isize at = below ? text_next_line_start(text, last_char(text, r))
+                         : text_line_start(text, range_from(r));
+        if (n > 0 && edits[n - 1].from >= at) continue;
+        edits[n++] = (TextEdit){at, at, lines};
+    }
+    return apply_edits(ed, edits, n);
+}
+
+static Status cmd_add_newline_below(Editor *ed) { return add_blank_lines(ed, true); }
+static Status cmd_add_newline_above(Editor *ed) { return add_blank_lines(ed, false); }
 
 static Status delete_selection(Editor *ed, bool yank, bool then_insert) {
     const Selection *sel = &ed->doc->selection;
@@ -1255,7 +1767,7 @@ static Status cmd_change_selection_noyank(Editor *ed) { return delete_selection(
 
 // What to delete at bar cursor `p`: writes the span [*from, *to), which may
 // be empty.
-typedef void (*SpanFn)(Rope text, isize p, isize *from, isize *to);
+typedef void (*SpanFn)(const Editor *ed, Rope text, isize p, isize *from, isize *to);
 
 static Status delete_spans(Editor *ed, SpanFn span) {
     const Selection *sel = &ed->doc->selection;
@@ -1265,7 +1777,7 @@ static Status delete_spans(Editor *ed, SpanFn span) {
     if (!edits) return CX_ERR_OOM;
     for (i = 0; i < sel->len; i++) {
         isize from, to;
-        span(text, sel->items[i].head, &from, &to);
+        span(ed, text, sel->items[i].head, &from, &to);
         // Two cursors close together may reach for the same text.
         if (from < last_end) from = last_end;
         if (to <= from) continue;
@@ -1275,37 +1787,64 @@ static Status delete_spans(Editor *ed, SpanFn span) {
     return apply_edits(ed, edits, count);
 }
 
-static void span_char_before(Rope text, isize p, isize *from, isize *to) {
-    *from = text_prev_grapheme(text, p);
+// The character before the cursor; but where all that comes before it on
+// its line is spaces, back to the indent stop before it; and with
+// `auto-pairs`, between the two halves of an empty pair, both of them.
+static void span_char_before(const Editor *ed, Rope text, isize p, isize *from, isize *to) {
+    isize start = text_line_start(text, p), at = p;
+    while (at > start && rope_byte_at(text, at - 1) == ' ') at--;
     *to = p;
+    if (at == start && p > start) {
+        isize width = editor_indent_width(ed);
+        *from = start + (p - start - 1) / width * width;
+        return;
+    }
+    *from = text_prev_grapheme(text, p);
+    if (ed->auto_pairs && p > 0 && p < text.len) {
+        Utf8Decoded before = text_codepoint_at(text, text_prev_codepoint(text, p));
+        Utf8Decoded after = text_codepoint_at(text, p);
+        u32 closer = autopair_closer(before.codepoint);
+        if (closer != 0 && closer == after.codepoint) *to = p + after.len;
+    }
 }
 
-static void span_char_after(Rope text, isize p, isize *from, isize *to) {
+static void span_char_after(const Editor *ed, Rope text, isize p, isize *from, isize *to) {
+    (void)ed;
     *from = p;
     *to = text_next_grapheme(text, p);
 }
 
-static void span_word_before(Rope text, isize p, isize *from, isize *to) {
-    *from = motion_prev_word_start(text, p, false);
+// Back to the start of the word before the cursor; at the start of a line,
+// just the line break before it.
+static void span_word_before(const Editor *ed, Rope text, isize p, isize *from, isize *to) {
+    (void)ed;
+    *from = p > 0 && text_line_start(text, p) == p ? text_prev_grapheme(text, p)
+                                                  : motion_prev_word_start(text, p, false);
     *to = p;
 }
 
-static void span_word_after(Rope text, isize p, isize *from, isize *to) {
+// On to the end of the word after the cursor; at the end of a line, just
+// the line break after it.
+static void span_word_after(const Editor *ed, Rope text, isize p, isize *from, isize *to) {
+    (void)ed;
     *from = p;
-    *to = motion_next_word_end(text, p, false);
+    *to = p < text.len && text_line_end(text, p) == p ? text_next_grapheme(text, p)
+                                                      : motion_next_word_end(text, p, false);
 }
 
 // Back to the start of the line; at the start already, the line break
 // before it.
-static void span_to_line_start(Rope text, isize p, isize *from, isize *to) {
+static void span_to_line_start(const Editor *ed, Rope text, isize p, isize *from, isize *to) {
     isize start = text_line_start(text, p);
+    (void)ed;
     *from = start < p ? start : text_prev_grapheme(text, p);
     *to = p;
 }
 
 // On to the end of the line; at the end already, the line break after it.
-static void span_to_line_end(Rope text, isize p, isize *from, isize *to) {
+static void span_to_line_end(const Editor *ed, Rope text, isize p, isize *from, isize *to) {
     isize end = text_line_end(text, p);
+    (void)ed;
     *from = p;
     *to = end > p ? end : text_next_grapheme(text, p);
 }
@@ -1316,8 +1855,24 @@ static Status cmd_delete_word_backward(Editor *ed) { return delete_spans(ed, spa
 static Status cmd_delete_word_forward(Editor *ed) { return delete_spans(ed, span_word_after); }
 static Status cmd_kill_to_line_start(Editor *ed) { return delete_spans(ed, span_to_line_start); }
 static Status cmd_kill_to_line_end(Editor *ed) { return delete_spans(ed, span_to_line_end); }
-static Status cmd_insert_newline(Editor *ed) { return command_insert_text(ed, S("\n")); }
-static Status cmd_insert_tab(Editor *ed) { return command_insert_text(ed, S("\t")); }
+// A line break at each cursor, with the new line indented as
+// append_new_line_indent says.
+static Status cmd_insert_newline(Editor *ed) {
+    const Selection *sel = &ed->doc->selection;
+    Str *values = ARENA_ARRAY(ed->scratch, Str, sel->len);
+    isize i;
+    if (!values) return CX_ERR_OOM;
+    for (i = 0; i < sel->len; i++) {
+        StrBuf line;
+        strbuf_init(&line, ed->scratch);
+        TRY(strbuf_append(&line, text_line_ending_str(ed->doc->line_ending)));
+        TRY(append_new_line_indent(ed, ed->doc->text, sel->items[i].head, true, &line));
+        values[i] = strbuf_str(&line);
+    }
+    return put_values(ed, values, sel->len, PUT_AT_HEAD);
+}
+
+static Status cmd_insert_tab(Editor *ed) { return command_insert_text(ed, indent_unit(ed)); }
 
 // Ends the current undo step without leaving insert mode.
 static Status cmd_commit_undo_checkpoint(Editor *ed) {
@@ -1327,10 +1882,12 @@ static Status cmd_commit_undo_checkpoint(Editor *ed) {
 // --- Rewriting what is selected ----------------------------------------------------
 
 // Replaces each selection with a rewritten copy of itself, keeping it
-// selected. `rewrite` appends the new text for one code point.
+// selected. `rewrite` appends the new text for one code point, or, with `by_cluster`, for one
+// grapheme cluster, which it is given by its first code point; line breaks are always
+// handed over one code point at a time.
 typedef Status (*RewriteFn)(StrBuf *out, u32 codepoint, const void *arg);
 
-static Status rewrite_selections(Editor *ed, RewriteFn rewrite, const void *arg) {
+static Status rewrite_selections(Editor *ed, RewriteFn rewrite, const void *arg, bool by_cluster) {
     const Selection *sel = &ed->doc->selection;
     TextEdit *edits = ARENA_ARRAY(ed->scratch, TextEdit, sel->len);
     isize i;
@@ -1348,11 +1905,13 @@ static Status rewrite_selections(Editor *ed, RewriteFn rewrite, const void *arg)
             } else {
                 TRY(strbuf_append(&out, (Str){old.ptr + at, d.len})); // leave bad bytes alone
             }
-            at += d.len;
+            at += by_cluster && d.valid && d.codepoint != '\n' && d.codepoint != '\r'
+                      ? grapheme_next(old, at) - at
+                      : d.len;
         }
         edits[i] = (TextEdit){from, to, strbuf_str(&out)};
     }
-    return apply_edits_reselect(ed, edits, sel->len);
+    return apply_edits_reselect(ed, edits, sel->len, sel->primary);
 }
 
 static Status append_codepoint(StrBuf *out, u32 codepoint) {
@@ -1378,20 +1937,141 @@ static Status rewrite_switch_case(StrBuf *out, u32 cp, const void *arg) {
     return append_codepoint(out, upper != cp ? upper : text_to_lower(cp));
 }
 
-// Every character becomes the given one, except line breaks, which stay.
+// Every character becomes the given text, except line breaks, which stay.
 static Status rewrite_with_char(StrBuf *out, u32 cp, const void *arg) {
-    const u32 *replacement = arg;
-    return append_codepoint(out, cp == '\n' || cp == '\r' ? cp : *replacement);
+    const Str *replacement = arg;
+    return cp == '\n' || cp == '\r' ? append_codepoint(out, cp) : strbuf_append(out, *replacement);
 }
 
-static Status cmd_to_uppercase(Editor *ed) { return rewrite_selections(ed, rewrite_upper, NULL); }
-static Status cmd_to_lowercase(Editor *ed) { return rewrite_selections(ed, rewrite_lower, NULL); }
-static Status cmd_switch_case(Editor *ed) { return rewrite_selections(ed, rewrite_switch_case, NULL); }
+static Status cmd_to_uppercase(Editor *ed) { return rewrite_selections(ed, rewrite_upper, NULL, false); }
+static Status cmd_to_lowercase(Editor *ed) { return rewrite_selections(ed, rewrite_lower, NULL, false); }
+static Status cmd_switch_case(Editor *ed) { return rewrite_selections(ed, rewrite_switch_case, NULL, false); }
 
+static int compare_texts(const void *a, const void *b, void *ctx) {
+    int order = str_compare(*(const Str *)a, *(const Str *)b);
+    return *(const bool *)ctx ? -order : order;
+}
+
+Status command_sort_selections(Editor *ed, bool descending) {
+    const Selection *sel = &ed->doc->selection;
+    Rope text = ed->doc->text;
+    isize count = sel->len, i;
+    TextEdit *edits;
+    Str *sorted;
+    Str whole = {0};
+    isize base = 0;
+
+    if (sel->len == 1) {
+        base = range_from(sel->items[0]);
+        TRY(rope_slice(ed->scratch, text, base, range_to(sel->items[0]), &whole));
+        count = 1;
+        for (i = 0; i + 1 < whole.len; i++) {
+            if (whole.ptr[i] == '\n') count++;
+        }
+    }
+    if (count < 2) {
+        editor_message(ed, false, "Nothing to sort: select several lines or use several selections");
+        return CX_OK;
+    }
+    edits = ARENA_ARRAY(ed->scratch, TextEdit, count);
+    sorted = ARENA_ARRAY(ed->scratch, Str, count);
+    if (!edits || !sorted) return CX_ERR_OOM;
+    if (sel->len == 1) {
+        isize at = 0;
+        for (i = 0; i < count; i++) {
+            isize end = at;
+            isize body;
+            while (end < whole.len && whole.ptr[end] != '\n') end++;
+            body = end > at && whole.ptr[end - 1] == '\r' ? end - 1 : end;
+            edits[i] = (TextEdit){base + at, base + body, {whole.ptr + at, body - at}};
+            at = end + 1;
+        }
+    } else {
+        for (i = 0; i < count; i++) {
+            Range r = sel->items[i];
+            Str piece;
+            TRY(rope_slice(ed->scratch, text, range_from(r), range_to(r), &piece));
+            edits[i] = (TextEdit){range_from(r), range_to(r), piece};
+        }
+    }
+    for (i = 0; i < count; i++) sorted[i] = edits[i].text;
+    sort_array(sorted, count, sizeof *sorted, compare_texts, &descending);
+    for (i = 0; i < count; i++) edits[i].text = sorted[i];
+    if (sel->len == 1) return apply_edits_select(ed, edits, count, sel->items, 1, 0);
+    return apply_edits_reselect(ed, edits, count, sel->primary);
+}
+
+Status command_reflow_selections(Editor *ed, isize width) {
+    const Selection *sel = &ed->doc->selection;
+    Rope text = ed->doc->text;
+    TextEdit *edits = ARENA_ARRAY(ed->scratch, TextEdit, sel->len);
+    isize count = 0, i;
+
+    if (!edits) return CX_ERR_OOM;
+    for (i = 0; i < sel->len; i++) {
+        isize from = text_line_start(text, range_from(sel->items[i]));
+        isize to = text_line_end(text, last_char(text, sel->items[i]));
+        if (count > 0 && from <= edits[count - 1].to) {
+            edits[count - 1].to = num_max(edits[count - 1].to, to);
+        } else {
+            edits[count++] = (TextEdit){from, to, {0}};
+        }
+    }
+    for (i = 0; i < count; i++) {
+        Str old;
+        TRY(rope_slice(ed->scratch, text, edits[i].from, edits[i].to, &old));
+        TRY(reflow_text(ed->scratch, old, width, ed->tab_width,
+                        text_line_ending_str(ed->doc->line_ending), &edits[i].text));
+    }
+    return apply_edits_reselect(ed, edits, count, num_min(sel->primary, count - 1));
+}
+
+// The selection keeps to the same characters, a line break being one; an end
+// of a range just before a line feed stays before the carriage return put in
+// or taken out there.
+Status command_set_line_ending(Editor *ed, TextLineEnding ending) {
+    const Selection *sel = &ed->doc->selection;
+    Rope text = ed->doc->text;
+    TextEdit *edits = ARENA_ARRAY(ed->scratch, TextEdit, text.newlines);
+    Range *ranges = ARENA_ARRAY(ed->scratch, Range, sel->len);
+    Transaction t = {0};
+    isize line, count = 0, i;
+    if ((!edits && text.newlines > 0) || !ranges) return CX_ERR_OOM;
+    for (line = 0; line < text.newlines; line++) {
+        isize line_feed = rope_line_to_byte(text, line + 1) - 1;
+        bool crlf = line_feed > 0 && rope_byte_at(text, line_feed - 1) == '\r';
+        if (ending == TEXT_LINE_ENDING_CRLF && !crlf) {
+            edits[count++] = (TextEdit){line_feed, line_feed, S("\r")};
+        } else if (ending == TEXT_LINE_ENDING_LF && crlf) {
+            edits[count++] = (TextEdit){line_feed - 1, line_feed, {0}};
+        }
+    }
+    if (count > 0) {
+        TRY(changeset_from_edits(ed->scratch, text.len, edits, count, &t.changes));
+        for (i = 0; i < sel->len; i++) {
+            ranges[i] = range_new(changeset_map_pos(&t.changes, sel->items[i].anchor, ASSOC_BEFORE),
+                                  changeset_map_pos(&t.changes, sel->items[i].head, ASSOC_BEFORE));
+        }
+        TRY(selection_from_ranges(ed->scratch, ranges, sel->len, sel->primary, &t.selection));
+        TRY(document_apply(ed->doc, &t));
+    }
+    ed->doc->line_ending = ending;
+    return CX_OK;
+}
+
+// Replaces every character selected with the one the key stands for; `enter`
+// gives the document's line break.
 static Status replace_next_key(Editor *ed, Key key) {
     u32 ch = key_as_char(key);
+    u8 bytes[UTF8_MAX_BYTES];
+    Str with = {bytes, 0};
     if (ch == 0) return CX_OK; // cancelled
-    return rewrite_selections(ed, rewrite_with_char, &ch);
+    if (ch == '\n') {
+        with = text_line_ending_str(ed->doc->line_ending);
+    } else {
+        TRY(utf8_encode(ch, bytes, &with.len));
+    }
+    return rewrite_selections(ed, rewrite_with_char, &with, true);
 }
 
 static Status cmd_replace(Editor *ed) {
@@ -1399,78 +2079,204 @@ static Status cmd_replace(Editor *ed) {
     return CX_OK;
 }
 
-// --- Whole lines ----------------------------------------------------------------------
-
-// Calls `edit` once for each line the selections touch, in order, and
-// applies the replacements it produces. `edit` returns false for no change.
-typedef bool (*LineEditFn)(Editor *ed, Rope text, isize line, TextEdit *out);
-
-static Status edit_lines(Editor *ed, LineEditFn edit) {
+// Adds `amount` to the number under each cursor (number_find), which is then
+// selected. A selection with no number there, or whose number would
+// overflow, stays as it was; so does one on the same number as the one
+// before it, which is changed once.
+static Status add_to_numbers(Editor *ed, i64 amount) {
     const Selection *sel = &ed->doc->selection;
     Rope text = ed->doc->text;
-    ARRAY_OF(TextEdit) edits = {0};
+    TextEdit *edits = ARENA_ARRAY(ed->scratch, TextEdit, sel->len);
+    Range *ranges = ARENA_ARRAY(ed->scratch, Range, sel->len);
+    bool *changed = ARENA_ARRAY(ed->scratch, bool, sel->len);
+    Transaction t = {0};
+    isize i, n = 0, shift = 0;
+    if (!edits || !ranges || !changed) return CX_ERR_OOM;
+    for (i = 0; i < sel->len; i++) {
+        isize c = cursor_pos(text, sel->items[i]), start = text_line_start(text, c), from, to;
+        Str line, sum;
+        Status st;
+        changed[i] = false;
+        TRY(rope_slice(ed->scratch, text, start, text_line_end(text, c), &line));
+        if (!number_find(line, c - start, &from, &to)) continue;
+        if (n > 0 && start + from < edits[n - 1].to) {
+            ranges[i] = ranges[i - 1];
+            changed[i] = changed[i - 1];
+            continue;
+        }
+        st = number_add(ed->scratch, (Str){line.ptr + from, to - from}, amount, &sum);
+        if (st == CX_ERR_OVERFLOW) continue;
+        TRY(st);
+        edits[n++] = (TextEdit){start + from, start + to, sum};
+        ranges[i] = range_new(start + from + shift, start + from + shift + sum.len);
+        changed[i] = true;
+        shift += sum.len - (to - from);
+    }
+    if (n == 0) return CX_OK;
+    TRY(changeset_from_edits(ed->scratch, text.len, edits, n, &t.changes));
+    for (i = 0; i < sel->len; i++) {
+        Range r = sel->items[i];
+        if (changed[i]) continue;
+        ranges[i] = range_new(changeset_map_pos(&t.changes, r.anchor, ASSOC_BEFORE),
+                              changeset_map_pos(&t.changes, r.head, ASSOC_BEFORE));
+    }
+    TRY(selection_from_ranges(ed->scratch, ranges, sel->len, sel->primary, &t.selection));
+    return document_apply(ed->doc, &t);
+}
+
+static Status cmd_increment(Editor *ed) { return add_to_numbers(ed, count_or_one(ed)); }
+static Status cmd_decrement(Editor *ed) { return add_to_numbers(ed, -count_or_one(ed)); }
+
+// --- Whole lines ----------------------------------------------------------------------
+
+// Calls `edit` once for each selection with the lines it touches, `first`
+// to `last`, leaving out those an earlier selection took, and applies the
+// replacements it appends to `out`, which must be in ascending order. A
+// selection whose lines were all taken is passed over. `arg` is passed
+// through to `edit` untouched.
+typedef Status (*LineEditFn)(Editor *ed, Rope text, isize first, isize last, const void *arg,
+                             TextEdits *out);
+
+static Status edit_lines(Editor *ed, LineEditFn edit, const void *arg) {
+    const Selection *sel = &ed->doc->selection;
+    Rope text = ed->doc->text;
+    TextEdits edits = {0};
     isize i, done_through = -1;
     for (i = 0; i < sel->len; i++) {
         isize line = rope_byte_to_line(text, range_from(sel->items[i]));
         isize last = rope_byte_to_line(text, last_char(text, sel->items[i]));
         if (line <= done_through) line = done_through + 1;
-        for (; line <= last; line++) {
-            TextEdit e;
-            if (edit(ed, text, line, &e)) TRY(ARRAY_PUSH(ed->scratch, &edits, &e));
-        }
+        if (line <= last) TRY(edit(ed, text, line, last, arg, &edits));
         if (last > done_through) done_through = last;
     }
     return apply_edits(ed, edits.items, edits.len);
 }
 
-static bool line_indent(Editor *ed, Rope text, isize line, TextEdit *out) {
-    isize start = rope_line_to_byte(text, line);
-    (void)ed;
-    if (text_line_end(text, start) == start) return false; // leave empty lines empty
-    *out = (TextEdit){start, start, S("\t")};
-    return true;
+// Adds one level of indentation to each line that is not empty.
+static Status line_indent(Editor *ed, Rope text, isize first, isize last, const void *arg,
+                          TextEdits *out) {
+    isize line;
+    (void)arg;
+    for (line = first; line <= last; line++) {
+        isize start = rope_line_to_byte(text, line);
+        TextEdit e = {start, start, indent_unit(ed)};
+        if (text_line_end(text, start) > start) TRY(ARRAY_PUSH(ed->scratch, out, &e));
+    }
+    return CX_OK;
 }
 
-// Removes one level of indentation: a tab, or up to a tab's width of spaces.
-static bool line_unindent(Editor *ed, Rope text, isize line, TextEdit *out) {
-    isize start = rope_line_to_byte(text, line), end = text_line_end(text, start), n = 0;
-    if (start < end && rope_byte_at(text, start) == '\t') {
-        n = 1;
-    } else {
-        while (n < ed->tab_width && start + n < end && rope_byte_at(text, start + n) == ' ') n++;
+// Removes one level of indentation from each line: a tab, or up to an
+// indent stop's width of spaces.
+static Status line_unindent(Editor *ed, Rope text, isize first, isize last, const void *arg,
+                            TextEdits *out) {
+    isize line, width = editor_indent_width(ed);
+    (void)arg;
+    for (line = first; line <= last; line++) {
+        isize start = rope_line_to_byte(text, line), end = text_line_end(text, start), n = 0;
+        TextEdit e;
+        if (start < end && rope_byte_at(text, start) == '\t') {
+            n = 1;
+        } else {
+            while (n < width && start + n < end && rope_byte_at(text, start + n) == ' ') n++;
+        }
+        e = (TextEdit){start, start + n, {0}};
+        if (n > 0) TRY(ARRAY_PUSH(ed->scratch, out, &e));
     }
-    if (n == 0) return false;
-    *out = (TextEdit){start, start + n, {0}};
-    return true;
+    return CX_OK;
 }
 
 static Status repeat_line_edit(Editor *ed, LineEditFn edit) {
     isize i, n = count_or_one(ed);
-    for (i = 0; i < n; i++) TRY(edit_lines(ed, edit));
+    for (i = 0; i < n; i++) TRY(edit_lines(ed, edit, NULL));
     return CX_OK;
 }
 
 static Status cmd_indent(Editor *ed) { return repeat_line_edit(ed, line_indent); }
 static Status cmd_unindent(Editor *ed) { return repeat_line_edit(ed, line_unindent); }
 
+// --- Comments ---------------------------------------------------------------------------
+
+typedef enum CommentKind {
+    COMMENT_LINE,
+    COMMENT_BLOCK,
+    COMMENT_EITHER // line comments if the language has a token for them, else block
+} CommentKind;
+
+// The lines of one selection as a block for comment_toggle_lines; `arg` is
+// the token.
+static Status lines_toggle_comment(Editor *ed, Rope text, isize first, isize last,
+                                   const void *arg, TextEdits *out) {
+    const Str *token = arg;
+    return comment_toggle_lines(ed->scratch, text, first, last, *token, out);
+}
+
+// Toggles comments of the kind asked for with the tokens of the buffer's
+// language: line comments on the lines of each selection, each selection
+// deciding for itself, or a block comment in each selection, which then
+// selects what it became, tokens included. Without a token for it, the
+// message line says so and nothing changes.
+static Status toggle_comments(Editor *ed, CommentKind kind) {
+    const Language *language = ed->doc->syntax.language;
+    const Selection *sel = &ed->doc->selection;
+    TextEdits edits = {0};
+    bool has_line = language && language->comment_token.len > 0;
+    bool has_block = language && language->block_comment_start.len > 0;
+    isize i, k, shift = 0;
+    if (kind == COMMENT_EITHER) kind = has_line ? COMMENT_LINE : COMMENT_BLOCK;
+    if (kind == COMMENT_LINE && has_line) {
+        return edit_lines(ed, lines_toggle_comment, &language->comment_token);
+    }
+    if (kind == COMMENT_BLOCK && has_block) {
+        Range *ranges = ARENA_ARRAY(ed->scratch, Range, sel->len);
+        if (!ranges) return CX_ERR_OOM;
+        for (i = 0; i < sel->len; i++) {
+            Range r = sel->items[i];
+            isize from = range_from(r) + shift, to, before = edits.len;
+            TRY(comment_toggle_block(ed->scratch, ed->doc->text, range_from(r), range_to(r),
+                                     language->block_comment_start,
+                                     language->block_comment_end, &edits));
+            for (k = before; k < edits.len; k++) {
+                shift += edits.items[k].text.len - (edits.items[k].to - edits.items[k].from);
+            }
+            to = range_to(r) + shift;
+            ranges[i] = r.anchor <= r.head ? range_new(from, to) : range_new(to, from);
+        }
+        return apply_edits_select(ed, edits.items, edits.len, ranges, sel->len, sel->primary);
+    }
+    if (!language) {
+        editor_message(ed, true, "The buffer is in no language, so it has no comment tokens");
+    } else {
+        editor_message(ed, true, "%s has no %s comment token", language->name,
+                       kind == COMMENT_LINE ? "line" : "block");
+    }
+    return CX_OK;
+}
+
+static Status cmd_toggle_comments(Editor *ed) { return toggle_comments(ed, COMMENT_EITHER); }
+static Status cmd_toggle_line_comments(Editor *ed) { return toggle_comments(ed, COMMENT_LINE); }
+static Status cmd_toggle_block_comments(Editor *ed) { return toggle_comments(ed, COMMENT_BLOCK); }
+
 // Joins each line the selections touch to the one after it: the line break
 // and the indentation that follows become a single space. A selection
-// within one line joins that line to the next.
-static Status cmd_join_selections(Editor *ed) {
+// within one line joins that line to the next. With `select_spaces`, the
+// spaces put in become the selection (a cursor where a join put none),
+// the first of the primary's being the primary.
+static Status join_lines(Editor *ed, bool select_spaces) {
     const Selection *sel = &ed->doc->selection;
     Rope text = ed->doc->text;
     ARRAY_OF(TextEdit) edits = {0};
-    isize i, done_through = -1;
+    isize i, done_through = -1, primary = 0;
     for (i = 0; i < sel->len; i++) {
         isize line = rope_byte_to_line(text, range_from(sel->items[i]));
         isize last = rope_byte_to_line(text, last_char(text, sel->items[i]));
         if (last == line) last = line + 1;
         if (last > text.newlines) last = text.newlines;
         if (line <= done_through) line = done_through + 1;
+        if (i == sel->primary) primary = edits.len;
         for (; line < last; line++) {
             isize end = text_line_end(text, rope_line_to_byte(text, line));
             isize next = rope_line_to_byte(text, line + 1);
-            isize resume = motion_first_nonblank(text, next);
+            isize resume = text_indent_end(text, next);
             // Nothing follows on the next line: no space is wanted either.
             bool blank_next = resume == text_line_end(text, next);
             TextEdit e = {end, resume, blank_next ? (Str){0} : S(" ")};
@@ -1478,15 +2284,19 @@ static Status cmd_join_selections(Editor *ed) {
         }
         if (last - 1 > done_through) done_through = last - 1;
     }
-    return apply_edits(ed, edits.items, edits.len);
+    if (!select_spaces) return apply_edits(ed, edits.items, edits.len);
+    return apply_edits_reselect(ed, edits.items, edits.len, num_min(primary, edits.len - 1));
 }
+
+static Status cmd_join_selections(Editor *ed) { return join_lines(ed, false); }
+static Status cmd_join_selections_space(Editor *ed) { return join_lines(ed, true); }
 
 // --- History ------------------------------------------------------------------------
 
-static Status history_run(Editor *ed, HistoryMove move) {
+Status command_history_move(Editor *ed, HistoryMove move, isize n) {
     bool stepwise = move == HISTORY_UNDO || move == HISTORY_REDO;
     bool back = move == HISTORY_UNDO || move == HISTORY_EARLIER;
-    isize i, n = count_or_one(ed);
+    isize i;
     bool moved = false;
     for (i = 0; i < (stepwise ? n : 1); i++) {
         TRY(document_history_move(ed->doc, ed->scratch, ed->now_ms, move, stepwise ? 1 : n,
@@ -1500,10 +2310,14 @@ static Status history_run(Editor *ed, HistoryMove move) {
     return CX_OK;
 }
 
-static Status cmd_undo(Editor *ed) { return history_run(ed, HISTORY_UNDO); }
-static Status cmd_redo(Editor *ed) { return history_run(ed, HISTORY_REDO); }
-static Status cmd_earlier(Editor *ed) { return history_run(ed, HISTORY_EARLIER); }
-static Status cmd_later(Editor *ed) { return history_run(ed, HISTORY_LATER); }
+static Status cmd_undo(Editor *ed) { return command_history_move(ed, HISTORY_UNDO, count_or_one(ed)); }
+static Status cmd_redo(Editor *ed) { return command_history_move(ed, HISTORY_REDO, count_or_one(ed)); }
+static Status cmd_earlier(Editor *ed) {
+    return command_history_move(ed, HISTORY_EARLIER, count_or_one(ed));
+}
+static Status cmd_later(Editor *ed) {
+    return command_history_move(ed, HISTORY_LATER, count_or_one(ed));
+}
 
 // ---------------------------------------------------------------------------
 // The syntax tree
@@ -1511,10 +2325,9 @@ static Status cmd_later(Editor *ed) { return history_run(ed, HISTORY_LATER); }
 
 // The range a step through the tree leads to, facing the way `r` faces.
 // Where the step leads nowhere, `r`.
-static Range range_tree_step(Editor *ed, Rope text, Range r, bool primary, const void *arg) {
+static Range range_tree_step(Editor *ed, Rope text, Range r, const void *arg) {
     const SyntaxStep *step = arg;
     isize from, to;
-    (void)primary;
     if (!syntax_step(&ed->doc->syntax, *step, range_from(r), range_to(r), &from, &to)) return r;
     return cursor_widen(text, r.head < r.anchor ? range_new(to, from) : range_new(from, to));
 }
@@ -1533,10 +2346,9 @@ static Status cmd_select_next_sibling(Editor *ed) { return tree_step(ed, SYNTAX_
 static Status cmd_select_prev_sibling(Editor *ed) { return tree_step(ed, SYNTAX_PREV_SIBLING); }
 
 // The cursor to one end of the node around it.
-static Range range_parent_end(Editor *ed, Rope text, Range r, bool primary, const void *arg) {
+static Range range_parent_end(Editor *ed, Rope text, Range r, const void *arg) {
     const bool *to_end = arg;
     isize from, to, pos;
-    (void)primary;
     if (!syntax_step(&ed->doc->syntax, SYNTAX_PARENT, range_from(r), range_to(r), &from, &to)) {
         return r;
     }
@@ -1631,7 +2443,7 @@ static Status surround_add_next_key(Editor *ed, Key key) {
         }
         shift += with.open_len + with.close_len;
     }
-    return apply_edits_select(ed, edits, n, ranges, sel->len);
+    return apply_edits_select(ed, edits, n, ranges, sel->len, sel->primary);
 }
 
 static Status cmd_surround_add(Editor *ed) {
@@ -1704,11 +2516,17 @@ static Status cmd_surround_delete(Editor *ed) {
 }
 
 // The second key of a replacement: what to put in place of the pair the
-// first key named.
+// first key named; `enter` puts the document's line break.
 static Status surround_replace_with_key(Editor *ed, Key key) {
     u32 ch = key_as_char(key);
     Surround with;
     if (ch == 0 || !surround_for(ch, &with)) return CX_OK;
+    if (ch == '\n') {
+        Str eol = text_line_ending_str(ed->doc->line_ending);
+        memcpy(with.open, eol.ptr, (usize)eol.len);
+        memcpy(with.close, eol.ptr, (usize)eol.len);
+        with.open_len = with.close_len = eol.len;
+    }
     return surround_change(ed, ed->surround_from, &with);
 }
 
@@ -1757,10 +2575,9 @@ typedef struct ObjectAsk {
 
 // The object the range lies in, facing the way the range faces. Where it
 // lies in none, the range.
-static Range range_object(Editor *ed, Rope text, Range r, bool primary, const void *arg) {
+static Range range_object(Editor *ed, Rope text, Range r, const void *arg) {
     const ObjectAsk *ask = arg;
     isize from, to;
-    (void)primary;
     if (!syntax_object_around(&ed->doc->syntax, ask->object, ask->inside, range_from(r),
                               range_to(r), &from, &to)) {
         return r;
@@ -1775,13 +2592,12 @@ typedef struct PlainAsk {
     bool inside;
 } PlainAsk;
 
-static Range range_plain_object(Editor *ed, Rope text, Range r, bool primary, const void *arg) {
+static Range range_plain_object(Editor *ed, Rope text, Range r, const void *arg) {
     const PlainAsk *ask = arg;
     isize from = range_from(r), to = range_to(r), pos = cursor_pos(text, r);
     u32 open = 0, close = 0;
     bool found;
     (void)ed;
-    (void)primary;
     switch (ask->key) {
     case 'w': found = textobject_word(text, pos, false, !ask->inside, &from, &to); break;
     case 'W': found = textobject_word(text, pos, true, !ask->inside, &from, &to); break;
@@ -1846,10 +2662,9 @@ typedef struct ObjectGo {
 // The next object after the cursor (or the one before), selected: facing
 // forward when gone to forward, backward when backward, so that the cursor
 // is at the end reached first. Extending keeps the anchor where it was.
-static Range range_object_next(Editor *ed, Rope text, Range r, bool primary, const void *arg) {
+static Range range_object_next(Editor *ed, Rope text, Range r, const void *arg) {
     const ObjectGo *go = arg;
     isize from, to;
-    (void)primary;
     // From where the range starts, not from the cursor: with an object
     // selected, "the one before" is then before it, not itself again.
     if (!syntax_object_next(&ed->doc->syntax, go->object, go->forward, range_from(r), text.len,
@@ -2044,16 +2859,46 @@ static Status cmd_picker_accept(Editor *ed) {
     return accept ? accept(ed, &item) : CX_OK;
 }
 
-// Removes the last character typed; backing out of an empty query leaves.
+// cmd_picker_accept in a new window split off the one being edited: every
+// picker's choice goes to a place in the window being edited, which is then
+// the new one. If the choice fails, the new window closes again. A picker
+// whose choice goes nowhere (Picker.no_place) says so and stays open, as it
+// does when there is no room for another window.
+static Status picker_accept_in_split(Editor *ed, bool side_by_side) {
+    Window *old = ed->window, *w;
+    Status st;
+    if (ed->picker.no_place) {
+        editor_message(ed, true, "What is chosen here does not open in a window");
+        return CX_OK;
+    }
+    TRY(picker_filter(&ed->picker));
+    if (!picker_selected(&ed->picker)) return CX_OK;
+    TRY(editor_split(ed, side_by_side));
+    w = ed->window;
+    if (w == old) return CX_OK;
+    st = cmd_picker_accept(ed);
+    if (st != CX_OK && ed->window == w) TRY(editor_close_window(ed, w));
+    return st;
+}
+
+static Status cmd_picker_accept_vsplit(Editor *ed) {
+    return picker_accept_in_split(ed, true);
+}
+
+static Status cmd_picker_accept_hsplit(Editor *ed) {
+    return picker_accept_in_split(ed, false);
+}
+
+// Removes the character before the cursor; backing out of an empty query
+// leaves.
 static Status cmd_picker_delete_char(Editor *ed) {
-    Picker *p = &ed->picker;
-    if (p->query_len == 0) return cmd_picker_cancel(ed);
-    p->query_len = utf8_prev((Str){p->query, p->query_len}, p->query_len);
+    if (ed->picker.query.len == 0) return cmd_picker_cancel(ed);
+    line_edit_delete(&ed->picker.query, LINE_EDIT_CLUSTER_BACK);
     return CX_OK;
 }
 
 static Status cmd_picker_clear(Editor *ed) {
-    ed->picker.query_len = 0;
+    line_edit_clear(&ed->picker.query);
     return CX_OK;
 }
 
@@ -2069,14 +2914,10 @@ static Status cmd_file_picker_in_current_directory(Editor *ed) {
 }
 
 static Status show_picked_buffer(Editor *ed, const PickerItem *item) {
-    isize i;
-    for (i = 0; i < ed->buffer_count; i++) {
-        if (ed->buffers[i]->id == (i32)item->data) {
-            TRY(editor_record_jump(ed));
-            return editor_show_buffer(ed, ed->buffers[i]);
-        }
-    }
-    return CX_OK; // closed in the meantime
+    Buffer *b = editor_buffer_by_id(ed, (i32)item->data);
+    if (!b) return CX_OK; // closed in the meantime
+    TRY(editor_record_jump(ed));
+    return editor_show_buffer(ed, b);
 }
 
 // The open buffers: the one last shown first, since that is the one most
@@ -2084,16 +2925,17 @@ static Status show_picked_buffer(Editor *ed, const PickerItem *item) {
 static Status cmd_buffer_picker(Editor *ed) {
     isize pass, i;
     TRY(picker_begin(&ed->picker, "Buffers", show_picked_buffer));
+    ed->picker.cut_left = true;
     for (pass = 0; pass < 3; pass++) {
         for (i = 0; i < ed->buffer_count; i++) {
             const Buffer *b = ed->buffers[i];
             isize rank = 1;
-            if (b == ed->last_buffer) {
+            if (b == ed->window->last_buffer) {
                 rank = 0;
             } else if (b == ed->buffer) {
                 rank = 2;
             }
-            Str name = editor_buffer_name(b);
+            Str name = editor_display_path(ed, editor_buffer_name(b));
             StrBuf line;
             if (rank != pass) continue;
             strbuf_init(&line, ed->scratch);
@@ -2103,6 +2945,52 @@ static Status cmd_buffer_picker(Editor *ed) {
         }
     }
     return editor_open_picker(ed, "No buffers");
+}
+
+// Closes the buffer selected in the buffer picker and lists the buffers
+// again, keeping what was typed and, as far as it goes, the place in the
+// list. A buffer with unsaved changes is kept, as `:bc` keeps it.
+static Status cmd_picker_close_buffer(Editor *ed) {
+    const PickerItem *chosen;
+    Buffer *b;
+    Str query, name;
+    isize place;
+
+    if (ed->picker.accept != show_picked_buffer) {
+        editor_message(ed, true, "Only the buffer list closes buffers");
+        return CX_OK;
+    }
+    TRY(picker_filter(&ed->picker));
+    chosen = picker_selected(&ed->picker);
+    b = chosen ? editor_buffer_by_id(ed, (i32)chosen->data) : NULL;
+    if (!b) return CX_OK;
+    if (document_is_modified(&b->doc)) {
+        name = editor_buffer_name(b);
+        editor_message(ed, true, "Unsaved changes in %.*s (use :bc! to close anyway)",
+                       (int)name.len, (const char *)name.ptr);
+        return CX_ERR_BUSY;
+    }
+    TRY(str_copy(ed->scratch, line_edit_text(&ed->picker.query), &query));
+    place = ed->picker.selected;
+    TRY(editor_close_buffer(ed, b));
+    TRY(cmd_buffer_picker(ed));
+    TRY(line_edit_insert(&ed->picker.query, query));
+    TRY(picker_filter(&ed->picker));
+    if (ed->picker.match_count > 0) {
+        ed->picker.selected = place < ed->picker.match_count ? place : ed->picker.match_count - 1;
+    }
+    return CX_OK;
+}
+
+// The picker is not discarded when it closes: it stays as it was left, its
+// items in its own arenas, until the next picker is begun. So reopening is
+// only showing it again.
+static Status cmd_last_picker(Editor *ed) {
+    if (!ed->picker.accept || ed->picker.count == 0) {
+        editor_message(ed, true, "No picker to reopen");
+        return CX_OK;
+    }
+    return editor_open_picker(ed, NULL);
 }
 
 // ---------------------------------------------------------------------------
@@ -2147,10 +3035,10 @@ static Status cmd_record_macro(Editor *ed) {
 static Status cmd_replay_macro(Editor *ed) {
     u32 name = ed->register_name ? ed->register_name : REGISTER_MACRO;
     char label[24];
-    ARRAY_OF(Key) keys = {0};
     const Str *values;
-    isize count, at = 0;
-    Str text;
+    isize count, key_count;
+    Key *keys;
+    Str text, bad;
     bool some;
 
     if (ed->macro_recording && name == ed->macro_register) {
@@ -2166,22 +3054,14 @@ static Status cmd_replay_macro(Editor *ed) {
     TRY(register_read_some(ed, name, &values, &count, &some));
     if (!some) return CX_OK;
     text = values[0];
-    while (at < text.len) {
-        isize start;
-        Key key;
-        while (at < text.len && (text.ptr[at] == ' ' || is_line_break(text.ptr[at]))) at++;
-        start = at;
-        while (at < text.len && text.ptr[at] != ' ' && !is_line_break(text.ptr[at])) at++;
-        if (at == start) break;
-        if (key_parse((Str){text.ptr + start, at - start}, &key) != CX_OK) {
-            editor_message(ed, true, "%s does not hold keys: '%.*s' is not one",
-                           register_label(name, label), (int)(at - start),
-                           (const char *)text.ptr + start);
-            return CX_OK;
-        }
-        TRY(ARRAY_PUSH(ed->scratch, &keys, &key));
+    keys = ARENA_ARRAY(ed->scratch, Key, text.len / 2 + 1);
+    if (!keys) return CX_ERR_OOM;
+    if (key_parse_sequence(text, 0, keys, text.len / 2 + 1, &key_count, &bad) != CX_OK) {
+        editor_message(ed, true, "%s does not hold keys: '%.*s' is not one",
+                       register_label(name, label), (int)bad.len, (const char *)bad.ptr);
+        return CX_OK;
     }
-    return editor_replay_keys(ed, keys.items, keys.len, count_or_one(ed));
+    return editor_replay_keys(ed, keys, key_count, count_or_one(ed));
 }
 
 // Does again what the last stay in insert mode did: the command that began
@@ -2192,12 +3072,111 @@ static Status cmd_repeat_last_insert(Editor *ed) {
 }
 
 // ---------------------------------------------------------------------------
+// Windows
+// ---------------------------------------------------------------------------
+
+static Status cmd_vsplit(Editor *ed) {
+    return editor_split(ed, true);
+}
+
+static Status cmd_hsplit(Editor *ed) {
+    return editor_split(ed, false);
+}
+
+static Status cmd_rotate_view(Editor *ed) {
+    return editor_focus_window(ed, ed->windows[layout_next(&ed->layout, ed->window->node)]);
+}
+
+// Goes to the window across this one's edge on the `direction` side, if
+// there is one.
+static Status jump_view(Editor *ed, LayoutDirection direction) {
+    Window *beside = editor_window_beside(ed, direction);
+    return beside ? editor_focus_window(ed, beside) : CX_OK;
+}
+
+// Changes places with the window across this one's edge on the `direction`
+// side, if there is one, and stays in it.
+static Status swap_view(Editor *ed, LayoutDirection direction) {
+    Window *beside = editor_window_beside(ed, direction);
+    if (beside) layout_swap(&ed->layout, ed->window->node, beside->node);
+    return CX_OK;
+}
+
+static Status cmd_swap_view_left(Editor *ed) {
+    return swap_view(ed, LAYOUT_LEFT);
+}
+
+static Status cmd_swap_view_down(Editor *ed) {
+    return swap_view(ed, LAYOUT_DOWN);
+}
+
+static Status cmd_swap_view_up(Editor *ed) {
+    return swap_view(ed, LAYOUT_UP);
+}
+
+static Status cmd_swap_view_right(Editor *ed) {
+    return swap_view(ed, LAYOUT_RIGHT);
+}
+
+static Status cmd_goto_file(Editor *ed) {
+    return goto_file_open(ed, GOTO_FILE_HERE);
+}
+
+static Status cmd_goto_file_hsplit(Editor *ed) {
+    return goto_file_open(ed, GOTO_FILE_BELOW);
+}
+
+static Status cmd_goto_file_vsplit(Editor *ed) {
+    return goto_file_open(ed, GOTO_FILE_BESIDE);
+}
+
+static Status cmd_jump_view_left(Editor *ed) {
+    return jump_view(ed, LAYOUT_LEFT);
+}
+
+static Status cmd_jump_view_down(Editor *ed) {
+    return jump_view(ed, LAYOUT_DOWN);
+}
+
+static Status cmd_jump_view_up(Editor *ed) {
+    return jump_view(ed, LAYOUT_UP);
+}
+
+static Status cmd_jump_view_right(Editor *ed) {
+    return jump_view(ed, LAYOUT_RIGHT);
+}
+
+static Status cmd_wclose(Editor *ed) {
+    if (ed->layout.window_count == 1) {
+        editor_message(ed, true, "This is the only window (:q quits)");
+        return CX_OK;
+    }
+    return editor_close_window(ed, ed->window);
+}
+
+static Status cmd_wonly(Editor *ed) {
+    isize i;
+    for (i = 0; i < LAYOUT_NODES_MAX; i++) {
+        if (ed->windows[i] && ed->windows[i] != ed->window) {
+            TRY(editor_close_window(ed, ed->windows[i]));
+        }
+    }
+    return CX_OK;
+}
+
+// ---------------------------------------------------------------------------
 // Not there yet
 // ---------------------------------------------------------------------------
 
 // For unbinding a key in configuration: a binding that does nothing.
 static Status cmd_no_op(Editor *ed) {
     (void)ed;
+    return CX_OK;
+}
+
+// Leaves the doing to the application, which owns the terminal.
+static Status cmd_suspend(Editor *ed) {
+    ed->suspend = true;
     return CX_OK;
 }
 
@@ -2221,12 +3200,19 @@ static const Command COMMANDS[] = {
     {"move_right", cmd_move_right, "Move right"},
     {"move_up", cmd_move_up, "Move up"},
     {"move_down", cmd_move_down, "Move down"},
+    {"move_visual_line_up", cmd_move_visual_line_up,
+     "Move up a row of the screen: within a long line, under soft wrap"},
+    {"move_visual_line_down", cmd_move_visual_line_down,
+     "Move down a row of the screen: within a long line, under soft wrap"},
     {"next_word_start", cmd_next_word_start, "Select to the start of the next word"},
     {"prev_word_start", cmd_prev_word_start, "Select to the start of the previous word"},
     {"next_word_end", cmd_next_word_end, "Select to the end of the next word"},
     {"next_long_word_start", cmd_next_long_word_start, "Select to the start of the next WORD"},
     {"prev_long_word_start", cmd_prev_long_word_start, "Select to the start of the previous WORD"},
     {"next_long_word_end", cmd_next_long_word_end, "Select to the end of the next WORD"},
+    {"goto_next_paragraph", cmd_goto_next_paragraph, "Select to the start of the next paragraph"},
+    {"goto_prev_paragraph", cmd_goto_prev_paragraph,
+     "Select to the start of this paragraph, or of the previous one"},
     {"find_next_char", cmd_find_next_char, "Select to the next occurrence of a character"},
     {"find_till_char", cmd_find_till_char, "Select to just before the next occurrence of a character"},
     {"find_prev_char", cmd_find_prev_char, "Select to the previous occurrence of a character"},
@@ -2251,6 +3237,8 @@ static const Command COMMANDS[] = {
     {"align_view_center", cmd_align_view_center, "Scroll so the cursor's line is in the middle of the screen"},
     {"align_view_top", cmd_align_view_top, "Scroll so the cursor's line is at the top of the screen"},
     {"align_view_bottom", cmd_align_view_bottom, "Scroll so the cursor's line is at the bottom of the screen"},
+    {"align_view_middle", cmd_align_view_middle,
+     "Scroll sideways so the cursor is in the middle column of the screen"},
     {"scroll_up", cmd_scroll_up, "Scroll the view up a line"},
     {"scroll_down", cmd_scroll_down, "Scroll the view down a line"},
     // Selection
@@ -2266,6 +3254,14 @@ static const Command COMMANDS[] = {
     {"rotate_selections_forward", cmd_rotate_selections_forward, "Make the next selection the primary"},
     {"rotate_selections_backward", cmd_rotate_selections_backward, "Make the previous selection the primary"},
     {"merge_selections", cmd_merge_selections, "Merge all selections into one"},
+    {"merge_consecutive_selections", cmd_merge_consecutive_selections,
+     "Merge selections that touch into one"},
+    {"rotate_selection_contents_forward", cmd_rotate_selection_contents_forward,
+     "Move the text of each selection into the next selection"},
+    {"rotate_selection_contents_backward", cmd_rotate_selection_contents_backward,
+     "Move the text of each selection into the previous selection"},
+    {"align_selections", cmd_align_selections,
+     "Put spaces before the selections so that they start in the same column"},
     {"split_selection_on_newline", cmd_split_selection_on_newline, "Split each selection into one per line"},
     {"trim_selections", cmd_trim_selections, "Trim blank space from the ends of each selection"},
     {"copy_selection_on_next_line", cmd_copy_selection_on_next_line, "Add a copy of each selection on the next line"},
@@ -2278,7 +3274,11 @@ static const Command COMMANDS[] = {
     {"append_at_line_end", cmd_append_at_line_end, "Insert at the end of the line"},
     {"open_below", cmd_open_below, "Open a new line below and insert there"},
     {"open_above", cmd_open_above, "Open a new line above and insert there"},
-    {"normal_mode", cmd_normal_mode, "Return to normal mode; in normal mode, drop the selection"},
+    {"add_newline_below", cmd_add_newline_below,
+     "Add an empty line below each selection's line, or as many as the count"},
+    {"add_newline_above", cmd_add_newline_above,
+     "Add an empty line above each selection's line, or as many as the count"},
+    {"normal_mode", cmd_normal_mode, "Return to normal mode; in normal mode, drop the selection and hide the search matches"},
     {"command_mode", cmd_command_mode, "Type a command"},
     {"goto_next_buffer", cmd_goto_next_buffer, "Show the next buffer"},
     {"goto_previous_buffer", cmd_goto_previous_buffer, "Show the previous buffer"},
@@ -2286,6 +3286,7 @@ static const Command COMMANDS[] = {
     {"jump_backward", cmd_jump_backward, "Go back to the place before the last jump"},
     {"jump_forward", cmd_jump_forward, "Go forward again after going back"},
     {"save_selection", cmd_save_selection, "Record the selection as a place to come back to"},
+    {"goto_last_modification", cmd_goto_last_modification, "Go to where the text was last changed"},
     {"select_textobject_around", cmd_select_textobject_around,
      "Select around a text object: then w W (word), p (paragraph), a bracket or quote, m (nearest "
      "brackets), f (function), t (type), a (parameter), c (comment), T (test)"},
@@ -2346,6 +3347,10 @@ static const Command COMMANDS[] = {
     {"file_picker_in_current_directory", cmd_file_picker_in_current_directory,
      "Choose a file below the current directory to open"},
     {"buffer_picker", cmd_buffer_picker, "Choose an open buffer to show"},
+    {"jump_picker", jump_picker_open, "Choose a place from the jump list to go to"},
+    {"command_palette", palette_open, "Choose a command to run, from all of them"},
+    {"last_picker", cmd_last_picker, "Reopen the last picker as it was left"},
+    {"goto_file", cmd_goto_file, "Open the files named by the selections"},
     {"picker_next", cmd_picker_next, "Picker: move to the next item"},
     {"picker_previous", cmd_picker_previous, "Picker: move to the previous item"},
     {"picker_page_down", cmd_picker_page_down, "Picker: move down a page"},
@@ -2353,12 +3358,23 @@ static const Command COMMANDS[] = {
     {"picker_first", cmd_picker_first, "Picker: move to the first item"},
     {"picker_last", cmd_picker_last, "Picker: move to the last item"},
     {"picker_accept", cmd_picker_accept, "Picker: choose the selected item"},
+    {"picker_accept_vsplit", cmd_picker_accept_vsplit,
+     "Picker: open the selected item in a new window to the right"},
+    {"picker_accept_hsplit", cmd_picker_accept_hsplit,
+     "Picker: open the selected item in a new window below"},
     {"picker_cancel", cmd_picker_cancel, "Picker: close without choosing"},
-    {"picker_delete_char", cmd_picker_delete_char, "Picker: delete the last character typed"},
+    {"picker_delete_char", cmd_picker_delete_char,
+     "Picker: delete the character before the cursor"},
     {"picker_clear", cmd_picker_clear, "Picker: clear what has been typed"},
+    {"picker_close_buffer", cmd_picker_close_buffer,
+     "Buffer picker: close the selected buffer unless it has unsaved changes"},
+    {"picker_toggle_hidden", file_picker_toggle_hidden,
+     "File picker: list hidden files, or stop listing them"},
     {"search", cmd_search, "Search forward for a regular expression"},
     {"global_search", cmd_global_search,
-     "Search every file below the current directory for a regular expression"},
+     "Search every file of the project for a regular expression; -F for text, -g GLOB to limit"},
+    {"global_search_in_current_directory", cmd_global_search_in_current_directory,
+     "Search every file below the current directory; -F for text, -g GLOB to limit"},
     {"rsearch", cmd_rsearch, "Search backward for a regular expression"},
     {"search_next", cmd_search_next, "Go to the next match; in select mode, add it"},
     {"search_prev", cmd_search_prev, "Go to the previous match; in select mode, add it"},
@@ -2371,8 +3387,33 @@ static const Command COMMANDS[] = {
     {"remove_selections", cmd_remove_selections, "Drop the selections that match a pattern"},
     {"prompt_accept", cmd_prompt_accept, "Run what has been typed on the command line"},
     {"prompt_cancel", cmd_prompt_cancel, "Leave the command line without running anything"},
-    {"prompt_delete_char", cmd_prompt_delete_char, "Delete the last character on the command line"},
+    {"prompt_delete_char", cmd_prompt_delete_char,
+     "Delete the character before the cursor on the command line"},
     {"prompt_clear", cmd_prompt_clear, "Clear the command line"},
+    {"prompt_history_older", cmd_prompt_history_older,
+     "Command line: show the line entered before the one shown"},
+    {"prompt_history_newer", cmd_prompt_history_newer,
+     "Command line: show the line entered after the one shown, or the one being typed"},
+    {"prompt_complete", cmd_prompt_complete,
+     "Command line: complete a command's name or a file name, or offer the next candidate"},
+    {"prompt_complete_previous", cmd_prompt_complete_previous,
+     "Command line: offer the previous completion candidate"},
+    {"input_insert_register", cmd_input_insert_register,
+     "Command line or picker: insert the contents of a register"},
+    {"input_cursor_left", cmd_input_cursor_left,
+     "Command line or picker: move the cursor back a character"},
+    {"input_cursor_right", cmd_input_cursor_right,
+     "Command line or picker: move the cursor on a character"},
+    {"input_cursor_start", cmd_input_cursor_start,
+     "Command line or picker: move the cursor to the start"},
+    {"input_cursor_end", cmd_input_cursor_end,
+     "Command line or picker: move the cursor to the end"},
+    {"input_delete_char_forward", cmd_input_delete_char_forward,
+     "Command line or picker: delete the character after the cursor"},
+    {"input_delete_word_backward", cmd_input_delete_word_backward,
+     "Command line or picker: delete the word before the cursor"},
+    {"input_delete_to_end", cmd_input_delete_to_end,
+     "Command line or picker: delete from the cursor to the end"},
     // Editing
     {"delete_selection", cmd_delete_selection, "Delete the selection, yanking it"},
     {"delete_selection_noyank", cmd_delete_selection_noyank, "Delete the selection without yanking it"},
@@ -2384,8 +3425,17 @@ static const Command COMMANDS[] = {
     {"to_lowercase", cmd_to_lowercase, "Make the selection lower case"},
     {"to_uppercase", cmd_to_uppercase, "Make the selection upper case"},
     {"indent", cmd_indent, "Indent the selected lines"},
-    {"unindent", cmd_unindent, "Unindent the selected lines"},
+    {"unindent", cmd_unindent, "Unindent the selected lines, or the line of each cursor"},
     {"join_selections", cmd_join_selections, "Join the selected lines"},
+    {"toggle_comments", cmd_toggle_comments,
+     "Comment or uncomment the selections, by lines if the language has a line comment"},
+    {"toggle_line_comments", cmd_toggle_line_comments, "Comment or uncomment the selected lines"},
+    {"toggle_block_comments", cmd_toggle_block_comments,
+     "Comment or uncomment each selection as a block"},
+    {"join_selections_space", cmd_join_selections_space,
+     "Join the selected lines and select the spaces put between them"},
+    {"increment", cmd_increment, "Add the count, or 1, to the number under each cursor"},
+    {"decrement", cmd_decrement, "Take the count, or 1, from the number under each cursor"},
     {"yank", cmd_yank, "Yank the selection"},
     {"paste_after", cmd_paste_after, "Paste after the selection"},
     {"paste_before", cmd_paste_before, "Paste before the selection"},
@@ -2404,14 +3454,33 @@ static const Command COMMANDS[] = {
     {"delete_word_forward", cmd_delete_word_forward, "Delete the word after the cursor"},
     {"kill_to_line_start", cmd_kill_to_line_start, "Delete from the cursor to the start of the line"},
     {"kill_to_line_end", cmd_kill_to_line_end, "Delete from the cursor to the end of the line"},
-    {"insert_newline", cmd_insert_newline, "Insert a line break"},
-    {"insert_tab", cmd_insert_tab, "Insert a tab"},
+    {"insert_newline", cmd_insert_newline, "Insert a line break, keeping the indentation"},
+    {"insert_tab", cmd_insert_tab, "Insert one level of indentation"},
     {"commit_undo_checkpoint", cmd_commit_undo_checkpoint, "End the current undo step"},
     // History
     {"undo", cmd_undo, "Undo the last change"},
     {"redo", cmd_redo, "Redo the change last undone"},
     {"earlier", cmd_earlier, "Go to an earlier state of the text, across undo branches"},
     {"later", cmd_later, "Go to a later state of the text, across undo branches"},
+    {"suspend", cmd_suspend, "Send the editor to the background, as the shell's job control does"},
+    // Windows
+    {"vsplit", cmd_vsplit, "Split the window: the same buffer in a new window to the right"},
+    {"hsplit", cmd_hsplit, "Split the window: the same buffer in a new window below"},
+    {"rotate_view", cmd_rotate_view, "Go to the next window"},
+    {"jump_view_left", cmd_jump_view_left, "Go to the window to the left"},
+    {"jump_view_down", cmd_jump_view_down, "Go to the window below"},
+    {"jump_view_up", cmd_jump_view_up, "Go to the window above"},
+    {"jump_view_right", cmd_jump_view_right, "Go to the window to the right"},
+    {"wclose", cmd_wclose, "Close the window, unless it is the only one; its buffer stays open"},
+    {"wonly", cmd_wonly, "Close every window but this one; their buffers stay open"},
+    {"swap_view_left", cmd_swap_view_left, "Change places with the window to the left"},
+    {"swap_view_down", cmd_swap_view_down, "Change places with the window below"},
+    {"swap_view_up", cmd_swap_view_up, "Change places with the window above"},
+    {"swap_view_right", cmd_swap_view_right, "Change places with the window to the right"},
+    {"goto_file_hsplit", cmd_goto_file_hsplit,
+     "Open the files named by the selections, each in a new window below"},
+    {"goto_file_vsplit", cmd_goto_file_vsplit,
+     "Open the files named by the selections, each in a new window to the right"},
     // Placeholders
     {"no_op", cmd_no_op, "Do nothing; bind a key to this to unbind it"},
     {"not_implemented", cmd_not_implemented, "Say that the key's feature is not implemented yet"},
@@ -2493,12 +3562,14 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     {N | V, "g e", "goto_last_line"},
     {N | V, "g h", "goto_line_start"},
     {N | V, "g l", "goto_line_end"},
+    {N | V, "g f", "goto_file"},
+    {N | V, "g .", "goto_last_modification"},
     {N | V, "g s", "goto_first_nonblank"},
     {N | V, "g t", "goto_window_top"},
     {N | V, "g c", "goto_window_center"},
     {N | V, "g b", "goto_window_bottom"},
-    {N | V, "g j", "move_down"},
-    {N | V, "g k", "move_up"},
+    {N | V, "g j", "move_visual_line_down"},
+    {N | V, "g k", "move_visual_line_up"},
     {N | V, "g |", "goto_column"},
 
     // --- Match mode ---
@@ -2507,6 +3578,7 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     // --- View mode ---
     {N | V, "z z", "align_view_center"},
     {N | V, "z c", "align_view_center"},
+    {N | V, "z m", "align_view_middle"},
     {N | V, "z t", "align_view_top"},
     {N | V, "z b", "align_view_bottom"},
     {N | V, "z j", "scroll_down"},
@@ -2519,6 +3591,12 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     {N | V, "z pageup", "page_up"},
     {N | V, "z C-d", "half_page_down"},
     {N | V, "z C-u", "half_page_up"},
+    {N | V, "z space", "half_page_down"},
+    {N | V, "z backspace", "half_page_up"},
+    {N | V, "z /", "search"},
+    {N | V, "z ?", "rsearch"},
+    {N | V, "z n", "search_next"},
+    {N | V, "z N", "search_prev"},
 
     // --- Selection ---
     {N | V, ";", "collapse_selection"},
@@ -2537,6 +3615,9 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     {N | V, "_", "trim_selections"},
     {N | V, "C", "copy_selection_on_next_line"},
     {N | V, "A-C", "copy_selection_on_prev_line"},
+    {N | V, "A-_", "merge_consecutive_selections"},
+    {N | V, "A-(", "rotate_selection_contents_backward"},
+    {N | V, "A-)", "rotate_selection_contents_forward"},
     {N | V, "v", "select_mode"},
 
     // --- Changes ---
@@ -2558,6 +3639,13 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     {N | V, ">", "indent"},
     {N | V, "<", "unindent"},
     {N | V, "J", "join_selections"},
+    {N | V, "A-J", "join_selections_space"},
+    {N | V, "&", "align_selections"},
+    {N | V, "C-a", "increment"},
+    {N | V, "C-x", "decrement"},
+    {N | V, "] space", "add_newline_below"},
+    {N | V, "[ space", "add_newline_above"},
+    {N | V, "C-c", "toggle_comments"},
     {N | V, "y", "yank"},
     {N | V, "p", "paste_after"},
     {N | V, "P", "paste_before"},
@@ -2585,6 +3673,7 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     {I, "enter", "insert_newline"},
     {I, "C-j", "insert_newline"},
     {I, "tab", "insert_tab"},
+    {I, "S-tab", "unindent"},
     {I, "C-s", "commit_undo_checkpoint"},
 
     // --- The command line ---
@@ -2595,6 +3684,9 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     {N | V, "space p", "paste_clipboard_after"},
     {N | V, "space P", "paste_clipboard_before"},
     {N | V, "space R", "replace_selections_with_clipboard"},
+    {N | V, "space c", "toggle_comments"},
+    {N | V, "space C", "toggle_block_comments"},
+    {N | V, "space A-c", "toggle_line_comments"},
 
     {N | V, "g n", "goto_next_buffer"},
     {N | V, "g p", "goto_previous_buffer"},
@@ -2604,6 +3696,7 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     {N | V, "C-i", "jump_forward"},
     {N | V, "tab", "jump_forward"},
     {N | V, "C-s", "save_selection"},
+    {N | V, "C-z", "suspend"},
 
     {N | V, "Q", "record_macro"},
     {N | V, "q", "replay_macro"},
@@ -2614,6 +3707,10 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     {N | V, "space F", "file_picker_in_current_directory"},
     {N | V, "space b", "buffer_picker"},
     {N | V, "space /", "global_search"},
+    {N | V, "space .", "global_search_in_current_directory"},
+    {N | V, "space j", "jump_picker"},
+    {N | V, "space '", "last_picker"},
+    {N | V, "space ?", "command_palette"},
 
     // By the syntax tree.
     {N | V, "A-o", "expand_selection"},
@@ -2633,6 +3730,8 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     {N | V, "m d", "surround_delete"},
     {N | V, "m a", "select_textobject_around"},
     {N | V, "m i", "select_textobject_inside"},
+    {N | V, "] p", "goto_next_paragraph"},
+    {N | V, "[ p", "goto_prev_paragraph"},
     {N | V, "] f", "goto_next_function"},
     {N | V, "[ f", "goto_prev_function"},
     {N | V, "] t", "goto_next_class"},
@@ -2667,10 +3766,15 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     {K, "home", "picker_first"},
     {K, "end", "picker_last"},
     {K, "enter", "picker_accept"},
+    {K, "C-v", "picker_accept_vsplit"},
+    {K, "C-s", "picker_accept_hsplit"},
     {K, "esc", "picker_cancel"},
     {K, "C-c", "picker_cancel"},
     {K, "backspace", "picker_delete_char"},
     {K, "C-h", "picker_delete_char"},
+    {K, "C-l", "picker_clear"},
+    {K, "C-x", "picker_close_buffer"},
+    {K, "A-h", "picker_toggle_hidden"},
 
     {N | V, "/", "search"},
     {N | V, "?", "rsearch"},
@@ -2689,37 +3793,103 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     {P, "backspace", "prompt_delete_char"},
     {P, "C-h", "prompt_delete_char"},
     {P, "C-u", "prompt_clear"},
+    {P, "home", "input_cursor_start"},
+    {P, "end", "input_cursor_end"},
+    {P, "C-d", "input_delete_char_forward"},
+    {P, "up", "prompt_history_older"},
+    {P, "C-p", "prompt_history_older"},
+    {P, "down", "prompt_history_newer"},
+    {P, "C-n", "prompt_history_newer"},
+    {P, "tab", "prompt_complete"},
+    {P, "S-tab", "prompt_complete_previous"},
+
+    // Editing the line typed in, the same in both. The picker keeps home,
+    // end and C-d for its list.
+    {P | K, "left", "input_cursor_left"},
+    {P | K, "C-b", "input_cursor_left"},
+    {P | K, "right", "input_cursor_right"},
+    {P | K, "C-f", "input_cursor_right"},
+    {P | K, "C-a", "input_cursor_start"},
+    {P | K, "C-e", "input_cursor_end"},
+    {P | K, "del", "input_delete_char_forward"},
+    {P | K, "C-w", "input_delete_word_backward"},
+    {P | K, "A-backspace", "input_delete_word_backward"},
+    {P | K, "C-k", "input_delete_to_end"},
+    {P | K, "C-r", "input_insert_register"},
+
+    // --- Windows: C-w and space w are the same ---
+    {N | V, "C-w w", "rotate_view"},
+    {N | V, "C-w C-w", "rotate_view"},
+    {N | V, "C-w v", "vsplit"},
+    {N | V, "C-w C-v", "vsplit"},
+    {N | V, "C-w s", "hsplit"},
+    {N | V, "C-w C-s", "hsplit"},
+    {N | V, "C-w h", "jump_view_left"},
+    {N | V, "C-w C-h", "jump_view_left"},
+    {N | V, "C-w left", "jump_view_left"},
+    {N | V, "C-w j", "jump_view_down"},
+    {N | V, "C-w C-j", "jump_view_down"},
+    {N | V, "C-w down", "jump_view_down"},
+    {N | V, "C-w k", "jump_view_up"},
+    {N | V, "C-w C-k", "jump_view_up"},
+    {N | V, "C-w up", "jump_view_up"},
+    {N | V, "C-w l", "jump_view_right"},
+    {N | V, "C-w C-l", "jump_view_right"},
+    {N | V, "C-w right", "jump_view_right"},
+    {N | V, "C-w q", "wclose"},
+    {N | V, "C-w C-q", "wclose"},
+    {N | V, "C-w o", "wonly"},
+    {N | V, "C-w C-o", "wonly"},
+    {N | V, "C-w H", "swap_view_left"},
+    {N | V, "C-w J", "swap_view_down"},
+    {N | V, "C-w K", "swap_view_up"},
+    {N | V, "C-w L", "swap_view_right"},
+    {N | V, "C-w f", "goto_file_hsplit"},
+    {N | V, "C-w F", "goto_file_vsplit"},
+    {N | V, "space w w", "rotate_view"},
+    {N | V, "space w C-w", "rotate_view"},
+    {N | V, "space w v", "vsplit"},
+    {N | V, "space w C-v", "vsplit"},
+    {N | V, "space w s", "hsplit"},
+    {N | V, "space w C-s", "hsplit"},
+    {N | V, "space w h", "jump_view_left"},
+    {N | V, "space w C-h", "jump_view_left"},
+    {N | V, "space w left", "jump_view_left"},
+    {N | V, "space w j", "jump_view_down"},
+    {N | V, "space w C-j", "jump_view_down"},
+    {N | V, "space w down", "jump_view_down"},
+    {N | V, "space w k", "jump_view_up"},
+    {N | V, "space w C-k", "jump_view_up"},
+    {N | V, "space w up", "jump_view_up"},
+    {N | V, "space w l", "jump_view_right"},
+    {N | V, "space w C-l", "jump_view_right"},
+    {N | V, "space w right", "jump_view_right"},
+    {N | V, "space w q", "wclose"},
+    {N | V, "space w C-q", "wclose"},
+    {N | V, "space w o", "wonly"},
+    {N | V, "space w C-o", "wonly"},
+    {N | V, "space w H", "swap_view_left"},
+    {N | V, "space w J", "swap_view_down"},
+    {N | V, "space w K", "swap_view_up"},
+    {N | V, "space w L", "swap_view_right"},
+    {N | V, "space w f", "goto_file_hsplit"},
+    {N | V, "space w F", "goto_file_vsplit"},
 
     // --- Helix keys whose features are still to come ---
-    // Selecting and splitting by regular expression
-    {N | V, "&", "not_implemented"},
-    {N | V, "A-_", "not_implemented"},
-    {N | V, "A-(", "not_implemented"},
-    {N | V, "A-)", "not_implemented"},
-    {N | V, "A-J", "not_implemented"},
-    // Numbers, formatting and comments
-    {N | V, "C-a", "not_implemented"},
-    {N | V, "C-x", "not_implemented"},
+    // Formatting
     {N | V, "=", "not_implemented"},
-    {N | V, "C-c", "not_implemented"},
     // Shell
     {N | V, "|", "not_implemented"},
     {N | V, "A-|", "not_implemented"},
     {N | V, "!", "not_implemented"},
     {N | V, "A-!", "not_implemented"},
     {N | V, "$", "not_implemented"},
-    // Goto mode: files, buffers, language server
-    {N | V, "g f", "not_implemented"},
+    // Goto mode: buffers, language server
     {N | V, "g m", "not_implemented"},
-    {N | V, "g .", "not_implemented"},
     {N | V, "g w", "not_implemented"},
     // View mode: the rest
-    {N | V, "z m", "not_implemented"},
     {N | V, "Z", "not_implemented"},
-    // Windows
-    {N | V, "C-w", "not_implemented"},
     // Space mode: pickers, language server, clipboard
-    {N | V, "space j", "not_implemented"},
     {N | V, "space g", "not_implemented"},
     {N | V, "space G", "not_implemented"},
     {N | V, "space k", "not_implemented"},
@@ -2729,21 +3899,15 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     {N | V, "space r", "not_implemented"},
     {N | V, "space a", "not_implemented"},
     {N | V, "space h", "not_implemented"},
-    {N | V, "space '", "not_implemented"},
-    {N | V, "space c", "not_implemented"},
-    {N | V, "space C", "not_implemented"},
-    {N | V, "space A-c", "not_implemented"},
-    {N | V, "space w", "not_implemented"},
-    {N | V, "space ?", "not_implemented"},
-    // Next and previous: diagnostics, functions, changes, paragraphs
-    {N | V, "] p", "not_implemented"},
-    {N | V, "[ p", "not_implemented"},
+    // Next and previous: changes, and the rest
     {N | V, "] g", "not_implemented"},
     {N | V, "[ g", "not_implemented"},
     {N | V, "] G", "not_implemented"},
     {N | V, "[ G", "not_implemented"},
-    {N | V, "] space", "not_implemented"},
-    {N | V, "[ space", "not_implemented"},
+    {N | V, "] e", "not_implemented"},
+    {N | V, "[ e", "not_implemented"},
+    {N | V, "] x", "not_implemented"},
+    {N | V, "[ x", "not_implemented"},
     // Insert mode
     {I, "C-x", "not_implemented"},
 };

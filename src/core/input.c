@@ -96,6 +96,7 @@ static u32 csi_letter_key(u8 final) {
     case 'B': return KEY_DOWN;
     case 'C': return KEY_RIGHT;
     case 'D': return KEY_LEFT;
+    case 'E': return KEY_BEGIN;
     case 'H': return KEY_HOME;
     case 'F': return KEY_END;
     case 'P': return KEY_F1;
@@ -135,8 +136,9 @@ static u32 csi_tilde_key(i32 n) {
 static u32 kitty_key(i32 n) {
     static const u8 KEYPAD[] = {'0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
                                 '.', '/', '*', '-', '+'};
-    static const u32 KEYPAD_NAV[] = {KEY_LEFT, KEY_RIGHT,     KEY_UP,   KEY_DOWN, KEY_PAGE_UP,
-                                     KEY_PAGE_DOWN, KEY_HOME, KEY_END,  KEY_INSERT, KEY_DELETE};
+    static const u32 KEYPAD_NAV[] = {KEY_LEFT,      KEY_RIGHT, KEY_UP,  KEY_DOWN,   KEY_PAGE_UP,
+                                     KEY_PAGE_DOWN, KEY_HOME,  KEY_END, KEY_INSERT, KEY_DELETE,
+                                     KEY_BEGIN};
     switch (n) {
     case 9: return KEY_TAB;
     case 13: return KEY_ENTER;
@@ -185,6 +187,8 @@ static ParseResult csi_reply(const Csi *c, const u8 *buf, isize len, InputEvent 
     out->text = (Str){buf, len};
     out->reply_final = c->final;
     out->reply_private = c->marker == '?';
+    out->reply_param[0] = c->param[0][0];
+    out->reply_param[1] = c->param[1][0];
     return PARSE_EVENT;
 }
 

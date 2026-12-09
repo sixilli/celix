@@ -15,6 +15,7 @@
 
 #include "base/base.h"
 #include "core/key.h"
+#include "core/strbuf.h"
 #include "mem/arena.h"
 
 #define KEYMAP_NO_COMMAND (-1)
@@ -36,16 +37,28 @@ typedef struct Keymap {
 
 MUST_CHECK Status keymap_init(Keymap *km, Arena *a);
 
+// What binding a sequence made unreachable. `below` is how many bindings of
+// longer sequences starting with it are gone. `prefix` is the length of a
+// shorter sequence that ran a command and now only leads on to the new one,
+// or 0 if there was none. Both are 0 when nothing was in the way.
+typedef struct KeymapDisplaced {
+    isize below;
+    isize prefix;
+} KeymapDisplaced;
+
 // Binds a sequence of keys to a command, replacing what it was bound to.
 // Binding a sequence removes anything bound to a longer sequence that
 // starts with it, and binding a longer sequence unbinds its shorter
 // prefixes: a key either runs a command or leads somewhere, never both.
 // Pass KEYMAP_NO_COMMAND to unbind.
 // CX_ERR_INVALID_ARG if the sequence is empty or too long.
-MUST_CHECK Status keymap_bind(Keymap *km, Arena *a, const Key *keys, isize count, i32 command);
+// `out`, which may be NULL, says what the binding made unreachable.
+MUST_CHECK Status keymap_bind(Keymap *km, Arena *a, const Key *keys, isize count, i32 command,
+                              KeymapDisplaced *out);
 
 // The same, with the keys written in key notation and separated by spaces:
-// "g g", "C-w v", "space f". CX_ERR_INVALID_ARG if any key is malformed.
+// "g g", "C-w v", "space f", and without a report of what was displaced.
+// CX_ERR_INVALID_ARG if any key is malformed.
 MUST_CHECK Status keymap_bind_text(Keymap *km, Arena *a, Str keys, i32 command);
 
 typedef enum KeymapStep {
@@ -61,5 +74,10 @@ KeymapStep keymap_step(const Keymap *km, i32 *state, Key key, i32 *out_command);
 // The keys that can follow from `state`, for which-key hints. Fills up to
 // `cap` nodes and returns how many there are.
 isize keymap_children(const Keymap *km, i32 state, const KeymapNode **out, isize cap);
+
+// Writes to `out` the sequences bound to `command`, in key notation and
+// separated by ", ", at most `max` of them. Nothing is written for a command
+// with no key.
+MUST_CHECK Status keymap_keys_of(const Keymap *km, i32 command, isize max, StrBuf *out);
 
 #endif

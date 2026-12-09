@@ -1,5 +1,7 @@
 #include "term/screen.h"
 
+#include "core/input.h"
+#include "core/str.h"
 #include "platform/tty.h"
 
 // True if `haystack` contains `needle`.
@@ -13,16 +15,24 @@ static bool contains(Str haystack, Str needle) {
 }
 
 TermCaps term_caps_from_environment(Str colorterm, Str term, bool windows_terminal) {
-    TermCaps caps = {COLOR_LEVEL_256, false, false};
+    static const char *const TRUE_COLOR_NAMES[] = {"kitty",  "alacritty", "foot", "wezterm",
+                                                   "ghostty", "rio",       "contour"};
+    TermCaps caps = {COLOR_LEVEL_256, false, false, COLOR_DEFAULT};
+    usize i;
+    bool named_true = false;
+    for (i = 0; i < ARRAY_COUNT(TRUE_COLOR_NAMES); i++) {
+        if (contains(term, str_from_cstr(TRUE_COLOR_NAMES[i]))) named_true = true;
+    }
     // COLORTERM is the convention terminals use to announce 24-bit colour.
-    // Windows Terminal does not set it but has always supported it.
-    if (windows_terminal || contains(colorterm, S("truecolor")) || contains(colorterm, S("24bit")) ||
-        contains(term, S("direct"))) {
+    // Windows Terminal does not set it but has always supported it. The
+    // named terminals are the ones that draw 24-bit colour but, over SSH,
+    // arrive without COLORTERM.
+    if (windows_terminal || named_true || contains(colorterm, S("truecolor")) ||
+        contains(colorterm, S("24bit")) || contains(term, S("direct"))) {
         caps.colors = COLOR_LEVEL_TRUE;
     } else if (str_eq(term, S("dumb"))) {
         caps.colors = COLOR_LEVEL_NONE;
-    } else if (term.len > 0 && !contains(term, S("256"))) {
-        // A named terminal type that does not claim 256 colours.
+    } else if (str_eq(term, S("linux")) || str_eq(term, S("vt100")) || str_eq(term, S("ansi"))) {
         caps.colors = COLOR_LEVEL_16;
     }
     return caps;
@@ -51,6 +61,7 @@ Status screen_resize(Screen *s, i32 width, i32 height) {
     if (height < 1) height = 1;
     arena_reset(&s->grids);
     s->shown_valid = false;
+    s->cursor_shown_valid = false;
     s->width = 0;
     s->height = 0;
     TRY(grid_init(&s->frames[0], &s->grids, width, height));
@@ -85,6 +96,25 @@ static Status register_exit(Screen *s) {
 
 void screen_set_background(Screen *s, Color background) {
     s->background = color_is_rgb(background) ? background : COLOR_DEFAULT;
+    s->caps.base_background = background;
+}
+
+void screen_set_color_level(Screen *s, ColorLevel level) {
+    if (s->caps.colors == level) return;
+    s->caps.colors = level;
+    s->shown_valid = false;
+}
+
+Status screen_set_mouse(Screen *s, bool on) {
+    StrBuf out;
+    if (s->modes.mouse == on) return CX_OK;
+    s->modes.mouse = on;
+    if (!s->entered) return CX_OK;
+    TRY(register_exit(s));
+    arena_reset(&s->out);
+    strbuf_init(&out, &s->out);
+    TRY(term_encode_mouse(on, &out));
+    return send(s, &out);
 }
 
 Status screen_enter(Screen *s) {
@@ -95,6 +125,7 @@ Status screen_enter(Screen *s) {
     TRY(send(s, &out));
     s->entered = true;
     s->shown_valid = false;
+    s->cursor_shown_valid = false;
 
     // Should the program die from here on, the terminal is to be sent the
     // matching leave sequence before its settings are put back.
@@ -119,6 +150,42 @@ void screen_leave(Screen *s) {
     (void)st;
 }
 
+Status screen_query(Screen *s) {
+    StrBuf out;
+    arena_reset(&s->out);
+    strbuf_init(&out, &s->out);
+    TRY(term_encode_query(&out));
+    return send(s, &out);
+}
+
+Status screen_take_reply(Screen *s, const InputEvent *reply) {
+    StrBuf out;
+    if (!reply->reply_private) return CX_OK;
+    switch (reply->reply_final) {
+    case 'y':
+        // A mode report (DECRPM): 1 set, 2 reset, 3 always set; 0 is a mode
+        // the terminal does not know, 4 one it can never set.
+        if (reply->reply_param[0] != 2026 || reply->reply_param[1] < 1 ||
+            reply->reply_param[1] > 3 || s->caps.sync_output) {
+            return CX_OK;
+        }
+        s->caps.sync_output = true;
+        return s->entered ? register_exit(s) : CX_OK;
+    case 'u':
+        if (s->caps.kitty_keyboard) return CX_OK;
+        s->caps.kitty_keyboard = true;
+        if (!s->entered) return CX_OK;
+        // What undoes it is in place before it is done: popping flags that
+        // were never pushed does nothing.
+        TRY(register_exit(s));
+        arena_reset(&s->out);
+        strbuf_init(&out, &s->out);
+        TRY(term_encode_kitty_keyboard(true, &out));
+        return send(s, &out);
+    default: return CX_OK;
+    }
+}
+
 Grid *screen_grid(Screen *s) {
     return &s->frames[s->drawing];
 }
@@ -128,7 +195,8 @@ Status screen_present(Screen *s, i32 cursor_x, i32 cursor_y, CursorShape shape,
     const Grid *next = &s->frames[s->drawing];
     const Grid *shown = s->shown_valid ? &s->frames[1 - s->drawing] : NULL;
     StrBuf out;
-    bool background_changed = false;
+    bool background_changed = false, frame_drawn;
+    isize hide_start, frame_start;
 
     // A change of the terminal's own background goes out with the frame
     // that needs it. A terminal with no colour is left alone. The first
@@ -148,11 +216,26 @@ Status screen_present(Screen *s, i32 cursor_x, i32 cursor_y, CursorShape shape,
         s->background_sent = s->background;
     }
     // Hide the cursor while the frame is drawn, so that it is not seen
-    // jumping about, then put it where it belongs.
+    // jumping about, then put it where it belongs. A frame that draws
+    // nothing leaves the cursor alone, and so does a cursor that is where
+    // it was.
+    hide_start = out.len;
     TRY(strbuf_append(&out, S("\x1B[?25l")));
+    frame_start = out.len;
     TRY(term_encode_frame(shown, next, &s->caps, &out));
-    TRY(term_encode_cursor(cursor_x, cursor_y, shape, cursor_visible, &out));
+    frame_drawn = out.len > frame_start;
+    if (!frame_drawn) out.len = hide_start;
+    if (frame_drawn || !s->cursor_shown_valid || cursor_x != s->cursor_shown_x ||
+        cursor_y != s->cursor_shown_y || shape != s->cursor_shown_shape ||
+        cursor_visible != s->cursor_shown_visible) {
+        TRY(term_encode_cursor(cursor_x, cursor_y, shape, cursor_visible, &out));
+    }
     TRY(send(s, &out));
+    s->cursor_shown_valid = true;
+    s->cursor_shown_x = cursor_x;
+    s->cursor_shown_y = cursor_y;
+    s->cursor_shown_shape = shape;
+    s->cursor_shown_visible = cursor_visible;
 
     // What was drawn is now what is shown. The other grid becomes the one
     // to draw into; its overflow text is from two frames ago and is

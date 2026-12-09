@@ -1,9 +1,16 @@
 // File picker: choosing a file to open from those below a directory.
 //
-// The list is everything file_walk.h lists. With an event loop it is
-// gathered on a worker thread: the picker opens at once, empty, and fills
-// when the walk is done. Without one (before the first frame, in tests)
-// it is gathered there and then, up to a smaller limit.
+// The list is everything file_walk.h lists, the files open in a buffer
+// first (so that with nothing typed they are what is shown). With an event loop it is
+// gathered on a worker thread: the picker opens at once, with the open
+// files, and fills as the walk goes on. Without one (before the first
+// frame, in tests) it is gathered there and then, up to a smaller limit.
+//
+// How the files cross: the walk is a series of jobs, each finding one
+// batch of paths into the listing's own arena and ending. `done` runs on
+// the main thread, copies the batch into the picker and starts the next
+// job. The listing is only ever used by one thread at a time, and the job
+// start and end are what hand it over; no lock or shared structure is added.
 #ifndef CELIX_EDITOR_FILE_PICKER_H
 #define CELIX_EDITOR_FILE_PICKER_H
 
@@ -20,20 +27,27 @@ typedef struct Editor Editor;
 // being felt.
 #define FILE_PICKER_MAX_FILES 200000
 #define FILE_PICKER_MAX_FILES_ALONE 50000
+// Files found by one job. The first batch is what the picker shows first,
+// so it is small; a walk of a big tree is many jobs.
+#define FILE_PICKER_BATCH 1000
 
-// One walk on a worker thread. A walk that is no longer wanted goes on
-// until it notices; meanwhile its arenas are in use, so there are a few of
-// these and a new walk takes one that is free.
+// One walk, as a series of jobs on worker threads. A walk that is no longer
+// wanted goes on until its job notices; meanwhile its arenas are in use, so
+// there are a few of these and a new walk takes one that is free.
 typedef struct FileListing {
     Editor *editor;
     Job *job;
-    bool running;
-    // The worker's, from when the job starts until it is done.
-    Arena arena;
-    Arena scratch;
-    Str root;
-    isize max_files;
-    FileWalk walk;
+    bool running; // a job is queued or running, or its `done` has yet to run
+    // The worker's while a job is running, the main thread's between jobs.
+    Arena arena;   // the batch
+    Arena scratch; // the walker
+    Str root;          // in scratch
+    bool show_hidden;  // as it was when the walk began
+    FileWalker *walker; // made by the first job
+    Job *working;       // the job running now, as the worker knows it: what the walker asks
+    FileWalk batch;
+    bool finished; // the last batch has come
+    isize found;   // files in all the batches so far
     Status status;
 } FileListing;
 
@@ -45,6 +59,8 @@ typedef struct FilePicker {
     // Where the listed paths are from, in the picker's arena; empty if
     // that is the current directory, whose paths can be opened as they are.
     Str root;
+    isize open_count; // items first in the picker that are open buffers' files
+    bool show_hidden; // list hidden files too (the "file-picker-show-hidden" setting)
 } FilePicker;
 
 // Opens the picker on the files below a directory: the current one, or
@@ -52,6 +68,11 @@ typedef struct FilePicker {
 // (workspace.h). `from`, if not empty, is used in place of the current
 // directory.
 MUST_CHECK Status file_picker_open(Editor *ed, Str from, bool from_workspace_root);
+
+// With the file picker open: flips whether hidden files are listed and
+// lists again from the same root, keeping what was typed. With another
+// picker open it says so and does nothing.
+MUST_CHECK Status file_picker_toggle_hidden(Editor *ed);
 
 // Loses interest in a walk still going on, if there is one.
 void file_picker_stop(Editor *ed);

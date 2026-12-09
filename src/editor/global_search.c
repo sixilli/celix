@@ -1,6 +1,9 @@
 #include "editor/global_search.h"
 
+#include <stdio.h>
+
 #include "core/path.h"
+#include "core/regex.h"
 #include "core/str.h"
 #include "core/strbuf.h"
 #include "core/text.h"
@@ -29,6 +32,9 @@ static Status open_result(Editor *ed, const PickerItem *item) {
     Range where;
     Rope text;
 
+    if (ed->global_search.root.len > 0) {
+        TRY(path_join(ed->scratch, ed->global_search.root, path, &path));
+    }
     TRY(editor_go_to_file(ed, path));
     // The file may have changed since it was searched: as near as can be.
     text = ed->doc->text;
@@ -111,11 +117,23 @@ static Status add_result(Editor *ed, Str line) {
     return st;
 }
 
+// "(N unsaved buffers not searched)", or nothing when every buffer is
+// saved: ripgrep reads the files on disk.
+static const char *unsaved_note(const Editor *ed, char *buf, usize cap) {
+    isize n = editor_modified_count(ed);
+    if (n == 0) return "";
+    snprintf(buf, cap, "(%d unsaved buffer%s not searched)", (int)n, n == 1 ? "" : "s");
+    return buf;
+}
+
 // The search is over, for whatever reason: say so in the picker.
 static void finish(Editor *ed, const char *note) {
+    char unsaved[64], text[128];
     Status st;
     if (!picker_is_ours(ed)) return;
-    st = picker_set_note(&ed->picker, str_from_cstr(note));
+    snprintf(text, sizeof text, "%s%s%s", note, note[0] ? " " : "",
+             unsaved_note(ed, unsaved, sizeof unsaved));
+    st = picker_set_note(&ed->picker, str_from_cstr(text));
     // Out of memory for a note: it is left as it was.
     (void)st;
 }
@@ -178,8 +196,10 @@ static void on_exit(void *user, i64 exit_code, bool killed) {
         if (picker_is_ours(ed)) editor_close_picker(ed);
         editor_message(ed, true, "ripgrep: %s", why[0] ? why : "failed, and did not say why");
     } else if (g->found == 0) {
+        char unsaved[64];
+        const char *tail = unsaved_note(ed, unsaved, sizeof unsaved);
         if (picker_is_ours(ed)) editor_close_picker(ed);
-        editor_message(ed, true, "No matches in any file");
+        editor_message(ed, true, "No matches in any file%s%s", tail[0] ? " " : "", tail);
     } else {
         finish(ed, "");
     }
@@ -188,19 +208,52 @@ static void on_exit(void *user, i64 exit_code, bool killed) {
 
 // --- Starting and stopping ------------------------------------------------------
 
+// Also says "(stopped)" in the picker that was showing the search, which
+// the user may reopen with what had come so far.
 void global_search_stop(Editor *ed) {
     GlobalSearch *g = &ed->global_search;
     if (!g->process) return;
     process_abandon(g->process);
     g->process = NULL;
+    finish(ed, "(stopped)");
 }
 
-Status global_search_start(Editor *ed, Str pattern, Str root) {
+Status global_search_parse(Str line, GlobalSearchOptions *out, Str *out_pattern, Err *err) {
+    isize at = 0;
+    *out = (GlobalSearchOptions){0};
+    *out_pattern = (Str){0};
+    for (;;) {
+        Str word = str_next_word(line, &at);
+        if (str_eq(word, S("-F"))) {
+            out->literal = true;
+        } else if (str_eq(word, S("-g"))) {
+            Str glob = str_next_word(line, &at);
+            if (glob.len == 0 || out->glob_count == GLOBAL_SEARCH_GLOBS_MAX) {
+                *out = (GlobalSearchOptions){0};
+                return glob.len == 0
+                           ? ERR(err, CX_ERR_INVALID_ARG, "-g needs a glob, as in: -g *.c text")
+                           : ERR(err, CX_ERR_INVALID_ARG, "at most %d -g globs",
+                                 GLOBAL_SEARCH_GLOBS_MAX);
+            }
+            out->globs[out->glob_count++] = glob;
+        } else {
+            isize from = word.len > 0 ? (isize)(word.ptr - line.ptr) : line.len;
+            if (str_eq(word, S("--"))) {
+                from = at;
+                while (from < line.len && (line.ptr[from] == ' ' || line.ptr[from] == '\t')) from++;
+            }
+            *out_pattern = (Str){line.ptr + from, line.len - from};
+            return CX_OK;
+        }
+    }
+}
+
+Status global_search_start(Editor *ed, Str pattern, Str root, const GlobalSearchOptions *options) {
     GlobalSearch *g = &ed->global_search;
-    ProcessOptions options = {0};
-    Str args[14], rg;
+    ProcessOptions spawn = {0};
+    Str args[24], rg;
     Err err = {0};
-    isize n = 0;
+    isize n = 0, i;
     Status st;
 
     global_search_stop(ed);
@@ -215,7 +268,14 @@ Status global_search_start(Editor *ed, Str pattern, Str root) {
     }
     // What `n` goes by afterwards, so that the match can be found again
     // in the file that is opened.
-    TRY(search_remember(ed, pattern));
+    if (options && options->literal) {
+        StrBuf escaped;
+        strbuf_init(&escaped, ed->scratch);
+        TRY(regex_escape(&escaped, pattern));
+        TRY(search_remember(ed, strbuf_str(&escaped)));
+    } else {
+        TRY(search_remember(ed, pattern));
+    }
 
     args[n++] = rg;
     args[n++] = S("--null"); // a NUL after the path: it may hold a colon itself
@@ -230,23 +290,30 @@ Status global_search_start(Editor *ed, Str pattern, Str root) {
     // cannot read (look-around, back-references).
     args[n++] = S("--engine=auto");
     args[n++] = S("--max-columns=1000"); // lines longer than this are not worth showing
+    if (options && options->literal) args[n++] = S("--fixed-strings");
+    for (i = 0; options && i < options->glob_count; i++) {
+        args[n++] = S("--glob");
+        args[n++] = options->globs[i];
+    }
     args[n++] = S("--regexp"); // so that a pattern starting with '-' is still a pattern
     args[n++] = pattern;
     args[n++] = S("."); // named, or ripgrep would read its standard input
-    options.args = args;
-    options.arg_count = n;
-    options.cwd = root;
-    options.on_stdout = on_output;
-    options.on_stderr = on_error_output;
-    options.on_exit = on_exit;
-    options.user = ed;
+    spawn.args = args;
+    spawn.arg_count = n;
+    spawn.cwd = root;
+    spawn.on_stdout = on_output;
+    spawn.on_stderr = on_error_output;
+    spawn.on_exit = on_exit;
+    spawn.user = ed;
 
     TRY(picker_begin(&ed->picker, "Global search", open_result));
+    g->root = (Str){0};
+    if (!str_eq(root, S("."))) TRY(str_copy(&ed->picker.arena, root, &g->root));
     g->found = 0;
     g->partial_len = 0;
     g->overlong = false;
     g->error = (LastLine){0};
-    st =process_spawn(ed->loop, ed->scratch, &options, &g->process, &err);
+    st = process_spawn(ed->loop, ed->scratch, &spawn, &g->process, &err);
     if (st != CX_OK) {
         editor_message(ed, true, "%s", err.msg[0] ? err.msg : status_name(st));
         return CX_OK;

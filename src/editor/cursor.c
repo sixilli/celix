@@ -9,7 +9,8 @@ isize cursor_pos(Rope text, Range r) {
 
 Range cursor_widen(Rope text, Range r) {
     if (!range_is_empty(r)) return r;
-    return range_new(r.head, text_next_grapheme(text, r.head));
+    r.head = text_next_grapheme(text, r.head);
+    return r;
 }
 
 Range cursor_move(Rope text, Range r, isize pos, bool extend) {

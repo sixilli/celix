@@ -64,6 +64,15 @@ static inline bool style_eq(Style a, Style b) {
     return a.fg == b.fg && a.bg == b.bg && a.attrs == b.attrs;
 }
 
+// `over` laid on `under`: its colours where they are not the default, and
+// its attributes added to those beneath.
+static inline Style style_over(Style under, Style over) {
+    if (over.fg != COLOR_DEFAULT) under.fg = over.fg;
+    if (over.bg != COLOR_DEFAULT) under.bg = over.bg;
+    under.attrs |= over.attrs;
+    return under;
+}
+
 // --- Cells -------------------------------------------------------------------
 
 // Clusters up to this many bytes are stored in the cell itself. That covers
@@ -119,7 +128,9 @@ bool grid_cell_eq(const Grid *ga, const Cell *a, const Grid *gb, const Cell *b);
 // clipped, not an error. Overwriting half of a wide character blanks the
 // other half, so the grid never holds half a character.
 
-// Puts one cluster of the given display width (1 or 2) at (x, y).
+// Puts one cluster of the given display width (1 or 2) at (x, y). A cluster
+// that is not well-formed UTF-8 is put as U+FFFD, so that the terminal is
+// never sent bytes it would read as something else.
 MUST_CHECK Status grid_put_cluster(Grid *g, i32 x, i32 y, Str cluster, i32 width, Style style);
 
 // Draws `text` rightwards from (x, y), stopping at the right edge. Each

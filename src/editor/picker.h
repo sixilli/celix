@@ -18,6 +18,7 @@
 
 #include "base/base.h"
 #include "core/grid.h"
+#include "core/line_edit.h"
 #include "editor/theme.h"
 #include "editor/view.h"
 #include "mem/arena.h"
@@ -49,6 +50,14 @@ typedef struct Picker {
     isize count;
     isize cap;
     Str note; // shown with the count: "the first 50000", say
+    // An item too wide for the list is cut at its start, not its end: set by
+    // pickers of paths, whose last steps are what tells them apart.
+    bool cut_left;
+    // Choosing an item goes nowhere (it runs a command, say), so the keys
+    // that open the choice in a new window refuse: set by such pickers. All
+    // the others' choices go to a place in the window being edited, which
+    // those keys make a new one first.
+    bool no_place;
 
     Arena match_arena; // the list in use
     PickerMatch *matches;
@@ -57,8 +66,8 @@ typedef struct Picker {
     isize selected; // index into the matches
     isize top;      // the first match on screen
 
-    u8 query[PICKER_QUERY_MAX];
-    isize query_len;
+    u8 query_buf[PICKER_QUERY_MAX];
+    LineEdit query; // over query_buf, from picker_begin on
     // The query the matches were worked out for (a length of -1 when they
     // have not been), and how many of the items they cover: items may be
     // added while the picker is open.
@@ -125,8 +134,8 @@ isize picker_list_rows(i32 height);
 
 // Draws the picker, with the matches as they stand (bring them up to date
 // first), over the rectangle given, scrolling its list so that the
-// selection shows. `*out_cursor` is where the text cursor belongs: the end
-// of the query.
+// selection shows, and its query so that the query's cursor shows.
+// `*out_cursor` is where the text cursor belongs: the query's cursor.
 MUST_CHECK Status picker_render(Picker *p, const Theme *theme, Arena *scratch, Grid *g, i32 x,
                                 i32 y, i32 width, i32 height, ViewCursor *out_cursor);
 

@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #endif
 
+#include "core/str.h"
 #include "core/strbuf.h"
 #include "platform/file.h"
 #include "platform/os.h"
@@ -132,6 +133,7 @@ static void test_document_files(Arena *scratch, RopePool *pool) {
 
     // Saving with no file name is refused.
     CHECK(document_init(&d, pool, DOCUMENT_HISTORY_SIZE, 0) == CX_OK);
+    CHECK(d.line_ending == TEXT_LINE_ENDING_NATIVE);
     CHECK(document_save(&d, scratch, 1, false, &err) == CX_ERR_INVALID_ARG);
 
     // Opening a file that does not exist yet: an empty document that knows
@@ -150,7 +152,7 @@ static void test_document_files(Arena *scratch, RopePool *pool) {
     CHECK(document_load(&d, scratch, S(DOC_FILE), 0, &err) == CX_OK);
     CHECK(text_is(scratch, &d, S("line one\nline two\n")));
     CHECK(!document_is_modified(&d));
-    CHECK(d.text.newlines == 2);
+    CHECK(d.text.newlines == 2 && d.line_ending == TEXT_LINE_ENDING_LF);
     // Loading is not undoable.
     CHECK(document_history_move(&d, scratch, 1, HISTORY_UNDO, 1, &moved) == CX_OK && !moved);
 
@@ -194,6 +196,13 @@ static void test_document_files(Arena *scratch, RopePool *pool) {
         document_destroy(&d);
         arena_rewind(mark);
     }
+
+    // The first line break gives the document its line ending.
+    CHECK(test_write_file(scratch, S(DOC_FILE), S("a\r\nb\n")));
+    CHECK(document_init(&d, pool, DOCUMENT_HISTORY_SIZE, 0) == CX_OK);
+    CHECK(document_load(&d, scratch, S(DOC_FILE), 0, &err) == CX_OK);
+    CHECK(d.line_ending == TEXT_LINE_ENDING_CRLF);
+    document_destroy(&d);
 
     CHECK(file_remove(scratch, S(DOC_FILE)) == CX_OK);
 }
@@ -523,6 +532,65 @@ static void test_document_full_history(Arena *scratch, RopePool *pool) {
     arena_rewind(mark);
 }
 
+// Selections parked in the document, as windows not being edited keep
+// theirs, follow every change to the text, undo and redo included, while
+// the document's own selection is the one undo puts back.
+static void test_document_parked_selections(Arena *scratch, RopePool *pool) {
+    ArenaMark mark = arena_mark(scratch);
+    Document d;
+    DocumentSelection first = {0}, second = {0};
+    Selection sel;
+    Range r = range_new(6, 11);
+    bool moved = false;
+
+    CHECK(document_init(&d, pool, DOCUMENT_HISTORY_SIZE, 0) == CX_OK);
+    CHECK(edit(&d, scratch, 0, 0, S("hello world")) == CX_OK && document_commit(&d, 1) == CX_OK);
+    CHECK(selection_from_ranges(scratch, &r, 1, 0, &sel) == CX_OK);
+    CHECK(document_set_selection(&d, &sel) == CX_OK);
+    CHECK(document_park_selection(&d, &first) == CX_OK);
+    CHECK(selection_point(scratch, 11, &sel) == CX_OK && document_set_selection(&d, &sel) == CX_OK);
+    CHECK(document_park_selection(&d, &second) == CX_OK);
+
+    CHECK(selection_point(scratch, 0, &sel) == CX_OK && document_set_selection(&d, &sel) == CX_OK);
+    CHECK(edit(&d, scratch, 0, 0, S("XX")) == CX_OK && document_commit(&d, 2) == CX_OK);
+    CHECK(range_eq(first.selection.items[0], range_new(8, 13)));
+    CHECK(range_eq(second.selection.items[0], range_point(13)));
+    CHECK(document_history_move(&d, scratch, 3, HISTORY_UNDO, 1, &moved) == CX_OK && moved);
+    CHECK(range_eq(d.selection.items[0], range_point(0)));
+    CHECK(range_eq(first.selection.items[0], range_new(6, 11)));
+    CHECK(document_history_move(&d, scratch, 4, HISTORY_REDO, 1, &moved) == CX_OK && moved);
+    CHECK(range_eq(first.selection.items[0], range_new(8, 13)));
+
+    // Taken back, a parked selection is the document's own, and no longer
+    // carried; the others still are.
+    CHECK(document_unpark_selection(&d, &first) == CX_OK);
+    CHECK(range_eq(d.selection.items[0], range_new(8, 13)) && d.parked == &second);
+    CHECK(edit(&d, scratch, 0, 2, S("")) == CX_OK);
+    CHECK(range_eq(first.selection.items[0], range_new(8, 13)));
+    CHECK(range_eq(second.selection.items[0], range_point(11)));
+    CHECK(document_unpark_selection(&d, &second) == CX_OK && d.parked == NULL);
+
+    document_selection_destroy(&first);
+    document_selection_destroy(&second);
+    document_destroy(&d);
+    arena_rewind(mark);
+}
+
+static void test_document_uri(Arena *scratch, RopePool *pool) {
+    Document d;
+    Str first, again, other;
+    CHECK(document_init(&d, pool, DOCUMENT_HISTORY_SIZE, 0) == CX_OK);
+    CHECK(document_set_path(&d, S("a b.c")) == CX_OK);
+    CHECK(document_uri(&d, scratch, &first) == CX_OK);
+    CHECK(str_starts_with(first, S("file://")));
+    CHECK(str_eq((Str){first.ptr + first.len - 7, 7}, S("a%20b.c")));
+    CHECK(document_uri(&d, scratch, &again) == CX_OK && again.ptr == first.ptr);
+    CHECK(document_set_path(&d, S("other.c")) == CX_OK);
+    CHECK(document_uri(&d, scratch, &other) == CX_OK);
+    CHECK(str_eq((Str){other.ptr + other.len - 7, 7}, S("other.c")));
+    document_destroy(&d);
+}
+
 void test_document(void) {
     Arena scratch, nodes;
     RopePool pool;
@@ -532,10 +600,12 @@ void test_document(void) {
     rope_pool_init(&pool, &nodes);
 
     test_document_editing(&scratch, &pool);
+    test_document_parked_selections(&scratch, &pool);
     test_document_files(&scratch, &pool);
     test_document_reload(&scratch, &pool);
     test_document_safe_save(&scratch, &pool);
     test_document_full_history(&scratch, &pool);
+    test_document_uri(&scratch, &pool);
 
     CHECK(rope_pool_live_nodes(&pool) == 0);
     rope_pool_destroy(&pool);
