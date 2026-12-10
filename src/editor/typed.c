@@ -6,6 +6,7 @@
 #include "core/strbuf.h"
 #include "core/text.h"
 #include "editor/config.h"
+#include "editor/shell.h"
 #include "platform/file.h"
 #include "platform/os.h"
 
@@ -545,6 +546,11 @@ static Status go_to_config_problem(Editor *ed, const PickerItem *item) {
     return item->data > 0 ? command_goto_line(ed, (isize)item->data) : CX_OK;
 }
 
+static Status place_of_config_problem(Editor *ed, const PickerItem *item, PickerPlace *out) {
+    *out = (PickerPlace){0, ed->config.path, item->data > 0 ? (isize)item->data - 1 : -1};
+    return CX_OK;
+}
+
 // Lists in a picker what was wrong with the configuration file when it was
 // last read, each with its line; choosing one opens the file there.
 static Status typed_config_problems(Editor *ed, Str argument) {
@@ -552,6 +558,7 @@ static Status typed_config_problems(Editor *ed, Str argument) {
     isize i;
     (void)argument;
     TRY(picker_begin(&ed->picker, "Configuration problems", go_to_config_problem));
+    ed->picker.place = place_of_config_problem;
     for (i = 0; i < report->len; i++) {
         const ConfigProblem *p = &report->items[i];
         StrBuf text;
@@ -695,9 +702,19 @@ static Status typed_lsp_restart(Editor *ed, Str argument) {
     return language_servers_restart(ed);
 }
 
+static Status typed_lsp_log(Editor *ed, Str argument) {
+    (void)argument;
+    return language_servers_log(ed);
+}
+
 static Status typed_lsp_stop(Editor *ed, Str argument) {
     (void)argument;
     return language_servers_stop(ed);
+}
+
+static Status typed_format(Editor *ed, Str argument) {
+    (void)argument;
+    return language_servers_format(ed);
 }
 
 static Status typed_sort(Editor *ed, Str argument) {
@@ -708,6 +725,26 @@ static Status typed_sort(Editor *ed, Str argument) {
 static Status typed_rsort(Editor *ed, Str argument) {
     (void)argument;
     return command_sort_selections(ed, true);
+}
+
+static Status typed_pipe(Editor *ed, Str argument) {
+    return shell_run(ed, SHELL_REPLACE, argument);
+}
+
+static Status typed_pipe_to(Editor *ed, Str argument) {
+    return shell_run(ed, SHELL_IGNORE, argument);
+}
+
+static Status typed_insert_output(Editor *ed, Str argument) {
+    return shell_run(ed, SHELL_INSERT, argument);
+}
+
+static Status typed_append_output(Editor *ed, Str argument) {
+    return shell_run(ed, SHELL_APPEND, argument);
+}
+
+static Status typed_run_shell_command(Editor *ed, Str argument) {
+    return shell_run(ed, SHELL_SHOW, argument);
 }
 
 #define REFLOW_WIDTH_DEFAULT 79
@@ -780,73 +817,64 @@ static Status typed_debug_crash(Editor *ed, Str argument) {
 #endif
 
 static const TypedCommand TYPED_COMMANDS[] = {
-    {"write", "w", write_document, "Save the document, to the given file if one is named"},
-    {"write!", "w!", write_document_force,
-     "Save the document, over a file that exists or has changed on disk"},
-    {"update", "u", typed_update, "Save the document if it has unsaved changes"},
-    {"reload", "rl", typed_reload, "Read the file again, unless the buffer has unsaved changes"},
-    {"reload!", "rl!", typed_reload_force, "Read the file again, discarding unsaved changes"},
-    {"quit", "q", typed_quit,
-     "Close the window; in the last one, quit, unless a buffer has unsaved changes"},
-    {"quit!", "q!", typed_quit_force,
-     "Close the window; in the last one, quit, discarding unsaved changes"},
-    {"quit-all", "qa", typed_quit_all, "Quit, unless a buffer has unsaved changes"},
-    {"quit-all!", "qa!", typed_quit_all_force, "Quit, discarding unsaved changes"},
-    {"vsplit", "vs", typed_vsplit,
-     "Split the window: the same buffer, or the file named, in a new window to the right"},
-    {"hsplit", "hs sp", typed_hsplit,
-     "Split the window: the same buffer, or the file named, in a new window below"},
-    {"write-all", "wa", write_all, "Save every buffer that has changes"},
-    {"write-quit-all", "wqa xa", typed_write_quit_all, "Save every buffer and quit"},
-    {"open", "o edit e", typed_open, "Open a file, or show it if it is already open"},
-    {"new", "n", typed_new, "Open a new, empty buffer"},
-    {"buffer-next", "bn bnext", typed_buffer_next, "Show the next buffer"},
-    {"buffer-previous", "bp bprev", typed_buffer_previous, "Show the previous buffer"},
-    {"buffer-close", "bc bclose", typed_buffer_close,
-     "Close the buffer (or the one named), and the other windows showing it, unless it has "
-     "unsaved changes"},
+    {"write", "w", write_document, "Save, to a file if one is named"},
+    {"write!", "w!", write_document_force, "Save, overwriting the file"},
+    {"update", "u", typed_update, "Save if there are changes"},
+    {"reload", "rl", typed_reload, "Reload the file from disk"},
+    {"reload!", "rl!", typed_reload_force, "Reload, discarding changes"},
+    {"quit", "q", typed_quit, "Close the window, or quit"},
+    {"quit!", "q!", typed_quit_force, "Close the window or quit, discarding changes"},
+    {"quit-all", "qa", typed_quit_all, "Quit all"},
+    {"quit-all!", "qa!", typed_quit_all_force, "Quit all, discarding changes"},
+    {"vsplit", "vs", typed_vsplit, "Split right, on a file if one is named"},
+    {"hsplit", "hs sp", typed_hsplit, "Split down, on a file if one is named"},
+    {"write-all", "wa", write_all, "Save all buffers"},
+    {"write-quit-all", "wqa xa", typed_write_quit_all, "Save all and quit"},
+    {"open", "o edit e", typed_open, "Open the named file"},
+    {"new", "n", typed_new, "Open an empty buffer"},
+    {"buffer-next", "bn bnext", typed_buffer_next, "Next buffer"},
+    {"buffer-previous", "bp bprev", typed_buffer_previous, "Previous buffer"},
+    {"buffer-close", "bc bclose", typed_buffer_close, "Close this buffer, or the one named"},
     {"buffer-close!", "bc! bclose!", typed_buffer_close_force,
-     "Close the buffer (or the one named), and the other windows showing it, discarding unsaved "
-     "changes"},
+     "Close the buffer, discarding changes"},
     {"buffer-close-others", "bco bcloseothers", typed_buffer_close_others,
-     "Close every other buffer, unless one has unsaved changes"},
+     "Close all other buffers"},
     {"buffer-close-others!", "bco! bcloseothers!", typed_buffer_close_others_force,
-     "Close every other buffer, discarding unsaved changes"},
-    {"goto", "g", typed_goto, "Go to a line, counting from 1 (also just :<number>)"},
-    {"earlier", "ea", typed_earlier, "Go back through the history, by a number of steps"},
-    {"later", "lat", typed_later, "Go forward through the history, by a number of steps"},
-    {"write-quit", "wq x", typed_write_quit,
-     "Save the document, then close the window or quit as :q does"},
-    {"write-quit!", "wq! x!", typed_write_quit_force,
-     "Save the document, then close the window or quit as :q! does, even if saving fails"},
-    {"config-reload", "", typed_config_reload, "Read the configuration file again"},
-    {"config-open", "", typed_config_open, "Open the configuration file in a buffer"},
-    {"config-problems", "", typed_config_problems,
-     "List what is wrong in the configuration file; choosing one opens the file there"},
-    {"set", "", typed_set, "Set a setting for this session: :set <name> <value>"},
-    {"get", "", typed_get, "Show the value of a setting"},
-    {"toggle", "", typed_toggle, "Flip a setting that is true or false"},
-    {"indent-style", "", typed_indent_style,
-     "Indent with tabs, or with a number of spaces; with no argument, show which"},
-    {"line-ending", "", typed_line_ending,
-     "End lines with lf or crlf, rewriting those there are; with no argument, show which"},
-    {"set-language", "lang", typed_set_language,
-     "Set this buffer's language by name; no argument or auto detects it from the file name"},
-    {"cd", "", typed_cd, "Change the directory celix works in (to home with no argument)"},
-    {"nohlsearch", "noh", typed_nohlsearch,
-     "Hide the search matches until the next search"},
-    {"pwd", "", typed_pwd, "Show the directory celix works in"},
-    {"grammar-install", "", typed_grammar_install,
-     "Fetch and build the grammar of the language named, or of this file's"},
-    {"lsp-restart", "", typed_lsp_restart, "Start this file's language server again"},
-    {"lsp-stop", "", typed_lsp_stop, "Stop this file's language server"},
-    {"sort", "", typed_sort, "Sort the selections' texts among themselves, or one selection's lines"},
-    {"rsort", "", typed_rsort, "Sort the selections' texts among themselves, in reverse order"},
-    {"reflow", "", typed_reflow, "Fill the lines of the selections to a width in columns (79)"},
-    {"registers", "reg", typed_registers, "Show the registers that hold something"},
-    {"messages", "", typed_messages, "List the messages shown lately, the newest first"},
+     "Close other buffers, discarding changes"},
+    {"goto", "g", typed_goto, "Go to the given line"},
+    {"earlier", "ea", typed_earlier, "Go back in history by a count"},
+    {"later", "lat", typed_later, "Go forward in history by a count"},
+    {"write-quit", "wq x", typed_write_quit, "Save and close the window or quit"},
+    {"write-quit!", "wq! x!", typed_write_quit_force, "Save and close, even if saving fails"},
+    {"config-reload", "", typed_config_reload, "Reload the configuration"},
+    {"config-open", "", typed_config_open, "Open the configuration file"},
+    {"config-problems", "", typed_config_problems, "List configuration problems"},
+    {"set", "", typed_set, "Set a setting: :set <name> <value>"},
+    {"get", "", typed_get, "Show a setting"},
+    {"toggle", "", typed_toggle, "Toggle a boolean setting"},
+    {"indent-style", "", typed_indent_style, "Set tabs or a number of spaces"},
+    {"line-ending", "", typed_line_ending, "Set lf or crlf line endings"},
+    {"set-language", "lang", typed_set_language, "Set the language, or auto to detect"},
+    {"cd", "", typed_cd, "Change directory, home if none given"},
+    {"nohlsearch", "noh", typed_nohlsearch, "Hide search matches"},
+    {"pwd", "", typed_pwd, "Show the current directory"},
+    {"grammar-install", "", typed_grammar_install, "Install a grammar, named or for this file"},
+    {"lsp-log", "", typed_lsp_log, "Show the language server log"},
+    {"lsp-restart", "", typed_lsp_restart, "Restart the language server"},
+    {"lsp-stop", "", typed_lsp_stop, "Stop the language server"},
+    {"format", "fmt", typed_format, "Format the document"},
+    {"sort", "", typed_sort, "Sort selections, or the lines of one"},
+    {"rsort", "", typed_rsort, "Sort selections in reverse"},
+    {"reflow", "", typed_reflow, "Reflow selections to a width"},
+    {"registers", "reg", typed_registers, "Show registers"},
+    {"messages", "", typed_messages, "Show recent messages"},
+    {"pipe", "", typed_pipe, "Replace selections with command output"},
+    {"pipe-to", "", typed_pipe_to, "Pipe selections to a command"},
+    {"insert-output", "", typed_insert_output, "Insert command output before selections"},
+    {"append-output", "", typed_append_output, "Append command output after selections"},
+    {"run-shell-command", "sh", typed_run_shell_command, "Run a command and show its output"},
 #ifdef CELIX_DEBUG
-    {"debug-crash", "", typed_debug_crash, "Crash on purpose (debug builds only)"},
+    {"debug-crash", "", typed_debug_crash, "Crash on purpose (debug only)"},
 #endif
 };
 
@@ -900,7 +928,17 @@ Status typed_command_run(Editor *ed, Str line) {
     argument = trim((Str){line.ptr + split, line.len - split});
 
     found = typed_command_find(name);
-    if (found >= 0) return TYPED_COMMANDS[found].fn(ed, argument);
+    if (found >= 0) {
+        TypedCommandFn fn = TYPED_COMMANDS[found].fn;
+        bool saves_all = fn == write_all || fn == typed_write_quit_all;
+        bool saves = saves_all || fn == write_document || fn == write_document_force ||
+                     fn == typed_update || fn == typed_write_quit || fn == typed_write_quit_force;
+        Status st;
+        if (saves && language_servers_save_wait(ed, line, saves_all)) return CX_OK;
+        st = fn(ed, argument);
+        if (saves) language_servers_save_done(ed, st);
+        return st;
+    }
     if (name.ptr[0] >= '0' && name.ptr[0] <= '9') return typed_goto(ed, name);
     editor_message(ed, true, "no such command: '%.*s'", (int)name.len, (const char *)name.ptr);
     return CX_ERR_NOT_FOUND;

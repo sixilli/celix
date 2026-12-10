@@ -37,6 +37,12 @@ typedef struct ProcessOptions {
     isize arg_count;
     Str cwd; // the directory to run it in; empty for the editor's own
     bool with_input; // give it a standard input that process_write feeds
+    // On Windows, where a program is handed one command line and splits it
+    // itself, the arguments are joined by spaces exactly as they are, with
+    // no quoting: for a shell, which reads the rest of the line as its own
+    // command (`cmd /C dir "C:\x y"`). No effect elsewhere, where arguments
+    // arrive as a list. A batch file is always run so, as said above.
+    bool verbatim;
     // Any of these may be NULL. Output nobody asks for is thrown away.
     ProcessOutputFn on_stdout;
     ProcessOutputFn on_stderr;

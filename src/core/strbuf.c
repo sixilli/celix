@@ -14,6 +14,11 @@ void strbuf_clear(StrBuf *b) {
     b->len = 0;
 }
 
+void strbuf_truncate(StrBuf *b, isize len) {
+    ASSERT(len >= 0 && len <= b->len);
+    b->len = len;
+}
+
 static Status strbuf_reserve(StrBuf *b, isize extra) {
     if (extra > PTRDIFF_MAX - b->len) return CX_ERR_OVERFLOW;
     return array_reserve_raw(b->arena, &b->ptr, b->len, &b->cap, b->len + extra, 1);

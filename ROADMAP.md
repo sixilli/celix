@@ -53,9 +53,10 @@ Packages: `base/`, `mem/`, `core/`, `prof/`. Needs: nothing.
 - [x] `Str`, copy, concatenate, C-string conversion
 - [x] Path join, PATH-list iteration
 - [x] String builder (`StrBuf`) with formatted append
-- [ ] Str search, split, trim, prefix / suffix, case-insensitive compare
+- [x] Str search, trim, prefix / suffix, case-insensitive compare
+- [ ] Str split
 - [ ] Number parsing and formatting
-- [ ] Path: normalise, basename / dirname / extension, relative-to, `~` expansion
+- [x] Path: normalise, basename / dirname / extension, relative-to, `~` expansion
 - [x] UTF-8 decode, encode, validate
 - [x] Graphemes and display width (vendors utf8proc)
 
@@ -81,15 +82,15 @@ graphemes). This is the heart of the editor and everything else depends on it.
 - [ ] Rope: edit the leaf in place when nothing else shares the path
       (insert is ~1 to 4 microseconds today; this would cut it several-fold)
 - [x] Position conversions: byte to line, display column and back
-- [ ] Position conversions: UTF-16 column (for LSP)
+- [x] Position conversions: UTF-16 column (for LSP)
 - [ ] Column lookups that do not scan from the start of the line (needed
       for very long lines; today they cost time proportional to the column)
-- [ ] Line-ending handling (LF, CRLF) as a property of the document
+- [x] Line-ending handling (LF, CRLF) as a property of the document
 
 **Selections**
 - [x] Range (anchor, head) and its invariants
 - [x] Selection: ordered set of ranges with a primary; merge overlaps
-- [ ] Grapheme-aware cursor semantics (the cursor is a one-wide range)
+- [x] Grapheme-aware cursor semantics (the cursor is a one-wide range)
 
 **Transactions**
 - [x] Change set: retain / delete / insert, built from a list of edits
@@ -106,7 +107,9 @@ graphemes). This is the heart of the editor and everything else depends on it.
 - [x] Undo, redo (redo follows the branch last visited)
 - [x] Earlier / later by count and by time, across branches
 - [x] Commit points (what groups into one undo step; an editor-level policy)
-- [ ] Configurable memory limit; drop the oldest revisions past it
+- [x] A memory limit on the history (1 GB a document); the oldest revisions
+      are dropped past it
+- [ ] Configurable memory limit
 - [ ] Spill old revisions to an append-only log on disk; the same log gives
       persistent undo and crash recovery *(later)*
 
@@ -116,9 +119,9 @@ graphemes). This is the heart of the editor and everything else depends on it.
 - [ ] Sub-word motions (camelCase, snake_case parts)
 - [x] Find / till character, repeat
 - [x] Paragraph motions (`] p`, `[ p`)
-- [ ] Matching bracket
-- [ ] Text objects: word, paragraph, pairs, quotes
-- [ ] Surround: add, replace, delete
+- [x] Matching bracket
+- [x] Text objects: word, paragraph, pairs, quotes
+- [x] Surround: add, replace, delete
 
 **Text operations** (pure)
 - [x] A new line keeps the indentation of the one it came from, and goes
@@ -126,7 +129,7 @@ graphemes). This is the heart of the editor and everything else depends on it.
       or a number of spaces)
 - [x] Indentation detected from the file (`:indent-style` overrides it for
       a buffer)
-- [ ] Indentation set per language
+- [x] Indentation set per language
 - [x] Toggle line and block comments, with the tokens from
       `languages.toml`
 - [x] Join lines, change case, indent and unindent
@@ -165,10 +168,11 @@ Package: `editor/`. Needs: Text core. Turns key presses into transactions.
       hard-coded keys anywhere else
 - [x] Binding targets: command, typed command with arguments, command
       list, nested keymap (custom minor mode)
-- [ ] Binding targets: raw-key macro, plugin command
+- [x] Binding targets: raw-key macro
+- [ ] Binding targets: plugin command
 - [x] Merge user bindings over defaults key by key; unbinding (`no_op`)
 - [x] Per-context keymaps for UI components: prompt, picker
-- [ ] Per-context keymaps for the components to come (menu, popup)
+- [x] Per-context keymaps for the menu, popup, snippet and shell
 - [x] Diagnostics: unknown command, malformed key, wrong kind of value,
       sequence too long
 - [ ] Diagnostics: shadowed sequence, key the terminal cannot distinguish
@@ -178,7 +182,7 @@ Package: `editor/`. Needs: Text core. Turns key presses into transactions.
 - [x] Modes: normal, insert, select
 - [x] Goto minor mode (`g` prefix: line start / end, first non-blank, first
       and last line)
-- [ ] Minor modes: match, view, window, space
+- [x] Minor modes: match, view, window, space
 - [x] Counts
 - [ ] Sticky modes
 
@@ -204,13 +208,14 @@ Package: `editor/`. Needs: Text core. Turns key presses into transactions.
 - [x] Macros: record and replay, kept as text in a register
 - [ ] Macros and repeat: carry pasted text; let a macro replay another
       (needs a guard against one that replays itself)
-- [ ] Shell integration: pipe, filter, insert output, keep by exit status
+- [x] Shell integration: pipe, filter, insert output, keep by exit status
 
 **Navigation state**
 - [x] Jump list: record on search, go-to-line and buffer changes; `C-o`,
       `C-i`, `C-s`
+- [x] Jump list: a picker for it (`space j`)
 - [ ] Jump list: carry positions through later edits (today a jump into
-      changed text lands at the old offset); a picker for it
+      changed text lands at the old offset)
 - [ ] Marks *(later)*
 
 ---
@@ -231,13 +236,14 @@ Package: `editor/`, with pure parts in `core/`. Needs: Text core, Event loop.
 
 **Saving**
 - [x] Atomic write (temporary file and rename)
-- [ ] Preserve permissions and ownership across the rename; fallback when
+- [x] Preserve permissions and ownership across the rename; fallback when
       the rename is refused because another process has the file open
       (Windows)
 - [ ] Final-newline and trailing-whitespace options
-- [ ] Format on save (see Language servers)
+- [x] Format on save (see Language servers)
 - [ ] Auto-save *(later)*
-- [ ] Write through symlinks and to read-only files, with clear errors
+- [x] Read-only files refused with a clear error; `:w!` writes anyway
+- [ ] Write through symlinks
 
 **Document state**
 - [x] Document struct: rope, history, selections per view, path, language,
@@ -247,16 +253,17 @@ Package: `editor/`, with pure parts in `core/`. Needs: Text core, Event loop.
       several files on the command line
 - [x] File identity: one buffer per file however the path is spelled (asked
       of the file system, so case, links and relative paths are all covered)
-- [ ] Read-only buffers
+- [x] Read-only buffers
 - [ ] Open the files named on the command line after the first frame,
       except the one shown (each costs about 0.3 ms before it today)
-- [ ] Detect change on disk, reload, and conflict prompt
+- [x] Change on disk noticed when saving (`:w!` writes over it); `:reload`
+- [ ] Detect change on disk without saving, and a conflict prompt
 - [x] Language detection: file name, extension, shebang
 - [x] Indentation detection (tabs versus spaces, width)
 - [ ] `.editorconfig` support
 
 **Workspace**
-- [ ] Workspace root detection (VCS directory, marker files)
+- [x] Workspace root detection (VCS directory, marker files)
 - [ ] Recent files *(later)*
 
 ---
@@ -282,7 +289,7 @@ Package: `platform/` (vendors libuv). Needs: Foundation.
 - [ ] Watchdog thread: detect a stalled main loop and log the current context
 - [x] Child processes: spawn with an argument list, output streamed from
       both pipes, exit status, kill; killed at shutdown
-- [ ] Input to a child process (its standard input is closed today)
+- [x] Input to a child process
 - [x] The editor asks for a frame when background work changes something
 - [x] ThreadSanitizer run of the tests on Linux (`linux_check.sh tsan`)
 - [x] Killing a child ends everything it started (job object on Windows,
@@ -291,13 +298,14 @@ Package: `platform/` (vendors libuv). Needs: Foundation.
 - [ ] Children ended when the editor itself dies: Windows does this
       already (libuv keeps them in a job that goes with the process);
       elsewhere they are left running
-- [ ] Executable lookup honouring `PATHEXT`; safe launching of `.cmd` /
+- [x] Executable lookup honouring `PATHEXT`; safe launching of `.cmd` /
       `.bat` shims on Windows
 
 **System services**
 - [x] File system: read, write, replace, remove, identity; list, create and
       remove directories
-- [ ] File system: stat (size, times), rename, recursive create
+- [x] File system: stat (size, times), rename
+- [ ] File system: recursive create
 - [ ] File watching
 - [x] Clipboard: the Windows API; `pbcopy` on macOS (unverified); helper
       programs on Linux (`wl-clipboard`, `xclip`, `xsel`; verified with `xsel`)
@@ -323,7 +331,7 @@ about the editor: it turns bytes into input events and a cell grid into bytes.
 - [x] Restore the terminal on every exit path: crashes, failed assertions,
       kill signals, the window being closed
 - [x] Capability queries sent and their replies parsed
-- [ ] Capability detection: turn the replies (and the environment) into
+- [x] Capability detection: turn the replies (and the environment) into
       `TermCaps`: true colour, kitty keyboard, synchronised output
 
 **Input**
@@ -358,9 +366,10 @@ about the editor: it turns bytes into input events and a cell grid into bytes.
 - [x] Synchronised output brackets
 - [x] Enter / leave sequences: alternate screen, paste, focus, mouse,
       keyboard protocol
-- [ ] Cheaper output for long blank runs (erase to end of line)
+- [x] Cheaper output for long blank runs (erase to end of line)
 - [x] One write per frame to the real terminal
-- [ ] Wide and zero-width characters, ambiguous-width setting
+- [x] Wide and zero-width characters
+- [ ] Ambiguous-width setting
 
 ---
 
@@ -379,7 +388,7 @@ Terminal. Runs headless, so it is testable without a terminal.
 - [x] Horizontal scroll when wrap is off
 
 **Text decoration**
-- [ ] Style spans from several sources merged per line (syntax, selection,
+- [x] Style spans from several sources merged per line (syntax, selection,
       diagnostics, search matches)
 - [x] Selections and cursors, primary distinguished
 - [x] Cursor line (`cursorline`), rulers (`rulers`)
@@ -396,7 +405,7 @@ Terminal. Runs headless, so it is testable without a terminal.
 - [x] Status line: mode, file, modified, pending keys, language,
       position and line count; the path gives way when the row is short
 - [ ] Status line with configurable segments
-- [x] Buffer line (`bufferline`); a click on a name is still to come
+- [x] Buffer line (`bufferline`); a click on a name shows that buffer
 
 **Themes**
 - [x] Theme model: scope names to styles, set from `[theme]` in the
@@ -410,7 +419,8 @@ Terminal. Runs headless, so it is testable without a terminal.
 - [ ] A light built-in theme, and choosing by the terminal's background
 - [x] UI element styles there are today (text, background, selection,
       cursors, line numbers, status line, messages, picker)
-- [ ] UI element styles for what is still to come (popup, menu, ...)
+- [x] UI element styles for the popup, menu, info box, buffer line and
+      diagnostics
 - [ ] Underline styles and colours
 
 ---
@@ -433,19 +443,21 @@ description.
       on the command line
 
 **Components**
-- [ ] Prompt / command line
+- [x] Prompt / command line
 - [x] Picker: fuzzy filter over several words, scrolling list, matched
       letters picked out, its own keymap
 - [x] Picker: matching put off until the list is next needed, and narrowed
       from the previous matches when the query only grew
-- [ ] Picker: preview pane, columns, multi-select, items arriving while it
-      is open (async source), open in a split
-- [ ] Popup (anchored to cursor or centred), with scrolling and markdown-ish
-      text
-- [ ] Menu (completion style), with detail pane
+- [x] Picker: preview pane, items arriving while it is open, open in a
+      split
+- [ ] Picker: columns, multi-select
+- [x] Popup at the cursor, with scrolling and markdown-ish text
+- [ ] Popup: centred
+- [x] Menu (completion style), with detail pane
 - [x] Info box (which-key hints for pending keys), shown at once or after
       a configured delay, or not at all
-- [ ] Notifications and status messages
+- [x] Status messages, the last 64 kept (`:messages`)
+- [ ] Notifications
 - [ ] Confirm / choice dialog
 - [ ] Panel: persistent side or bottom region *(later)*
 
@@ -492,11 +504,13 @@ Package: `syntax/` (vendors tree-sitter). Needs: Text core, Jobs.
 **Queries**
 - [x] Highlights, mapped to theme scopes; `#eq?`, `#match?`, `#any-of?`
 - [x] Highlight colours from the configuration file's `[theme]`
-- [ ] Highlights of the visible lines kept between frames when neither the
+- [x] Highlights of the visible lines kept between frames when neither the
       tree nor the view has changed
 - [x] Text objects (function, class, parameter, comment, test), with a
       query for C written here
-- [ ] Text-object queries for the other languages
+- [x] Text-object queries for Go, Java, JavaScript, Lua, Python, Rust,
+      TypeScript and Zig
+- [ ] Text-object queries for the rest
 - [ ] Indentation
 - [ ] Locals (scopes, definitions, references)
 - [x] Query sources tracked with their licences (not Helix's query files)
@@ -520,32 +534,41 @@ Documents, UI components (popup, menu, picker).
 - [x] JSON-RPC framing and message parsing into a per-message arena (pure)
 - [x] Server lifecycle: spawn, initialise, shutdown, restart (`:lsp-restart`),
       crash reported with the server's last words
-- [ ] Automatic restart after a crash
+- [x] Automatic restart after a crash
 - [x] Capability negotiation, UTF-8 position encoding with UTF-16 fallback
 - [x] Document sync: open, incremental change, save, close
 - [x] Server per language and workspace, named in `languages.toml`;
       `celix --health` says which are installed
-- [ ] Settings for servers (initialisation options, `workspace/configuration`)
-- [ ] Language ids that differ from the language's name (`shellscript`,
+- [x] Settings for servers (initialisation options, `workspace/configuration`)
+- [x] Language ids that differ from the language's name (`shellscript`,
       `typescriptreact`)
 - [ ] Several servers per language
-- [ ] Request cancellation, timeouts, progress reporting
+- [x] Request cancellation, timeouts, progress reporting; restart after a
+      crash; `:lsp-log`
 
 **Features**
 - [x] Diagnostics: gutter, underline, status-line counts, message at the
       cursor, `] d` `[ d` `] D` `[ D`, picker (`space d`)
-- [ ] Diagnostics: inline text, code and related places, tags; for the
-      whole workspace
-- [ ] Completion, with resolve, documentation and auto-import edits
-- [ ] Hover, signature help
+- [x] Diagnostics: the server's code, tags, a picker over every open file
+      (`space D`)
+- [ ] Diagnostics: inline text, related places; for the whole workspace
+- [x] Completion, with resolve, documentation and auto-import edits (`C-x`,
+      and as you type)
+- [x] Hover (`space k`)
+- [x] Signature help (`A-s`, and on the server's trigger characters)
 - [x] Go to definition (`g d`)
 - [x] Go to declaration, type definition, implementation, references
       (`g D`, `g y`, `g i`, `g r`)
-- [ ] Document and workspace symbols
-- [ ] Rename, code actions, workspace edits (multi-file)
-- [ ] Formatting, range formatting, format on save
-- [ ] Inlay hints, document highlight
-- [ ] Snippets: parse and expand with tab stops
+- [x] Document and workspace symbols (`space s`, `space S`)
+- [x] Rename (`space r`), workspace edits (multi-file)
+- [x] Code actions (`space a`)
+- [x] Formatting (`:format`)
+- [x] Format on save
+- [x] Range formatting (`=`)
+- [x] Document highlight (`space h`)
+- [ ] Inlay hints
+- [x] Snippets: parsed, put in with the cursor at the first tab stop
+- [x] Snippets: moving between tab stops
 - [ ] Code lens, call hierarchy, semantic tokens *(later)*
 
 **Debugging**
@@ -581,13 +604,13 @@ components (picker, prompt), Jobs.
       the ignore files above the root; an option to show hidden files
 - [x] File picker fills as the walk goes on
 - [ ] File walker: with no limit; `core.excludesFile`
-- [ ] Workspace root detection, so that `space f` starts from the project
+- [x] Workspace root detection, so that `space f` starts from the project
       and `space F` from the current directory
 - [x] Global search through ripgrep, streamed into a picker (`space /`)
 - [x] Global search reads PCRE2 patterns when ripgrep's own engine cannot
 - [x] Global search: from the project or the current directory, literal
       (`-F`) and by glob (`-g`)
-- [ ] Global search: a preview of the match
+- [x] Global search: a preview of the match
 - [x] Workspace root: the nearest directory up with a version-control
       or `.celix` marker; `space f` lists from it, `space F` from the
       current directory
@@ -595,7 +618,7 @@ components (picker, prompt), Jobs.
       200,000 files
 - [x] Picker: matching in pieces of a few milliseconds between frames,
       dropped when the query changes; long lists sorted only at the top
-- [ ] File picker: files shown as they are found
+- [x] File picker: files shown as they are found
 - [ ] "ripgrep is not installed" popup driven by the health struct
 
 **Pickers built on the above**
@@ -603,7 +626,7 @@ components (picker, prompt), Jobs.
 - [x] Jump list (`space j`), commands (`space ?`), the last picker again
       (`space '`)
 - [ ] Registers
-- [ ] Symbols and diagnostics (with Language servers)
+- [x] Symbols and diagnostics (with Language servers)
 - [ ] Changed files (with Version control)
 - [ ] File explorer *(later)*
 
@@ -636,14 +659,15 @@ Packages: `core/` for parsing, `editor/` for applying. Needs: Foundation.
 
 **Schema**
 - [x] One table describing every setting (integers with a range, so far)
-- [ ] Setting types beyond integers; documentation strings; more settings
-      than `tab-width`
+- [x] Setting types beyond integers (booleans, choices, lists, text); more
+      settings than `tab-width`
+- [ ] Documentation strings in the schema table
 - [x] Keymaps per mode: rebinding, unbinding, sequences of any depth
       (see Editing model, Keymaps)
-- [ ] Keymaps per UI context
+- [x] Keymaps per UI context
 - [x] The theme, in `[theme]` of the configuration file
 - [ ] Theme selection by name, from theme files
-- [ ] Language and language-server settings
+- [x] Language and language-server settings
 - [ ] `[plugins] paths`
 
 **Runtime**
@@ -700,7 +724,7 @@ Package: `app/`. Needs: Documents.
 - [ ] `--log`, verbosity
 - [x] UTF-8 arguments on Windows
 - [x] `:quit` refuses with unsaved changes; `:quit!` does not
-- [ ] Write-all, quit-all
+- [x] Write-all, quit-all
 - [ ] Crash handling: restore the terminal, write a log, preserve unsaved
       text where possible
 - [ ] Session restore, swap files *(later)*
@@ -716,18 +740,19 @@ Cross-cutting. Needs: grows with everything else.
 - [x] Unit test runner, structural-rules check
 - [x] Headless editor harness: feed keys, assert on text, selections and the
       cell grid
-- [ ] Property tests for transactions (compose, invert, map)
+- [x] Property tests for transactions (compose, invert, map)
 - [ ] Fuzz targets for every parser (`fuzz/`): key input, TOML, JSON-RPC
       framing, UTF-8, snippets
 
 **Performance**
 - [x] Startup benchmark against the floor, micro-benchmarks, results log
-- [ ] Rope and transaction benchmarks on large files
+- [x] Rope benchmarks on a 4 MiB text
+- [ ] Transaction benchmarks on large files
 - [ ] Torture files, each a benchmark and a test that the UI stays
       responsive: a 10 MB single-line JSON file, a 1 GB log, a file of very
       long lines with wide characters, a deeply nested file, a file with
       100,000 selections
-- [ ] Frame-time benchmark through the headless harness
+- [x] Frame-time benchmark through the headless harness
 - [x] Startup benchmark with a configuration of ordinary size
 - [ ] Startup benchmark with a realistic plugin set
 
@@ -741,7 +766,7 @@ Cross-cutting. Needs: grows with everything else.
 - [ ] Third-party licence inventory
 
 **Release**
-- [ ] Choose the licence
+- [x] Choose the licence (Apache-2.0)
 - [ ] Packaging per platform, static binaries
 - [ ] User documentation: keymap reference, configuration, plugin API
 
@@ -749,7 +774,18 @@ Cross-cutting. Needs: grows with everything else.
 
 ## Helix keymap parity
 
-The default keymap is laid out as Helix's. This is what stands behind it.
+The goal is parity of features with Helix, not of keys (decided
+2026-12-09; see "Default keys" in the README). The default keymap is laid
+out as Helix's today. This is what stands behind it.
+
+- [ ] Regroup the `space` menu into named groups a key deeper (files,
+      search, code, buffers, windows, version control), keeping one or
+      two keys for what is used all day; every Helix feature stays
+      reachable, on a key that may differ
+- [ ] Group names for prefixes from the configuration, so that a regrouped
+      or user-made prefix is named in the which-key box
+- [ ] A table in the README of the keys that differ from Helix's, once any
+      do
 
 **Working:** `h j k l` and arrows; `w b e W B E`; `f t F T` and `A-.`;
 `G`, `home`, `end`, `pageup`, `pagedown`, `C-b C-f C-u C-d`; `g` followed by
@@ -769,7 +805,7 @@ movement keys.
 
 - [x] Selection shaping: `& A-_ A-( A-) A-J`
 - [x] Increment and decrement: `C-a C-x`
-- [ ] Shell: `| A-| ! A-! $`
+- [x] Shell: `| A-| ! A-! $`
 - [x] Text objects under `m a` and `m i`: words, paragraphs, pairs of
       brackets and quotes, the nearest pair; and from the syntax tree
       `f t a c T`, with `]` / `[` to move between those
@@ -777,16 +813,17 @@ movement keys.
 - [ ] Pairs found from the syntax tree, so that brackets and quotes in
       strings and comments are not counted
 - [x] Language server: `g d D y r i`, `space d`, `] d D` and `[ d D`
-- [ ] Language server: `=`, `space k s S D r a h`,
-      insert-mode `C-x`
+- [x] Language server: `space k s S r`, insert-mode `C-x`
+- [x] Language server: `=`, `space D a h`
 - [x] Files and pickers: `g f .`, `space j ' ?`
 - [ ] `g m`
 - [x] Comments: `C-c`, `space c C A-c`
-- [ ] Windows: `C-w`, `space w`
+- [x] Windows: `C-w`, `space w`
 - [ ] Version control: `] g G`, `[ g G`, `space g`
 - [x] Paragraphs and blank lines: `] p`, `[ p`, `] space`, `[ space`
 - [x] `z m`
-- [ ] The rest: `g w`, sticky view mode `Z`, debugging `space G`
+- [x] `g w`
+- [ ] The rest: sticky view mode `Z`, debugging `space G`
 
 **Known differences in behaviour** for keys that do work:
 
@@ -798,7 +835,6 @@ movement keys.
   stopped at.
 - `m m` matches brackets by counting characters, not by the syntax tree, so
   a bracket inside a string or comment is counted.
-- `>` indents with a tab; there is no per-language indentation yet.
 - `C` copies the selection to the next line that can hold it; a count is
   ignored.
 - With no trailing line break, the cursor can sit past the last character.

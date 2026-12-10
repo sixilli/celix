@@ -17,6 +17,9 @@ typedef struct StrBuf {
 void strbuf_init(StrBuf *b, Arena *a);
 // Forgets the contents and keeps the capacity.
 void strbuf_clear(StrBuf *b);
+// Forgets all but the first `len` bytes (0 <= len <= b->len), as when what was
+// appended since then is taken back.
+void strbuf_truncate(StrBuf *b, isize len);
 
 MUST_CHECK Status strbuf_append(StrBuf *b, Str s);
 MUST_CHECK Status strbuf_append_byte(StrBuf *b, u8 byte);

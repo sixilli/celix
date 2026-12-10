@@ -36,6 +36,29 @@ typedef struct DocumentSelection {
     struct DocumentSelection *next_parked;
 } DocumentSelection;
 
+// A stretch of a document's text, [from, to), that every change carries
+// along on its own: spans, unlike the ranges of a selection, may overlap,
+// nest and touch, and are never merged. Text put in at an end of a span stays
+// outside it, unless the span `grows`, when it goes inside it, as what is
+// typed at a placeholder becomes the placeholder. A span whose text is all
+// taken out is left empty where its text was.
+typedef struct DocumentSpan {
+    isize from;
+    isize to;
+    bool grows;
+} DocumentSpan;
+
+// Spans parked in a document (document_park_spans), whose owner keeps their
+// memory and may change `grows` while they are parked.
+typedef struct DocumentSpans {
+    DocumentSpan *items;
+    isize count;
+    struct DocumentSpans *next_parked;
+} DocumentSpans;
+
+// How many of a document's latest changes say where they began.
+#define DOCUMENT_CHANGES_KEPT 16
+
 typedef struct Document {
     RopePool *ropes;
     Rope text;
@@ -44,11 +67,15 @@ typedef struct Document {
     // back the selection recorded with the change into this one only.
     Selection selection;
     DocumentSelection *parked; // the other windows' selections, carried along
+    DocumentSpans *spans;      // spans parked here, carried along
     History history;
     // How many times the history has been dropped to make room for a new
     // step (document_commit). A revision index taken before a drop means
     // nothing after it, so whoever keeps one keeps this count beside it.
     isize history_drops;
+    // The text is only to be read (a log): document_apply refuses changes
+    // to it with CX_ERR_READ_ONLY. Set by whoever makes the document.
+    bool read_only;
     Str path;             // empty for a document with no file yet
     Str uri;              // path as a file: URI, in `meta`; empty until document_uri builds it
     isize saved_revision; // the revision that matches the file on disk; -1 if none
@@ -87,6 +114,12 @@ typedef struct Document {
     // What a language server has said is wrong with the text, carried
     // along with every change.
     Diagnostics diagnostics;
+    // How many times the text has changed, and where each of the latest
+    // DOCUMENT_CHANGES_KEPT changes began (change n at n % the count): for
+    // whoever keeps what it worked out of the text, to tell whether a
+    // change has reached it since (document_unchanged_before).
+    u64 changes;
+    isize change_from[DOCUMENT_CHANGES_KEPT];
     // The changes a language server has not been told of yet, composed
     // into one against `untold_base`, the text it was last told of.
     // Gathered only while `untold_tracking` is on (document_track_changes).
@@ -183,8 +216,14 @@ MUST_CHECK Status document_respell_path(Document *d, Str path);
 // holds the temporaries. A view into the document. `out` is empty on failure.
 MUST_CHECK Status document_uri(Document *d, Arena *scratch, Str *out);
 
-// Applies an edit. On failure the document is unchanged.
+// Applies an edit. On failure the document is unchanged; CX_ERR_READ_ONLY
+// if it is a read-only document and the edit changes the text.
 MUST_CHECK Status document_apply(Document *d, const Transaction *t);
+
+// How much of the text, from its start, is as it was when `changes` was
+// `since`: the first byte any change since then touched; the text's length
+// if there has been none; 0 if that is more changes ago than are kept.
+isize document_unchanged_before(const Document *d, u64 since);
 
 // Moves the cursors without changing the text. The selection must fit the
 // text; CX_ERR_INVALID_ARG otherwise.
@@ -203,6 +242,13 @@ MUST_CHECK Status document_unpark_selection(Document *d, DocumentSelection *s);
 void document_forget_selection(Document *d, DocumentSelection *s);
 // Gives back the memory of `s`, which is not parked. Safe on a zeroed one.
 void document_selection_destroy(DocumentSelection *s);
+
+// Carries the spans of `s`, which fit the text and are not parked anywhere,
+// through every change from now on (document_apply, undo and redo, reload)
+// until document_forget_spans.
+void document_park_spans(Document *d, DocumentSpans *s);
+// Stops carrying the spans of `s`, which are parked in `d`.
+void document_forget_spans(Document *d, DocumentSpans *s);
 
 // Ends the current undo step. Does nothing if there are no edits to record.
 // When the history is full, the steps before this one are dropped to make

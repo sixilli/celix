@@ -35,4 +35,10 @@ LspPosition lsp_position_at(Rope r, isize pos, LspEncoding encoding);
 // falls inside a character is the start of that character.
 isize lsp_position_offset(Rope r, LspPosition position, LspEncoding encoding);
 
+// The byte offset in `s`, a text of one line, at the distance `units` along
+// it; the end of `s` if that is past it, and the start of a character if it
+// falls inside one. For what a server counts along a string of its own
+// (the label of a signature).
+isize lsp_units_to_bytes(Str s, isize units, LspEncoding encoding);
+
 #endif

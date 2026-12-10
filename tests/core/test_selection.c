@@ -117,6 +117,9 @@ void test_selection(void) {
     CHECK(s.len == 1 && s.primary == 0 && range_eq(selection_primary(&s), range_point(42)));
     CHECK(selection_copy(&a, &s, &copy) == CX_OK);
     CHECK(copy.items != s.items && copy.len == 1 && range_eq(copy.items[0], s.items[0]));
+    CHECK(selection_eq(&s, &copy));
+    copy.items[0] = range_new(42, 43);
+    CHECK(!selection_eq(&s, &copy));
 
     // Validity is relative to the document length.
     CHECK(selection_is_valid(&s, 42));

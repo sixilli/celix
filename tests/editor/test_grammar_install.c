@@ -213,7 +213,7 @@ static void test_grammar_fetch(Loop *loop, Arena *a, Languages *languages) {
     Outcome o = {0};
     Str git, head = {0}, cwd = {0}, origin = {0};
     LanguageInfo info = {S_INIT("fetched"), S_INIT("ftd"), {0}, {0}, S_INIT("inner"), {0}, NULL, 0,
-                         {0}, {0}, {0}, {0}, {0}, {0}, {0}};
+                         {0}, {0}, {0}, {0}, {0}, {0}, {0}, 0, {0}, 0};
     Language *fetched;
 
     if (os_find_program(a, S("git" CX_EXE_SUFFIX), &git) != CX_OK) {
@@ -305,9 +305,9 @@ void test_grammar_install(void) {
     Arena a, loop_arena;
     Loop *loop = NULL;
     Err err = {0};
-    LanguageInfo tiny = {S_INIT("tiny"), S_INIT("tiny"), {0}, {0}, {0}, {0}, NULL, 0, {0}, {0}, {0}, {0}, {0}, {0}, {0}};
+    LanguageInfo tiny = {S_INIT("tiny"), S_INIT("tiny"), {0}, {0}, {0}, {0}, NULL, 0, {0}, {0}, {0}, {0}, {0}, {0}, {0}, 0, {0}, 0};
     LanguageInfo absent = {S_INIT("absent"), S_INIT("abs"), {0}, {0}, {0}, {0}, NULL, 0,
-                           {0}, {0}, {0}, {0}, {0}, {0}, {0}};
+                           {0}, {0}, {0}, {0}, {0}, {0}, {0}, 0, {0}, 0};
 
     CHECK(arena_init(&a, MB(64)) == CX_OK && arena_init(&loop_arena, MB(4)) == CX_OK);
     CHECK(loop_create(&loop_arena, &loop, &err) == CX_OK);

@@ -366,7 +366,7 @@ Status process_spawn(Loop *l, Arena *scratch, const ProcessOptions *o, Process *
     // No console window flashing up on Windows; no effect elsewhere.
     options.flags = UV_PROCESS_WINDOWS_HIDE;
     // The line for a batch file is quoted already, exactly as it must be.
-    if (verbatim) options.flags |= UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS;
+    if (verbatim || o->verbatim) options.flags |= UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS;
     process_tree_prepare(&options);
 
     // The process handle needs closing whether or not this works.

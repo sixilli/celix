@@ -143,6 +143,11 @@ bool changeset_last_change(const ChangeSet *cs, isize *out_from, isize *out_to) 
     return found;
 }
 
+isize changeset_first_change(const ChangeSet *cs) {
+    if (cs->len == 0) return cs->len_before;
+    return cs->items[0].kind == CHANGE_RETAIN ? cs->items[0].len : 0;
+}
+
 // ---------------------------------------------------------------------------
 // Apply, invert
 // ---------------------------------------------------------------------------

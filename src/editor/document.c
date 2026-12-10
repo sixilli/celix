@@ -1,5 +1,6 @@
 #include "editor/document.h"
 
+#include "core/num.h"
 #include "core/str.h"
 #include "core/strbuf.h"
 #include "core/text.h"
@@ -54,6 +55,22 @@ void document_destroy(Document *d) {
     arena_destroy(&d->pending_arena[1]);
     arena_destroy(&d->pending_before_arena);
     *d = (Document){0};
+}
+
+// Records a change to the text that began at `from` (document_unchanged_before).
+static void count_change(Document *d, isize from) {
+    d->change_from[d->changes % DOCUMENT_CHANGES_KEPT] = from;
+    d->changes++;
+}
+
+isize document_unchanged_before(const Document *d, u64 since) {
+    isize from = d->text.len;
+    u64 n;
+    if (d->changes - since > DOCUMENT_CHANGES_KEPT) return 0;
+    for (n = since; n < d->changes; n++) {
+        from = num_min(from, d->change_from[n % DOCUMENT_CHANGES_KEPT]);
+    }
+    return from;
 }
 
 Status document_load(Document *d, Arena *scratch, Str path, i64 now_ms, Err *err) {
@@ -117,6 +134,7 @@ Status document_load(Document *d, Arena *scratch, Str path, i64 now_ms, Err *err
     }
     rope_release(&d->text);
     d->text = text;
+    count_change(d, 0);
     d->language_detected_known = false;
     d->indent_known = text_detect_indent(text, &d->indent);
     d->line_ending = text_detect_line_ending(text, TEXT_LINE_ENDING_NATIVE);
@@ -221,6 +239,7 @@ void document_untrack_changes(Document *d) {
 // changes a language server is still to be told of. `d->text` is still
 // the text from before the change. Nothing here can fail the edit.
 static void note_change(Document *d, const ChangeSet *changes) {
+    count_change(d, changeset_first_change(changes));
     syntax_edit(&d->syntax, d->text, changes);
     diagnostics_map(&d->diagnostics, changes);
     if (d->untold_tracking && !d->untold_lost) {
@@ -267,13 +286,26 @@ static Status map_parked(Document *d, const ChangeSet *changes) {
     return CX_OK;
 }
 
-// Makes each parked selection's `mapped` (map_parked) its selection.
-static void adopt_parked(Document *d) {
+// Makes each parked selection's `mapped` (map_parked) its selection, and
+// carries the parked spans through `changes`, which cannot fail.
+static void adopt_parked(Document *d, const ChangeSet *changes) {
     DocumentSelection *s;
+    DocumentSpans *spans;
+    isize i;
     for (s = d->parked; s; s = s->next_parked) {
         s->slot = 1 - s->slot;
         s->selection = s->mapped;
         s->mapped = (Selection){0};
+    }
+    for (spans = d->spans; spans; spans = spans->next_parked) {
+        for (i = 0; i < spans->count; i++) {
+            DocumentSpan *span = &spans->items[i];
+            span->from =
+                changeset_map_pos(changes, span->from, span->grows ? ASSOC_BEFORE : ASSOC_AFTER);
+            span->to =
+                changeset_map_pos(changes, span->to, span->grows ? ASSOC_AFTER : ASSOC_BEFORE);
+            if (span->to < span->from) span->to = span->from;
+        }
     }
 }
 
@@ -286,6 +318,7 @@ Status document_apply(Document *d, const Transaction *t) {
     Arena *pending_idle = &d->pending_arena[1 - d->pending_slot];
     Status st;
 
+    if (d->read_only && changes_text) return CX_ERR_READ_ONLY;
     st = transaction_apply(idle_selection_arena(d), t, d->text, &d->selection, &next, &selection);
     if (st != CX_OK) return st;
 
@@ -317,7 +350,7 @@ Status document_apply(Document *d, const Transaction *t) {
         d->pending = merged;
         d->pending_slot = 1 - d->pending_slot;
         note_change(d, &t->changes);
-        adopt_parked(d);
+        adopt_parked(d, &t->changes);
     }
 
     rope_release(&d->text);
@@ -365,6 +398,26 @@ void document_selection_destroy(DocumentSelection *s) {
     if (s->arena[0].base) arena_destroy(&s->arena[0]);
     if (s->arena[1].base) arena_destroy(&s->arena[1]);
     *s = (DocumentSelection){0};
+}
+
+void document_park_spans(Document *d, DocumentSpans *s) {
+    isize i;
+    for (i = 0; i < s->count; i++) {
+        ASSERT(s->items[i].from >= 0 && s->items[i].from <= s->items[i].to &&
+               s->items[i].to <= d->text.len);
+    }
+    s->next_parked = d->spans;
+    d->spans = s;
+}
+
+void document_forget_spans(Document *d, DocumentSpans *s) {
+    DocumentSpans **link = &d->spans;
+    while (*link != s) {
+        ASSERT(*link); // `s` is parked here
+        link = &(*link)->next_parked;
+    }
+    *link = s->next_parked;
+    s->next_parked = NULL;
 }
 
 // A history with no room left for the step is dropped and started again
@@ -427,7 +480,7 @@ static Status move_to(Document *d, Arena *scratch, isize target) {
     if (st == CX_OK) {
         history_move_to(&d->history, target);
         note_change(d, &changes);
-        adopt_parked(d);
+        adopt_parked(d, &changes);
         rope_release(&d->text);
         d->text = next;
         adopt_selection(d, selection);

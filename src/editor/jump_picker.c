@@ -28,11 +28,23 @@ static Status go_to_jump(Editor *ed, const PickerItem *item) {
     return editor_select(ed, &where, 1, 0);
 }
 
+// The buffer of a jump and the line of its place; nowhere if it has closed.
+static Status place_of_jump(Editor *ed, const PickerItem *item, PickerPlace *out) {
+    const Buffer *b = editor_buffer_by_id(ed, (i32)((u64)item->data >> 32));
+    isize pos = (isize)((u64)item->data & UINT32_MAX);
+    *out = (PickerPlace){0, {0}, -1};
+    if (!b) return CX_OK;
+    out->buffer_id = b->id;
+    out->line = rope_byte_to_line(b->doc.text, pos < b->doc.text.len ? pos : b->doc.text.len);
+    return CX_OK;
+}
+
 Status jump_picker_open(Editor *ed) {
     const Jumps *jumps = &ed->window->jumps;
     isize i, k;
 
     TRY(picker_begin(&ed->picker, "Jumps", go_to_jump));
+    ed->picker.place = place_of_jump;
     for (i = jumps->len - 1; i >= 0; i--) {
         const Jump *jump = &jumps->items[i];
         const Buffer *b = editor_buffer_by_id(ed, jump->buffer_id);

@@ -25,6 +25,7 @@
 #include "editor/jump_picker.h"
 #include "editor/palette.h"
 #include "editor/search.h"
+#include "editor/shell.h"
 #include "editor/workspace.h"
 #include "platform/clipboard.h"
 #include "platform/file.h"
@@ -197,7 +198,8 @@ static isize target_line_number(Editor *ed, Rope text, isize c) {
 
 // The column given as a count, on the cursor's line.
 static isize target_column(Editor *ed, Rope text, isize c) {
-    return text_at_column(text, text_line_start(text, c), count_or_one(ed) - 1, ed->tab_width);
+    return text_at_column(text, text_line_start(text, c), count_or_one(ed) - 1,
+                          editor_tab_width(ed));
 }
 
 // The rows of text in the window being edited.
@@ -207,30 +209,34 @@ static i32 window_rows(const Editor *ed) {
 
 // The start of the row `offset` rows from the top of the window, or of the text's last row if
 // the text ends sooner; a negative `offset` counts from the bottom of the window.
-static isize window_row_start(Editor *ed, Rope text, isize offset) {
-    return view_row_start(ed->view, text, offset < 0 ? window_rows(ed) + offset : offset,
-                          editor_window_area(ed, ed->window).width, ed->tab_width, ed->soft_wrap);
+static isize window_row_start(Editor *ed, isize offset) {
+    return view_row_start(ed->view, ed->doc, offset < 0 ? window_rows(ed) + offset : offset,
+                          editor_window_area(ed, ed->window).width, editor_tab_width(ed),
+                          ed->soft_wrap);
 }
 
 static isize target_window_top(Editor *ed, Rope text, isize c) {
+    (void)text;
     (void)c;
     // As near the top as the cursor may be without the view scrolling.
-    if (window_row_start(ed, text, 0) == 0) return 0;
-    return window_row_start(ed, text, view_margin(window_rows(ed), ed->scrolloff));
+    if (window_row_start(ed, 0) == 0) return 0;
+    return window_row_start(ed, view_margin(window_rows(ed), ed->scrolloff));
 }
 
 static isize target_window_center(Editor *ed, Rope text, isize c) {
+    (void)text;
     (void)c;
-    return window_row_start(ed, text, window_rows(ed) / 2);
+    return window_row_start(ed, window_rows(ed) / 2);
 }
 
 static isize target_window_bottom(Editor *ed, Rope text, isize c) {
+    (void)text;
     (void)c;
     // As near the bottom as the cursor may be without the view scrolling.
-    if (window_row_start(ed, text, -1) == window_row_start(ed, text, window_rows(ed))) {
-        return window_row_start(ed, text, -1);
+    if (window_row_start(ed, -1) == window_row_start(ed, window_rows(ed))) {
+        return window_row_start(ed, -1);
     }
-    return window_row_start(ed, text, -1 - view_margin(window_rows(ed), ed->scrolloff));
+    return window_row_start(ed, -1 - view_margin(window_rows(ed), ed->scrolloff));
 }
 
 static Status cmd_move_left(Editor *ed) { return move_cursors(ed, target_left); }
@@ -276,9 +282,11 @@ static Range lines_range(Editor *ed, Rope text, Range r, const void *arg) {
     const LinesArg *by = arg;
     isize c = ed->mode == MODE_INSERT ? r.head : cursor_pos(text, r);
     isize goal = ed->goals_live ? r.goal : -1;
-    isize target = by->rows        ? wrap_move(text, c, by->lines, by->width, ed->tab_width, &goal)
-                   : by->lines >= 0 ? motion_down(text, c, by->lines, ed->tab_width, &goal)
-                                    : motion_up(text, c, -by->lines, ed->tab_width, &goal);
+    i32 tab_width = editor_tab_width(ed);
+    isize target = by->rows ? view_wrap_move(ed->view, ed->doc, c, by->lines, by->width, tab_width,
+                                             &goal)
+                   : by->lines >= 0 ? motion_down(text, c, by->lines, tab_width, &goal)
+                                    : motion_up(text, c, -by->lines, tab_width, &goal);
     Range moved = ed->mode == MODE_INSERT ? range_point(target)
                                           : cursor_move(text, r, target, extending(ed));
     moved.goal = goal;
@@ -507,18 +515,104 @@ static Status cmd_repeat_last_motion(Editor *ed) {
     return map_ranges(ed, find_range, NULL);
 }
 
+// --- Jump to a word by its label: g w ------------------------------------------
+
+// The most words of the window looked at for labels, nearest the cursor
+// first among those; a window of text that is nothing but words has fewer.
+#define GOTO_WORD_CANDIDATES_MAX 16384
+
+// The second key of a label: the cursor goes to the word it names, which
+// becomes the selection (in select mode the selection reaches to it), and
+// the place left is a jump. Any other key cancels.
+static Status goto_word_second_key(Editor *ed, Key key) {
+    u32 ch = key_as_char(key);
+    Rope text = ed->doc->text;
+    Range primary = selection_primary(&ed->doc->selection), r;
+    isize pos, end;
+    if (ch == 0 || ch >= 0x80 ||
+        !jump_label_find(ed->jump_labels, ed->jump_label_count, ed->jump_label_first, (u8)ch,
+                         &pos)) {
+        return CX_OK;
+    }
+    end = motion_word_end(text, pos, false);
+    TRY(editor_record_jump(ed));
+    if (extending(ed)) {
+        isize target = pos > cursor_pos(text, primary) ? text_prev_grapheme(text, end) : pos;
+        r = cursor_move(text, primary, target, true);
+    } else {
+        r = range_new(pos, end);
+    }
+    return editor_select(ed, &r, 1, 0);
+}
+
+// The first key of a label: only the labels that begin with it stay. Any
+// key that begins none cancels.
+static Status goto_word_first_key(Editor *ed, Key key) {
+    u32 ch = key_as_char(key);
+    if (ch == 0 || ch >= 0x80) return CX_OK;
+    ed->jump_label_count = jump_label_keep_first(ed->jump_labels, ed->jump_label_count, (u8)ch);
+    if (ed->jump_label_count == 0) return CX_OK;
+    ed->jump_label_first = (u8)ch;
+    ed->next_key = goto_word_second_key;
+    return CX_OK;
+}
+
+bool command_awaits_jump_label(const Editor *ed) {
+    return ed->next_key == goto_word_first_key || ed->next_key == goto_word_second_key;
+}
+
+// Labels the words that begin in the window being edited, nearest the cursor
+// first, and waits for the two keys of one.
+static Status cmd_goto_word(Editor *ed) {
+    Rope text = ed->doc->text;
+    LayoutRect area = editor_window_area(ed, ed->window);
+    i32 tab_width = editor_tab_width(ed);
+    isize *starts = ARENA_ARRAY(ed->scratch, isize, GOTO_WORD_CANDIDATES_MAX);
+    isize from, to, count, kept = 0, i;
+    if (!starts) return CX_ERR_OOM;
+    view_visible_range(ed->view, ed->doc, area.width, area.height, tab_width, ed->soft_wrap, &from,
+                       &to);
+    count = motion_word_starts(text, from, to, false, starts, GOTO_WORD_CANDIDATES_MAX);
+    for (i = 0; i < count; i++) {
+        isize first = text_next_grapheme(text, starts[i]);
+        if (motion_word_end(text, starts[i], false) > first ||
+            text_cluster_columns(text, starts[i], first, 0, tab_width) >= 2) {
+            starts[kept++] = starts[i];
+        }
+    }
+    ed->jump_label_count =
+        jump_label_assign(starts, kept, cursor_pos(text, selection_primary(&ed->doc->selection)),
+                          ed->jump_label_alphabet, ed->jump_labels);
+    if (ed->jump_label_count == 0) {
+        editor_message(ed, false, "No word on screen to jump to");
+        return CX_OK;
+    }
+    ed->next_key = goto_word_first_key;
+    return CX_OK;
+}
+
 // --- Matching bracket ---------------------------------------------------------
 
+static bool bracket_in_literal(void *syntax, isize pos) {
+    return syntax_in_literal(syntax, pos);
+}
+
 // The partner of the bracket under the cursor; off a bracket, the closing one of the
-// innermost pair around it. The cursor stays where it is if there is none.
+// innermost pair around it. The cursor stays where it is if there is none. With a
+// syntax tree that is up to date, a bracket in a string or a comment is not counted
+// (and one in code is not counted from inside a string); without, every bracket is.
 static isize target_matching_bracket(Editor *ed, Rope text, isize c) {
     isize partner, pair_from, pair_to;
     u32 open, close;
-    (void)ed;
+    Syntax *syntax = &ed->doc->syntax;
+    TextObjectSkip skip = syntax_is_current(syntax) ? bracket_in_literal : NULL;
     if (c >= text.len) return c;
-    if (textobject_matching_bracket(text, c, 0, text.len, &partner)) return partner;
+    if (textobject_matching_bracket_skipping(text, c, 0, text.len, skip, syntax, &partner)) {
+        return partner;
+    }
     if (textobject_delimiters(rope_byte_at(text, c), &open, &close) && open != close) return c;
-    if (textobject_any_pair(text, c, text_next_grapheme(text, c), true, &pair_from, &pair_to)) {
+    if (textobject_any_pair(text, c, text_next_grapheme(text, c), true, skip, syntax, &pair_from,
+                            &pair_to)) {
         return pair_to - 1;
     }
     return c;
@@ -532,8 +626,8 @@ static Status cmd_match_brackets(Editor *ed) { return move_cursors(ed, target_ma
 
 // Scrolls the view by `lines` rows and takes the cursors along.
 static Status page(Editor *ed, isize lines) {
-    view_scroll(ed->view, ed->doc->text, lines, editor_window_area(ed, ed->window).width,
-                ed->tab_width, ed->soft_wrap);
+    view_scroll(ed->view, ed->doc, lines, editor_window_area(ed, ed->window).width,
+                editor_tab_width(ed), ed->soft_wrap);
     return move_vertically(ed, screen_rows(ed, lines));
 }
 
@@ -559,8 +653,8 @@ static isize primary_cursor(const Editor *ed) {
 
 // Scrolls the view so that the primary cursor is `row` rows from its top.
 static Status align_view(Editor *ed, isize row) {
-    view_align(ed->view, ed->doc->text, primary_cursor(ed), row,
-               editor_window_area(ed, ed->window).width, ed->tab_width, ed->soft_wrap);
+    view_align(ed->view, ed->doc, primary_cursor(ed), row,
+               editor_window_area(ed, ed->window).width, editor_tab_width(ed), ed->soft_wrap);
     return CX_OK;
 }
 
@@ -571,7 +665,7 @@ static Status cmd_align_view_bottom(Editor *ed) { return align_view(ed, window_r
 static Status cmd_align_view_middle(Editor *ed) {
     Rope text = ed->doc->text;
     view_center_column(ed->view, text, cursor_pos(text, selection_primary(&ed->doc->selection)),
-                       editor_window_area(ed, ed->window).width, ed->tab_width);
+                       editor_window_area(ed, ed->window).width, editor_tab_width(ed));
     return CX_OK;
 }
 
@@ -581,14 +675,14 @@ static Status cmd_align_view_middle(Editor *ed) {
 // rows are screen rows.
 static Status scroll_view(Editor *ed, isize lines) {
     Rope text = ed->doc->text;
-    i32 width = editor_window_area(ed, ed->window).width;
+    i32 width = editor_window_area(ed, ed->window).width, tab_width = editor_tab_width(ed);
     isize height = window_rows(ed), margin = view_margin(window_rows(ed), ed->scrolloff), row;
     LinesArg by = screen_rows(ed, 0);
-    view_scroll(ed->view, text, lines, width, ed->tab_width, ed->soft_wrap);
-    row = view_row_of(ed->view, text, primary_cursor(ed), text.len + 1, width, ed->tab_width,
+    view_scroll(ed->view, ed->doc, lines, width, tab_width, ed->soft_wrap);
+    row = view_row_of(ed->view, ed->doc, primary_cursor(ed), text.len + 1, width, tab_width,
                       ed->soft_wrap);
-    if (row < margin && window_row_start(ed, text, 0) > 0) by.lines = margin - row;
-    if (row >= 0 && view_row_of(ed->view, text, text.len, row + margin, width, ed->tab_width,
+    if (row < margin && window_row_start(ed, 0) > 0) by.lines = margin - row;
+    if (row >= 0 && view_row_of(ed->view, ed->doc, text.len, row + margin, width, tab_width,
                                 ed->soft_wrap) > height - 1) {
         by.lines = height - 1 - margin - row;
     }
@@ -774,7 +868,7 @@ static Status cmd_align_selections(Editor *ed) {
             editor_message(ed, true, "Only selections within one line can be aligned");
             return CX_OK;
         }
-        column[i] = text_column_at(text, range_from(r), ed->tab_width);
+        column[i] = text_column_at(text, range_from(r), editor_tab_width(ed));
         place[i] = i > 0 && line[i - 1] == line[i] ? place[i - 1] + 1 : 0;
         places = num_max(places, place[i] + 1);
     }
@@ -853,7 +947,7 @@ static Status copy_selection_on_line(Editor *ed, isize direction) {
     const Selection *sel = &ed->doc->selection;
     Rope text = ed->doc->text;
     ARRAY_OF(Range) out = {0};
-    isize i, primary = sel->primary, tab = ed->tab_width;
+    isize i, primary = sel->primary, tab = editor_tab_width(ed);
 
     for (i = 0; i < sel->len; i++) {
         Range r = sel->items[i];
@@ -965,6 +1059,12 @@ static Status open_prompt(Editor *ed, PromptKind kind) {
     return prompt_kind_previews(kind) ? search_prompt_begin(ed) : CX_OK;
 }
 
+Status command_open_prompt(Editor *ed, PromptKind kind, Str text) {
+    TRY(open_prompt(ed, kind));
+    editor_input_insert(ed, text);
+    return CX_OK;
+}
+
 static Status cmd_command_mode(Editor *ed) { return open_prompt(ed, PROMPT_COMMAND); }
 static Status cmd_search(Editor *ed) { return open_prompt(ed, PROMPT_SEARCH); }
 static Status cmd_rsearch(Editor *ed) { return open_prompt(ed, PROMPT_SEARCH_BACKWARD); }
@@ -976,6 +1076,11 @@ static Status cmd_global_search(Editor *ed) { return open_prompt(ed, PROMPT_GLOB
 static Status cmd_global_search_in_current_directory(Editor *ed) {
     return open_prompt(ed, PROMPT_GLOBAL_SEARCH_HERE);
 }
+static Status cmd_shell_pipe(Editor *ed) { return open_prompt(ed, PROMPT_SHELL_PIPE); }
+static Status cmd_shell_pipe_to(Editor *ed) { return open_prompt(ed, PROMPT_SHELL_PIPE_TO); }
+static Status cmd_shell_insert_output(Editor *ed) { return open_prompt(ed, PROMPT_SHELL_INSERT_OUTPUT); }
+static Status cmd_shell_append_output(Editor *ed) { return open_prompt(ed, PROMPT_SHELL_APPEND_OUTPUT); }
+static Status cmd_shell_keep_pipe(Editor *ed) { return open_prompt(ed, PROMPT_SHELL_KEEP); }
 
 // Starts the global search typed as `line`, in the project that holds the
 // current directory, or in the current directory itself if `here`. A line
@@ -1007,6 +1112,12 @@ static Status cmd_prompt_accept(Editor *ed) {
     case PROMPT_GLOBAL_SEARCH:
     case PROMPT_GLOBAL_SEARCH_HERE:
         return accept_global_search(ed, line, ed->prompt_kind == PROMPT_GLOBAL_SEARCH_HERE);
+    case PROMPT_RENAME: return language_servers_rename(ed, line);
+    case PROMPT_SHELL_PIPE: return shell_run(ed, SHELL_REPLACE, line);
+    case PROMPT_SHELL_PIPE_TO: return shell_run(ed, SHELL_IGNORE, line);
+    case PROMPT_SHELL_INSERT_OUTPUT: return shell_run(ed, SHELL_INSERT, line);
+    case PROMPT_SHELL_APPEND_OUTPUT: return shell_run(ed, SHELL_APPEND, line);
+    case PROMPT_SHELL_KEEP: return shell_run(ed, SHELL_KEEP, line);
     case PROMPT_SEARCH:
     case PROMPT_SEARCH_BACKWARD:
     case PROMPT_SELECT:
@@ -2020,7 +2131,7 @@ Status command_reflow_selections(Editor *ed, isize width) {
     for (i = 0; i < count; i++) {
         Str old;
         TRY(rope_slice(ed->scratch, text, edits[i].from, edits[i].to, &old));
-        TRY(reflow_text(ed->scratch, old, width, ed->tab_width,
+        TRY(reflow_text(ed->scratch, old, width, editor_tab_width(ed),
                         text_line_ending_str(ed->doc->line_ending), &edits[i].text));
     }
     return apply_edits_reselect(ed, edits, count, num_min(sel->primary, count - 1));
@@ -2481,7 +2592,7 @@ static Status surround_change(Editor *ed, u32 ch, const Surround *with) {
     }
     for (i = 0; i < sel->len; i++) {
         isize from = range_from(sel->items[i]), to = range_to(sel->items[i]);
-        bool found = ch == 'm' ? textobject_any_pair(text, from, to, true, &from, &to)
+        bool found = ch == 'm' ? textobject_any_pair(text, from, to, true, NULL, NULL, &from, &to)
                                : textobject_pair(text, from, to, open, close, true, &from, &to);
         if (!found) continue;
         marks[count++] = (SurroundMark){from, false};
@@ -2602,7 +2713,9 @@ static Range range_plain_object(Editor *ed, Rope text, Range r, const void *arg)
     case 'w': found = textobject_word(text, pos, false, !ask->inside, &from, &to); break;
     case 'W': found = textobject_word(text, pos, true, !ask->inside, &from, &to); break;
     case 'p': found = textobject_paragraph(text, pos, !ask->inside, &from, &to); break;
-    case 'm': found = textobject_any_pair(text, from, to, !ask->inside, &from, &to); break;
+    case 'm':
+        found = textobject_any_pair(text, from, to, !ask->inside, NULL, NULL, &from, &to);
+        break;
     default:
         found = textobject_delimiters(ask->key, &open, &close) &&
                 textobject_pair(text, from, to, open, close, !ask->inside, &from, &to);
@@ -2614,7 +2727,7 @@ static Range range_plain_object(Editor *ed, Rope text, Range r, const void *arg)
         from > 0 && to < text.len) {
         isize wide_from = from - 1, wide_to = to + 1;
         if (ask->key == 'm') {
-            found = textobject_any_pair(text, wide_from, wide_to, true, &from, &to);
+            found = textobject_any_pair(text, wide_from, wide_to, true, NULL, NULL, &from, &to);
         } else if (textobject_delimiters(ask->key, &open, &close)) {
             found = textobject_pair(text, wide_from, wide_to, open, close, true, &from, &to);
         }
@@ -2699,13 +2812,14 @@ static Status cmd_goto_prev_test(Editor *ed) { return goto_object(ed, LANGUAGE_O
 // Diagnostics and language servers
 // ---------------------------------------------------------------------------
 
-// Selects what a diagnostic is about (its first character, if it is about
-// none) as the only selection, having recorded where the cursor was.
-static Status select_diagnostic(Editor *ed, const Diagnostic *said) {
-    Rope text = ed->doc->text;
+// Selects what a diagnostic of the document of `b` is about (its first
+// character, if it is about none) as the only selection, having recorded
+// where the cursor was and shown `b` if it was not.
+static Status select_diagnostic(Editor *ed, Buffer *b, const Diagnostic *said) {
     Range where = said->to > said->from ? range_new(said->from, said->to) : range_point(said->from);
     TRY(editor_record_jump(ed));
-    where = cursor_widen(text, where);
+    TRY(editor_show_buffer(ed, b));
+    where = cursor_widen(ed->doc->text, where);
     return editor_select(ed, &where, 1, 0);
 }
 
@@ -2722,7 +2836,7 @@ static Status goto_diagnostic(Editor *ed, bool backward) {
         said = diagnostics_next(list, at, backward);
         at = said->from;
     } while (--n > 0);
-    return select_diagnostic(ed, said);
+    return select_diagnostic(ed, ed->buffer, said);
 }
 
 static Status cmd_goto_next_diagnostic(Editor *ed) { return goto_diagnostic(ed, false); }
@@ -2734,7 +2848,7 @@ static Status goto_diagnostic_end(Editor *ed, bool last) {
         editor_message(ed, false, "Nothing is said to be wrong with this file");
         return CX_OK;
     }
-    return select_diagnostic(ed, &list->items[last ? list->count - 1 : 0]);
+    return select_diagnostic(ed, ed->buffer, &list->items[last ? list->count - 1 : 0]);
 }
 
 static Status cmd_goto_first_diagnostic(Editor *ed) { return goto_diagnostic_end(ed, false); }
@@ -2756,38 +2870,83 @@ static Status cmd_goto_reference(Editor *ed) {
     return language_servers_goto(ed, LSP_LOCATION_REFERENCES);
 }
 
+// An item of a picker of diagnostics holds the id of its buffer above, and
+// below the byte offset its diagnostic starts at, clamped to what 32 bits
+// hold; not its place in the list, which a new list from the server may have
+// replaced while the picker was open. The first diagnostic starting there is
+// chosen, or, if there is none now, the place itself.
 static Status accept_diagnostic(Editor *ed, const PickerItem *item) {
-    const Diagnostics *list = &ed->doc->diagnostics;
-    // A new list may have come while the picker was open.
-    if (item->data < 0 || item->data >= list->count) return CX_OK;
-    return select_diagnostic(ed, &list->items[item->data]);
+    Buffer *b = editor_buffer_by_id(ed, (i32)((u64)item->data >> 32));
+    const Diagnostics *list;
+    Diagnostic place = {.severity = DIAGNOSTIC_ERROR};
+    isize at, i;
+    if (!b) {
+        editor_message(ed, true, "That buffer has been closed");
+        return CX_OK;
+    }
+    list = &b->doc.diagnostics;
+    at = num_min((isize)((u64)item->data & UINT32_MAX), b->doc.text.len);
+    for (i = 0; i < list->count; i++) {
+        if (list->items[i].from == at) return select_diagnostic(ed, b, &list->items[i]);
+    }
+    place.from = place.to = at;
+    return select_diagnostic(ed, b, &place);
 }
 
-// Every diagnostic of the document, in a picker: "line:column severity
-// message".
-static Status cmd_diagnostics_picker(Editor *ed) {
+static Status place_of_diagnostic(Editor *ed, const PickerItem *item, PickerPlace *out) {
+    const Buffer *b = editor_buffer_by_id(ed, (i32)((u64)item->data >> 32));
+    isize at = (isize)((u64)item->data & UINT32_MAX);
+    *out = (PickerPlace){0, {0}, -1};
+    if (!b) return CX_OK;
+    out->buffer_id = b->id;
+    out->line = rope_byte_to_line(b->doc.text, num_min(at, b->doc.text.len));
+    return CX_OK;
+}
+
+// The diagnostics of the document being edited in a picker, "line:column
+// severity message"; or with `every`, those of every open document, each
+// item after its file's name and a colon.
+static Status open_diagnostics_picker(Editor *ed, bool every) {
     static const char *const KIND[DIAGNOSTIC_SEVERITY_COUNT] = {"error", "warning", "info", "hint"};
-    const Diagnostics *list = &ed->doc->diagnostics;
-    Rope text = ed->doc->text;
     StrBuf line;
-    isize i, k;
-    TRY(picker_begin(&ed->picker, "Diagnostics", accept_diagnostic));
+    isize n, i, k;
+    TRY(picker_begin(&ed->picker, every ? "Workspace diagnostics" : "Diagnostics",
+                     accept_diagnostic));
+    ed->picker.place = place_of_diagnostic;
     strbuf_init(&line, ed->scratch);
-    for (i = 0; i < list->count; i++) {
-        const Diagnostic *said = &list->items[i];
-        isize row = rope_byte_to_line(text, said->from);
-        strbuf_clear(&line);
-        TRY(strbuf_appendf(&line, "%d:%d %s ", (int)row + 1,
-                           (int)(said->from - rope_line_to_byte(text, row)) + 1,
-                           KIND[said->severity]));
-        // One line: the message's own line breaks become spaces.
-        for (k = 0; k < said->message.len; k++) {
-            u8 c = said->message.ptr[k];
-            TRY(strbuf_append_byte(&line, c < ' ' ? (u8)' ' : c));
+    for (n = 0; n < ed->buffer_count; n++) {
+        const Buffer *b = ed->buffers[n];
+        const Diagnostics *list = &b->doc.diagnostics;
+        Rope text = b->doc.text;
+        Str name = editor_display_path(ed, editor_buffer_name(b));
+        if (!every && b != ed->buffer) continue;
+        for (i = 0; i < list->count; i++) {
+            const Diagnostic *said = &list->items[i];
+            isize row = rope_byte_to_line(text, said->from);
+            isize at = num_min(said->from, (isize)UINT32_MAX);
+            strbuf_clear(&line);
+            if (every) {
+                TRY(strbuf_appendf(&line, "%.*s:", (int)name.len, (const char *)name.ptr));
+            }
+            TRY(strbuf_appendf(&line, "%d:%d %s ", (int)row + 1,
+                               (int)(said->from - rope_line_to_byte(text, row)) + 1,
+                               KIND[said->severity]));
+            // One line: the message's own line breaks become spaces.
+            for (k = 0; k < said->message.len; k++) {
+                u8 c = said->message.ptr[k];
+                TRY(strbuf_append_byte(&line, c < ' ' ? (u8)' ' : c));
+            }
+            TRY(picker_add(&ed->picker, strbuf_str(&line),
+                           (i64)(((u64)b->id << 32) | (u64)at)));
         }
-        TRY(picker_add(&ed->picker, strbuf_str(&line), (i64)i));
     }
-    return editor_open_picker(ed, "Nothing is said to be wrong with this file");
+    return editor_open_picker(ed, every ? "Nothing is said to be wrong with any open file"
+                                        : "Nothing is said to be wrong with this file");
+}
+
+static Status cmd_diagnostics_picker(Editor *ed) { return open_diagnostics_picker(ed, false); }
+static Status cmd_workspace_diagnostics_picker(Editor *ed) {
+    return open_diagnostics_picker(ed, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -2861,9 +3020,11 @@ static Status cmd_picker_accept(Editor *ed) {
 
 // cmd_picker_accept in a new window split off the one being edited: every
 // picker's choice goes to a place in the window being edited, which is then
-// the new one. If the choice fails, the new window closes again. A picker
-// whose choice goes nowhere (Picker.no_place) says so and stays open, as it
-// does when there is no room for another window.
+// the new one. If the choice fails, or leaves the new window showing what
+// the old one does (the place has gone, or the file would not open), the new
+// window closes again. A picker whose choice goes nowhere (Picker.no_place)
+// says so and stays open, as it does when there is no room for another
+// window.
 static Status picker_accept_in_split(Editor *ed, bool side_by_side) {
     Window *old = ed->window, *w;
     Status st;
@@ -2877,7 +3038,11 @@ static Status picker_accept_in_split(Editor *ed, bool side_by_side) {
     w = ed->window;
     if (w == old) return CX_OK;
     st = cmd_picker_accept(ed);
-    if (st != CX_OK && ed->window == w) TRY(editor_close_window(ed, w));
+    if (ed->window == w &&
+        (st != CX_OK || (w->buffer == old->buffer && old->parked &&
+                         selection_eq(&old->selection.selection, &ed->doc->selection)))) {
+        TRY(editor_close_window(ed, w));
+    }
     return st;
 }
 
@@ -2902,6 +3067,12 @@ static Status cmd_picker_clear(Editor *ed) {
     return CX_OK;
 }
 
+// Flips the "picker-preview" setting.
+static Status cmd_picker_toggle_preview(Editor *ed) {
+    ed->preview.enabled = !ed->preview.enabled;
+    return CX_OK;
+}
+
 // --- Things to pick ------------------------------------------------------------------
 
 // The files of the project, and the files below the current directory.
@@ -2920,12 +3091,23 @@ static Status show_picked_buffer(Editor *ed, const PickerItem *item) {
     return editor_show_buffer(ed, b);
 }
 
+// A buffer, at the line of its cursor.
+static Status place_of_buffer(Editor *ed, const PickerItem *item, PickerPlace *out) {
+    const Buffer *b = editor_buffer_by_id(ed, (i32)item->data);
+    *out = (PickerPlace){0, {0}, -1};
+    if (!b) return CX_OK;
+    out->buffer_id = b->id;
+    out->line = rope_byte_to_line(b->doc.text, selection_primary(&b->doc.selection).head);
+    return CX_OK;
+}
+
 // The open buffers: the one last shown first, since that is the one most
 // often wanted, then the rest in order, and the current one last.
 static Status cmd_buffer_picker(Editor *ed) {
     isize pass, i;
     TRY(picker_begin(&ed->picker, "Buffers", show_picked_buffer));
     ed->picker.cut_left = true;
+    ed->picker.place = place_of_buffer;
     for (pass = 0; pass < 3; pass++) {
         for (i = 0; i < ed->buffer_count; i++) {
             const Buffer *b = ed->buffers[i];
@@ -3200,290 +3382,266 @@ static const Command COMMANDS[] = {
     {"move_right", cmd_move_right, "Move right"},
     {"move_up", cmd_move_up, "Move up"},
     {"move_down", cmd_move_down, "Move down"},
-    {"move_visual_line_up", cmd_move_visual_line_up,
-     "Move up a row of the screen: within a long line, under soft wrap"},
-    {"move_visual_line_down", cmd_move_visual_line_down,
-     "Move down a row of the screen: within a long line, under soft wrap"},
-    {"next_word_start", cmd_next_word_start, "Select to the start of the next word"},
-    {"prev_word_start", cmd_prev_word_start, "Select to the start of the previous word"},
-    {"next_word_end", cmd_next_word_end, "Select to the end of the next word"},
-    {"next_long_word_start", cmd_next_long_word_start, "Select to the start of the next WORD"},
-    {"prev_long_word_start", cmd_prev_long_word_start, "Select to the start of the previous WORD"},
-    {"next_long_word_end", cmd_next_long_word_end, "Select to the end of the next WORD"},
-    {"goto_next_paragraph", cmd_goto_next_paragraph, "Select to the start of the next paragraph"},
-    {"goto_prev_paragraph", cmd_goto_prev_paragraph,
-     "Select to the start of this paragraph, or of the previous one"},
-    {"find_next_char", cmd_find_next_char, "Select to the next occurrence of a character"},
-    {"find_till_char", cmd_find_till_char, "Select to just before the next occurrence of a character"},
-    {"find_prev_char", cmd_find_prev_char, "Select to the previous occurrence of a character"},
-    {"till_prev_char", cmd_till_prev_char, "Select to just after the previous occurrence of a character"},
-    {"repeat_last_motion", cmd_repeat_last_motion, "Repeat the last find-character movement"},
-    {"match_brackets", cmd_match_brackets, "Go to the matching bracket"},
-    {"goto_line_start", cmd_goto_line_start, "Go to the start of the line"},
-    {"goto_line_end", cmd_goto_line_end, "Go to the end of the line"},
-    {"goto_first_nonblank", cmd_goto_first_nonblank, "Go to the first non-blank character of the line"},
-    {"goto_file_start", cmd_goto_file_start, "Go to the first line, or to the line given as a count"},
-    {"goto_last_line", cmd_goto_last_line, "Go to the last line"},
-    {"goto_line", cmd_goto_line, "Go to the line given as a count, or to the last line"},
-    {"goto_column", cmd_goto_column, "Go to the column given as a count"},
-    {"goto_window_top", cmd_goto_window_top, "Go to the first line on screen"},
-    {"goto_window_center", cmd_goto_window_center, "Go to the middle line on screen"},
-    {"goto_window_bottom", cmd_goto_window_bottom, "Go to the last line on screen"},
+    {"move_visual_line_up", cmd_move_visual_line_up, "Move up a screen row"},
+    {"move_visual_line_down", cmd_move_visual_line_down, "Move down a screen row"},
+    {"next_word_start", cmd_next_word_start, "Next word start"},
+    {"prev_word_start", cmd_prev_word_start, "Previous word start"},
+    {"next_word_end", cmd_next_word_end, "Next word end"},
+    {"next_long_word_start", cmd_next_long_word_start, "Next WORD start"},
+    {"prev_long_word_start", cmd_prev_long_word_start, "Previous WORD start"},
+    {"next_long_word_end", cmd_next_long_word_end, "Next WORD end"},
+    {"goto_next_paragraph", cmd_goto_next_paragraph, "Next paragraph"},
+    {"goto_prev_paragraph", cmd_goto_prev_paragraph, "Previous paragraph"},
+    {"find_next_char", cmd_find_next_char, "Select to next char"},
+    {"find_till_char", cmd_find_till_char, "Select till next char"},
+    {"find_prev_char", cmd_find_prev_char, "Select to previous char"},
+    {"till_prev_char", cmd_till_prev_char, "Select till previous char"},
+    {"repeat_last_motion", cmd_repeat_last_motion, "Repeat last find"},
+    {"match_brackets", cmd_match_brackets, "Go to matching bracket"},
+    {"goto_line_start", cmd_goto_line_start, "Go to line start"},
+    {"goto_line_end", cmd_goto_line_end, "Go to line end"},
+    {"goto_first_nonblank", cmd_goto_first_nonblank, "Go to first non-blank"},
+    {"goto_file_start", cmd_goto_file_start, "Go to file start"},
+    {"goto_word", cmd_goto_word, "Jump to word by label"},
+    {"goto_last_line", cmd_goto_last_line, "Go to last line"},
+    {"goto_line", cmd_goto_line, "Go to line"},
+    {"goto_column", cmd_goto_column, "Go to column"},
+    {"goto_window_top", cmd_goto_window_top, "Go to screen top"},
+    {"goto_window_center", cmd_goto_window_center, "Go to screen middle"},
+    {"goto_window_bottom", cmd_goto_window_bottom, "Go to screen bottom"},
     // Scrolling
-    {"page_up", cmd_page_up, "Move a screenful up"},
-    {"page_down", cmd_page_down, "Move a screenful down"},
-    {"half_page_up", cmd_half_page_up, "Move half a screenful up"},
-    {"half_page_down", cmd_half_page_down, "Move half a screenful down"},
-    {"align_view_center", cmd_align_view_center, "Scroll so the cursor's line is in the middle of the screen"},
-    {"align_view_top", cmd_align_view_top, "Scroll so the cursor's line is at the top of the screen"},
-    {"align_view_bottom", cmd_align_view_bottom, "Scroll so the cursor's line is at the bottom of the screen"},
-    {"align_view_middle", cmd_align_view_middle,
-     "Scroll sideways so the cursor is in the middle column of the screen"},
-    {"scroll_up", cmd_scroll_up, "Scroll the view up a line"},
-    {"scroll_down", cmd_scroll_down, "Scroll the view down a line"},
+    {"page_up", cmd_page_up, "Page up"},
+    {"page_down", cmd_page_down, "Page down"},
+    {"half_page_up", cmd_half_page_up, "Half page up"},
+    {"half_page_down", cmd_half_page_down, "Half page down"},
+    {"align_view_center", cmd_align_view_center, "Center cursor line"},
+    {"align_view_top", cmd_align_view_top, "Cursor line to top"},
+    {"align_view_bottom", cmd_align_view_bottom, "Cursor line to bottom"},
+    {"align_view_middle", cmd_align_view_middle, "Center cursor column"},
+    {"scroll_up", cmd_scroll_up, "Scroll up"},
+    {"scroll_down", cmd_scroll_down, "Scroll down"},
     // Selection
-    {"collapse_selection", cmd_collapse_selection, "Shrink each selection to its cursor"},
-    {"flip_selections", cmd_flip_selections, "Swap the cursor and anchor of each selection"},
-    {"ensure_selections_forward", cmd_ensure_selections_forward, "Make every selection run forwards"},
-    {"extend_line_below", cmd_extend_line_below, "Select whole lines, extending by a line each time"},
-    {"extend_to_line_bounds", cmd_extend_to_line_bounds, "Extend each selection to whole lines"},
-    {"shrink_to_line_bounds", cmd_shrink_to_line_bounds, "Shrink each selection to the whole lines inside it"},
-    {"select_all", cmd_select_all, "Select the whole document"},
-    {"keep_primary_selection", cmd_keep_primary_selection, "Drop every selection but the primary"},
-    {"remove_primary_selection", cmd_remove_primary_selection, "Drop the primary selection"},
-    {"rotate_selections_forward", cmd_rotate_selections_forward, "Make the next selection the primary"},
-    {"rotate_selections_backward", cmd_rotate_selections_backward, "Make the previous selection the primary"},
-    {"merge_selections", cmd_merge_selections, "Merge all selections into one"},
-    {"merge_consecutive_selections", cmd_merge_consecutive_selections,
-     "Merge selections that touch into one"},
+    {"collapse_selection", cmd_collapse_selection, "Collapse selection"},
+    {"flip_selections", cmd_flip_selections, "Flip selections"},
+    {"ensure_selections_forward", cmd_ensure_selections_forward, "Make selections forward"},
+    {"extend_line_below", cmd_extend_line_below, "Select line, extend down"},
+    {"extend_to_line_bounds", cmd_extend_to_line_bounds, "Extend to whole lines"},
+    {"shrink_to_line_bounds", cmd_shrink_to_line_bounds, "Shrink to whole lines"},
+    {"select_all", cmd_select_all, "Select all"},
+    {"keep_primary_selection", cmd_keep_primary_selection, "Keep primary selection"},
+    {"remove_primary_selection", cmd_remove_primary_selection, "Remove primary selection"},
+    {"rotate_selections_forward", cmd_rotate_selections_forward, "Next primary selection"},
+    {"rotate_selections_backward", cmd_rotate_selections_backward, "Previous primary selection"},
+    {"merge_selections", cmd_merge_selections, "Merge selections"},
+    {"merge_consecutive_selections", cmd_merge_consecutive_selections, "Merge adjacent selections"},
     {"rotate_selection_contents_forward", cmd_rotate_selection_contents_forward,
-     "Move the text of each selection into the next selection"},
+     "Rotate contents forward"},
     {"rotate_selection_contents_backward", cmd_rotate_selection_contents_backward,
-     "Move the text of each selection into the previous selection"},
-    {"align_selections", cmd_align_selections,
-     "Put spaces before the selections so that they start in the same column"},
-    {"split_selection_on_newline", cmd_split_selection_on_newline, "Split each selection into one per line"},
-    {"trim_selections", cmd_trim_selections, "Trim blank space from the ends of each selection"},
-    {"copy_selection_on_next_line", cmd_copy_selection_on_next_line, "Add a copy of each selection on the next line"},
-    {"copy_selection_on_prev_line", cmd_copy_selection_on_prev_line, "Add a copy of each selection on the previous line"},
-    {"select_mode", cmd_select_mode, "Toggle select mode, in which movement extends the selection"},
+     "Rotate contents backward"},
+    {"align_selections", cmd_align_selections, "Align selections"},
+    {"split_selection_on_newline", cmd_split_selection_on_newline, "Split on newlines"},
+    {"trim_selections", cmd_trim_selections, "Trim selections"},
+    {"copy_selection_on_next_line", cmd_copy_selection_on_next_line, "Copy selection down"},
+    {"copy_selection_on_prev_line", cmd_copy_selection_on_prev_line, "Copy selection up"},
+    {"select_mode", cmd_select_mode, "Toggle select mode"},
     // Modes
-    {"insert_mode", cmd_insert_mode, "Insert before the selection"},
-    {"append_mode", cmd_append_mode, "Insert after the selection"},
-    {"insert_at_line_start", cmd_insert_at_line_start, "Insert at the first non-blank character of the line"},
-    {"append_at_line_end", cmd_append_at_line_end, "Insert at the end of the line"},
-    {"open_below", cmd_open_below, "Open a new line below and insert there"},
-    {"open_above", cmd_open_above, "Open a new line above and insert there"},
-    {"add_newline_below", cmd_add_newline_below,
-     "Add an empty line below each selection's line, or as many as the count"},
-    {"add_newline_above", cmd_add_newline_above,
-     "Add an empty line above each selection's line, or as many as the count"},
-    {"normal_mode", cmd_normal_mode, "Return to normal mode; in normal mode, drop the selection and hide the search matches"},
-    {"command_mode", cmd_command_mode, "Type a command"},
-    {"goto_next_buffer", cmd_goto_next_buffer, "Show the next buffer"},
-    {"goto_previous_buffer", cmd_goto_previous_buffer, "Show the previous buffer"},
-    {"goto_last_accessed_file", cmd_goto_last_accessed_file, "Show the buffer that was shown before this one"},
-    {"jump_backward", cmd_jump_backward, "Go back to the place before the last jump"},
-    {"jump_forward", cmd_jump_forward, "Go forward again after going back"},
-    {"save_selection", cmd_save_selection, "Record the selection as a place to come back to"},
-    {"goto_last_modification", cmd_goto_last_modification, "Go to where the text was last changed"},
-    {"select_textobject_around", cmd_select_textobject_around,
-     "Select around a text object: then w W (word), p (paragraph), a bracket or quote, m (nearest "
-     "brackets), f (function), t (type), a (parameter), c (comment), T (test)"},
-    {"select_textobject_inside", cmd_select_textobject_inside,
-     "Select inside a text object: then the same keys as around"},
-    {"surround_add", cmd_surround_add,
-     "Put a pair round each selection: then the bracket, quote or other character"},
-    {"surround_delete", cmd_surround_delete,
-     "Take off the pair around each selection: then its bracket or quote, or m for the nearest"},
-    {"surround_replace", cmd_surround_replace,
-     "Change the pair around each selection: then its bracket or quote (or m), then the new one"},
-    {"goto_next_function", cmd_goto_next_function, "Go to the next function"},
-    {"goto_prev_function", cmd_goto_prev_function, "Go to the previous function"},
-    {"goto_next_class", cmd_goto_next_class, "Go to the next type definition"},
-    {"goto_prev_class", cmd_goto_prev_class, "Go to the previous type definition"},
-    {"goto_next_parameter", cmd_goto_next_parameter, "Go to the next parameter or argument"},
-    {"goto_prev_parameter", cmd_goto_prev_parameter, "Go to the previous parameter or argument"},
-    {"goto_next_comment", cmd_goto_next_comment, "Go to the next comment"},
-    {"goto_prev_comment", cmd_goto_prev_comment, "Go to the previous comment"},
-    {"goto_next_test", cmd_goto_next_test, "Go to the next test"},
-    {"goto_prev_test", cmd_goto_prev_test, "Go to the previous test"},
-    {"goto_next_diagnostic", cmd_goto_next_diagnostic,
-     "Select the next thing the language server says is wrong, going round the end"},
-    {"goto_prev_diagnostic", cmd_goto_prev_diagnostic,
-     "Select the previous thing the language server says is wrong, going round the start"},
-    {"goto_first_diagnostic", cmd_goto_first_diagnostic,
-     "Select the first thing the language server says is wrong"},
-    {"goto_last_diagnostic", cmd_goto_last_diagnostic,
-     "Select the last thing the language server says is wrong"},
-    {"diagnostics_picker", cmd_diagnostics_picker,
-     "Choose from what the language server says is wrong with this file"},
-    {"goto_definition", cmd_goto_definition,
-     "Go to where the thing under the cursor is defined (asks the language server)"},
-    {"goto_declaration", cmd_goto_declaration,
-     "Go to where the thing under the cursor is declared (asks the language server)"},
-    {"goto_type_definition", cmd_goto_type_definition,
-     "Go to where the type of the thing under the cursor is defined (asks the language server)"},
-    {"goto_implementation", cmd_goto_implementation,
-     "Go to what implements the thing under the cursor (asks the language server)"},
-    {"goto_reference", cmd_goto_reference,
-     "Go to where the thing under the cursor is used (asks the language server)"},
-    {"expand_selection", cmd_expand_selection, "Grow each selection to the syntax node around it"},
-    {"shrink_selection", cmd_shrink_selection,
-     "Shrink each selection to the first syntax node inside it"},
-    {"select_next_sibling", cmd_select_next_sibling, "Select the syntax node after this one"},
-    {"select_prev_sibling", cmd_select_prev_sibling, "Select the syntax node before this one"},
-    {"select_all_siblings", cmd_select_all_siblings,
-     "Select each syntax node beside this one, and this one"},
-    {"select_all_children", cmd_select_all_children, "Select each syntax node inside this one"},
-    {"move_parent_node_end", cmd_move_parent_node_end,
-     "Go to the end of the syntax node around the cursor"},
-    {"move_parent_node_start", cmd_move_parent_node_start,
-     "Go to the start of the syntax node around the cursor"},
-    {"record_macro", cmd_record_macro, "Start recording keys, or stop and keep them in a register"},
-    {"replay_macro", cmd_replay_macro, "Press the keys kept in a register"},
-    {"repeat_last_insert", cmd_repeat_last_insert, "Do again what the last insertion did"},
-    {"file_picker", cmd_file_picker, "Choose a file of the project to open"},
+    {"insert_mode", cmd_insert_mode, "Insert before"},
+    {"append_mode", cmd_append_mode, "Insert after"},
+    {"insert_at_line_start", cmd_insert_at_line_start, "Insert at line start"},
+    {"append_at_line_end", cmd_append_at_line_end, "Insert at line end"},
+    {"open_below", cmd_open_below, "Open line below"},
+    {"open_above", cmd_open_above, "Open line above"},
+    {"add_newline_below", cmd_add_newline_below, "Add blank line below"},
+    {"add_newline_above", cmd_add_newline_above, "Add blank line above"},
+    {"normal_mode", cmd_normal_mode, "Normal mode"},
+    {"command_mode", cmd_command_mode, "Command line"},
+    {"goto_next_buffer", cmd_goto_next_buffer, "Next buffer"},
+    {"goto_previous_buffer", cmd_goto_previous_buffer, "Previous buffer"},
+    {"goto_last_accessed_file", cmd_goto_last_accessed_file, "Last used buffer"},
+    {"jump_backward", cmd_jump_backward, "Jump back"},
+    {"jump_forward", cmd_jump_forward, "Jump forward"},
+    {"save_selection", cmd_save_selection, "Save to jump list"},
+    {"goto_last_modification", cmd_goto_last_modification, "Go to last change"},
+    {"select_textobject_around", cmd_select_textobject_around, "Select around object"},
+    {"select_textobject_inside", cmd_select_textobject_inside, "Select inside object"},
+    {"surround_add", cmd_surround_add, "Add surround"},
+    {"surround_delete", cmd_surround_delete, "Delete surround"},
+    {"surround_replace", cmd_surround_replace, "Replace surround"},
+    {"goto_next_function", cmd_goto_next_function, "Next function"},
+    {"goto_prev_function", cmd_goto_prev_function, "Previous function"},
+    {"goto_next_class", cmd_goto_next_class, "Next type"},
+    {"goto_prev_class", cmd_goto_prev_class, "Previous type"},
+    {"goto_next_parameter", cmd_goto_next_parameter, "Next parameter"},
+    {"goto_prev_parameter", cmd_goto_prev_parameter, "Previous parameter"},
+    {"goto_next_comment", cmd_goto_next_comment, "Next comment"},
+    {"goto_prev_comment", cmd_goto_prev_comment, "Previous comment"},
+    {"goto_next_test", cmd_goto_next_test, "Next test"},
+    {"goto_prev_test", cmd_goto_prev_test, "Previous test"},
+    {"goto_next_diagnostic", cmd_goto_next_diagnostic, "Next diagnostic"},
+    {"goto_prev_diagnostic", cmd_goto_prev_diagnostic, "Previous diagnostic"},
+    {"goto_first_diagnostic", cmd_goto_first_diagnostic, "First diagnostic"},
+    {"goto_last_diagnostic", cmd_goto_last_diagnostic, "Last diagnostic"},
+    {"diagnostics_picker", cmd_diagnostics_picker, "File diagnostics"},
+    {"workspace_diagnostics_picker", cmd_workspace_diagnostics_picker, "All diagnostics"},
+    {"select_references_to_symbol_under_cursor", language_servers_highlight,
+     "Select symbol references"},
+    {"format_selections", language_servers_format_selections, "Format selections"},
+    {"goto_definition", cmd_goto_definition, "Go to definition"},
+    {"goto_declaration", cmd_goto_declaration, "Go to declaration"},
+    {"goto_type_definition", cmd_goto_type_definition, "Go to type definition"},
+    {"goto_implementation", cmd_goto_implementation, "Go to implementation"},
+    {"goto_reference", cmd_goto_reference, "Go to references"},
+    {"hover", language_servers_hover, "Show hover info"},
+    {"symbol_picker", language_servers_document_symbols, "File symbols"},
+    {"workspace_symbol_picker", language_servers_workspace_symbols, "Project symbols"},
+    {"rename_symbol", language_servers_rename_symbol, "Rename symbol"},
+    {"code_action", language_servers_code_actions, "Code actions"},
+    {"signature_help", language_servers_signature_help, "Signature help"},
+    {"popup_scroll_down", popup_scroll_down, "Popup scroll down"},
+    {"popup_scroll_up", popup_scroll_up, "Popup scroll up"},
+    {"popup_close", popup_close, "Close popup"},
+    {"completion", language_servers_complete, "Complete word"},
+    {"menu_next", menu_next, "Menu next"},
+    {"menu_previous", menu_previous, "Menu previous"},
+    {"menu_accept", menu_accept, "Menu accept"},
+    {"menu_close", menu_close, "Close menu"},
+    {"snippet_next", snippet_session_next, "Next tab stop"},
+    {"snippet_previous", snippet_session_previous, "Previous tab stop"},
+    {"expand_selection", cmd_expand_selection, "Expand to parent node"},
+    {"shrink_selection", cmd_shrink_selection, "Shrink to child node"},
+    {"select_next_sibling", cmd_select_next_sibling, "Select next sibling"},
+    {"select_prev_sibling", cmd_select_prev_sibling, "Select previous sibling"},
+    {"select_all_siblings", cmd_select_all_siblings, "Select all siblings"},
+    {"select_all_children", cmd_select_all_children, "Select all children"},
+    {"move_parent_node_end", cmd_move_parent_node_end, "Go to parent node end"},
+    {"move_parent_node_start", cmd_move_parent_node_start, "Go to parent node start"},
+    {"record_macro", cmd_record_macro, "Record macro"},
+    {"replay_macro", cmd_replay_macro, "Replay macro"},
+    {"repeat_last_insert", cmd_repeat_last_insert, "Repeat last insert"},
+    {"file_picker", cmd_file_picker, "Find file"},
     {"file_picker_in_current_directory", cmd_file_picker_in_current_directory,
-     "Choose a file below the current directory to open"},
-    {"buffer_picker", cmd_buffer_picker, "Choose an open buffer to show"},
-    {"jump_picker", jump_picker_open, "Choose a place from the jump list to go to"},
-    {"command_palette", palette_open, "Choose a command to run, from all of them"},
-    {"last_picker", cmd_last_picker, "Reopen the last picker as it was left"},
-    {"goto_file", cmd_goto_file, "Open the files named by the selections"},
-    {"picker_next", cmd_picker_next, "Picker: move to the next item"},
-    {"picker_previous", cmd_picker_previous, "Picker: move to the previous item"},
-    {"picker_page_down", cmd_picker_page_down, "Picker: move down a page"},
-    {"picker_page_up", cmd_picker_page_up, "Picker: move up a page"},
-    {"picker_first", cmd_picker_first, "Picker: move to the first item"},
-    {"picker_last", cmd_picker_last, "Picker: move to the last item"},
-    {"picker_accept", cmd_picker_accept, "Picker: choose the selected item"},
-    {"picker_accept_vsplit", cmd_picker_accept_vsplit,
-     "Picker: open the selected item in a new window to the right"},
-    {"picker_accept_hsplit", cmd_picker_accept_hsplit,
-     "Picker: open the selected item in a new window below"},
-    {"picker_cancel", cmd_picker_cancel, "Picker: close without choosing"},
-    {"picker_delete_char", cmd_picker_delete_char,
-     "Picker: delete the character before the cursor"},
-    {"picker_clear", cmd_picker_clear, "Picker: clear what has been typed"},
-    {"picker_close_buffer", cmd_picker_close_buffer,
-     "Buffer picker: close the selected buffer unless it has unsaved changes"},
-    {"picker_toggle_hidden", file_picker_toggle_hidden,
-     "File picker: list hidden files, or stop listing them"},
-    {"search", cmd_search, "Search forward for a regular expression"},
-    {"global_search", cmd_global_search,
-     "Search every file of the project for a regular expression; -F for text, -g GLOB to limit"},
+     "Find file in directory"},
+    {"buffer_picker", cmd_buffer_picker, "Buffers"},
+    {"jump_picker", jump_picker_open, "Jump list"},
+    {"command_palette", palette_open, "Command palette"},
+    {"last_picker", cmd_last_picker, "Reopen last picker"},
+    {"goto_file", cmd_goto_file, "Open file under selection"},
+    {"picker_next", cmd_picker_next, "Next item"},
+    {"picker_previous", cmd_picker_previous, "Previous item"},
+    {"picker_page_down", cmd_picker_page_down, "Page down"},
+    {"picker_page_up", cmd_picker_page_up, "Page up"},
+    {"picker_first", cmd_picker_first, "First item"},
+    {"picker_last", cmd_picker_last, "Last item"},
+    {"picker_accept", cmd_picker_accept, "Accept item"},
+    {"picker_accept_vsplit", cmd_picker_accept_vsplit, "Open in split right"},
+    {"picker_accept_hsplit", cmd_picker_accept_hsplit, "Open in split down"},
+    {"picker_cancel", cmd_picker_cancel, "Close picker"},
+    {"picker_delete_char", cmd_picker_delete_char, "Delete char"},
+    {"picker_clear", cmd_picker_clear, "Clear input"},
+    {"picker_close_buffer", cmd_picker_close_buffer, "Close buffer"},
+    {"picker_toggle_hidden", file_picker_toggle_hidden, "Toggle hidden files"},
+    {"picker_toggle_preview", cmd_picker_toggle_preview, "Toggle preview"},
+    {"search", cmd_search, "Search forward"},
+    {"global_search", cmd_global_search, "Search project"},
     {"global_search_in_current_directory", cmd_global_search_in_current_directory,
-     "Search every file below the current directory; -F for text, -g GLOB to limit"},
-    {"rsearch", cmd_rsearch, "Search backward for a regular expression"},
-    {"search_next", cmd_search_next, "Go to the next match; in select mode, add it"},
-    {"search_prev", cmd_search_prev, "Go to the previous match; in select mode, add it"},
-    {"search_selection", cmd_search_selection, "Search for the selected text"},
+     "Search directory"},
+    {"rsearch", cmd_rsearch, "Search backward"},
+    {"search_next", cmd_search_next, "Next match"},
+    {"search_prev", cmd_search_prev, "Previous match"},
+    {"search_selection", cmd_search_selection, "Search selection"},
     {"search_selection_detect_word_boundaries", cmd_search_selection_words,
-     "Search for the selected text, as whole words where it is whole words"},
-    {"select_regex", cmd_select_regex, "Select every match of a pattern inside the selections"},
-    {"split_selection", cmd_split_selection, "Split the selections at every match of a pattern"},
-    {"keep_selections", cmd_keep_selections, "Keep only the selections that match a pattern"},
-    {"remove_selections", cmd_remove_selections, "Drop the selections that match a pattern"},
-    {"prompt_accept", cmd_prompt_accept, "Run what has been typed on the command line"},
-    {"prompt_cancel", cmd_prompt_cancel, "Leave the command line without running anything"},
-    {"prompt_delete_char", cmd_prompt_delete_char,
-     "Delete the character before the cursor on the command line"},
-    {"prompt_clear", cmd_prompt_clear, "Clear the command line"},
-    {"prompt_history_older", cmd_prompt_history_older,
-     "Command line: show the line entered before the one shown"},
-    {"prompt_history_newer", cmd_prompt_history_newer,
-     "Command line: show the line entered after the one shown, or the one being typed"},
-    {"prompt_complete", cmd_prompt_complete,
-     "Command line: complete a command's name or a file name, or offer the next candidate"},
-    {"prompt_complete_previous", cmd_prompt_complete_previous,
-     "Command line: offer the previous completion candidate"},
-    {"input_insert_register", cmd_input_insert_register,
-     "Command line or picker: insert the contents of a register"},
-    {"input_cursor_left", cmd_input_cursor_left,
-     "Command line or picker: move the cursor back a character"},
-    {"input_cursor_right", cmd_input_cursor_right,
-     "Command line or picker: move the cursor on a character"},
-    {"input_cursor_start", cmd_input_cursor_start,
-     "Command line or picker: move the cursor to the start"},
-    {"input_cursor_end", cmd_input_cursor_end,
-     "Command line or picker: move the cursor to the end"},
-    {"input_delete_char_forward", cmd_input_delete_char_forward,
-     "Command line or picker: delete the character after the cursor"},
-    {"input_delete_word_backward", cmd_input_delete_word_backward,
-     "Command line or picker: delete the word before the cursor"},
-    {"input_delete_to_end", cmd_input_delete_to_end,
-     "Command line or picker: delete from the cursor to the end"},
+     "Search selection as word"},
+    {"select_regex", cmd_select_regex, "Select regex matches"},
+    {"split_selection", cmd_split_selection, "Split on regex"},
+    {"keep_selections", cmd_keep_selections, "Keep matching selections"},
+    {"remove_selections", cmd_remove_selections, "Remove matching selections"},
+    {"shell_pipe", cmd_shell_pipe, "Pipe through command"},
+    {"shell_pipe_to", cmd_shell_pipe_to, "Pipe to command"},
+    {"shell_insert_output", cmd_shell_insert_output, "Insert command output"},
+    {"shell_append_output", cmd_shell_append_output, "Append command output"},
+    {"shell_keep_pipe", cmd_shell_keep_pipe, "Keep if command succeeds"},
+    {"shell_cancel", shell_cancel, "Cancel shell commands"},
+    {"prompt_accept", cmd_prompt_accept, "Run command line"},
+    {"prompt_cancel", cmd_prompt_cancel, "Close command line"},
+    {"prompt_delete_char", cmd_prompt_delete_char, "Delete char"},
+    {"prompt_clear", cmd_prompt_clear, "Clear command line"},
+    {"prompt_history_older", cmd_prompt_history_older, "Older history"},
+    {"prompt_history_newer", cmd_prompt_history_newer, "Newer history"},
+    {"prompt_complete", cmd_prompt_complete, "Complete"},
+    {"prompt_complete_previous", cmd_prompt_complete_previous, "Complete previous"},
+    {"input_insert_register", cmd_input_insert_register, "Insert register"},
+    {"input_cursor_left", cmd_input_cursor_left, "Cursor left"},
+    {"input_cursor_right", cmd_input_cursor_right, "Cursor right"},
+    {"input_cursor_start", cmd_input_cursor_start, "Cursor to start"},
+    {"input_cursor_end", cmd_input_cursor_end, "Cursor to end"},
+    {"input_delete_char_forward", cmd_input_delete_char_forward, "Delete char forward"},
+    {"input_delete_word_backward", cmd_input_delete_word_backward, "Delete word backward"},
+    {"input_delete_to_end", cmd_input_delete_to_end, "Delete to end"},
     // Editing
-    {"delete_selection", cmd_delete_selection, "Delete the selection, yanking it"},
-    {"delete_selection_noyank", cmd_delete_selection_noyank, "Delete the selection without yanking it"},
-    {"change_selection", cmd_change_selection, "Delete the selection, yanking it, and insert in its place"},
-    {"change_selection_noyank", cmd_change_selection_noyank, "Delete the selection without yanking it and insert in its place"},
-    {"replace", cmd_replace, "Replace every selected character with one character"},
-    {"replace_with_yanked", cmd_replace_with_yanked, "Replace the selection with the yanked text"},
-    {"switch_case", cmd_switch_case, "Switch the case of the selection"},
-    {"to_lowercase", cmd_to_lowercase, "Make the selection lower case"},
-    {"to_uppercase", cmd_to_uppercase, "Make the selection upper case"},
-    {"indent", cmd_indent, "Indent the selected lines"},
-    {"unindent", cmd_unindent, "Unindent the selected lines, or the line of each cursor"},
-    {"join_selections", cmd_join_selections, "Join the selected lines"},
-    {"toggle_comments", cmd_toggle_comments,
-     "Comment or uncomment the selections, by lines if the language has a line comment"},
-    {"toggle_line_comments", cmd_toggle_line_comments, "Comment or uncomment the selected lines"},
-    {"toggle_block_comments", cmd_toggle_block_comments,
-     "Comment or uncomment each selection as a block"},
-    {"join_selections_space", cmd_join_selections_space,
-     "Join the selected lines and select the spaces put between them"},
-    {"increment", cmd_increment, "Add the count, or 1, to the number under each cursor"},
-    {"decrement", cmd_decrement, "Take the count, or 1, from the number under each cursor"},
-    {"yank", cmd_yank, "Yank the selection"},
-    {"paste_after", cmd_paste_after, "Paste after the selection"},
-    {"paste_before", cmd_paste_before, "Paste before the selection"},
-    {"select_register", cmd_select_register, "Choose the register the next command uses"},
-    {"insert_register", cmd_insert_register, "Insert the contents of a register"},
-    {"yank_to_clipboard", cmd_yank_to_clipboard, "Yank the selections to the system clipboard"},
+    {"delete_selection", cmd_delete_selection, "Delete selection"},
+    {"delete_selection_noyank", cmd_delete_selection_noyank, "Delete, keep register"},
+    {"change_selection", cmd_change_selection, "Change selection"},
+    {"change_selection_noyank", cmd_change_selection_noyank, "Change, keep register"},
+    {"replace", cmd_replace, "Replace with char"},
+    {"replace_with_yanked", cmd_replace_with_yanked, "Replace with yanked"},
+    {"switch_case", cmd_switch_case, "Switch case"},
+    {"to_lowercase", cmd_to_lowercase, "Lowercase"},
+    {"to_uppercase", cmd_to_uppercase, "Uppercase"},
+    {"indent", cmd_indent, "Indent"},
+    {"unindent", cmd_unindent, "Unindent"},
+    {"join_selections", cmd_join_selections, "Join lines"},
+    {"toggle_comments", cmd_toggle_comments, "Toggle comment"},
+    {"toggle_line_comments", cmd_toggle_line_comments, "Toggle line comment"},
+    {"toggle_block_comments", cmd_toggle_block_comments, "Toggle block comment"},
+    {"join_selections_space", cmd_join_selections_space, "Join, select spaces"},
+    {"increment", cmd_increment, "Increment number"},
+    {"decrement", cmd_decrement, "Decrement number"},
+    {"yank", cmd_yank, "Yank"},
+    {"paste_after", cmd_paste_after, "Paste after"},
+    {"paste_before", cmd_paste_before, "Paste before"},
+    {"select_register", cmd_select_register, "Select register"},
+    {"insert_register", cmd_insert_register, "Insert register"},
+    {"yank_to_clipboard", cmd_yank_to_clipboard, "Yank to clipboard"},
     {"yank_main_selection_to_clipboard", cmd_yank_main_selection_to_clipboard,
-     "Yank the primary selection to the system clipboard"},
-    {"paste_clipboard_after", cmd_paste_clipboard_after, "Paste the system clipboard after the selection"},
-    {"paste_clipboard_before", cmd_paste_clipboard_before, "Paste the system clipboard before the selection"},
+     "Yank primary to clipboard"},
+    {"paste_clipboard_after", cmd_paste_clipboard_after, "Paste clipboard after"},
+    {"paste_clipboard_before", cmd_paste_clipboard_before, "Paste clipboard before"},
     {"replace_selections_with_clipboard", cmd_replace_selections_with_clipboard,
-     "Replace the selection with the system clipboard"},
-    {"delete_char_backward", cmd_delete_char_backward, "Delete the character before the cursor"},
-    {"delete_char_forward", cmd_delete_char_forward, "Delete the character after the cursor"},
-    {"delete_word_backward", cmd_delete_word_backward, "Delete the word before the cursor"},
-    {"delete_word_forward", cmd_delete_word_forward, "Delete the word after the cursor"},
-    {"kill_to_line_start", cmd_kill_to_line_start, "Delete from the cursor to the start of the line"},
-    {"kill_to_line_end", cmd_kill_to_line_end, "Delete from the cursor to the end of the line"},
-    {"insert_newline", cmd_insert_newline, "Insert a line break, keeping the indentation"},
-    {"insert_tab", cmd_insert_tab, "Insert one level of indentation"},
-    {"commit_undo_checkpoint", cmd_commit_undo_checkpoint, "End the current undo step"},
+     "Replace with clipboard"},
+    {"delete_char_backward", cmd_delete_char_backward, "Delete char backward"},
+    {"delete_char_forward", cmd_delete_char_forward, "Delete char forward"},
+    {"delete_word_backward", cmd_delete_word_backward, "Delete word backward"},
+    {"delete_word_forward", cmd_delete_word_forward, "Delete word forward"},
+    {"kill_to_line_start", cmd_kill_to_line_start, "Delete to line start"},
+    {"kill_to_line_end", cmd_kill_to_line_end, "Delete to line end"},
+    {"insert_newline", cmd_insert_newline, "Insert newline"},
+    {"insert_tab", cmd_insert_tab, "Insert tab"},
+    {"commit_undo_checkpoint", cmd_commit_undo_checkpoint, "Commit undo checkpoint"},
     // History
-    {"undo", cmd_undo, "Undo the last change"},
-    {"redo", cmd_redo, "Redo the change last undone"},
-    {"earlier", cmd_earlier, "Go to an earlier state of the text, across undo branches"},
-    {"later", cmd_later, "Go to a later state of the text, across undo branches"},
-    {"suspend", cmd_suspend, "Send the editor to the background, as the shell's job control does"},
+    {"undo", cmd_undo, "Undo"},
+    {"redo", cmd_redo, "Redo"},
+    {"earlier", cmd_earlier, "Earlier text state"},
+    {"later", cmd_later, "Later text state"},
+    {"suspend", cmd_suspend, "Suspend editor"},
     // Windows
-    {"vsplit", cmd_vsplit, "Split the window: the same buffer in a new window to the right"},
-    {"hsplit", cmd_hsplit, "Split the window: the same buffer in a new window below"},
-    {"rotate_view", cmd_rotate_view, "Go to the next window"},
-    {"jump_view_left", cmd_jump_view_left, "Go to the window to the left"},
-    {"jump_view_down", cmd_jump_view_down, "Go to the window below"},
-    {"jump_view_up", cmd_jump_view_up, "Go to the window above"},
-    {"jump_view_right", cmd_jump_view_right, "Go to the window to the right"},
-    {"wclose", cmd_wclose, "Close the window, unless it is the only one; its buffer stays open"},
-    {"wonly", cmd_wonly, "Close every window but this one; their buffers stay open"},
-    {"swap_view_left", cmd_swap_view_left, "Change places with the window to the left"},
-    {"swap_view_down", cmd_swap_view_down, "Change places with the window below"},
-    {"swap_view_up", cmd_swap_view_up, "Change places with the window above"},
-    {"swap_view_right", cmd_swap_view_right, "Change places with the window to the right"},
-    {"goto_file_hsplit", cmd_goto_file_hsplit,
-     "Open the files named by the selections, each in a new window below"},
-    {"goto_file_vsplit", cmd_goto_file_vsplit,
-     "Open the files named by the selections, each in a new window to the right"},
+    {"vsplit", cmd_vsplit, "Split right"},
+    {"hsplit", cmd_hsplit, "Split down"},
+    {"rotate_view", cmd_rotate_view, "Next window"},
+    {"jump_view_left", cmd_jump_view_left, "Window left"},
+    {"jump_view_down", cmd_jump_view_down, "Window down"},
+    {"jump_view_up", cmd_jump_view_up, "Window up"},
+    {"jump_view_right", cmd_jump_view_right, "Window right"},
+    {"wclose", cmd_wclose, "Close window"},
+    {"wonly", cmd_wonly, "Close other windows"},
+    {"swap_view_left", cmd_swap_view_left, "Swap window left"},
+    {"swap_view_down", cmd_swap_view_down, "Swap window down"},
+    {"swap_view_up", cmd_swap_view_up, "Swap window up"},
+    {"swap_view_right", cmd_swap_view_right, "Swap window right"},
+    {"goto_file_hsplit", cmd_goto_file_hsplit, "Open file in split down"},
+    {"goto_file_vsplit", cmd_goto_file_vsplit, "Open file in split right"},
     // Placeholders
-    {"no_op", cmd_no_op, "Do nothing; bind a key to this to unbind it"},
-    {"not_implemented", cmd_not_implemented, "Say that the key's feature is not implemented yet"},
+    {"no_op", cmd_no_op, "Do nothing"},
+    {"not_implemented", cmd_not_implemented, "Not implemented"},
 };
 
 isize command_count(void) {
@@ -3525,6 +3683,10 @@ isize command_find(Str name) {
 #define V (1U << (u32)MODE_SELECT)
 #define P (1U << (u32)MODE_PROMPT)
 #define K (1U << (u32)MODE_PICKER)
+#define U (1U << (u32)KEYMAP_POPUP)
+#define H (1U << (u32)KEYMAP_SHELL)
+#define M (1U << (u32)KEYMAP_MENU)
+#define T (1U << (u32)KEYMAP_SNIPPET)
 
 static const DefaultBinding DEFAULT_BINDINGS[] = {
     // --- Movement ---
@@ -3559,6 +3721,7 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
 
     // --- Goto mode ---
     {N | V, "g g", "goto_file_start"},
+    {N | V, "g w", "goto_word"},
     {N | V, "g e", "goto_last_line"},
     {N | V, "g h", "goto_line_start"},
     {N | V, "g l", "goto_line_end"},
@@ -3675,6 +3838,8 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     {I, "tab", "insert_tab"},
     {I, "S-tab", "unindent"},
     {I, "C-s", "commit_undo_checkpoint"},
+    {I, "A-s", "signature_help"},
+    {I, "C-x", "completion"},
 
     // --- The command line ---
     {N | V, "\"", "select_register"},
@@ -3752,6 +3917,43 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     {N | V, "g i", "goto_implementation"},
     {N | V, "g r", "goto_reference"},
     {N | V, "space d", "diagnostics_picker"},
+    {N | V, "space D", "workspace_diagnostics_picker"},
+    {N | V, "space h", "select_references_to_symbol_under_cursor"},
+    {N | V, "=", "format_selections"},
+    {N | V, "space k", "hover"},
+    {N | V, "space s", "symbol_picker"},
+    {N | V, "space S", "workspace_symbol_picker"},
+    {N | V, "space r", "rename_symbol"},
+    {N | V, "space a", "code_action"},
+
+    // While a popup is shown, ahead of the mode's keys.
+    {U, "C-d", "popup_scroll_down"},
+    {U, "pagedown", "popup_scroll_down"},
+    {U, "C-u", "popup_scroll_up"},
+    {U, "pageup", "popup_scroll_up"},
+    {U, "esc", "popup_close"},
+
+    // The shell. While its commands run, its keys come ahead of the mode's.
+    {N | V, "|", "shell_pipe"},
+    {N | V, "A-|", "shell_pipe_to"},
+    {N | V, "!", "shell_insert_output"},
+    {N | V, "A-!", "shell_append_output"},
+    {N | V, "$", "shell_keep_pipe"},
+    {H, "esc", "shell_cancel"},
+    {H, "C-c", "shell_cancel"},
+    // While a menu is shown in insert mode, ahead of the mode's keys.
+    {M, "down", "menu_next"},
+    {M, "C-n", "menu_next"},
+    {M, "tab", "menu_next"},
+    {M, "up", "menu_previous"},
+    {M, "C-p", "menu_previous"},
+    {M, "S-tab", "menu_previous"},
+    {M, "enter", "menu_accept"},
+    {M, "C-c", "menu_close"},
+    // While a snippet is filled in, after the menu's keys: a menu that is up
+    // keeps tab and S-tab.
+    {T, "tab", "snippet_next"},
+    {T, "S-tab", "snippet_previous"},
 
     {K, "down", "picker_next"},
     {K, "C-n", "picker_next"},
@@ -3775,6 +3977,7 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     {K, "C-l", "picker_clear"},
     {K, "C-x", "picker_close_buffer"},
     {K, "A-h", "picker_toggle_hidden"},
+    {K, "C-t", "picker_toggle_preview"},
 
     {N | V, "/", "search"},
     {N | V, "?", "rsearch"},
@@ -3876,29 +4079,13 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     {N | V, "space w F", "goto_file_vsplit"},
 
     // --- Helix keys whose features are still to come ---
-    // Formatting
-    {N | V, "=", "not_implemented"},
-    // Shell
-    {N | V, "|", "not_implemented"},
-    {N | V, "A-|", "not_implemented"},
-    {N | V, "!", "not_implemented"},
-    {N | V, "A-!", "not_implemented"},
-    {N | V, "$", "not_implemented"},
     // Goto mode: buffers, language server
     {N | V, "g m", "not_implemented"},
-    {N | V, "g w", "not_implemented"},
     // View mode: the rest
     {N | V, "Z", "not_implemented"},
     // Space mode: pickers, language server, clipboard
     {N | V, "space g", "not_implemented"},
     {N | V, "space G", "not_implemented"},
-    {N | V, "space k", "not_implemented"},
-    {N | V, "space s", "not_implemented"},
-    {N | V, "space S", "not_implemented"},
-    {N | V, "space D", "not_implemented"},
-    {N | V, "space r", "not_implemented"},
-    {N | V, "space a", "not_implemented"},
-    {N | V, "space h", "not_implemented"},
     // Next and previous: changes, and the rest
     {N | V, "] g", "not_implemented"},
     {N | V, "[ g", "not_implemented"},
@@ -3908,8 +4095,6 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     {N | V, "[ e", "not_implemented"},
     {N | V, "] x", "not_implemented"},
     {N | V, "[ x", "not_implemented"},
-    // Insert mode
-    {I, "C-x", "not_implemented"},
 };
 
 #undef N
@@ -3917,6 +4102,30 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
 #undef V
 #undef P
 #undef K
+#undef U
+#undef H
+#undef M
+#undef T
+
+// What the keys that only lead to more keys are for, by the keys in key
+// notation: named in the hints in place of a count of what follows.
+static const struct {
+    const char *keys;
+    const char *name;
+} KEY_GROUPS[] = {
+    {"g", "Goto"},     {"z", "View"},         {"m", "Match"},      {"[", "Previous"},
+    {"]", "Next"},     {"space", "Space"},    {"C-w", "Window"},   {"space w", "Window"},
+};
+
+Str command_key_group(Str keys) {
+    usize i;
+    for (i = 0; i < ARRAY_COUNT(KEY_GROUPS); i++) {
+        if (str_eq(keys, str_from_cstr(KEY_GROUPS[i].keys))) {
+            return str_from_cstr(KEY_GROUPS[i].name);
+        }
+    }
+    return (Str){0};
+}
 
 isize default_binding_count(void) {
     return (isize)ARRAY_COUNT(DEFAULT_BINDINGS);

@@ -1,0 +1,101 @@
+// Popup: a framed box of text at the primary cursor, such as what a language
+// server says of the thing under it (hover).
+//
+// The text is wrapped to the box (core/wrap). The box goes in the rows below
+// the cursor's when they have room for all of it, or more room than those
+// above; otherwise above. It is as wide as its longest line, up to
+// POPUP_WIDTH_MAX and the screen, and as tall as its rows, up to
+// POPUP_ROWS_MAX and the room there is; what does not fit is scrolled to.
+// While it is up, keys go first to its own keymap (`[keys.popup]`, the
+// popup_* commands); any key not bound there puts it away and then does what
+// it always does. It is drawn in normal and select mode, and in insert mode
+// beside the menu (editor/menu.h), from its top, on the side with more room,
+// to say what is said of the item selected. It is `Editor.popup`.
+//
+// The other popup, `Editor.signature`, is the signature of the call being
+// typed (what a language server says of it, with the parameter being written
+// marked in `popup_active`): drawn in insert mode only, in the rows above the
+// cursor's line, or above the menu where the menu is drawn above that line, and
+// left up while typing goes on. Keys pass through it; whoever put it up
+// (language_servers.c) puts it away when the cursor leaves the call. The two
+// are shown and put away apart, so a signature and what is said of a
+// completion item are up together; drawn together, neither covers the other
+// or the menu, and one without room where it goes is not drawn.
+#ifndef CELIX_EDITOR_POPUP_H
+#define CELIX_EDITOR_POPUP_H
+
+#include "base/base.h"
+#include "core/grid.h"
+#include "core/rope.h"
+#include "editor/view.h"
+
+typedef struct Editor Editor;
+
+// The widest a box is drawn, frame included.
+#define POPUP_WIDTH_MAX 80
+// The most rows of text a box shows at once.
+#define POPUP_ROWS_MAX 20
+// How far apart tab stops are in a popup's text.
+#define POPUP_TAB_WIDTH 4
+
+// One popup: the text popup or the signature.
+typedef struct Popup {
+    bool shown;
+    Rope text; // retained while shown; lines end in "\n"
+    // The signature: the bytes of `text` drawn in `popup_active`, the byte
+    // offset of the call's opening bracket, and the window and buffer it
+    // was asked for.
+    isize mark_from;
+    isize mark_to;
+    isize anchor;
+    i32 window;
+    i32 buffer;
+    isize scroll; // rows of the wrapped text above the box's first
+    // As the last frame drew it, for the commands that scroll: the rows of
+    // text the box had room for (0 if it was not drawn), and how many rows
+    // the text wrapped to.
+    isize rows_shown;
+    isize rows_total;
+    i32 key_state; // the text popup: the position in the popup keymap
+    // The document and the primary cursor's position when it was shown or
+    // the last key was handled (popup_settle).
+    const Document *doc;
+    isize at;
+} Popup;
+
+// Shows `text`, which is not empty, in the text popup in place of anything
+// shown there before, scrolled to its start. Any line break in it is taken
+// for one.
+MUST_CHECK Status popup_show(Editor *ed, Str text);
+// Shows `text`, which is not empty, as the signature of the call whose
+// opening bracket is at `anchor` in the document being edited, in place of
+// the signature shown before. [mark_from, mark_to) of `text` is drawn marked;
+// `text` must not hold a line break or a carriage return before them, since
+// those are taken for line breaks, which changes where the marks are.
+MUST_CHECK Status popup_show_signature(Editor *ed, Str text, isize mark_from, isize mark_to,
+                                       isize anchor);
+// Puts the text popup away, if it is up.
+void popup_hide(Editor *ed);
+// Puts the signature away, if it is up.
+void popup_hide_signature(Editor *ed);
+// Takes the document and the primary cursor as they are to be where the
+// popups that are up belong: called after each key, so that popup_render can
+// tell a move that no key made (an answer from a language server) and put
+// them away.
+void popup_settle(Editor *ed);
+
+// Draws the popups that are up and drawn in the mode, beside `at`, the
+// primary cursor's cell (nothing if it is not visible), within the rows the
+// windows have (editor_view_top, editor_view_height). In insert mode the text
+// popup goes beside the menu as the last frame drew it (draw the menu first),
+// and not without one. A box is not drawn without room for a frame and one row
+// of text where it goes.
+MUST_CHECK Status popup_render(Editor *ed, Grid *g, ViewCursor at);
+
+// Commands, for the text popup. Each scrolls by half of the rows shown, and no
+// further than the text goes.
+MUST_CHECK Status popup_scroll_down(Editor *ed);
+MUST_CHECK Status popup_scroll_up(Editor *ed);
+MUST_CHECK Status popup_close(Editor *ed);
+
+#endif

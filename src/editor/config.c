@@ -71,7 +71,22 @@ static Str table_key(toml_datum_t table, int i) {
 // counting from 0. `get` returns what `set` was given. A list
 // (`list_max` above 0) is up to that many whole numbers, each within the
 // limits, given to `set_list` all at once; `get_list` writes them to `out`
-// and returns how many there are. A list has no `set` or `get`.
+// and returns how many there are. A list has no `set` or `get`. A list of
+// words (`words`) is 1 to `list_max` strings, none empty, given to
+// `words->set` as copies in the configuration arena.
+typedef struct SettingWords {
+    void (*set)(Editor *ed, const Str *words, isize count);
+    isize (*get)(const Editor *ed, const Str **out);
+} SettingWords;
+
+// A setting that is text (`text`): a string that `check` accepts, given to
+// `set` as a copy in the configuration arena.
+typedef struct SettingText {
+    Status (*check)(Str value, Err *err);
+    void (*set)(Editor *ed, Str value);
+    Str (*get)(const Editor *ed);
+} SettingText;
+
 typedef struct Setting {
     const char *name;
     i64 min;
@@ -83,6 +98,8 @@ typedef struct Setting {
     isize list_max;
     void (*set_list)(Editor *ed, const i64 *values, isize count);
     isize (*get_list)(const Editor *ed, i64 out[SETTING_LIST_MAX]);
+    const SettingWords *words;
+    const SettingText *text;
 } Setting;
 
 static void set_tab_width(Editor *ed, i64 value) {
@@ -155,6 +172,14 @@ static void set_scrolloff(Editor *ed, i64 value) {
 
 static i64 get_scrolloff(const Editor *ed) {
     return ed->scrolloff;
+}
+
+static void set_language_server_timeout(Editor *ed, i64 value) {
+    ed->language_server_timeout_s = (i32)value;
+}
+
+static i64 get_language_server_timeout(const Editor *ed) {
+    return ed->language_server_timeout_s;
 }
 
 static void set_line_number(Editor *ed, i64 value) {
@@ -245,6 +270,22 @@ static i64 get_file_picker_show_hidden(const Editor *ed) {
     return ed->file_picker.show_hidden ? 1 : 0;
 }
 
+static void set_picker_preview(Editor *ed, i64 value) {
+    ed->preview.enabled = value != 0;
+}
+
+static i64 get_picker_preview(const Editor *ed) {
+    return ed->preview.enabled ? 1 : 0;
+}
+
+static void set_format_on_save(Editor *ed, i64 value) {
+    ed->format_on_save = value != 0;
+}
+
+static i64 get_format_on_save(const Editor *ed) {
+    return ed->format_on_save ? 1 : 0;
+}
+
 _Static_assert(EDITOR_RULERS_MAX <= SETTING_LIST_MAX, "rulers is a list setting");
 
 static void set_rulers(Editor *ed, const i64 *values, isize count) {
@@ -259,45 +300,83 @@ static isize get_rulers(const Editor *ed, i64 out[SETTING_LIST_MAX]) {
     return ed->ruler_count;
 }
 
+_Static_assert(SHELL_WORDS_MAX <= SETTING_LIST_MAX, "shell is a list setting");
+
+static void set_shell(Editor *ed, const Str *words, isize count) {
+    memcpy(ed->shell.words, words, sizeof(Str) * (usize)count);
+    ed->shell.word_count = count;
+}
+
+static isize get_shell(const Editor *ed, const Str **out) {
+    *out = ed->shell.words;
+    return ed->shell.word_count;
+}
+
+static const SettingWords SHELL_WORDS = {set_shell, get_shell};
+
+static void set_jump_label_alphabet(Editor *ed, Str value) {
+    ed->jump_label_alphabet = value;
+}
+
+static Str get_jump_label_alphabet(const Editor *ed) {
+    return ed->jump_label_alphabet;
+}
+
+static const SettingText JUMP_LABEL_ALPHABET = {jump_label_check_alphabet, set_jump_label_alphabet,
+                                                get_jump_label_alphabet};
+
 // Every setting there is. The settings reference is generated from this.
 // The words of "line-number" are in the order of ViewNumbers, those of
 // "bufferline" in the order of EditorBufferline, those of the cursor shapes
 // in the order of CursorShape, and those of "whitespace" in the order of
 // ViewWhitespace. "indent" is 0 for a tab, or the number
 // of spaces in one level of indentation. "rulers" are text columns, counting
-// from 1.
+// from 1. "shell" is the program that runs shell command lines (editor/shell.h)
+// and the words that go before the line.
 static const Setting SETTINGS[] = {
-    {"tab-width", 1, 16, set_tab_width, get_tab_width, false, NULL, 0, NULL, NULL},
-    {"indent", 0, EDITOR_INDENT_MAX, set_indent, get_indent, false, NULL, 0, NULL, NULL},
-    {"auto-pairs", 0, 1, set_auto_pairs, get_auto_pairs, true, NULL, 0, NULL, NULL},
-    {"which-key", 0, 1, set_which_key, get_which_key, true, NULL, 0, NULL, NULL},
+    {"tab-width", 1, 16, set_tab_width, get_tab_width, false, NULL, 0, NULL, NULL, NULL, NULL},
+    {"indent", 0, EDITOR_INDENT_MAX, set_indent, get_indent, false, NULL, 0, NULL, NULL, NULL,
+     NULL},
+    {"auto-pairs", 0, 1, set_auto_pairs, get_auto_pairs, true, NULL, 0, NULL, NULL, NULL, NULL},
+    {"which-key", 0, 1, set_which_key, get_which_key, true, NULL, 0, NULL, NULL, NULL, NULL},
     {"which-key-delay", 0, WHICH_KEY_DELAY_MAX_MS, set_which_key_delay, get_which_key_delay, false,
-     NULL, 0, NULL, NULL},
-    {"mouse", 0, 1, set_mouse, get_mouse, true, NULL, 0, NULL, NULL},
-    {"scrolloff", 0, 1000, set_scrolloff, get_scrolloff, false, NULL, 0, NULL, NULL},
+     NULL, 0, NULL, NULL, NULL, NULL},
+    {"mouse", 0, 1, set_mouse, get_mouse, true, NULL, 0, NULL, NULL, NULL, NULL},
+    {"scrolloff", 0, 1000, set_scrolloff, get_scrolloff, false, NULL, 0, NULL, NULL, NULL, NULL},
+    {"language-server-timeout", 1, LANGUAGE_SERVER_TIMEOUT_MAX_S, set_language_server_timeout,
+     get_language_server_timeout, false, NULL, 0, NULL, NULL, NULL, NULL},
     {"line-number", 0, 0, set_line_number, get_line_number, false, "absolute relative both", 0,
-     NULL, NULL},
+     NULL, NULL, NULL, NULL},
     {"bufferline", 0, 0, set_bufferline, get_bufferline, false, "multiple always never", 0, NULL,
-     NULL},
-    {"true-color", 0, 1, set_true_color, get_true_color, true, NULL, 0, NULL, NULL},
+     NULL, NULL, NULL},
+    {"true-color", 0, 1, set_true_color, get_true_color, true, NULL, 0, NULL, NULL, NULL, NULL},
     {"escape-delay", 0, EDITOR_ESCAPE_DELAY_MAX_MS, set_escape_delay, get_escape_delay, false, NULL,
-     0, NULL, NULL},
+     0, NULL, NULL, NULL, NULL},
     {"cursor-shape-normal", 0, 0, set_cursor_shape_normal, get_cursor_shape_normal, false,
-     "block underline bar", 0, NULL, NULL},
+     "block underline bar", 0, NULL, NULL, NULL, NULL},
     {"cursor-shape-insert", 0, 0, set_cursor_shape_insert, get_cursor_shape_insert, false,
-     "block underline bar", 0, NULL, NULL},
+     "block underline bar", 0, NULL, NULL, NULL, NULL},
     {"cursor-shape-select", 0, 0, set_cursor_shape_select, get_cursor_shape_select, false,
-     "block underline bar", 0, NULL, NULL},
-    {"cursorline", 0, 1, set_cursorline, get_cursorline, true, NULL, 0, NULL, NULL},
+     "block underline bar", 0, NULL, NULL, NULL, NULL},
+    {"cursorline", 0, 1, set_cursorline, get_cursorline, true, NULL, 0, NULL, NULL, NULL, NULL},
     {"search-highlight", 0, 1, set_search_highlight, get_search_highlight, true, NULL, 0, NULL,
+     NULL, NULL, NULL},
+    {"rulers", 1, 1000, NULL, NULL, false, NULL, EDITOR_RULERS_MAX, set_rulers, get_rulers, NULL,
      NULL},
-    {"rulers", 1, 1000, NULL, NULL, false, NULL, EDITOR_RULERS_MAX, set_rulers, get_rulers},
     {"whitespace", 0, 0, set_whitespace, get_whitespace, false, "none all trailing", 0, NULL,
+     NULL, NULL, NULL},
+    {"indent-guides", 0, 1, set_indent_guides, get_indent_guides, true, NULL, 0, NULL, NULL, NULL,
      NULL},
-    {"indent-guides", 0, 1, set_indent_guides, get_indent_guides, true, NULL, 0, NULL, NULL},
-    {"soft-wrap", 0, 1, set_soft_wrap, get_soft_wrap, true, NULL, 0, NULL, NULL},
+    {"soft-wrap", 0, 1, set_soft_wrap, get_soft_wrap, true, NULL, 0, NULL, NULL, NULL, NULL},
     {"file-picker-show-hidden", 0, 1, set_file_picker_show_hidden, get_file_picker_show_hidden,
-     true, NULL, 0, NULL, NULL},
+     true, NULL, 0, NULL, NULL, NULL, NULL},
+    {"picker-preview", 0, 1, set_picker_preview, get_picker_preview, true, NULL, 0, NULL, NULL,
+     NULL, NULL},
+    {"shell", 0, 0, NULL, NULL, false, NULL, SHELL_WORDS_MAX, NULL, NULL, &SHELL_WORDS, NULL},
+    {"format-on-save", 0, 1, set_format_on_save, get_format_on_save, true, NULL, 0, NULL, NULL,
+     NULL, NULL},
+    {"jump-label-alphabet", 0, 0, NULL, NULL, false, NULL, 0, NULL, NULL, NULL,
+     &JUMP_LABEL_ALPHABET},
 };
 
 // The setting called `name`, or NULL.
@@ -357,6 +436,50 @@ static void apply_list(Editor *ed, const Setting *setting, toml_datum_t value) {
             (int)setting->max);
 }
 
+// What a list of words must be, for messages.
+#define WORDS_SHAPE "%s must be a list of 1 to %d strings, none of them empty"
+
+// Gives a list of words the strings in `value`, or records what is wrong
+// with them, in which case the setting keeps what it had.
+static void apply_words(Editor *ed, const Setting *setting, toml_datum_t value) {
+    Str words[SETTING_LIST_MAX];
+    bool ok = value.type == TOML_ARRAY && value.u.arr.size >= 1 &&
+              value.u.arr.size <= setting->list_max;
+    int i;
+    for (i = 0; ok && i < value.u.arr.size; i++) {
+        toml_datum_t item = value.u.arr.elem[i];
+        ok = item.type == TOML_STRING && item.u.str.len > 0;
+        if (ok && str_copy(&ed->config_arena, (Str){(const u8 *)item.u.str.ptr, item.u.str.len},
+                           &words[i]) != CX_OK) {
+            problem(ed, value.lineno, "%s: out of memory", setting->name);
+            return;
+        }
+    }
+    if (ok) {
+        setting->words->set(ed, words, value.u.arr.size);
+        return;
+    }
+    problem(ed, value.lineno, WORDS_SHAPE, setting->name, (int)setting->list_max);
+}
+
+// Gives a text setting the string in `value`, or records what is wrong
+// with it, in which case the setting keeps what it had.
+static void apply_text(Editor *ed, const Setting *setting, toml_datum_t value) {
+    Str given = {(const u8 *)value.u.str.ptr, value.type == TOML_STRING ? value.u.str.len : 0};
+    Err err = {0};
+    Str copy;
+    if (value.type != TOML_STRING) {
+        problem(ed, value.lineno, "%s must be a string, not %s", setting->name,
+                type_name(value.type));
+    } else if (setting->text->check(given, &err) != CX_OK) {
+        problem(ed, value.lineno, "%s: %s", setting->name, err.msg);
+    } else if (str_copy(&ed->config_arena, given, &copy) != CX_OK) {
+        problem(ed, value.lineno, "%s: out of memory", setting->name);
+    } else {
+        setting->text->set(ed, copy);
+    }
+}
+
 static void apply_settings(Editor *ed, toml_datum_t table) {
     int i;
     for (i = 0; i < table.u.tab.size; i++) {
@@ -366,6 +489,10 @@ static void apply_settings(Editor *ed, toml_datum_t table) {
         if (!setting) {
             problem(ed, value.lineno, "[editor] has no setting called '%.*s'", (int)key.len,
                     (const char *)key.ptr);
+        } else if (setting->words) {
+            apply_words(ed, setting, value);
+        } else if (setting->text) {
+            apply_text(ed, setting, value);
         } else if (setting->list_max > 0) {
             apply_list(ed, setting, value);
         } else if (setting->choices) {
@@ -412,6 +539,21 @@ Status config_get(const Editor *ed, Arena *a, Str name, Str *out, Err *err) {
     i64 value;
     *out = (Str){0};
     TRY(setting_lookup(a, name, &setting, err));
+    if (setting->text) return str_copy(a, setting->text->get(ed), out);
+    if (setting->words) {
+        const Str *words;
+        isize count = setting->words->get(ed, &words), i;
+        StrBuf text;
+        strbuf_init(&text, a);
+        TRY(strbuf_append_byte(&text, '['));
+        for (i = 0; i < count; i++) {
+            TRY(strbuf_appendf(&text, "%s\"%.*s\"", i > 0 ? ", " : "", (int)words[i].len,
+                               (const char *)words[i].ptr));
+        }
+        TRY(strbuf_append_byte(&text, ']'));
+        *out = strbuf_str(&text);
+        return CX_OK;
+    }
     if (setting->list_max > 0) {
         i64 values[SETTING_LIST_MAX];
         isize count = setting->get_list(ed, values), i;
@@ -447,6 +589,43 @@ Status config_set(Editor *ed, Str name, Str value, Err *err) {
     const Setting *setting;
     i64 number;
     TRY(setting_lookup(ed->scratch, name, &setting, err));
+    if (setting->text) {
+        Str copy;
+        TRY(setting->text->check(value, err));
+        TRY(str_copy(&ed->config_arena, value, &copy));
+        setting->text->set(ed, copy);
+        return CX_OK;
+    }
+    if (setting->words) {
+        // The words may be written as in the file, ["sh", "-c"], or plainly,
+        // sh -c; a word in double quotes may hold spaces and commas.
+        Str words[SETTING_LIST_MAX];
+        isize count = 0, at = 0;
+        for (;;) {
+            isize start;
+            bool quoted;
+            while (at < value.len && memchr(" ,[]", value.ptr[at], 4)) at++;
+            if (at == value.len) break;
+            quoted = value.ptr[at] == '"';
+            if (quoted) at++;
+            start = at;
+            while (at < value.len &&
+                   (quoted ? value.ptr[at] != '"' : !memchr(" ,[]\"", value.ptr[at], 5))) {
+                at++;
+            }
+            if (count == setting->list_max || at == start || (quoted && at == value.len)) {
+                return ERR(err, CX_ERR_INVALID_ARG, WORDS_SHAPE, setting->name,
+                           (int)setting->list_max);
+            }
+            TRY(str_copy(&ed->config_arena, (Str){value.ptr + start, at - start}, &words[count++]));
+            if (quoted) at++;
+        }
+        if (count == 0) {
+            return ERR(err, CX_ERR_INVALID_ARG, WORDS_SHAPE, setting->name, (int)setting->list_max);
+        }
+        setting->words->set(ed, words, count);
+        return CX_OK;
+    }
     if (setting->list_max > 0) {
         // The numbers may be written as in the file, "[80, 100]", or plainly,
         // "80 100"; "[]" is none.
@@ -514,7 +693,7 @@ Status config_toggle(Editor *ed, Str name, Err *err) {
 
 // The keys leading to the binding being read, for messages and for binding.
 typedef struct KeyPath {
-    Mode mode;
+    i32 mode; // a Mode, or KEYMAP_POPUP
     const char *mode_name;
     Key keys[KEYMAP_MAX_SEQUENCE];
     isize depth;
@@ -705,13 +884,13 @@ static Status apply_binding(Editor *ed, KeyPath *path, toml_datum_t value) {
 static Status apply_keys(Editor *ed, toml_datum_t keys) {
     static const struct {
         const char *name;
-        Mode mode;
+        i32 mode;
     } MODES[] = {
-        {"normal", MODE_NORMAL},
-        {"insert", MODE_INSERT},
-        {"select", MODE_SELECT},
-        {"prompt", MODE_PROMPT},
-        {"picker", MODE_PICKER},
+        {"normal", MODE_NORMAL}, {"insert", MODE_INSERT}, {"select", MODE_SELECT},
+        {"prompt", MODE_PROMPT}, {"picker", MODE_PICKER}, {"popup", KEYMAP_POPUP},
+        {"shell", KEYMAP_SHELL},
+        {"menu", KEYMAP_MENU},
+        {"snippet", KEYMAP_SNIPPET},
     };
     int i;
     usize m;
@@ -728,7 +907,8 @@ static Status apply_keys(Editor *ed, toml_datum_t keys) {
         }
         if (!path.mode_name) {
             problem(ed, table.lineno,
-                    "[keys.%.*s]: there is no such mode (normal, insert, select, prompt, picker)",
+                    "[keys.%.*s]: there is no such mode (normal, insert, select, prompt, picker, "
+                    "popup, shell, menu)",
                     (int)name.len, (const char *)name.ptr);
         } else if (table.type != TOML_TABLE) {
             problem(ed, table.lineno, "[keys.%s] must be a table of key bindings, not %s",

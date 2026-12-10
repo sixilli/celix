@@ -82,6 +82,11 @@ bool changeset_is_identity(const ChangeSet *cs);
 // only deleted. False, with both 0, if it changes nothing.
 bool changeset_last_change(const ChangeSet *cs, isize *out_from, isize *out_to);
 
+// Where the first of the places `cs` changes lies: the bytes before it are
+// the same in the old text and the new. `cs->len_before` if it changes
+// nothing.
+isize changeset_first_change(const ChangeSet *cs);
+
 // --- Using -----------------------------------------------------------------
 
 // The new text. `text` is unchanged; the caller owns `*out`.

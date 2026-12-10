@@ -34,6 +34,19 @@ typedef struct PickerItem {
 // good until the next key.
 typedef Status (*PickerAcceptFn)(Editor *ed, const PickerItem *item);
 
+// Where an item leads, for the preview beside the list (editor/preview.h):
+// an open buffer, or a file, and the line there. All zero is nowhere.
+typedef struct PickerPlace {
+    i32 buffer_id; // the buffer's id; 0 to go by `path`
+    Str path;      // with no buffer: the file, as choosing the item would open it
+    isize line;    // from 0: the line shown and marked; -1 for the file's top, unmarked
+} PickerPlace;
+
+// Says where `item` leads: nowhere if that has gone (a buffer closed since).
+// `out->path` may be in the editor's scratch arena. `*out` is written on
+// failure too.
+typedef Status (*PickerPlaceFn)(Editor *ed, const PickerItem *item, PickerPlace *out);
+
 typedef struct PickerMatch {
     i32 item;  // index into the items
     i32 score; // higher is better
@@ -58,6 +71,9 @@ typedef struct Picker {
     // the others' choices go to a place in the window being edited, which
     // those keys make a new one first.
     bool no_place;
+    // Where each item leads, for the preview; set by the pickers whose items
+    // are places in files. Without it there is no preview.
+    PickerPlaceFn place;
 
     Arena match_arena; // the list in use
     PickerMatch *matches;
@@ -92,6 +108,9 @@ typedef struct Picker {
 // Empties the picker and gives it a title and a purpose. `title` must be
 // a string that lives as long as the picker is open (a literal).
 MUST_CHECK Status picker_begin(Picker *p, const char *title, PickerAcceptFn accept);
+// Takes away every item and the note, for a picker whose list is made anew
+// as its query changes; the query, title and functions stay.
+void picker_clear_items(Picker *p);
 // Adds an item. The text is copied. Items may go on being added while the
 // picker is open (results arriving from a search): the next picker_filter
 // looks only at the new ones, and the item selected stays selected.

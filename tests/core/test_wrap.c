@@ -57,8 +57,8 @@ static void test_wrap_steps(RopePool *pool) {
     isize row, goal;
 
     CHECK(rope_from_str(pool, S("aaaa bbbb cccc\nxy\n    dddddddddd"), &r) == CX_OK);
-    CHECK(wrap_row_start(r, 5, 10, 4) == 0 && wrap_row_start(r, 12, 10, 4) == 10);
-    CHECK(wrap_row_start(r, 14, 10, 4) == 10 && wrap_row_start(r, 32, 10, 4) == 28);
+    CHECK(wrap_row_start(r, 5, -1, 10, 4) == 0 && wrap_row_start(r, 12, -1, 10, 4) == 10);
+    CHECK(wrap_row_start(r, 14, -1, 10, 4) == 10 && wrap_row_start(r, 32, -1, 10, 4) == 28);
 
     row = 0;
     CHECK(wrap_step(r, &row, 4, 10, 4) == 4 && row == 28);
@@ -76,13 +76,97 @@ static void test_wrap_steps(RopePool *pool) {
     CHECK(wrap_at_column(r, 0, 12, 10, 4) == 9);   // past a row that goes on
 
     goal = -1;
-    CHECK(wrap_move(r, 2, 1, 10, 4, &goal) == 10 && goal == 2);
-    CHECK(wrap_move(r, 10, 1, 10, 4, &goal) == 17);
-    CHECK(wrap_move(r, 17, -2, 10, 4, &goal) == 2);
+    CHECK(wrap_move(r, 2, 1, -1, 10, 4, &goal) == 10 && goal == 2);
+    CHECK(wrap_move(r, 10, 1, -1, 10, 4, &goal) == 17);
+    CHECK(wrap_move(r, 17, -2, -1, 10, 4, &goal) == 2);
     goal = -1;
-    CHECK(wrap_move(r, 30, -1, 10, 4, &goal) == 25 && goal == 7);
+    CHECK(wrap_move(r, 30, -1, -1, 10, 4, &goal) == 25 && goal == 7);
     goal = -1;
-    CHECK(wrap_move(r, 30, 1, 10, 4, &goal) == 30); // no row below
+    CHECK(wrap_move(r, 30, 1, -1, 10, 4, &goal) == 30); // no row below
+    rope_release(&r);
+}
+
+// A row start the caller already knows is gone on from, not looked for from
+// the line's start, and the answers are the same with any known row start
+// of the line at or before the position.
+static void test_wrap_known(RopePool *pool) {
+    Rope r;
+    static const isize COUNTS[] = {-2, -1, 1, 2};
+    isize rows[16], count = 0, row = 0, pos, k, j;
+
+    CHECK(rope_from_str(pool, S("aaaa bbbb cccc dddd eeee ffff gggg hhhh\nxy"), &r) == CX_OK);
+    do {
+        rows[count++] = row;
+    } while (count < 16 && wrap_step(r, &row, 1, 10, 4) == 1 && row < 40);
+    CHECK(count > 4);
+    for (pos = 0; pos <= 39; pos++) {
+        isize plain_row = wrap_row_start(r, pos, -1, 10, 4);
+        for (k = 0; k < count && rows[k] <= pos; k++) {
+            CHECK(wrap_row_start(r, pos, rows[k], 10, 4) == plain_row);
+            for (j = 0; j < 4; j++) {
+                isize goal = -1, plain = wrap_move(r, pos, COUNTS[j], -1, 10, 4, &goal);
+                goal = -1;
+                CHECK(wrap_move(r, pos, COUNTS[j], rows[k], 10, 4, &goal) == plain);
+            }
+        }
+    }
+    // The known row start is believed: a row is found from it, not from
+    // the line's start.
+    CHECK(wrap_row_start(r, 5, 3, 10, 4) == 3);
+    rope_release(&r);
+}
+
+// The row starts a WrapRows keeps give the answers of the functions that keep
+// nothing, asked in any order, across lines, and after the text changed from
+// where forgetting says; and finding a row up the line walks a few rows, not
+// the rows before it.
+static void test_wrap_rows_index(RopePool *pool) {
+    enum { LEN = 3000, WIDTH = 7 };
+    static u8 text[LEN + 1];
+    static const char WORDS[] = "ab cd efgh i jklmno pq ";
+    WrapRows w = {0};
+    Rope r, edited;
+    isize i, row, plain, k, walked;
+
+    for (i = 0; i < LEN; i++) text[i] = (u8)WORDS[i % (isize)(sizeof WORDS - 1)];
+    text[LEN / 2] = '\n';
+    CHECK(rope_from_str(pool, (Str){text, LEN}, &r) == CX_OK);
+    for (i = LEN - 1; i > LEN / 2 + 1; i -= 7) {
+        CHECK(wrap_rows_start(&w, r, i, WIDTH, 4) == wrap_row_start(r, i, -1, WIDTH, 4));
+    }
+    CHECK(w.stride > 1 && w.grid_count <= WRAP_ROWS_GRID);
+    for (i = LEN / 2 + 2; i < LEN; i += 13) {
+        CHECK(wrap_rows_start(&w, r, i, WIDTH, 4) == wrap_row_start(r, i, -1, WIDTH, 4));
+    }
+    for (i = 0; i < LEN / 2; i += 29) {
+        CHECK(wrap_rows_start(&w, r, i, WIDTH, 4) == wrap_row_start(r, i, -1, WIDTH, 4));
+    }
+    for (i = 0; i < LEN; i += 211) {
+        for (k = -40; k <= 3; k += 7) {
+            isize a = wrap_row_start(r, i, -1, WIDTH, 4), b = a;
+            CHECK(wrap_rows_step(&w, r, &a, k, WIDTH, 4) == wrap_step(r, &b, k, WIDTH, 4) &&
+                  a == b);
+        }
+    }
+
+    row = wrap_row_start(r, LEN - 1, -1, WIDTH, 4);
+    plain = row;
+    CHECK(wrap_rows_start(&w, r, row, WIDTH, 4) == row);
+    walked = w.walked;
+    for (i = 0; i < 20; i++) {
+        CHECK(wrap_rows_step(&w, r, &row, -1, WIDTH, 4) == -1);
+        CHECK(wrap_step(r, &plain, -1, WIDTH, 4) == -1 && row == plain);
+    }
+    CHECK(w.walked - walked < 200);
+
+    text[LEN / 2 + 1000] = 'x';
+    text[LEN / 2 + 1001] = ' ';
+    CHECK(rope_from_str(pool, (Str){text, LEN}, &edited) == CX_OK);
+    wrap_rows_forget(&w, edited, LEN / 2 + 1000);
+    for (i = LEN / 2 + 1; i < LEN; i += 17) {
+        CHECK(wrap_rows_start(&w, edited, i, WIDTH, 4) == wrap_row_start(edited, i, -1, WIDTH, 4));
+    }
+    rope_release(&edited);
     rope_release(&r);
 }
 
@@ -93,5 +177,7 @@ void test_wrap(void) {
     rope_pool_init(&pool, &nodes);
     test_wrap_rows(&pool);
     test_wrap_steps(&pool);
+    test_wrap_known(&pool);
+    test_wrap_rows_index(&pool);
     arena_destroy(&nodes);
 }

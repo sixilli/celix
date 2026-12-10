@@ -44,16 +44,18 @@ static void test_jump_picker(void) {
     fixture_end(&f);
 }
 
+// What each command does and its keys; none that one key runs, or that
+// belongs to another keymap.
 static void test_command_palette(void) {
     static Fixture f;
-    if (!start_with(&f, "abc")) return;
+    if (!start_with(&f, "abc\ndef")) return;
     press(&f, "space ?");
-    CHECK(f.ed.mode == MODE_PICKER && picker_has(&f, "command_palette  [space ?]  "));
-    CHECK(picker_has(&f, "to_uppercase  ") && !picker_has(&f, "picker_") &&
-          !picker_has(&f, "prompt_") && !picker_has(&f, "input_") && !picker_has(&f, "no_op"));
-    type(&f, "to_uppercase");
+    CHECK(f.ed.mode == MODE_PICKER && picker_has(&f, "Command palette               space ?"));
+    CHECK(!picker_has(&f, "Move left") && !picker_has(&f, "Delete char") &&
+          !picker_has(&f, "Not implemented") && !picker_has(&f, "command_palette"));
+    type(&f, "Go to last line");
     press(&f, "enter");
-    CHECK(f.ed.mode == MODE_NORMAL && text_is(&f, "Abc"));
+    CHECK(f.ed.mode == MODE_NORMAL && selection_primary(&f.ed.doc->selection).head >= 4);
     fixture_end(&f);
 }
 

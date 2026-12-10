@@ -41,14 +41,30 @@ i32 view_wrap_width(Rope text, i32 width) {
     return text_width > 1 ? text_width : 1;
 }
 
+// The row starts `v` has found in a line, for `d`'s text as it is now: those
+// that a change since has reached, or that were found for other columns, are
+// forgotten.
+static WrapRows *view_rows(View *v, const Document *d, i32 wrap_at, i32 tab_width) {
+    if (v->rows_wrap_width != wrap_at || v->rows_tab_width != tab_width) {
+        v->rows = (WrapRows){.walked = v->rows.walked};
+    } else {
+        wrap_rows_forget(&v->rows, d->text, document_unchanged_before(d, v->rows_changes));
+    }
+    v->rows_changes = d->changes;
+    v->rows_wrap_width = wrap_at;
+    v->rows_tab_width = tab_width;
+    return &v->rows;
+}
+
 // With soft wrap: where the view's first row starts, in the text as it is
 // now. That is the row holding the byte `top_offset` into `top_line`, which
 // is a row start unless the text or the width has changed since the view
 // was scrolled; the last line if the text has fewer lines now.
-static isize wrap_top(const View *v, Rope text, i32 wrap_at, i32 tab_width) {
+static isize wrap_top(View *v, const Document *d, i32 wrap_at, i32 tab_width) {
+    Rope text = d->text;
     isize start = rope_line_to_byte(text, num_min(v->top_line, text.newlines));
     isize at = num_min(start + v->top_offset, text_line_end(text, start));
-    return wrap_row_start(text, at, wrap_at, tab_width);
+    return wrap_rows_start(view_rows(v, d, wrap_at, tab_width), text, at, wrap_at, tab_width);
 }
 
 // Makes the row starting at `row` the view's first.
@@ -57,34 +73,167 @@ static void wrap_set_top(View *v, Rope text, isize row) {
     v->top_offset = row - rope_line_to_byte(text, v->top_line);
 }
 
-void view_scroll_to(View *v, Rope text, isize pos, i32 width, i32 height, i32 tab_width,
+// True if what `v` worked out of the text (View) still holds for `d`'s
+// text and `tab_width`.
+static bool view_knows(const View *v, const Document *d, i32 tab_width) {
+    return v->known && v->known_tab_width == tab_width &&
+           document_unchanged_before(d, v->known_changes) >= v->known_to;
+}
+
+// Steps from `pos`, at column `*io_column` of its line, over whole clusters
+// of the line until `stop` (no further than the line's end) or the first
+// cluster that reaches past column `target`, which is then the one that
+// covers it. Returns where it stopped, its column in `*io_column`.
+static isize walk_line(Rope text, isize pos, isize stop, isize target, i32 tab_width,
+                       isize *io_column) {
+    isize column = *io_column;
+    while (pos < stop) {
+        isize next = text_next_grapheme(text, pos);
+        isize columns = text_cluster_columns(text, pos, next, column, tab_width);
+        if (column + columns > target) break;
+        column += columns;
+        pos = next;
+    }
+    *io_column = column;
+    return pos;
+}
+
+// Steps back from `*io_pos`, at column `*io_column` of its line, a cluster
+// at a time until it is at `to_pos` or at a column no greater than
+// `to_column`. False, where it got to, if it meets a tab: how wide a tab is
+// depends on the column it starts at, which is not known going back.
+static bool walk_back(Rope text, isize *io_pos, isize *io_column, isize to_pos, isize to_column,
+                      i32 tab_width) {
+    isize pos = *io_pos, column = *io_column;
+    bool ok = true;
+    while (pos > to_pos && column > to_column) {
+        isize prev = text_prev_grapheme(text, pos);
+        if (pos - prev == 1 && rope_byte_at(text, prev) == '\t') {
+            ok = false;
+            break;
+        }
+        column -= text_cluster_columns(text, prev, pos, 0, tab_width);
+        pos = prev;
+    }
+    *io_pos = pos;
+    *io_column = column;
+    return ok;
+}
+
+// The column of `pos` in its line. Counted from the view's mark if `known`
+// says it holds and it is in the same line: forward from it, or back from it
+// when that is nearer than the line's start and crosses no tab; otherwise
+// from the line's start.
+static isize column_near(const View *v, bool known, Rope text, isize pos, i32 tab_width) {
+    isize start = text_line_start(text, pos), at = start, column = 0;
+    if (known && v->mark >= start && v->mark <= text_line_end(text, pos)) {
+        if (v->mark <= pos) {
+            at = v->mark;
+            column = v->mark_column;
+        } else if (v->mark - pos < pos - start) {
+            at = v->mark;
+            column = v->mark_column;
+            if (walk_back(text, &at, &column, pos, -1, tab_width)) return column;
+            at = start;
+            column = 0;
+        }
+    }
+    walk_line(text, at, pos, PTRDIFF_MAX, tab_width, &column);
+    return column;
+}
+
+isize view_column(const View *v, const Document *d, isize pos, i32 tab_width) {
+    return column_near(v, view_knows(v, d, tab_width), d->text, pos, tab_width);
+}
+
+isize view_row_hint(const View *v, const Document *d, isize pos, i32 wrap_at, i32 tab_width) {
+    Rope text = d->text;
+    isize start = text_line_start(text, pos), best = -1;
+    isize candidates[] = {v->known_top, v->mark}, unchanged;
+    usize i;
+    if (!v->known || v->known_wrap_width != wrap_at || v->known_tab_width != tab_width) return -1;
+    unchanged = document_unchanged_before(d, v->known_changes);
+    for (i = 0; i < sizeof candidates / sizeof candidates[0]; i++) {
+        isize keep = candidates[i];
+        if (keep < start || keep > pos || (best >= 0 && keep >= best)) continue;
+        if (unchanged >= wrap_row_extent(text, keep)) best = candidates[i];
+    }
+    return best;
+}
+
+isize view_wrap_move(View *v, const Document *d, isize pos, isize count, i32 wrap_at,
+                     i32 tab_width, isize *goal_column) {
+    if (count < 0) {
+        return wrap_rows_move(view_rows(v, d, wrap_at, tab_width), d->text, pos, count, wrap_at,
+                              tab_width, goal_column);
+    }
+    return wrap_move(d->text, pos, count, view_row_hint(v, d, pos, wrap_at, tab_width), wrap_at,
+                     tab_width, goal_column);
+}
+
+void view_scroll_to(View *v, const Document *d, isize pos, i32 width, i32 height, i32 tab_width,
                     i32 scrolloff, bool wrap) {
-    isize line, column, columns = 1;
+    Rope text = d->text;
+    bool known = view_knows(v, d, tab_width);
+    isize line, column, columns = 1, start, at;
     i32 text_width = width - view_gutter_width(text, width);
 
     if (wrap) {
         i32 wrap_at = view_wrap_width(text, width);
         isize margin = view_margin(height, scrolloff);
-        isize top = wrap_top(v, text, wrap_at, tab_width);
-        isize row = wrap_row_start(text, pos, wrap_at, tab_width), below = row, rows, after;
+        isize top = v->top_line <= text.newlines
+                        ? rope_line_to_byte(text, v->top_line) + v->top_offset
+                        : -1;
+        isize row, below, rows, after, keep;
+        if (!known || v->known_wrap_width != wrap_at || v->known_top != top) {
+            top = wrap_top(v, d, wrap_at, tab_width);
+        }
+        // The cursor's row, and how many rows below the first it is: counted
+        // on from the first row when that is in the cursor's line, which is
+        // then not walked from its start.
+        start = text_line_start(text, pos);
+        row = top;
+        rows = 0;
+        if (top >= start && top <= pos) {
+            for (at = row; wrap_step(text, &at, 1, wrap_at, tab_width) == 1 && at <= pos; rows++) {
+                row = at;
+            }
+        } else {
+            row = wrap_rows_start(view_rows(v, d, wrap_at, tab_width), text, pos, wrap_at,
+                                  tab_width);
+            rows = row < top ? -1 : wrap_count(text, top, pos, height, wrap_at, tab_width);
+        }
+        below = row;
         v->left_column = 0;
         if (height > 0) {
-            rows = row < top ? -1 : wrap_count(text, top, pos, height, wrap_at, tab_width);
+            WrapRows *index = view_rows(v, d, wrap_at, tab_width);
+            rows = num_min(rows, height);
             after = wrap_step(text, &below, margin, wrap_at, tab_width);
-            if (rows < margin) {
+            if (rows < margin && top > 0) {
                 top = row;
-                wrap_step(text, &top, -margin, wrap_at, tab_width);
+                wrap_rows_step(index, text, &top, -margin, wrap_at, tab_width);
+            } else if (rows + after > height - 1 && rows < height) {
+                wrap_step(text, &top, rows + after - (height - 1), wrap_at, tab_width);
             } else if (rows + after > height - 1) {
                 top = row;
-                wrap_step(text, &top, -(height - 1 - after), wrap_at, tab_width);
+                wrap_rows_step(index, text, &top, -(height - 1 - after), wrap_at, tab_width);
             }
         }
         wrap_set_top(v, text, top);
+        v->mark_column = column_near(v, known, text, row, tab_width);
+        v->mark = row;
+        keep = wrap_row_extent(text, top);
+        v->known = true;
+        v->known_changes = d->changes;
+        v->known_to = num_max(keep, text_next_grapheme(text, row));
+        v->known_tab_width = tab_width;
+        v->known_wrap_width = wrap_at;
+        v->known_top = top;
         return;
     }
     v->top_offset = 0;
     line = rope_byte_to_line(text, pos);
-    column = text_column_at(text, pos, tab_width);
+    column = column_near(v, known, text, pos, tab_width);
     if (height > 0) {
         // Above, the text's first line stops the view; below, nothing is
         // scrolled into view for the sake of lines the text does not have.
@@ -103,48 +252,71 @@ void view_scroll_to(View *v, Rope text, isize pos, i32 width, i32 height, i32 ta
         }
         if (column < v->left_column) v->left_column = column;
     }
+    // The mark: the cluster drawn in the first column, found back from the
+    // cursor, or else on from the old mark or the line's start.
+    start = rope_line_to_byte(text, line);
+    at = pos;
+    if (!walk_back(text, &at, &column, start, v->left_column, tab_width)) {
+        bool on = known && v->mark >= start && v->mark <= pos && v->mark_column <= v->left_column;
+        at = on ? v->mark : start;
+        column = on ? v->mark_column : 0;
+    }
+    v->mark = walk_line(text, at, text_line_end(text, pos), v->left_column, tab_width, &column);
+    v->mark_column = column;
+    v->known = true;
+    v->known_changes = d->changes;
+    v->known_to = text_next_grapheme(text, v->mark);
+    v->known_tab_width = tab_width;
+    v->known_wrap_width = 0;
+    v->known_top = 0;
 }
 
-void view_scroll(View *v, Rope text, isize rows, i32 width, i32 tab_width, bool wrap) {
+void view_scroll(View *v, const Document *d, isize rows, i32 width, i32 tab_width, bool wrap) {
+    Rope text = d->text;
     if (wrap) {
         i32 wrap_at = view_wrap_width(text, width);
-        isize top = wrap_top(v, text, wrap_at, tab_width);
-        wrap_step(text, &top, rows, wrap_at, tab_width);
+        isize top = wrap_top(v, d, wrap_at, tab_width);
+        wrap_rows_step(view_rows(v, d, wrap_at, tab_width), text, &top, rows, wrap_at, tab_width);
         wrap_set_top(v, text, top);
         return;
     }
     v->top_line = num_clamp(v->top_line + rows, 0, text.newlines);
 }
 
-void view_align(View *v, Rope text, isize pos, isize row, i32 width, i32 tab_width, bool wrap) {
+void view_align(View *v, const Document *d, isize pos, isize row, i32 width, i32 tab_width,
+                bool wrap) {
+    Rope text = d->text;
     if (wrap) {
         i32 wrap_at = view_wrap_width(text, width);
-        isize top = wrap_row_start(text, pos, wrap_at, tab_width);
-        wrap_step(text, &top, -row, wrap_at, tab_width);
+        WrapRows *index = view_rows(v, d, wrap_at, tab_width);
+        isize top = wrap_rows_start(index, text, pos, wrap_at, tab_width);
+        wrap_rows_step(index, text, &top, -row, wrap_at, tab_width);
         wrap_set_top(v, text, top);
         return;
     }
     v->top_line = num_max(rope_byte_to_line(text, pos) - row, 0);
 }
 
-isize view_row_start(const View *v, Rope text, isize row, i32 width, i32 tab_width, bool wrap) {
+isize view_row_start(View *v, const Document *d, isize row, i32 width, i32 tab_width, bool wrap) {
+    Rope text = d->text;
     if (wrap) {
         i32 wrap_at = view_wrap_width(text, width);
-        isize top = wrap_top(v, text, wrap_at, tab_width);
-        wrap_step(text, &top, row, wrap_at, tab_width);
+        isize top = wrap_top(v, d, wrap_at, tab_width);
+        wrap_rows_step(view_rows(v, d, wrap_at, tab_width), text, &top, row, wrap_at, tab_width);
         return top;
     }
     return rope_line_to_byte(text, num_min(v->top_line + row, text.newlines));
 }
 
-isize view_row_of(const View *v, Rope text, isize pos, isize limit, i32 width, i32 tab_width,
+isize view_row_of(View *v, const Document *d, isize pos, isize limit, i32 width, i32 tab_width,
                   bool wrap) {
+    Rope text = d->text;
     if (wrap) {
         i32 wrap_at = view_wrap_width(text, width);
-        isize top = wrap_top(v, text, wrap_at, tab_width);
+        isize top = wrap_top(v, d, wrap_at, tab_width), row;
         if (pos >= top) return wrap_count(text, top, pos, limit, wrap_at, tab_width);
-        return -wrap_count(text, wrap_row_start(text, pos, wrap_at, tab_width), top, limit,
-                           wrap_at, tab_width);
+        row = wrap_rows_start(view_rows(v, d, wrap_at, tab_width), text, pos, wrap_at, tab_width);
+        return -wrap_count(text, row, top, limit, wrap_at, tab_width);
     }
     return num_clamp(rope_byte_to_line(text, pos) - v->top_line, -limit, limit);
 }
@@ -155,8 +327,9 @@ void view_center_column(View *v, Rope text, isize pos, i32 width, i32 tab_width)
     v->left_column = num_max(column - num_max(text_width, 0) / 2, 0);
 }
 
-isize view_byte_at(const View *v, Rope text, i32 width, i32 tab_width, i32 column, i32 row,
+isize view_byte_at(View *v, const Document *d, i32 width, i32 tab_width, i32 column, i32 row,
                    bool wrap) {
+    Rope text = d->text;
     isize line = num_min(v->top_line + row, text.newlines);
     isize pos = rope_line_to_byte(text, line);
     isize end = text_line_end(text, pos);
@@ -165,7 +338,7 @@ isize view_byte_at(const View *v, Rope text, i32 width, i32 tab_width, i32 colum
 
     ASSERT(column >= 0 && row >= 0);
     if (wrap) {
-        return wrap_at_column(text, view_row_start(v, text, row, width, tab_width, true),
+        return wrap_at_column(text, view_row_start(v, d, row, width, tab_width, true),
                               num_max(column - view_gutter_width(text, width), 0),
                               view_wrap_width(text, width), tab_width);
     }
@@ -216,8 +389,11 @@ static CellKind walk_at(SelectionWalk *w, isize pos) {
     return CELL_TEXT;
 }
 
-// No diagnostic: what a byte of `marks` holds where nothing is said.
-#define NO_DIAGNOSTIC 0xFF
+// A byte of `marks`: the most severe diagnostic over a byte of text in its
+// low four bits, and in the bits above them the tags of all that cover it.
+// No diagnostic: what it holds where nothing is said.
+#define NO_DIAGNOSTIC 0x0F
+#define MARK_SEVERITY(mark) ((mark) & 0x0F)
 
 // What else a cell is, besides its selection, its scope and its diagnostic:
 // the bits of a cell_style's `layers`.
@@ -254,8 +430,14 @@ static Style cell_style(const Theme *theme, CellKind kind, Scope scope, u8 diagn
     case CELL_CURSOR_PRIMARY: return theme->cursor;
     }
     style = style_tint(style, theme->syntax[scope]);
-    if (diagnostic < DIAGNOSTIC_SEVERITY_COUNT) {
-        style = style_tint(style, theme->diagnostic_text[diagnostic]);
+    if (MARK_SEVERITY(diagnostic) < DIAGNOSTIC_SEVERITY_COUNT) {
+        style = style_tint(style, theme->diagnostic_text[MARK_SEVERITY(diagnostic)]);
+    }
+    if (diagnostic & (DIAGNOSTIC_TAG_UNNECESSARY << 4)) {
+        style = style_tint(style, theme->diagnostic_unnecessary);
+    }
+    if (diagnostic & (DIAGNOSTIC_TAG_DEPRECATED << 4)) {
+        style = style_tint(style, theme->diagnostic_deprecated);
     }
     if ((layers & LAYER_SEARCH) && kind == CELL_TEXT) {
         style = style_over(style, theme->search_match);
@@ -264,72 +446,64 @@ static Style cell_style(const Theme *theme, CellKind kind, Scope scope, u8 diagn
     return style;
 }
 
-// The most severe diagnostic over each byte from `from` to `to`, or
-// NO_DIAGNOSTIC; NULL if nothing is said of any of them. One that covers
-// no text is shown on the character where it is.
+// The most severe diagnostic over each byte from `from` to `to`, `to`
+// itself included (the end of the last row, which may be the end of the
+// text), or NO_DIAGNOSTIC; NULL if nothing is said of any of them. One that
+// covers no text is shown on the character where it is, which may be a
+// line break or the end of the text.
 static u8 *visible_diagnostics(const Document *d, Arena *a, isize from, isize to) {
     const Diagnostics *list = &d->diagnostics;
+    usize size = (usize)(to - from + 1);
     u8 *marks = NULL;
     isize i, k;
-    if (list->count == 0 || to <= from) return NULL;
-    for (i = 0; i < list->count && list->items[i].from < to; i++) {
+    for (i = diagnostics_first_reaching(list, from); i < list->count && list->items[i].from <= to;
+         i++) {
         const Diagnostic *item = &list->items[i];
         isize start = item->from, end = item->to > item->from ? item->to : item->from + 1;
         if (end <= from) continue;
         if (!marks) {
-            marks = arena_push(a, (usize)(to - from), 1);
+            marks = arena_push(a, size, 1);
             if (!marks) return NULL; // drawn without them
-            memset(marks, NO_DIAGNOSTIC, (usize)(to - from));
+            memset(marks, NO_DIAGNOSTIC, size);
         }
         start = num_max(start, from);
-        end = num_min(end, to);
+        end = num_min(end, to + 1);
         for (k = start; k < end; k++) {
-            if ((u8)item->severity < marks[k - from]) marks[k - from] = (u8)item->severity;
+            u8 mark = marks[k - from];
+            u8 severity = (u8)item->severity < MARK_SEVERITY(mark) ? (u8)item->severity
+                                                                   : (u8)MARK_SEVERITY(mark);
+            marks[k - from] = (u8)((mark & 0xF0) | (item->tags << 4) | severity);
         }
     }
     return marks;
 }
 
-// What the syntax tree says of the text on screen: the scope of each byte
-// from `*out_from`, or NULL if it says nothing.
-static Status visible_scopes(const View *v, Document *d, Arena *a, i32 height, isize *out_from,
-                             isize *out_to, u8 **out_scopes) {
-    Rope text = d->text;
-    isize last_line = v->top_line + height - 1;
-    isize from, to;
+// The bytes before `from` a search is shown, for `^`, `\b` and look-behind.
+#define VIEW_MATCH_BEHIND 64
 
-    *out_scopes = NULL;
-    *out_from = *out_to = 0;
-    if (height <= 0 || v->top_line > text.newlines) return CX_OK;
-    if (last_line > text.newlines) last_line = text.newlines;
-    from = rope_line_to_byte(text, v->top_line);
-    to = text_line_end(text, rope_line_to_byte(text, last_line));
-    if (to - from > (isize)VIEW_HIGHLIGHT_MAX_BYTES) to = from + (isize)VIEW_HIGHLIGHT_MAX_BYTES;
-    *out_from = from;
-    *out_to = to;
-    return syntax_highlight(&d->syntax, a, text, from, to, out_scopes);
-}
-
-// Where the matches of `re` lie among the bytes of `text` from `from`, a
-// line start, to `to`: a byte for each, 1 inside a match and 0 elsewhere;
-// NULL if there is none. The pattern sees only those bytes, so a match that
-// reaches past either end of them is not found. CX_ERR_BUSY if the pattern
-// takes too long on them (regex_find).
+// Where the matches of `re` lie among the bytes of `text` from `from` to
+// `to`: a byte for each, 1 inside a match and 0 elsewhere; NULL if there is
+// none. The pattern sees those bytes and up to VIEW_MATCH_BEHIND of the
+// line before them, so a match that begins before `from` or reaches past
+// `to` is not found. CX_ERR_BUSY if the pattern takes too long on them
+// (regex_find).
 static Status visible_matches(Regex *re, Arena *a, Rope text, isize from, isize to, u8 **out) {
+    isize before = num_max(text_line_start(text, from),
+                           text_cluster_start(text, num_max(from - VIEW_MATCH_BEHIND, 0)));
     Str flat;
     u8 *found = NULL;
-    isize at = 0, start = 0, end = 0;
+    isize at = from - before, start = 0, end = 0;
     bool more = true;
     Status st;
     PROF_ZONE("view_search_matches");
     *out = NULL;
-    st = rope_slice(a, text, from, to, &flat);
+    st = rope_slice(a, text, before, to, &flat);
     while (st == CX_OK && more) {
         st = regex_find(re, flat, at, &more, &start, &end);
         if (st != CX_OK || !more) break;
-        if (!found) found = arena_push_zero(a, (usize)flat.len, 1);
+        if (!found) found = arena_push_zero(a, (usize)(to - from), 1);
         if (!found) st = CX_ERR_OOM;
-        if (found) memset(found + start, 1, (usize)(end - start));
+        if (found) memset(found + start - (from - before), 1, (usize)(end - start));
         at = end > start ? end : end + 1;
         more = at <= flat.len;
     }
@@ -374,7 +548,74 @@ typedef struct ViewFrame {
     // none yet) starts its trailing blanks, kept for its later rows.
     isize marked_line;
     isize marked_from;
+    bool known; // what the view worked out of the text holds (view_knows)
+    // The next of the options' labels not yet passed, and for each label the
+    // cell it is drawn at, as two numbers (x, y), or -1 for none; NULL
+    // without labels.
+    isize label_next;
+    i32 *label_cells;
 } ViewFrame;
+
+// Where the line starting at `start` is drawn from without soft wrap: the
+// cluster in the view's first column, or the line's end if it is shorter,
+// with its column in `*out_column`. Goes on from the view's mark where that
+// holds and is in this line, else from the line's start.
+static isize left_edge(const ViewFrame *f, isize start, isize *out_column) {
+    const View *v = f->v;
+    Rope text = f->d->text;
+    isize end = text_line_end(text, start), at = start;
+    *out_column = 0;
+    if (f->known && v->mark >= start && v->mark <= end && v->mark_column <= f->left) {
+        at = v->mark;
+        *out_column = v->mark_column;
+    }
+    return walk_line(text, at, end, f->left, f->options.tab_width, out_column);
+}
+
+// The bytes the rows of a view `height` rows tall draw: from the first
+// drawn in its first row to the end of its last row (the end of the last
+// row's line, if the row holds it), and no more than
+// VIEW_HIGHLIGHT_MAX_BYTES. What colour, diagnostics and search matches are
+// worked out over.
+static void visible_bytes(const ViewFrame *f, i32 height, isize *out_from, isize *out_to) {
+    const View *v = f->v;
+    Rope text = f->d->text;
+    i32 tab_width = f->options.tab_width;
+    isize from, to, start, end, column;
+    *out_from = *out_to = 0;
+    if (height <= 0 || v->top_line > text.newlines) return;
+    if (f->options.wrap) {
+        i32 room = f->text_width;
+        from = rope_line_to_byte(text, v->top_line) + v->top_offset;
+        to = from;
+        wrap_step(text, &to, height - 1, f->text_width, tab_width);
+        start = text_line_start(text, to);
+        end = text_line_end(text, start);
+        if (to > start) room -= wrap_prefix(text, start, f->text_width, tab_width);
+        wrap_row(text, to, end, room, tab_width, &to);
+    } else {
+        from = left_edge(f, rope_line_to_byte(text, v->top_line), &column);
+        start = rope_line_to_byte(text, num_min(v->top_line + height - 1, text.newlines));
+        end = text_line_end(text, start);
+        to = left_edge(f, start, &column);
+        to = walk_line(text, to, end, f->left + f->text_width, tab_width, &column);
+        if (to < end) to = text_next_grapheme(text, to);
+    }
+    *out_from = from;
+    *out_to = num_min(to, from + (isize)VIEW_HIGHLIGHT_MAX_BYTES);
+}
+
+void view_visible_range(const View *v, Document *d, i32 width, i32 height, i32 tab_width,
+                        bool wrap, isize *out_from, isize *out_to) {
+    ViewFrame frame = {.v = v,
+                       .d = d,
+                       .options = {.tab_width = tab_width, .wrap = wrap},
+                       .text_width = width - view_gutter_width(d->text, width),
+                       .left = wrap ? 0 : v->left_column,
+                       .known = view_knows(v, d, tab_width)};
+    *out_from = *out_to = 0;
+    if (frame.text_width > 0) visible_bytes(&frame, height, out_from, out_to);
+}
 
 // A blank line's indent guides are looked for no further than this many
 // lines away on either side.
@@ -430,8 +671,10 @@ static Style text_style(const ViewFrame *f, CellKind kind, isize pos, isize colu
     i32 i;
     if (pos >= f->scopes_from && pos < f->scopes_to) {
         if (f->scopes) scope = (Scope)f->scopes[pos - f->scopes_from];
-        if (f->marks) said = f->marks[pos - f->scopes_from];
         if (f->found && f->found[pos - f->scopes_from]) layers |= LAYER_SEARCH;
+    }
+    if (f->marks && pos >= f->scopes_from && pos <= f->scopes_to) {
+        said = f->marks[pos - f->scopes_from];
     }
     if (pos == f->match) layers |= LAYER_MATCH;
     if (f->options.cursorline && pos >= f->cursor_line_from && pos <= f->cursor_line_to) {
@@ -443,13 +686,18 @@ static Style text_style(const ViewFrame *f, CellKind kind, isize pos, isize colu
     return cell_style(f->theme, kind, scope, said, layers);
 }
 
-// One row of line `line`: its text from `from`, the line's start or a row
-// start (core/wrap), up to `stop`, the next row's start, or one step past the
-// end of the line's text, so that the line break itself (or the end of the
-// document) can show a cursor or selection. The text column `c`, counted
-// from `from`, is drawn in the view's column `c + shift`: the line's first
-// row is shifted left by the view's first column, a continuation right by
-// its prefix.
+// One row of line `line`: its text from `from` up to `stop`, the next row's
+// start, or one step past the end of the line's text, so that the line break
+// itself (or the end of the document) can show a cursor or selection. On the
+// line's first row (`first_row`), `from` is the line's start, or without soft wrap the
+// cluster in the view's first column (left_edge), and `column` is its column
+// in the line; on a continuation, `from` is the row's start (core/wrap) and
+// `column` is 0, as its columns count from there. A text column `c` is
+// drawn in the view's column `c + shift`: the first row is shifted left by
+// the view's first column, a continuation right by its prefix.
+//
+// The line break, where it is not highlighted or marked, is drawn only if a
+// diagnostic is shown there (visible_diagnostics), as a blank cell.
 //
 // What cannot be sent as it is gets a stand-in one column wide, with the
 // theme's `control` laid over it: a control picture for a C0 control
@@ -466,30 +714,32 @@ static Style text_style(const ViewFrame *f, CellKind kind, isize pos, isize colu
 // in a line's first row. Neither mark changes how a cursor's cell looks,
 // only what it shows. A blank line has its guides drawn first, so that they
 // show past the end of its text.
-static Status draw_line(ViewFrame *f, i32 y, isize line, isize from, isize stop, isize shift) {
+static Status draw_line(ViewFrame *f, i32 y, isize line, isize from, isize column, isize stop,
+                        bool first_row, isize shift) {
     Rope text = f->d->text;
     isize start = rope_line_to_byte(text, line), pos = from;
-    isize end = text_line_end(text, start), column = 0;
+    isize end = text_line_end(text, start);
     CellKind edge_kind = CELL_TEXT; // what is in the text's last column
     bool runs_off = false;
     i32 step = f->options.indent_guides;
     isize guides_to = 0;     // guides go in columns before this one
     isize marked_from = end; // blanks from here on are marked
-    bool leading = from == start; // nothing but blanks yet
+    isize indent_end = first_row && step > 0 ? text_indent_end(text, start) : start;
+    bool leading = first_row && step > 0 && from <= indent_end; // nothing but blanks yet
     bool blank_line = false;
 
-    if ((step > 0 && leading) || f->options.whitespace == VIEW_WHITESPACE_TRAILING) {
+    if (leading || f->options.whitespace == VIEW_WHITESPACE_TRAILING) {
         PROF_ZONE("view_blanks");
         if (f->options.whitespace == VIEW_WHITESPACE_TRAILING) {
             if (f->marked_line != line) f->marked_from = text_trailing_start(text, start);
             f->marked_line = line;
             marked_from = f->marked_from;
         }
-        if (step > 0 && leading) {
-            isize first = text_indent_end(text, pos), found;
-            blank_line = first == end;
+        if (leading) {
+            isize found;
+            blank_line = indent_end == end;
             if (!blank_line) {
-                f->guide_above = text_column_at(text, first, f->options.tab_width);
+                f->guide_above = text_column_at(text, indent_end, f->options.tab_width);
                 guides_to = f->guide_above;
             } else {
                 if (f->guide_above < 0) {
@@ -517,7 +767,7 @@ static Status draw_line(ViewFrame *f, i32 y, isize line, isize from, isize stop,
                                             f->theme->indent_guide)));
         }
     }
-    if (f->gutter > 0 && f->left > 0 && pos < end) {
+    if (f->gutter > 0 && f->left > 0 && start < end) {
         TRY(grid_put_cluster(f->g, f->text_x - 1, y, S("<"), 1, f->theme->overflow));
     }
     while (pos <= end && pos < stop) {
@@ -537,6 +787,15 @@ static Status draw_line(ViewFrame *f, i32 y, isize line, isize from, isize stop,
             runs_off = !f->options.wrap && pos < end;
             break;
         }
+        while (f->label_next < f->options.label_count &&
+               f->options.labels[f->label_next].pos <= pos) {
+            if (f->options.labels[f->label_next].pos == pos && screen >= 0 &&
+                screen + 1 < f->text_width) {
+                f->label_cells[2 * f->label_next] = f->text_x + screen;
+                f->label_cells[2 * f->label_next + 1] = y;
+            }
+            f->label_next++;
+        }
         if (screen + columns >= f->text_width) edge_kind = kind;
         if (kind == CELL_CURSOR_PRIMARY && screen >= 0) {
             *f->out_cursor = (ViewCursor){f->text_x + screen, y, true};
@@ -545,10 +804,12 @@ static Status draw_line(ViewFrame *f, i32 y, isize line, isize from, isize stop,
             if (f->options.insert_mode) kind = CELL_TEXT;
         }
         if (pos == end) {
-            // The line break. Nothing to draw unless it is highlighted or
-            // marked.
+            // The line break. Nothing to draw unless it is highlighted,
+            // marked or said something of.
             bool mark = f->options.whitespace == VIEW_WHITESPACE_ALL && line < text.newlines;
-            if ((kind == CELL_TEXT && !mark) || screen < 0) return CX_OK;
+            bool said = f->marks && pos >= f->scopes_from && pos <= f->scopes_to &&
+                        f->marks[pos - f->scopes_from] != NO_DIAGNOSTIC;
+            if ((kind == CELL_TEXT && !mark && !said) || screen < 0) return CX_OK;
             style = kind == CELL_TEXT ? text_style(f, kind, pos, screen + f->left)
                                       : cell_style(f->theme, kind, SCOPE_NONE, NO_DIAGNOSTIC, 0);
             if (mark && (kind == CELL_TEXT || kind == CELL_SELECTED)) {
@@ -640,7 +901,8 @@ Status view_render(const View *v, Document *d, const Selection *selection, const
         x, gutter, x + gutter, text_width, {selection, text, 0, 0, options.insert_mode},
         0, 0,      NULL,       NULL,       out_cursor,
         NULL, -1, primary_line_from, text_line_end(text, primary_line_from),
-        -1,   0,  -1, options.wrap ? 0 : v->left_column, -1, 0};
+        -1,   0,  -1, options.wrap ? 0 : v->left_column, -1, 0,
+        view_knows(v, d, options.tab_width), 0, NULL};
     Status st = CX_OK;
     isize line;
     i32 row, i;
@@ -649,13 +911,19 @@ Status view_render(const View *v, Document *d, const Selection *selection, const
     *out_highlight = CX_OK;
     grid_fill(g, x, y, width, height, theme->text);
     if (text_width <= 0) return CX_OK;
-    if (v->top_line <= text.newlines) {
-        frame.walk.index = selection_first_ending_at_or_after(
-            selection, rope_line_to_byte(text, v->top_line));
+    visible_bytes(&frame, height, &frame.scopes_from, &frame.scopes_to);
+    if (options.label_count > 0) {
+        frame.label_cells = ARENA_ARRAY(scratch, i32, 2 * options.label_count);
+        if (!frame.label_cells) {
+            arena_rewind(mark);
+            return CX_ERR_OOM;
+        }
+        memset(frame.label_cells, 0xFF, 2 * (usize)options.label_count * sizeof(i32));
     }
+    frame.walk.index = selection_first_ending_at_or_after(selection, frame.scopes_from);
     walk_load(&frame.walk);
-    *out_highlight =
-        visible_scopes(v, d, scratch, height, &frame.scopes_from, &frame.scopes_to, &frame.scopes);
+    *out_highlight = syntax_highlight(&d->syntax, scratch, text, frame.scopes_from,
+                                      frame.scopes_to, &frame.scopes);
     frame.marks = visible_diagnostics(d, scratch, frame.scopes_from, frame.scopes_to);
     if (options.search) {
         // A pattern that takes too long on this text shows no matches; searching
@@ -676,7 +944,7 @@ Status view_render(const View *v, Document *d, const Selection *selection, const
     for (row = 0, line = v->top_line; row < height && st == CX_OK; line++) {
         u32 row_layers = options.cursorline && line == primary_line ? LAYER_CURSORLINE : 0;
         Style row_style = cell_style(theme, CELL_TEXT, SCOPE_NONE, NO_DIAGNOSTIC, row_layers);
-        isize start, end, from, next = 0;
+        isize start, end, from, column = 0, next = 0;
         i32 prefix;
         bool more;
         if (line > text.newlines) {
@@ -687,14 +955,14 @@ Status view_render(const View *v, Document *d, const Selection *selection, const
         }
         start = rope_line_to_byte(text, line);
         end = text_line_end(text, start);
-        from = start;
+        from = options.wrap ? start : left_edge(&frame, start, &column);
         prefix = options.wrap ? wrap_prefix(text, start, text_width, options.tab_width) : 0;
         if (options.wrap && line == v->top_line) {
             ASSERT(v->top_offset >= 0 && v->top_offset <= end - start);
             from += v->top_offset;
         }
         do {
-            bool first = from == start;
+            bool first = !options.wrap || from == start;
             more = options.wrap &&
                    wrap_row(text, from, end, first ? text_width : text_width - prefix,
                             options.tab_width, &next);
@@ -715,12 +983,21 @@ Status view_render(const View *v, Document *d, const Selection *selection, const
                                       style_over(row_style, theme->overflow));
             }
             if (st == CX_OK) {
-                st = draw_line(&frame, y + row, line, from, more ? next : end + 1,
-                               first ? -frame.left : prefix);
+                st = draw_line(&frame, y + row, line, from, first ? column : 0,
+                               more ? next : end + 1, first, first ? -frame.left : prefix);
             }
             row++;
             from = next;
         } while (more && row < height && st == CX_OK);
+    }
+    for (i = 0; i < options.label_count && st == CX_OK; i++) {
+        i32 cx = frame.label_cells[2 * i], cy = frame.label_cells[2 * i + 1];
+        const JumpLabel *label = &options.labels[i];
+        if (cx < 0) continue;
+        st = grid_put_cluster(g, cx, cy, (Str){&label->text[0], 1}, 1, theme->jump_label);
+        if (st == CX_OK) {
+            st = grid_put_cluster(g, cx + 1, cy, (Str){&label->text[1], 1}, 1, theme->jump_label);
+        }
     }
     arena_rewind(mark);
     return st;

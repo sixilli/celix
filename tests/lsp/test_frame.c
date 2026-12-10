@@ -75,6 +75,17 @@ void test_frame(void) {
         }
     }
 
+    // A stream that never runs dry, each piece ending partway into the
+    // next message: what has been taken out is let go all the same, and
+    // the memory held stays near what is still to be read.
+    {
+        static const char PIECE[] = "{}Content-Length: 2\r\n\r\n";
+        bool each = feed(&f, "Content-Length: 2\r\n\r\n");
+        for (i = 0; i < 200000 && each; i++) each = feed(&f, PIECE) && next_is(&f, "{}");
+        CHECK(each && f.arena.used < MB(2));
+        CHECK(feed(&f, "{}") && next_is(&f, "{}") && next_is(&f, NULL));
+    }
+
     // Writing: what is written reads back.
     strbuf_init(&out, &a);
     CHECK(lsp_frame_write(&out, S("{\"x\":1}")) == CX_OK);

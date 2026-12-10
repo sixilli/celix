@@ -503,7 +503,8 @@ static void test_syntax_highlight_cache(Ctx *ctx) {
     first = scopes_of(ctx, &s, text);
     CHECK(first != NULL && s.highlight_runs == 1);
     CHECK(syntax_highlight(&s, &ctx->scratch, text, 0, text.len, &again) == CX_OK && again &&
-          again != first && memcmp(first, again, (usize)text.len) == 0 && s.highlight_runs == 1);
+          first && again != first && memcmp(first, again, (usize)text.len) == 0 &&
+          s.highlight_runs == 1);
     CHECK(syntax_highlight(&s, &ctx->scratch, text, 4, text.len, &part) == CX_OK && part &&
           s.highlight_runs == 2);
     CHECK(changeset_identity(&ctx->scratch, text.len, &cs) == CX_OK);

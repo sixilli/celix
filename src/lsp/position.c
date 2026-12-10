@@ -26,6 +26,18 @@ LspPosition lsp_position_at(Rope r, isize pos, LspEncoding encoding) {
     return p;
 }
 
+isize lsp_units_to_bytes(Str s, isize units, LspEncoding encoding) {
+    isize at = 0, counted = 0;
+    while (at < s.len && counted < units) {
+        Utf8Decoded d = utf8_decode(s, at);
+        isize width = units_of(d, encoding);
+        if (counted + width > units) break;
+        counted += width;
+        at += d.len;
+    }
+    return at;
+}
+
 isize lsp_position_offset(Rope r, LspPosition position, LspEncoding encoding) {
     isize at, end, units = 0;
     if (position.line < 0) return 0;

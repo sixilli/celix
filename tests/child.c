@@ -12,6 +12,14 @@
 //   beat FILE      for a long time, writes a growing number to FILE
 //   tree EXE FILE  starts "EXE beat FILE" as a program of its own, through
 //                  the system's shell, and waits for it
+//   upper          prints what it reads, in capitals
+//   has TEXT       reads everything, and ends with 0 if TEXT was in it, else 1
+//   fail TEXT      prints TEXT and a second line to standard error, ends with 1
+//   crlf WORD...   prints each word on a line ending in "\r\n"
+//   shell LINE...  stands in for a shell run as "shell -c LINE": the rest of
+//                  its arguments, joined by spaces and split again at them,
+//                  are a mode and its arguments, as above
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -140,6 +148,73 @@ static int run_hang(int argc, char **argv) {
     return 0;
 }
 
+static void binary_streams(void) {
+#ifdef _WIN32
+    _setmode(0, _O_BINARY);
+    _setmode(1, _O_BINARY);
+#endif
+}
+
+static int run_upper(int argc, char **argv) {
+    int c;
+    (void)argc;
+    (void)argv;
+    binary_streams();
+    while ((c = fgetc(stdin)) != EOF) putchar(toupper(c));
+    return 0;
+}
+
+static int run_has(int argc, char **argv) {
+    static char text[65536];
+    size_t len = 0;
+    int c;
+    if (argc < 3) return 2;
+    binary_streams();
+    while ((c = fgetc(stdin)) != EOF) {
+        if (len + 1 < sizeof text) text[len++] = (char)c;
+    }
+    text[len] = 0;
+    return strstr(text, argv[2]) ? 0 : 1;
+}
+
+static int run_fail(int argc, char **argv) {
+    fprintf(stderr, "%s\nsecond line\n", argc > 2 ? argv[2] : "failed");
+    return 1;
+}
+
+static int run_crlf(int argc, char **argv) {
+    int i;
+    binary_streams();
+    for (i = 2; i < argc; i++) printf("%s\r\n", argv[i]);
+    return 0;
+}
+
+static int dispatch(int argc, char **argv);
+
+static int run_shell(int argc, char **argv) {
+    static char line[4096];
+    char *words[64];
+    size_t len = 0;
+    int i, count = 1;
+    words[0] = argv[0];
+    for (i = 2; i < argc; i++) {
+        size_t n = strlen(argv[i]);
+        if (len + n + 2 > sizeof line) return 2;
+        memcpy(line + len, argv[i], n);
+        len += n;
+        line[len++] = ' ';
+    }
+    line[len] = 0;
+    for (i = 0; line[i] && count < 64; i++) {
+        if (line[i] == ' ') {
+            line[i] = 0;
+        } else if (i == 0 || line[i - 1] == 0) {
+            words[count++] = line + i;
+        }
+    }
+    return dispatch(count, words);
+}
+
 typedef struct Mode {
     const char *name;
     int (*run)(int argc, char **argv);
@@ -148,10 +223,11 @@ typedef struct Mode {
 static const Mode MODES[] = {
     {"lines", run_lines}, {"both", run_both}, {"exit", run_exit},   {"args", run_args},
     {"cat", run_cat},     {"copy", run_copy}, {"stdin", run_stdin}, {"beat", run_beat},
-    {"tree", run_tree},   {"hang", run_hang},
+    {"tree", run_tree},   {"hang", run_hang}, {"upper", run_upper}, {"has", run_has},
+    {"fail", run_fail},   {"crlf", run_crlf}, {"shell", run_shell},
 };
 
-int main(int argc, char **argv) {
+static int dispatch(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     size_t i;
     for (i = 0; i < sizeof MODES / sizeof MODES[0]; i++) {
@@ -159,4 +235,8 @@ int main(int argc, char **argv) {
     }
     fprintf(stderr, "child: unknown mode '%s'\n", mode);
     return 2;
+}
+
+int main(int argc, char **argv) {
+    return dispatch(argc, argv);
 }

@@ -46,6 +46,7 @@ typedef size_t usize;
 #define CX_EXE_SUFFIX ".exe"
 #define CX_DYLIB_SUFFIX ".dll" // a shared library loaded at run time
 #define CX_CRLF_NATIVE 1       // text files end their lines in "\r\n" by custom
+#define CX_SHELL "cmd", "/C"   // the user's shell and how it is told to run one line
 #else
 #define CX_DIR_SEP '/'
 #define CX_BACKSLASH_IS_SEP 0
@@ -53,6 +54,7 @@ typedef size_t usize;
 #define CX_EXE_SUFFIX ""
 #define CX_DYLIB_SUFFIX ".so" // on macOS too, for what is loaded and not linked
 #define CX_CRLF_NATIVE 0
+#define CX_SHELL "sh", "-c"
 #endif
 
 // ---------------------------------------------------------------------------
@@ -94,6 +96,7 @@ typedef enum Status {
     CX_ERR_READ_ONLY, // the file may not be written
     CX_ERR_IS_DIR,    // a directory where a file was wanted
     CX_ERR_BAD_NAME,  // a name the system cannot have: reserved characters, too long
+    CX_ERR_TIMEOUT,   // no answer came in the time allowed
     CX_STATUS_COUNT
 } Status;
 

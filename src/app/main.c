@@ -7,6 +7,7 @@
 #include "core/str.h"
 #include "editor/editor.h"
 #include "editor/health.h"
+#include "editor/language_servers.h"
 #include "mem/arena.h"
 #include "platform/file.h"
 #include "platform/loop.h"
@@ -558,7 +559,10 @@ static Status run_editor(App *app, Err *err) {
 // Puts the terminal back, whatever state the session reached.
 static void stop_editor(App *app) {
     if (app->input) tty_input_stop(app->input);
-    if (app->loop) loop_destroy(app->loop);
+    if (app->loop) {
+        language_servers_quit(&app->editor);
+        loop_destroy(app->loop);
+    }
     if (app->screen_ready) screen_leave(&app->screen);
     tty_raw_leave(&app->tty);
 }

@@ -21,6 +21,12 @@ typedef struct GrammarSample {
     const char *name;
     Scope want[3]; // each must colour some byte of the sample; SCOPE_NONE: not asked
     const char *text;
+    // Text objects: NULL where the language has no query. The function that
+    // holds `fn_anchor` must start with `fn_head`; the parameter that holds
+    // the first byte of `param` must be exactly `param`.
+    const char *fn_anchor;
+    const char *fn_head;
+    const char *param;
 } GrammarSample;
 
 static const GrammarSample SAMPLES[] = {
@@ -28,78 +34,93 @@ static const GrammarSample SAMPLES[] = {
      {SCOPE_KEYWORD, SCOPE_STRING, SCOPE_COMMENT},
      "#!/bin/bash\n# greet\nname=\"world\"\nif [ -n \"$name\" ]; then\n"
      "  echo \"hello $name\"\nfi\nfor i in 1 2 3; do\n  echo $i\ndone\n"
-     "greet() { return 0; }\n"},
+     "greet() { return 0; }\n",
+     NULL, NULL, NULL},
     {"c",
      {SCOPE_KEYWORD, SCOPE_STRING, SCOPE_COMMENT},
      "#include <stdio.h>\n\n/* entry */\nint main(void) {\n    // say hello\n"
      "    const char *s = \"hello\";\n    for (int i = 0; i < 3; i++) {\n"
-     "        printf(\"%s\\n\", s);\n    }\n    return 0;\n}\n"},
+     "        printf(\"%s\\n\", s);\n    }\n    return 0;\n}\n",
+     "printf", "int main", "void"},
     {"cpp",
      {SCOPE_KEYWORD, SCOPE_STRING, SCOPE_COMMENT},
      "#include <string>\n\n// a class\nclass Greeter {\npublic:\n"
      "    std::string name = \"world\";\n    virtual ~Greeter() = default;\n"
      "    auto greet() const -> std::string { return \"hi \" + name; }\n};\n"
-     "namespace app { template <typename T> T id(T v) { return v; } }\n"},
+     "namespace app { template <typename T> T id(T v) { return v; } }\n",
+     "return v", "T id", "T v"},
     {"css",
      {SCOPE_KEYWORD, SCOPE_STRING, SCOPE_COMMENT},
      "@import \"base.css\";\n/* page */\nbody {\n  color: #333;\n  margin: 0 auto;\n"
      "  font-family: \"Helvetica\", sans-serif;\n}\na:hover { color: red; }\n"
-     ".card > p { padding: 4px; }\n@media (max-width: 600px) { body { margin: 0; } }\n"},
+     ".card > p { padding: 4px; }\n@media (max-width: 600px) { body { margin: 0; } }\n",
+     NULL, NULL, NULL},
     {"go",
      {SCOPE_KEYWORD, SCOPE_STRING, SCOPE_COMMENT},
      "package main\n\nimport \"fmt\"\n\n// greet says hello\nfunc greet(name string) string {\n"
      "\treturn \"hello \" + name\n}\n\nfunc main() {\n\tfor i := 0; i < 3; i++ {\n"
-     "\t\tfmt.Println(greet(\"world\"))\n\t}\n}\n"},
+     "\t\tfmt.Println(greet(\"world\"))\n\t}\n}\n",
+     "return \"hello", "func greet", "name string"},
     {"html",
      {SCOPE_TAG, SCOPE_STRING, SCOPE_COMMENT},
      "<!DOCTYPE html>\n<html>\n<head><title>Hi</title></head>\n<!-- body follows -->\n"
      "<body class=\"main\">\n  <p id=\"a\">hello</p>\n  <a href=\"/x\">link</a>\n</body>\n"
-     "</html>\n"},
+     "</html>\n",
+     NULL, NULL, NULL},
     {"java",
      {SCOPE_KEYWORD, SCOPE_STRING, SCOPE_COMMENT},
      "package app;\n\n/** A greeter. */\npublic class Greeter {\n    // the name\n"
-     "    private final String name = \"world\";\n    public String greet() {\n"
-     "        return \"hello \" + name;\n    }\n}\n"},
+     "    private final String name = \"world\";\n    public String greet(String who) {\n"
+     "        return \"hello \" + who;\n    }\n}\n",
+     "return \"hello", "public String greet", "String who"},
     {"javascript",
      {SCOPE_KEYWORD, SCOPE_STRING, SCOPE_COMMENT},
      "// greet\nconst name = \"world\";\nfunction greet(who) {\n  return `hello ${who}`;\n}\n"
      "class A { constructor() { this.x = 1; } }\nfor (let i = 0; i < 3; i++) {\n"
-     "  console.log(greet(name));\n}\nexport default greet;\n"},
+     "  console.log(greet(name));\n}\nexport default greet;\n",
+     "return `hello", "function greet", "who"},
     {"json",
      {SCOPE_NONE, SCOPE_STRING, SCOPE_NONE},
      "{\n  \"name\": \"celix\",\n  \"version\": 1,\n  \"tags\": [\"a\", \"b\"],\n"
      "  \"nested\": {\"ok\": true, \"none\": null},\n  \"pi\": 3.14,\n  \"empty\": {},\n"
-     "  \"list\": [1, 2, 3],\n  \"last\": \"x\"\n}\n"},
+     "  \"list\": [1, 2, 3],\n  \"last\": \"x\"\n}\n",
+     NULL, NULL, NULL},
     {"lua",
      {SCOPE_KEYWORD, SCOPE_STRING, SCOPE_COMMENT},
      "-- greet\nlocal name = \"world\"\nlocal function greet(who)\n  return \"hello \" .. who\nend\n"
      "for i = 1, 3 do\n  print(greet(name))\nend\nif name then print('yes') end\n"
-     "return { greet = greet }\n"},
+     "return { greet = greet }\n",
+     "return \"hello", "local function greet", "who"},
     {"python",
      {SCOPE_KEYWORD, SCOPE_STRING, SCOPE_COMMENT},
      "# greet\nimport os\n\ndef greet(name):\n    \"\"\"Say hello.\"\"\"\n"
      "    return \"hello \" + name\n\nclass A:\n    x = 1\n\nfor i in range(3):\n"
-     "    print(greet('world'))\n"},
+     "    print(greet('world'))\n",
+     "return \"hello", "def greet", "name"},
     {"rust",
      {SCOPE_KEYWORD, SCOPE_STRING, SCOPE_COMMENT},
      "// greet\nuse std::fmt;\n\nstruct Greeter {\n    name: String,\n}\n\nimpl Greeter {\n"
      "    fn greet(&self) -> String {\n        format!(\"hello {}\", self.name)\n    }\n}\n"
-     "fn main() { let g = Greeter { name: \"world\".to_string() }; println!(\"{}\", g.greet()); }\n"},
+     "fn main() { let g = Greeter { name: \"world\".to_string() }; println!(\"{}\", g.greet()); }\n",
+     "format!", "fn greet", "&self"},
     {"toml",
      {SCOPE_NONE, SCOPE_STRING, SCOPE_COMMENT},
      "# a file\ntitle = \"celix\"\nversion = 1\nenabled = true\n\n[owner]\nname = \"a\"\n"
-     "tags = [\"x\", \"y\"]\n\n[[items]]\nid = 3\n"},
+     "tags = [\"x\", \"y\"]\n\n[[items]]\nid = 3\n",
+     NULL, NULL, NULL},
     {"typescript",
      {SCOPE_KEYWORD, SCOPE_STRING, SCOPE_COMMENT},
      "// greet\ninterface Named { name: string }\nconst name: string = \"world\";\n"
      "function greet(who: Named): string {\n  return `hello ${who.name}`;\n}\n"
      "class A implements Named { name = \"a\"; }\nfor (let i = 0; i < 3; i++) {\n"
-     "  console.log(greet(new A()));\n}\nexport default greet;\n"},
+     "  console.log(greet(new A()));\n}\nexport default greet;\n",
+     "return `hello", "function greet", "who: Named"},
     {"zig",
      {SCOPE_KEYWORD, SCOPE_STRING, SCOPE_COMMENT},
      "const std = @import(\"std\");\n\n// greet\nfn greet(name: []const u8) void {\n"
      "    std.debug.print(\"hello {s}\\n\", .{name});\n}\n\npub fn main() void {\n"
-     "    var i: u32 = 0;\n    while (i < 3) : (i += 1) greet(\"world\");\n}\n"},
+     "    var i: u32 = 0;\n    while (i < 3) : (i += 1) greet(\"world\");\n}\n",
+     "std.debug.print", "fn greet", "name: []const u8"},
 };
 
 static bool predicate_is_supported(Str name) {
@@ -191,6 +212,11 @@ void test_grammars(void) {
         }
         loaded++;
         report_query(language);
+        if (language->problems) {
+            fprintf(stderr, "  %s: queries partly unusable: %s\n", language->name,
+                    language->problems);
+            CHECK(!strstr(language->problems, "textobjects.scm"));
+        }
         for (k = 0; k < (isize)(sizeof SAMPLES / sizeof SAMPLES[0]); k++) {
             if (strcmp(SAMPLES[k].name, language->name) == 0) sample = &SAMPLES[k];
         }
@@ -214,6 +240,42 @@ void test_grammars(void) {
                 fprintf(stderr, "  %s: no %s in the sample\n", language->name,
                         scope_name(sample->want[k]));
                 CHECK(false);
+            }
+        }
+        if (sample->fn_head) {
+            const char *at = strstr(sample->text, sample->fn_anchor);
+            const char *par = strstr(sample->text, sample->param);
+            isize from = 0, to = 0, head_len = (isize)strlen(sample->fn_head);
+            isize in_from = 0, in_to = 0;
+            Str got = {0};
+
+            CHECK(syntax_has_objects(&s) && at && par);
+            if (at && syntax_has_objects(&s)) {
+                isize pos = at - sample->text;
+                bool found = syntax_object_around(&s, LANGUAGE_OBJECT_FUNCTION, false, pos, pos + 1,
+                                                  &from, &to);
+                CHECK(found && rope_slice(&scratch, text, from, to, &got) == CX_OK);
+                if (!found || got.len < head_len || memcmp(got.ptr, sample->fn_head, (usize)head_len)) {
+                    fprintf(stderr, "  %s: the function around \"%s\" is [%d, %d)\n", language->name,
+                            sample->fn_anchor, (int)from, (int)to);
+                    CHECK(false);
+                }
+                found = syntax_object_around(&s, LANGUAGE_OBJECT_FUNCTION, true, pos, pos + 1,
+                                             &in_from, &in_to);
+                CHECK(found && in_from >= from && in_to <= to && in_to > in_from);
+            }
+            if (par && syntax_has_objects(&s)) {
+                isize pos = par - sample->text;
+                isize len = (isize)strlen(sample->param);
+                bool found = syntax_object_around(&s, LANGUAGE_OBJECT_PARAMETER, true, pos, pos + 1,
+                                                  &from, &to);
+                if (!found || to - from != len) {
+                    fprintf(stderr, "  %s: the parameter at \"%s\" is [%d, %d)\n", language->name,
+                            sample->param, (int)from, (int)to);
+                    CHECK(false);
+                } else {
+                    fprintf(stderr, "  %s: function and parameter selected\n", language->name);
+                }
             }
         }
         syntax_destroy(&s);

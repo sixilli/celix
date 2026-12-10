@@ -22,10 +22,11 @@ void test_theme(void) {
         "ui.linenr", "ui.linenr.selected", "ui.past-end", "ui.statusline",
         "ui.statusline.mode", "ui.message", "ui.message.error", "ui.picker.border",
         "ui.picker.selected", "ui.picker.match", "ui.popup.info", "ui.popup.info.key",
+        "ui.popup", "ui.popup.border", "ui.popup.active",
         "ui.bufferline", "ui.bufferline.active", "ui.statusline.normal", "ui.statusline.insert",
         "ui.statusline.select", "ui.cursor.normal", "ui.cursor.select",
         "ui.virtual.overflow", "ui.virtual.control",
-        "ui.virtual.whitespace", "ui.virtual.indent-guide",
+        "ui.virtual.whitespace", "ui.virtual.indent-guide", "ui.virtual.jump-label",
         "error", "warning", "info", "hint", "diagnostic.error", "diagnostic.warning",
         "diagnostic.info", "diagnostic.hint", "ui.cursorline", "ui.virtual.ruler",
         "ui.cursor.match", "ui.search.match"};

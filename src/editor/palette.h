@@ -7,12 +7,13 @@
 
 typedef struct Editor Editor;
 
-// Opens the picker on the commands, each shown as "name  [keys]  doc", the
-// keys being those the current mode's keymap binds to it, up to three.
-// Choosing one runs it as its key would. Left out are the commands that
-// act on an open command line or picker (names starting `prompt_`,
-// `picker_` and `input_`), which have nothing to act on once the palette
-// has closed, and the placeholders `no_op` and `not_implemented`.
+// Opens the picker on the commands worth choosing from a list, each shown
+// as what it does and then the keys the current mode's keymap binds to it,
+// up to three. Choosing one runs it as its key would. Left out are the
+// commands one key of this mode runs (a list is no quicker), those that
+// have keys only in another mode or keymap (typing, the command line, a
+// picker, a menu: they have nothing to act on once the palette has closed),
+// and the placeholders `no_op` and `not_implemented`.
 MUST_CHECK Status palette_open(Editor *ed);
 
 #endif

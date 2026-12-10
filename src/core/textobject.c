@@ -109,9 +109,10 @@ static bool quote_pair(Rope r, isize from, isize to, u8 quote, isize *out_open, 
     return false;
 }
 
-// The innermost brackets around [from, to).
-static bool bracket_pair(Rope r, isize from, isize to, u8 open, u8 close, isize *out_open,
-                         isize *out_close) {
+// The innermost brackets around [from, to). With `skip`, only brackets it
+// answers `literal` for are counted.
+static bool bracket_pair(Rope r, isize from, isize to, u8 open, u8 close, TextObjectSkip skip,
+                         void *user, bool literal, isize *out_open, isize *out_close) {
     // Where to start looking backward for an opening bracket: just before
     // the range, or, if the range starts on one, there.
     isize look = from < r.len && rope_byte_at(r, from) == open ? from : from - 1;
@@ -122,6 +123,7 @@ static bool bracket_pair(Rope r, isize from, isize to, u8 open, u8 close, isize 
         // The nearest opening bracket that is not closed again on the way.
         for (at = look; at >= 0 && opened < 0; at--) {
             u8 b = rope_byte_at(r, at);
+            if ((b == open || b == close) && skip && skip(user, at) != literal) continue;
             if (b == close) depth++;
             if (b == open) {
                 if (depth == 0) opened = at;
@@ -133,6 +135,7 @@ static bool bracket_pair(Rope r, isize from, isize to, u8 open, u8 close, isize 
         depth = 0;
         for (at = opened; at < r.len && closed < 0; at++) {
             u8 b = rope_byte_at(r, at);
+            if ((b == open || b == close) && skip && skip(user, at) != literal) continue;
             if (b == open) depth++;
             if (b == close && --depth == 0) closed = at;
         }
@@ -148,24 +151,33 @@ static bool bracket_pair(Rope r, isize from, isize to, u8 open, u8 close, isize 
     }
 }
 
-bool textobject_pair(Rope r, isize from, isize to, u32 open, u32 close, bool around,
-                     isize *out_from, isize *out_to) {
+// textobject_pair, with brackets counted as textobject_any_pair says.
+static bool pair_skipping(Rope r, isize from, isize to, u32 open, u32 close, bool around,
+                          TextObjectSkip skip, void *user, isize *out_from, isize *out_to) {
     isize opened = 0, closed = 0;
-    bool found;
+    bool found, literal;
     *out_from = from;
     *out_to = to;
     if (from < 0 || from > to || to > r.len || open > 0x7F || close > 0x7F) return false;
+    literal = skip && from < r.len && skip(user, from);
     if (to == from && to < r.len) to = from + 1; // a bare position is the character there
-    found = open == close ? quote_pair(r, from, to, (u8)open, &opened, &closed)
-                          : bracket_pair(r, from, to, (u8)open, (u8)close, &opened, &closed);
+    found = open == close
+                ? quote_pair(r, from, to, (u8)open, &opened, &closed)
+                : bracket_pair(r, from, to, (u8)open, (u8)close, skip, user, literal, &opened,
+                               &closed);
     if (!found) return false;
     *out_from = around ? opened : opened + 1;
     *out_to = around ? closed + 1 : closed;
     return true;
 }
 
-bool textobject_any_pair(Rope r, isize from, isize to, bool around, isize *out_from,
-                         isize *out_to) {
+bool textobject_pair(Rope r, isize from, isize to, u32 open, u32 close, bool around,
+                     isize *out_from, isize *out_to) {
+    return pair_skipping(r, from, to, open, close, around, NULL, NULL, out_from, out_to);
+}
+
+bool textobject_any_pair(Rope r, isize from, isize to, bool around, TextObjectSkip skip,
+                         void *user, isize *out_from, isize *out_to) {
     static const char OPEN[] = "([{", CLOSE[] = ")]}";
     isize best_from = -1, best_to = 0;
     usize i;
@@ -174,7 +186,9 @@ bool textobject_any_pair(Rope r, isize from, isize to, bool around, isize *out_f
     for (i = 0; i < sizeof OPEN - 1; i++) {
         isize a, b;
         // Whole pairs are compared: the innermost opens last.
-        if (!textobject_pair(r, from, to, (u32)OPEN[i], (u32)CLOSE[i], true, &a, &b)) continue;
+        if (!pair_skipping(r, from, to, (u32)OPEN[i], (u32)CLOSE[i], true, skip, user, &a, &b)) {
+            continue;
+        }
         if (a > best_from) {
             best_from = a;
             best_to = b;
@@ -186,18 +200,22 @@ bool textobject_any_pair(Rope r, isize from, isize to, bool around, isize *out_f
     return true;
 }
 
-bool textobject_matching_bracket(Rope r, isize pos, isize from, isize to, isize *out) {
+bool textobject_matching_bracket_skipping(Rope r, isize pos, isize from, isize to,
+                                          TextObjectSkip skip, void *user, isize *out) {
     u32 open, close;
     isize at, depth = 0;
     u8 here;
+    bool literal;
     ASSERT(from >= 0 && to <= r.len);
     *out = pos;
     if (pos < from || pos >= to) return false;
     here = rope_byte_at(r, pos);
     if (!textobject_delimiters(here, &open, &close) || open == close) return false;
+    literal = skip && skip(user, pos);
     if (here == open) {
         for (at = pos; at < to; at++) {
             u8 b = rope_byte_at(r, at);
+            if ((b != open && b != close) || (skip && skip(user, at) != literal)) continue;
             if (b == open) depth++;
             if (b == close && --depth == 0) break;
         }
@@ -205,6 +223,7 @@ bool textobject_matching_bracket(Rope r, isize pos, isize from, isize to, isize 
     } else {
         for (at = pos; at >= from; at--) {
             u8 b = rope_byte_at(r, at);
+            if ((b != open && b != close) || (skip && skip(user, at) != literal)) continue;
             if (b == close) depth++;
             if (b == open && --depth == 0) break;
         }
@@ -212,4 +231,23 @@ bool textobject_matching_bracket(Rope r, isize pos, isize from, isize to, isize 
     }
     *out = at;
     return true;
+}
+
+bool textobject_matching_bracket(Rope r, isize pos, isize from, isize to, isize *out) {
+    return textobject_matching_bracket_skipping(r, pos, from, to, NULL, NULL, out);
+}
+
+bool textobject_open_before(Rope r, isize pos, isize from, u32 open, u32 close, isize *out) {
+    isize at, depth = 0;
+    ASSERT(from >= 0 && pos <= r.len);
+    *out = pos;
+    for (at = pos - 1; at >= from; at--) {
+        u8 b = rope_byte_at(r, at);
+        if (b == close) depth++;
+        if (b == open && depth-- == 0) {
+            *out = at;
+            return true;
+        }
+    }
+    return false;
 }

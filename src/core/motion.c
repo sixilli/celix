@@ -106,6 +106,22 @@ isize motion_next_word_end(Rope r, isize pos, bool big) {
     return motion_skip_forward(r, pos, big, kind_at(r, pos, big));
 }
 
+isize motion_word_starts(Rope r, isize from, isize to, bool big, isize *out, isize cap) {
+    isize pos = from, count = 0;
+    int prev = from > 0 ? kind_before(r, from, big) : TEXT_WORD_BLANK;
+    while (pos < to && pos < r.len && count < cap) {
+        int kind = kind_at(r, pos, big);
+        if (kind > TEXT_WORD_BLANK && kind != prev) out[count++] = pos;
+        prev = kind;
+        pos = text_next_grapheme(r, pos);
+    }
+    return count;
+}
+
+isize motion_word_end(Rope r, isize pos, bool big) {
+    return motion_skip_forward(r, pos, big, kind_at(r, pos, big));
+}
+
 // ---------------------------------------------------------------------------
 // Paragraphs
 // ---------------------------------------------------------------------------

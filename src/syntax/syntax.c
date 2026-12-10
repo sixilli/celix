@@ -569,6 +569,23 @@ bool syntax_step(const Syntax *s, SyntaxStep step, isize from, isize to, isize *
     return true;
 }
 
+bool syntax_in_literal(const Syntax *s, isize pos) {
+    static const char *const LITERALS[] = {"string", "comment", "char_literal", "character_literal",
+                                           "rune_literal"};
+    TSNode node;
+    if (!syntax_is_current(s) || pos < 0) return false;
+    for (node = node_around(s, pos, pos + 1); !ts_node_is_null(node);
+         node = ts_node_parent(node)) {
+        const char *type = ts_node_type(node);
+        usize i;
+        if (strstr(type, "interpolation") || strstr(type, "substitution")) return false;
+        for (i = 0; i < sizeof LITERALS / sizeof LITERALS[0]; i++) {
+            if (strstr(type, LITERALS[i])) return true;
+        }
+    }
+    return false;
+}
+
 Status syntax_nodes(const Syntax *s, Arena *a, SyntaxSet set, isize from, isize to,
                     SyntaxSpan **out_spans, isize *out_count) {
     TSNode node, parent;

@@ -43,9 +43,16 @@ bool textobject_delimiters(u32 ch, u32 *out_open, u32 *out_close);
 bool textobject_pair(Rope r, isize from, isize to, u32 open, u32 close, bool around,
                      isize *out_from, isize *out_to);
 
-// The same for whichever of ( ) [ ] { } is innermost.
-bool textobject_any_pair(Rope r, isize from, isize to, bool around, isize *out_from,
-                         isize *out_to);
+// Says whether the character at a position is one that a bracket count
+// should treat apart (one inside a string or a comment).
+typedef bool (*TextObjectSkip)(void *user, isize pos);
+
+// The same for whichever of ( ) [ ] { } is innermost. With `skip` (NULL:
+// none), only the brackets that it answers the same for as for the
+// character at `from` are counted: from code, brackets in strings are
+// passed over; from inside a string, those in code are.
+bool textobject_any_pair(Rope r, isize from, isize to, bool around, TextObjectSkip skip,
+                         void *user, isize *out_from, isize *out_to);
 
 // The partner of the bracket at `pos`, one of ( ) [ ] { } < >, found by
 // counting the brackets of its kind on the way. Only the bytes of
@@ -53,5 +60,20 @@ bool textobject_any_pair(Rope r, isize from, isize to, bool around, isize *out_f
 // and `*out` is `pos`, if `pos` is not a bracket within them or its partner
 // is not within them either.
 bool textobject_matching_bracket(Rope r, isize pos, isize from, isize to, isize *out);
+
+// The nearest `open` bracket before `pos` that has no `close` after it
+// before `pos`: the bracket a position inside a call or a group is in, even
+// when its partner is not typed yet. Brackets are counted from `pos` back
+// to `from`, which bounds the cost on a large text. False, and `*out` is
+// `pos`, if there is none.
+bool textobject_open_before(Rope r, isize pos, isize from, u32 open, u32 close, isize *out);
+
+// As textobject_matching_bracket, but with `skip` (NULL: none) asked about
+// the bracket at `pos` and about each other bracket of its kind on the way.
+// Only those that it answers the same for as for the first are counted: from
+// code, brackets in strings are passed over; from inside a string, those in
+// code are.
+bool textobject_matching_bracket_skipping(Rope r, isize pos, isize from, isize to,
+                                          TextObjectSkip skip, void *user, isize *out);
 
 #endif

@@ -16,6 +16,7 @@ static Theme terminal_theme(void) {
     t.control = (Style){color_indexed(6), COLOR_DEFAULT, 0};
     t.whitespace = (Style){color_indexed(8), COLOR_DEFAULT, 0};
     t.indent_guide = (Style){color_indexed(8), COLOR_DEFAULT, 0};
+    t.jump_label = (Style){color_indexed(0), color_indexed(11), ATTR_BOLD};
     t.status = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_REVERSE};
     t.status_mode = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_REVERSE | ATTR_BOLD};
     t.status_insert = t.status_mode;
@@ -29,6 +30,11 @@ static Theme terminal_theme(void) {
     t.picker_match = (Style){color_indexed(11), COLOR_DEFAULT, ATTR_BOLD};
     t.info = (Style){COLOR_DEFAULT, COLOR_DEFAULT, 0};
     t.info_key = (Style){color_indexed(11), COLOR_DEFAULT, ATTR_BOLD};
+    t.popup = (Style){COLOR_DEFAULT, COLOR_DEFAULT, 0};
+    t.popup_border = (Style){color_indexed(8), COLOR_DEFAULT, 0};
+    t.popup_active = (Style){color_indexed(11), COLOR_DEFAULT, ATTR_BOLD | ATTR_UNDERLINE};
+    t.menu = (Style){COLOR_DEFAULT, color_indexed(8), 0};
+    t.menu_selected = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_REVERSE};
     t.diagnostic[DIAGNOSTIC_ERROR] = (Style){color_indexed(9), COLOR_DEFAULT, 0};
     t.diagnostic[DIAGNOSTIC_WARNING] = (Style){color_indexed(11), COLOR_DEFAULT, 0};
     t.diagnostic[DIAGNOSTIC_INFO] = (Style){color_indexed(12), COLOR_DEFAULT, 0};
@@ -96,6 +102,7 @@ static Theme one_dark_theme(void) {
     t.control = (Style){ONE_CYAN, COLOR_DEFAULT, 0};
     t.whitespace = (Style){ONE_MONO_4, COLOR_DEFAULT, 0};
     t.indent_guide = (Style){ONE_MONO_4, COLOR_DEFAULT, 0};
+    t.jump_label = (Style){ONE_BG, ONE_YELLOW, ATTR_BOLD};
     t.status = (Style){ONE_FG, ONE_CURSOR_LINE, 0};
     t.status_mode = (Style){ONE_BG, ONE_GREEN, ATTR_BOLD};
     t.status_insert = (Style){ONE_BG, ONE_BLUE, ATTR_BOLD};
@@ -109,6 +116,11 @@ static Theme one_dark_theme(void) {
     t.picker_match = (Style){ONE_YELLOW, COLOR_DEFAULT, ATTR_BOLD};
     t.info = (Style){ONE_FG, ONE_CURSOR_LINE, 0};
     t.info_key = (Style){ONE_YELLOW, ONE_CURSOR_LINE, 0};
+    t.popup = (Style){ONE_FG, ONE_CURSOR_LINE, 0};
+    t.popup_border = (Style){ONE_MONO_3, ONE_CURSOR_LINE, 0};
+    t.popup_active = (Style){ONE_YELLOW, ONE_CURSOR_LINE, ATTR_BOLD | ATTR_UNDERLINE};
+    t.menu = (Style){ONE_FG, ONE_CURSOR_LINE, 0};
+    t.menu_selected = (Style){ONE_FG, ONE_VISUAL, 0};
     t.diagnostic[DIAGNOSTIC_ERROR] = (Style){ONE_RED, COLOR_DEFAULT, 0};
     t.diagnostic[DIAGNOSTIC_WARNING] = (Style){ONE_YELLOW, COLOR_DEFAULT, 0};
     t.diagnostic[DIAGNOSTIC_INFO] = (Style){ONE_BLUE, COLOR_DEFAULT, 0};
@@ -151,6 +163,8 @@ Theme theme_base(ThemeBase base) {
     for (i = 0; i < DIAGNOSTIC_SEVERITY_COUNT; i++) {
         t.diagnostic_text[i] = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_UNDERLINE};
     }
+    t.diagnostic_unnecessary = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_DIM};
+    t.diagnostic_deprecated = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_STRIKE};
     t.bufferline = t.status;
     t.bufferline_active = t.status_mode;
     return t;
@@ -198,7 +212,7 @@ static const UiModes UI_MODES[] = {
 // is what theme_finish gives the background to.
 #define THEME_FINISH_END offsetof(Theme, diagnostic_text)
 _Static_assert(offsetof(Theme, text) == 0 &&
-                   THEME_FINISH_END == (23 + DIAGNOSTIC_SEVERITY_COUNT) * sizeof(Style),
+                   THEME_FINISH_END == (28 + DIAGNOSTIC_SEVERITY_COUNT) * sizeof(Style),
                "theme_finish walks the styles from text to diagnostic as one run");
 
 // A general name before the particular ones it covers.
@@ -217,6 +231,7 @@ static const UiKey UI_KEYS[] = {
     {"ui.virtual.control", offsetof(Theme, control), 0},
     {"ui.virtual.whitespace", offsetof(Theme, whitespace), 0},
     {"ui.virtual.indent-guide", offsetof(Theme, indent_guide), 0},
+    {"ui.virtual.jump-label", offsetof(Theme, jump_label), 0},
     {"ui.statusline", offsetof(Theme, status), offsetof(Theme, status_mode)},
     {"ui.statusline.mode", offsetof(Theme, status_mode), 0},
     {"ui.statusline.normal", offsetof(Theme, status_mode), 0},
@@ -230,6 +245,11 @@ static const UiKey UI_KEYS[] = {
     {"ui.picker.match", offsetof(Theme, picker_match), 0},
     {"ui.popup.info", offsetof(Theme, info), offsetof(Theme, info_key)},
     {"ui.popup.info.key", offsetof(Theme, info_key), 0},
+    {"ui.popup", offsetof(Theme, popup), offsetof(Theme, popup_border)},
+    {"ui.popup.border", offsetof(Theme, popup_border), 0},
+    {"ui.popup.active", offsetof(Theme, popup_active), 0},
+    {"ui.menu", offsetof(Theme, menu), 0},
+    {"ui.menu.selected", offsetof(Theme, menu_selected), 0},
     {"ui.bufferline", offsetof(Theme, bufferline), offsetof(Theme, bufferline_active)},
     {"ui.bufferline.active", offsetof(Theme, bufferline_active), 0},
     {"error", offsetof(Theme, diagnostic[DIAGNOSTIC_ERROR]), 0},
@@ -240,6 +260,8 @@ static const UiKey UI_KEYS[] = {
     {"diagnostic.warning", offsetof(Theme, diagnostic_text[DIAGNOSTIC_WARNING]), 0},
     {"diagnostic.info", offsetof(Theme, diagnostic_text[DIAGNOSTIC_INFO]), 0},
     {"diagnostic.hint", offsetof(Theme, diagnostic_text[DIAGNOSTIC_HINT]), 0},
+    {"diagnostic.unnecessary", offsetof(Theme, diagnostic_unnecessary), 0},
+    {"diagnostic.deprecated", offsetof(Theme, diagnostic_deprecated), 0},
     {"ui.cursorline", offsetof(Theme, cursorline), 0},
     {"ui.virtual.ruler", offsetof(Theme, ruler), 0},
     {"ui.cursor.match", offsetof(Theme, cursor_match), 0},

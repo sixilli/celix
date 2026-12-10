@@ -80,6 +80,8 @@ MUST_CHECK Status selection_from_ranges(Arena *a, const Range *ranges, isize cou
                                         isize primary, Selection *out);
 MUST_CHECK Status selection_point(Arena *a, isize at, Selection *out);
 MUST_CHECK Status selection_copy(Arena *a, const Selection *s, Selection *out);
+// True if the two have the same ranges (range_eq) and the same primary.
+bool selection_eq(const Selection *a, const Selection *b);
 
 // Sorts the ranges, merges those that overlap, and keeps `primary` pointing
 // at the range that contains the old primary. In place.

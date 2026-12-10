@@ -80,6 +80,16 @@ typedef struct LanguageIndent {
     bool unit_known;
 } LanguageIndent;
 
+// The most seconds a language server may be given to answer.
+#define LANGUAGE_SERVER_TIMEOUT_MAX_S 3600
+// A yes or no that a language may leave unsaid, so that the setting of the
+// editor decides.
+typedef enum LanguageSwitch {
+    LANGUAGE_SWITCH_UNSET,
+    LANGUAGE_SWITCH_OFF,
+    LANGUAGE_SWITCH_ON
+} LanguageSwitch;
+
 typedef struct Language {
     const char *name;       // "c": names its grammar and its query directory
     const char *file_types; // file name extensions, separated by spaces: "c h"
@@ -108,7 +118,16 @@ typedef struct Language {
     // What a language server is told the language is called; the name if
     // the language says nothing else.
     Str id;
+    // What its language server is configured with: the text of a JSON
+    // object, empty if nothing is said. This module does not read it.
+    Str config;
+    // How many seconds its language server has to answer, from 1 to
+    // LANGUAGE_SERVER_TIMEOUT_MAX_S; 0 if the language does not say.
+    i32 server_timeout_s;
     LanguageIndent indent;
+    // Whether a save formats the document first, if the language says: the
+    // editor's own setting decides otherwise.
+    LanguageSwitch format_on_save;
     bool missing_noted; // see language_note_missing
 
     // Everything below is filled in by language_load.
@@ -169,7 +188,10 @@ typedef struct LanguageInfo {
     Str file_names; // whole names, separated by single spaces: "Makefile"
     Str shebangs;   // interpreters, separated by single spaces: "sh bash"
     Str id;         // empty for the name
+    Str config;     // the language server's settings, as JSON; may be empty
+    i32 server_timeout_s; // 0 for none said
     LanguageIndent indent;
+    LanguageSwitch format_on_save;
 } LanguageInfo;
 
 // Makes a language known, or says something new of one that is: its name

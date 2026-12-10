@@ -44,6 +44,11 @@ typedef struct Theme {
     Style picker_match;    // added to the letters that matched what was typed
     Style info;            // a box of hints (which keys do what): its frame and text
     Style info_key;        // the keys in it
+    Style popup;           // a box of text at the cursor (editor/popup.h): its text
+    Style popup_border;    // and its frame
+    Style popup_active;    // the part of its text that is marked (the parameter being written)
+    Style menu;            // a list at the cursor (editor/menu.h): its rows
+    Style menu_selected;   // and the row of the item that accepting would choose
     Style bufferline;        // the row of open buffers' names
     Style bufferline_active; // the name of the buffer being edited, in that row
     // What differs in insert and select mode: the mode's name in the status
@@ -58,6 +63,10 @@ typedef struct Theme {
     // Laid over the text a diagnostic is about, as syntax styles are: only
     // the foreground (when not default) and the attributes are used.
     Style diagnostic_text[DIAGNOSTIC_SEVERITY_COUNT];
+    // Laid over the text a server calls unnecessary (unused, unreachable) or
+    // deprecated, after the style of its severity, in the same way.
+    Style diagnostic_unnecessary;
+    Style diagnostic_deprecated;
     // Laid over the stand-in drawn for a character with no width of its own
     // (a control character, a byte order mark) or for bytes that are not
     // UTF-8, as syntax styles are.
@@ -66,6 +75,9 @@ typedef struct Theme {
     // `indent-guides` setting in the same way.
     Style whitespace;
     Style indent_guide;
+    // The labels `goto_word` draws over the words on screen: drawn as they
+    // are, not laid over the text.
+    Style jump_label;
     // Laid over the text with style_over, so that what they leave at the
     // default shows what is beneath: the line of the primary cursor (with
     // the `cursorline` setting), the columns of the `rulers` setting, the

@@ -3,7 +3,11 @@
 #include "test.h"
 
 static Diagnostic said(isize from, isize to, DiagnosticSeverity severity, const char *message) {
-    Diagnostic d = {from, to, severity, {(const u8 *)message, (isize)strlen(message)}, S_INIT("t")};
+    Diagnostic d = {.from = from,
+                    .to = to,
+                    .severity = severity,
+                    .message = {(const u8 *)message, (isize)strlen(message)},
+                    .source = S_INIT("t")};
     return d;
 }
 
@@ -74,6 +78,29 @@ void test_diagnostics(void) {
         CHECK(changeset_from_edits(&a, 56, &cut, 1, &cs) == CX_OK);
         diagnostics_map(&d, &cs);
         CHECK(d.items[2].from == 24 && d.items[2].to == 24 && d.items[3].from == 49);
+    }
+
+    // Where to start looking for those that reach a place: after every
+    // item that ends before it, however long the ones before are.
+    {
+        Diagnostic items[4] = {said(0, 1000, DIAGNOSTIC_HINT, "long"),
+                               said(100, 110, DIAGNOSTIC_ERROR, "a"),
+                               said(600, 610, DIAGNOSTIC_ERROR, "b"),
+                               said(900, 905, DIAGNOSTIC_ERROR, "c")};
+        CHECK(diagnostics_set(&d, items, 4, 2000) == CX_OK);
+        CHECK(diagnostics_first_reaching(&d, 0) == 0 && diagnostics_first_reaching(&d, 500) == 0);
+        CHECK(diagnostics_first_reaching(&d, 1200) == 2);
+        CHECK(diagnostics_first_reaching(&d, 1990) == 4);
+        CHECK(diagnostics_set(&d, items + 1, 3, 2000) == CX_OK);
+        CHECK(diagnostics_first_reaching(&d, 500) == 1 && diagnostics_first_reaching(&d, 110) == 1);
+        CHECK(diagnostics_first_reaching(&d, 109) == 0);
+        CHECK(diagnostics_set(&d, items, 4, 2000) == CX_OK);
+        {
+            TextEdit cut = {10, 910, {0}}; // the long one is now 100 bytes, the rest places
+            CHECK(changeset_from_edits(&a, 2000, &cut, 1, &cs) == CX_OK);
+            diagnostics_map(&d, &cs);
+            CHECK(diagnostics_first_reaching(&d, 500) == 4);
+        }
     }
 
     // A new list replaces the old; an empty one empties it.

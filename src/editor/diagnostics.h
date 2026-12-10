@@ -22,12 +22,27 @@ typedef enum DiagnosticSeverity {
     DIAGNOSTIC_SEVERITY_COUNT
 } DiagnosticSeverity;
 
+// What else a server says of the text a diagnostic is about, the bits of
+// `Diagnostic.tags`.
+enum {
+    DIAGNOSTIC_TAG_UNNECESSARY = 1 << 0, // unused or unreachable
+    DIAGNOSTIC_TAG_DEPRECATED = 1 << 1
+};
+
 typedef struct Diagnostic {
     isize from; // the stretch of text it is about; may be empty
     isize to;
     DiagnosticSeverity severity;
-    Str message;
-    Str source; // who says so ("clang"); may be empty
+    Str message; // with the server's code for it after, in brackets, if it gave one
+    Str source;  // who says so ("clang"); may be empty
+    u8 tags;
+    // What the server sent, for sending it back when asked about the text
+    // (code actions): its message alone, its code as text (a number if
+    // `code_number`; may be empty), and its data as JSON (may be empty).
+    Str said;
+    Str code;
+    bool code_number;
+    Str data;
 } Diagnostic;
 
 typedef struct Diagnostics {
@@ -35,6 +50,7 @@ typedef struct Diagnostics {
     Diagnostic *items;
     isize count;
     isize by_severity[DIAGNOSTIC_SEVERITY_COUNT];
+    isize longest; // the most bytes any item covers, at least 1 if there are any
 } Diagnostics;
 
 // Replaces the list with a copy of `items`, which need not be in order,
@@ -63,5 +79,10 @@ const Diagnostic *diagnostics_next(const Diagnostics *d, isize pos, bool backwar
 // search over the items, which are kept sorted by start (diagnostics_set
 // sorts them, diagnostics_map preserves the order).
 DiagnosticSeverity diagnostics_worst_in(const Diagnostics *d, isize from, isize to);
+// The index of the first item that may reach `pos`, one that starts before
+// it and covers it included; every item before it ends at or before `pos`
+// (an empty one covers its own byte). Binary search, from where the
+// longest item could start: the count if none can.
+isize diagnostics_first_reaching(const Diagnostics *d, isize pos);
 
 #endif

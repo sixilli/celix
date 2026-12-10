@@ -120,6 +120,23 @@ static void test_document_editing(Arena *scratch, RopePool *pool) {
         CHECK(range_eq(d.selection.items[0], range_new(4, 9)));
     }
 
+    // How much of the text is as it was: up to the earliest change since,
+    // undo included; nothing, once more changes than are kept have passed.
+    {
+        u64 since = d.changes;
+        int i;
+        CHECK(document_unchanged_before(&d, since) == 9);
+        CHECK(edit(&d, scratch, 6, 6, S("!")) == CX_OK && edit(&d, scratch, 9, 9, S("?")) == CX_OK);
+        CHECK(document_unchanged_before(&d, since) == 6);
+        CHECK(document_history_move(&d, scratch, 50, HISTORY_UNDO, 1, &moved) == CX_OK && moved);
+        CHECK(document_unchanged_before(&d, since + 2) == 6);
+        since = d.changes;
+        for (i = 0; i < DOCUMENT_CHANGES_KEPT; i++) CHECK(edit(&d, scratch, 9, 9, S("x")) == CX_OK);
+        CHECK(document_unchanged_before(&d, since) == 9);
+        CHECK(edit(&d, scratch, 9, 9, S("x")) == CX_OK);
+        CHECK(document_unchanged_before(&d, since) == 0);
+    }
+
     document_destroy(&d);
     CHECK(d.text.root == NULL && d.history.items == NULL);
     document_destroy(&d); // twice is harmless

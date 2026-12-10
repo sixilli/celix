@@ -312,6 +312,7 @@ static void test_windows_split_file(void) {
 static void test_windows_picker(void) {
     static Fixture f; // too big for the stack
     Window *first;
+    i32 windows;
 
     if (!fixture_start(&f)) return;
     editor_resize(&f.ed, 80, 24);
@@ -329,6 +330,15 @@ static void test_windows_picker(void) {
     CHECK(f.ed.mode == MODE_PICKER && f.ed.layout.window_count == 3 &&
           message_text(&f, "does not open in a window"));
     press(&f, "esc");
+    // A choice that leads nowhere any more (its buffer closed behind the
+    // picker's back) leaves no new window behind.
+    press(&f, "space b");
+    CHECK(f.ed.mode == MODE_PICKER && picker_selected(&f.ed.picker) != NULL);
+    CHECK(editor_close_buffer(&f.ed, editor_buffer_by_id(
+                                         &f.ed, (i32)picker_selected(&f.ed.picker)->data)) == CX_OK);
+    windows = f.ed.layout.window_count;
+    press(&f, "C-v");
+    CHECK(f.ed.mode == MODE_NORMAL && f.ed.layout.window_count == windows);
     test_remove_file(&f.check, S(FILE_A));
     fixture_end(&f);
 }

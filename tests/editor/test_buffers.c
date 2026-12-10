@@ -394,6 +394,33 @@ static void test_switch_while_inserting(void) {
     fixture_end(&f);
 }
 
+// A command line about the text of one buffer (a pattern, a shell line) is
+// closed when another buffer is shown, and what it previewed is put back; one
+// that is about no buffer in particular stays, as the typed command it is.
+static void test_prompt_with_buffer_change(void) {
+    static Fixture f; // too big for the stack
+    if (!start_with(&f, "abc\n")) return;
+    CHECK(editor_load_config_text(&f.ed, S("t"), S("[keys.prompt]\nC-n = \"goto_next_buffer\"\n"),
+                                  &(Err){0}) == CX_OK);
+    CHECK(editor_new_buffer(&f.ed) == CX_OK);
+    CHECK(editor_show_buffer(&f.ed, f.ed.buffers[0]) == CX_OK);
+    press(&f, "|");
+    CHECK(f.ed.mode == MODE_PROMPT && f.ed.prompt_kind == PROMPT_SHELL_PIPE);
+    press(&f, "x C-n");
+    CHECK(f.ed.mode == MODE_NORMAL && f.ed.buffer == f.ed.buffers[1] && f.ed.prompt.len == 0);
+    CHECK(editor_show_buffer(&f.ed, f.ed.buffers[0]) == CX_OK);
+    press(&f, "/ b");
+    CHECK(f.ed.mode == MODE_PROMPT && sel_is(&f, "1-2"));
+    press(&f, "C-n");
+    CHECK(f.ed.mode == MODE_NORMAL && f.ed.buffer == f.ed.buffers[1]);
+    CHECK(editor_show_buffer(&f.ed, f.ed.buffers[0]) == CX_OK);
+    CHECK(sel_is(&f, "0-1"));
+    press(&f, ":");
+    CHECK(editor_show_buffer(&f.ed, f.ed.buffers[1]) == CX_OK);
+    CHECK(f.ed.mode == MODE_PROMPT && f.ed.prompt_kind == PROMPT_COMMAND);
+    fixture_end(&f);
+}
+
 // The window shows a buffer it comes back to scrolled as it left it.
 static void test_view_kept_per_buffer(void) {
     static Fixture f; // too big for the stack
@@ -598,6 +625,7 @@ void test_buffers(void) {
     test_write_guards();
     test_update_reload_read_only();
     test_switch_while_inserting();
+    test_prompt_with_buffer_change();
     test_view_kept_per_buffer();
     test_bufferline();
     test_close_by_name();

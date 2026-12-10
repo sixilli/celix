@@ -37,6 +37,18 @@
 #                                 the language server to start for its files,
 #                                 if it is installed: a program on PATH, or
 #                                 a full path, and its arguments
+#   [name.config]                 settings for the language server, as a table
+#                                 (nested tables and lists are fine; dates and
+#                                 times are not). They are sent as its
+#                                 initialization options, and given to it when
+#                                 it asks for a section of its configuration:
+#                                 the part of the table with that name, null
+#                                 if there is none ("a.b" is `b` in `a`)
+#   format-on-save = true         whether saving asks the language server to
+#                                 format the document first; this language's
+#                                 word wins over the editor's `format-on-save`
+#                                 setting (false here turns it off for the
+#                                 language)
 #   comment-token = "//"          what starts a comment that runs to the end
 #                                 of the line
 #   block-comment-tokens = { start = "/*", end = "*/" }

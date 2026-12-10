@@ -274,6 +274,12 @@ static void test_text_codepoints(RopePool *pool) {
     CHECK(text_char_class(0x00A0) == CHAR_SPACE); // no-break space
     CHECK(text_char_class(0x2014) == CHAR_PUNCT); // em dash
     CHECK(text_char_class(0x1F600) == CHAR_PUNCT); // emoji
+
+    // Back over word characters only, and not past the text's start.
+    CHECK(rope_from_str(pool, S("x->" CJK "a_1 b"), &r) == CX_OK);
+    CHECK(text_word_start(r, 9) == 3 && text_word_start(r, 3) == 3);
+    CHECK(text_word_start(r, 10) == 10 && text_word_start(r, 1) == 0);
+    rope_release(&r);
 }
 
 void test_text(void) {

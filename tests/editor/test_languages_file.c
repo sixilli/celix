@@ -210,6 +210,47 @@ static void test_languages_file_problems(void) {
     CHECK(!languages_by_name(&l, S("bad-names")) && !languages_by_name(&l, S("bad-id")));
     CHECK(!languages_by_name(&l, S("bad-unit-a")) && !languages_by_name(&l, S("bad-unit-b")));
     CHECK(!languages_by_name(&l, S("bad-width")) && !languages_by_name(&l, S("bad-key")));
+
+    // Settings for the language's server, kept as JSON.
+    CHECK(apply(&l, &scratch,
+                "[configured]\n"
+                "[configured.config]\n"
+                "level = 3\n"
+                "[configured.config.inner]\n"
+                "on = true\n"
+                "names = [\"a\", \"b\"]\n"
+                "[no-config]\n"
+                "[bad-config]\n"
+                "config = 3\n"
+                "[date-config]\n"
+                "[date-config.config]\n"
+                "when = 2024-01-02\n",
+                &report));
+    CHECK(report.problems == 2 && strstr(report.first, "bad-config.config"));
+    good = languages_by_name(&l, S("configured"));
+    CHECK(good && str_eq(good->config, S("{\"level\":3,\"inner\":{\"on\":true,\"names\":[\"a\",\"b\"]}}")));
+    good = languages_by_name(&l, S("no-config"));
+    CHECK(good && good->config.len == 0);
+    CHECK(!languages_by_name(&l, S("bad-config")) && !languages_by_name(&l, S("date-config")));
+
+    // How long the language's server has to answer, in seconds.
+    CHECK(apply(&l, &scratch,
+                "[patient]\n"
+                "timeout = 90\n"
+                "[unsaid]\n"
+                "[bad-timeout-a]\n"
+                "timeout = 0\n"
+                "[bad-timeout-b]\n"
+                "timeout = \"soon\"\n"
+                "[bad-timeout-c]\n"
+                "timeout = 100000\n",
+                &report));
+    CHECK(report.problems == 3 && strstr(report.first, "timeout"));
+    good = languages_by_name(&l, S("patient"));
+    CHECK(good && good->server_timeout_s == 90);
+    good = languages_by_name(&l, S("unsaid"));
+    CHECK(good && good->server_timeout_s == 0);
+    CHECK(!languages_by_name(&l, S("bad-timeout-a")) && !languages_by_name(&l, S("bad-timeout-b")));
     languages_destroy(&l);
     arena_destroy(&scratch);
 }

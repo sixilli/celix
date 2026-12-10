@@ -493,6 +493,12 @@ static void test_config_view(void) {
     CHECK(f.ed.escape_delay_ms == 25);
     CHECK(load_config(&f, "[editor]\nescape-delay = 200\n"));
     CHECK(f.ed.config.total == 0 && f.ed.escape_delay_ms == 200);
+    CHECK(f.ed.language_server_timeout_s == 20);
+    CHECK(load_config(&f, "[editor]\nlanguage-server-timeout = 5\n"));
+    CHECK(f.ed.config.total == 0 && f.ed.language_server_timeout_s == 5);
+    CHECK(load_config(&f, "[editor]\nlanguage-server-timeout = 0\n"));
+    CHECK(problem_is(&f, 0, 2, "language-server-timeout must be between 1 and 3600"));
+    CHECK(f.ed.language_server_timeout_s == 20);
     CHECK(load_config(&f, "[editor]\nscrolloff = 0\nline-number = \"relative\"\n"));
     CHECK(!f.ed.true_color);
     CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   2 a") && row_is(&g, 2, "   0 c"));
@@ -510,6 +516,13 @@ static void test_config_view(void) {
     CHECK(problem_is(&f, 0, 2, "line-number must be one of these"));
     CHECK(load_config(&f, "[editor]\nrulers = [80, 0]\n") && f.ed.ruler_count == 0);
     CHECK(problem_is(&f, 0, 2, "rulers must be a list of at most 8 whole numbers from 1 to 1000"));
+    CHECK(load_config(&f, "[editor]\njump-label-alphabet = \"xyz\"\n") &&
+          f.ed.config.total == 0 && str_eq(f.ed.jump_label_alphabet, S("xyz")));
+    CHECK(load_config(&f, "[editor]\njump-label-alphabet = \"x\"\n") && f.ed.config.total == 1 &&
+          str_eq(f.ed.jump_label_alphabet, S(JUMP_LABEL_ALPHABET_DEFAULT)));
+    CHECK(problem_is(&f, 0, 2, "jump-label-alphabet: a label alphabet is 2 to 32 characters"));
+    CHECK(load_config(&f, "[editor]\njump-label-alphabet = 5\n") && f.ed.config.total == 1);
+    CHECK(problem_is(&f, 0, 2, "jump-label-alphabet must be a string, not an integer"));
     fixture_end(&f);
 }
 
@@ -549,6 +562,13 @@ static void test_config_session(void) {
     CHECK(f.ed.ruler_count == 1 && f.ed.message_is_error);
     command(&f, "set rulers []");
     CHECK(f.ed.ruler_count == 0 && message_text(&f, "rulers = []"));
+    // Text: the alphabet of jump labels, as given or not at all.
+    command(&f, "set jump-label-alphabet asdf");
+    CHECK(str_eq(f.ed.jump_label_alphabet, S("asdf")) &&
+          message_text(&f, "jump-label-alphabet = asdf"));
+    command(&f, "set jump-label-alphabet aa");
+    CHECK(str_eq(f.ed.jump_label_alphabet, S("asdf")) && f.ed.message_is_error &&
+          message_text(&f, "'a' twice"));
 
     which_key = f.ed.which_key.enabled;
     command(&f, "toggle which-key");

@@ -99,7 +99,10 @@ Status languages_add(Languages *l, const LanguageInfo *info) {
     TRY(str_copy(&l->arena, info->file_names, &fresh.file_names));
     TRY(str_copy(&l->arena, info->shebangs, &fresh.shebangs));
     TRY(str_copy(&l->arena, info->id.len > 0 ? info->id : info->name, &fresh.id));
+    TRY(str_copy(&l->arena, info->config, &fresh.config));
+    fresh.server_timeout_s = info->server_timeout_s;
     fresh.indent = info->indent;
+    fresh.format_on_save = info->format_on_save;
     fresh.server = NULL;
     fresh.server_count = 0;
     if (info->server_count > 0) {

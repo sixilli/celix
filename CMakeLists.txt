@@ -241,6 +241,29 @@ endfunction()
 
 celix_grammar(c)
 
+# The queries written for celix for a language whose grammar is installed
+# by the user (`celix --grammar install`), not built here: put in the
+# runtime directory beside the others, where they are found whichever
+# directory the grammar and its own queries went to.
+file(GLOB own_query_dirs LIST_DIRECTORIES true RELATIVE ${CMAKE_SOURCE_DIR}/runtime/queries
+     ${CMAKE_SOURCE_DIR}/runtime/queries/*)
+foreach(name IN LISTS own_query_dirs)
+  if(NOT name STREQUAL "c")
+    file(GLOB queries ${CMAKE_SOURCE_DIR}/runtime/queries/${name}/*.scm)
+    set(copies "")
+    foreach(query IN LISTS queries)
+      get_filename_component(query_name ${query} NAME)
+      set(copied ${CELIX_RUNTIME_DIR}/queries/${name}/${query_name})
+      add_custom_command(OUTPUT ${copied}
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${query} ${copied}
+        DEPENDS ${query})
+      list(APPEND copies ${copied})
+    endforeach()
+    add_custom_target(queries_${name} DEPENDS ${copies})
+    add_dependencies(celix_runtime queries_${name})
+  endif()
+endforeach()
+
 # The list of languages, beside the grammars.
 add_custom_command(OUTPUT ${CELIX_RUNTIME_DIR}/languages.toml
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -289,10 +312,13 @@ set(CELIX_CORE_SOURCES
   src/core/ignore.c
   src/core/input.c
   src/core/key.c
+  src/core/byte_ring.c
   src/core/last_line.c
   src/core/layout.c
   src/core/line_edit.c
   src/core/line_history.c
+  src/core/markdown.c
+  src/core/jump_label.c
   src/core/motion.c
   src/core/number.c
   src/core/path.c
@@ -301,6 +327,7 @@ set(CELIX_CORE_SOURCES
   src/core/regex.c
   src/core/rope.c
   src/core/selection.c
+  src/core/snippet.c
   src/core/sort.c
   src/core/str.c
   src/core/strbuf.c
@@ -313,8 +340,10 @@ set(CELIX_CORE_SOURCES
   src/syntax/scope.c
   src/syntax/syntax.c
   src/lsp/client.c
+  src/lsp/edit.c
   src/lsp/frame.c
   src/lsp/position.c
+  src/lsp/settings.c
   src/lsp/uri.c
   src/term/encode.c
   src/term/screen.c
@@ -337,9 +366,14 @@ set(CELIX_CORE_SOURCES
   src/editor/info_box.c
   src/editor/language_servers.c
   src/editor/languages_file.c
+  src/editor/menu.c
   src/editor/picker.c
+  src/editor/popup.c
+  src/editor/preview.c
   src/editor/registers.c
   src/editor/search.c
+  src/editor/shell.c
+  src/editor/snippet_session.c
   src/editor/theme.c
   src/editor/typed.c
   src/editor/view.c
@@ -434,10 +468,13 @@ add_executable(celix_tests
   tests/core/test_ignore.c
   tests/core/test_input.c
   tests/core/test_key.c
+  tests/core/test_byte_ring.c
   tests/core/test_last_line.c
   tests/core/test_layout.c
   tests/core/test_line_edit.c
   tests/core/test_line_history.c
+  tests/core/test_markdown.c
+  tests/core/test_jump_label.c
   tests/core/test_motion.c
   tests/core/test_num.c
   tests/core/test_number.c
@@ -447,6 +484,7 @@ add_executable(celix_tests
   tests/core/test_regex.c
   tests/core/test_rope.c
   tests/core/test_selection.c
+  tests/core/test_snippet.c
   tests/core/test_sort.c
   tests/core/test_str.c
   tests/core/test_strbuf.c
@@ -464,8 +502,10 @@ add_executable(celix_tests
   tests/platform/test_loop.c
   tests/platform/test_tty.c
   tests/lsp/test_client.c
+  tests/lsp/test_edit.c
   tests/lsp/test_frame.c
   tests/lsp/test_position.c
+  tests/lsp/test_settings.c
   tests/lsp/test_uri.c
   tests/syntax/test_language.c
   tests/syntax/test_grammars.c
@@ -486,8 +526,10 @@ add_executable(celix_tests
   tests/editor/test_languages_file.c
   tests/editor/test_macros.c
   tests/editor/test_picker.c
+  tests/editor/test_preview.c
   tests/editor/test_registers.c
   tests/editor/test_search.c
+  tests/editor/test_shell.c
   tests/editor/test_mouse.c
   tests/editor/test_windows.c
   tests/editor/test_view.c
@@ -499,10 +541,13 @@ add_executable(celix_tests
   tests/editor/test_highlight.c
   tests/editor/test_diagnostics.c
   tests/editor/test_which_key.c
+  tests/editor/test_popup.c
+  tests/editor/test_menu.c
+  tests/editor/test_snippet_session.c
   tests/editor/test_language_servers.c
   tests/editor/test_health.c)
 target_include_directories(celix_tests PRIVATE tests tests/editor)
-target_link_libraries(celix_tests PRIVATE celix_core tree_sitter)
+target_link_libraries(celix_tests PRIVATE celix_core tree_sitter tomlc17 yyjson)
 add_dependencies(celix_tests celix_runtime)
 # A program for the process tests to run.
 add_executable(test_child tests/child.c)

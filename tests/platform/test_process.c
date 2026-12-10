@@ -150,6 +150,28 @@ void test_process(void) {
         CHECK(printed(&r.out,
                       "[two words]\n[a\"quote]\n[$HOME %PATH% *]\n[]\n[back\\slash\\]\n"));
     }
+    // Verbatim: on Windows the line is the child's to split, so quotes in
+    // it group words; elsewhere arguments are a list and quotes characters.
+    {
+        Str all[] = {CHILD, S_INIT("args"), S_INIT("\"two words\" x")};
+        ProcessOptions o = {0};
+        r = (Run){0};
+        strbuf_init(&r.out, &a);
+        strbuf_init(&r.err, &a);
+        o.args = all;
+        o.arg_count = 3;
+        o.verbatim = true;
+        o.on_stdout = on_out;
+        o.on_exit = on_exit;
+        o.user = &r;
+        CHECK(process_spawn(loop, &a, &o, &r.process, &err) == CX_OK);
+        CHECK(loop_run(loop) == CX_OK && r.exits == 1 && r.exit_code == 0);
+#ifdef _WIN32
+        CHECK(printed(&r.out, "[two words]\n[x]\n"));
+#else
+        CHECK(printed(&r.out, "[\"two words\" x]\n"));
+#endif
+    }
     // It has no input to read.
     {
         Str args[] = {S_INIT("stdin")};

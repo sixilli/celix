@@ -9,6 +9,7 @@
 
 #include "base/base.h"
 #include "core/grid.h"
+#include "core/jump_label.h"
 #include "core/key.h"
 #include "core/layout.h"
 #include "core/line_edit.h"
@@ -24,8 +25,13 @@
 #include "editor/keymap.h"
 #include "editor/language_servers.h"
 #include "editor/languages_file.h"
+#include "editor/menu.h"
 #include "editor/picker.h"
+#include "editor/popup.h"
+#include "editor/preview.h"
 #include "editor/registers.h"
+#include "editor/shell.h"
+#include "editor/snippet_session.h"
 #include "editor/theme.h"
 #include "editor/view.h"
 #include "editor/which_key.h"
@@ -45,6 +51,18 @@ typedef enum Mode {
 } Mode;
 
 const char *mode_name(Mode mode);
+
+// The keymaps that are not a mode's, for a part of the screen or a piece of
+// work that takes keys of its own while it is up, after the modes' in
+// Editor.keymaps. Named in the configuration as the modes are: [keys.popup],
+// [keys.shell], [keys.menu], [keys.snippet].
+enum {
+    KEYMAP_POPUP = MODE_COUNT, // while a popup is shown (editor/popup.h)
+    KEYMAP_SHELL,              // while shell commands run (editor/shell.h)
+    KEYMAP_MENU,               // while a menu is shown (editor/menu.h)
+    KEYMAP_SNIPPET,            // while a snippet is filled in (editor/snippet_session.h)
+    KEYMAP_COUNT
+};
 
 typedef struct Editor Editor;
 typedef struct InputEvent InputEvent;
@@ -87,26 +105,36 @@ typedef enum PromptKind {
     PROMPT_KEEP,            // keep the ranges that contain a match
     PROMPT_REMOVE,          // drop the ranges that contain a match
     PROMPT_GLOBAL_SEARCH,   // a pattern to look for in every file of the project
-    PROMPT_GLOBAL_SEARCH_HERE // the same, in the files below the current directory
+    PROMPT_GLOBAL_SEARCH_HERE, // the same, in the files below the current directory
+    PROMPT_RENAME,             // a new name for the thing under the cursor (language server)
+    // A command line for the shell (editor/shell.h), by what is done with it.
+    PROMPT_SHELL_PIPE,          // SHELL_REPLACE
+    PROMPT_SHELL_PIPE_TO,       // SHELL_IGNORE
+    PROMPT_SHELL_INSERT_OUTPUT, // SHELL_INSERT
+    PROMPT_SHELL_APPEND_OUTPUT, // SHELL_APPEND
+    PROMPT_SHELL_KEEP           // SHELL_KEEP
 } PromptKind;
 
 // True for the kinds whose line is a pattern applied to the document, and
 // shown at work as it is typed (search.h).
 static inline bool prompt_kind_previews(PromptKind kind) {
-    return kind != PROMPT_COMMAND && kind != PROMPT_GLOBAL_SEARCH &&
-           kind != PROMPT_GLOBAL_SEARCH_HERE;
+    return kind == PROMPT_SEARCH || kind == PROMPT_SEARCH_BACKWARD || kind == PROMPT_SELECT ||
+           kind == PROMPT_SPLIT || kind == PROMPT_KEEP || kind == PROMPT_REMOVE;
 }
 
-// The lines entered on the command line are kept for recalling in two
-// histories: typed commands, and patterns, which every other kind shares.
+// The lines entered on the command line are kept for recalling in three
+// histories: typed commands, shell command lines, and patterns, which every
+// other kind shares.
 typedef enum PromptHistory {
     PROMPT_HISTORY_COMMANDS,
     PROMPT_HISTORY_PATTERNS,
+    PROMPT_HISTORY_SHELL,
     PROMPT_HISTORY_COUNT
 } PromptHistory;
 
 static inline PromptHistory prompt_kind_history(PromptKind kind) {
-    return kind == PROMPT_COMMAND ? PROMPT_HISTORY_COMMANDS : PROMPT_HISTORY_PATTERNS;
+    if (kind == PROMPT_COMMAND) return PROMPT_HISTORY_COMMANDS;
+    return kind >= PROMPT_SHELL_PIPE ? PROMPT_HISTORY_SHELL : PROMPT_HISTORY_PATTERNS;
 }
 
 // The text each history keeps, at most; the oldest lines go to make room.
@@ -279,6 +307,9 @@ struct Editor {
     i32 escape_delay_ms;
     bool auto_pairs;          // brackets and quotes are typed in pairs (core/autopair)
     i32 scrolloff;           // lines kept between the cursor and the view's edges
+    // Seconds a language server has to answer, for a language that does not
+    // say (Language.server_timeout_s). Read when a server is started.
+    i32 language_server_timeout_s;
     ViewNumbers line_numbers; // what the gutter numbers lines by
     EditorBufferline bufferline;
     // The shape of the terminal's cursor in normal, insert and select mode,
@@ -292,6 +323,15 @@ struct Editor {
     ViewWhitespace whitespace; // which blanks are drawn in ui.virtual.whitespace
     bool indent_guides;        // guides in ui.virtual.indent-guide at each indent stop
     bool soft_wrap;            // long lines go on in the next rows (core/wrap), not off the edge
+    bool format_on_save;       // a save has the language server format the document first
+    // goto_word: the characters it labels words with (the `jump-label-alphabet`
+    // setting), the labels it has drawn over the window being edited while it
+    // waits for the keys that choose one, in ascending order of place, and
+    // the first of those keys once it is typed.
+    Str jump_label_alphabet;
+    JumpLabel jump_labels[JUMP_LABEL_MAX];
+    isize jump_label_count;
+    u8 jump_label_first;
 
     // Everything that comes from configuration lives in one arena, so that
     // reloading is: reset it, bind the defaults, apply the file again.
@@ -305,7 +345,7 @@ struct Editor {
     } actions;
 
     Mode mode;
-    Keymap keymaps[MODE_COUNT];
+    Keymap keymaps[KEYMAP_COUNT]; // by Mode, then the others (KEYMAP_POPUP, KEYMAP_MENU)
     i32 key_state;                         // position in the current mode's keymap
     Key pending_keys[KEYMAP_MAX_SEQUENCE]; // keys typed so far in a sequence
     i32 pending_count;
@@ -346,6 +386,7 @@ struct Editor {
 
     // The picker: one at a time, open while the mode is MODE_PICKER.
     Picker picker;
+    Preview preview; // beside the picker, of the item selected
 
     // The event loop, once there is one: what background work runs on.
     // NULL before the first frame, and in an editor that never gets one
@@ -359,6 +400,11 @@ struct Editor {
     FilePicker file_picker;
     LanguageServers language_servers;
     WhichKey which_key; // the hints for a half-typed key sequence
+    Popup popup;        // a box of text at the cursor
+    Popup signature;    // the signature of the call being typed, above the cursor
+    Shell shell;        // shell commands running, and the `shell` setting
+    Menu menu;          // a list at the cursor, in insert mode
+    SnippetSession snippet; // the tab stops of a snippet being filled in
     GrammarInstall grammar_install;
     u32 surround_from; // "m r": the pair being replaced, between its two keys
     LoopTimer *picker_timer; // set while the picker's matching is to be carried on
@@ -461,6 +507,11 @@ MUST_CHECK Status editor_open_at(Editor *ed, Str path, isize line, isize column,
 // text; the cursor is at its start. Replaces an untouched scratch buffer
 // as editor_open does.
 MUST_CHECK Status editor_open_text(Editor *ed, Str text, Err *err);
+// Reads the file at `path` into a new buffer that no window shows, and puts
+// it in `*out`. A file that does not exist is an error here,
+// CX_ERR_NOT_FOUND; on any failure there is no new buffer, `*out` is NULL
+// and `err` says why.
+MUST_CHECK Status editor_load_hidden(Editor *ed, Str path, Buffer **out, Err *err);
 // Opens and shows a new, empty buffer with no file.
 MUST_CHECK Status editor_new_buffer(Editor *ed);
 // Makes `b` the buffer being edited, in the window being edited, with the
@@ -586,9 +637,16 @@ i32 editor_view_height(const Editor *ed);
 // spaces.
 i32 editor_indent(const Editor *ed);
 // The columns from one indent stop to the next: the unit's spaces, or a
-// tab's width when it is a tab (the language's `tab-width`, else the
-// `tab-width` setting).
+// tab's width (editor_tab_width) when it is a tab.
 i32 editor_indent_width(const Editor *ed);
+// The same two for the document of any buffer, shown or not.
+i32 editor_buffer_indent(const Editor *ed, const Buffer *b);
+i32 editor_buffer_indent_width(const Editor *ed, const Buffer *b);
+// How many columns apart the tab stops are in the document being edited: its
+// language's `indent.tab-width`, else the `tab-width` setting. A tab is
+// drawn to the next stop, and columns (the cursor's, those motions keep)
+// are counted by it.
+i32 editor_tab_width(const Editor *ed);
 
 // A key press. Never fails: whatever goes wrong is reported in the message
 // line and the editor carries on.
@@ -646,6 +704,11 @@ Str editor_install_dir(const Editor *ed);
 // if there is no tree to be had: the file is not in a language with a
 // grammar installed, or is still being parsed.
 bool editor_syntax_ready(Editor *ed);
+// Brings the syntax tree of `d` up to date for drawing it, as for a window:
+// its language worked out, and a parse that overruns a frame's budget
+// carried on in the background when there is an event loop. What goes wrong
+// is returned and put in `err`, not said.
+MUST_CHECK Status editor_update_syntax(Editor *ed, Document *d, Err *err);
 
 // Syntax highlighting is off, and documents are plain text, until there is
 // a runtime directory to find grammars and queries in. This adds one, to

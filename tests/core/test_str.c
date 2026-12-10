@@ -45,6 +45,11 @@ void test_str(void) {
     CHECK(str_starts_with(S("edit 42"), S("edit")) && str_starts_with(S("edit"), S("edit")));
     CHECK(str_starts_with(S("edit"), S("")) && str_starts_with((Str){0}, (Str){0}));
     CHECK(!str_starts_with(S("edit"), S("edit 42")) && !str_starts_with(S("edit"), S("eda")));
+    CHECK(str_ends_with(S("a\r\n"), S("\r\n")) && str_ends_with(S("ab"), S("")));
+    CHECK(str_ends_with((Str){0}, (Str){0}) && !str_ends_with(S("\n"), S("\r\n")));
+    CHECK(!str_ends_with(S("ab"), S("a")));
+    CHECK(str_find(S("a, b, c"), S("b")) == 3 && str_find(S("a, b"), S("")) == 0);
+    CHECK(str_find(S("a, b"), S("b, ")) == -1 && str_find((Str){0}, S("a")) == -1);
     CHECK(str_compare(S("ab"), S("abc")) < 0 && str_compare(S("b"), S("abc")) > 0);
     CHECK(str_compare(S("abc"), S("abc")) == 0 && str_compare((Str){0}, S("")) == 0);
     CHECK(str_eq_ascii_case(S("Content-Length"), S("content-LENGTH")) && str_eq_ascii_case(S(""), S("")));

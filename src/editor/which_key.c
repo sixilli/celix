@@ -54,13 +54,24 @@ void which_key_after_key(Editor *ed) {
 }
 
 // What a key does: its command's description; for a binding of several
-// steps, the steps; for a key that leads to more keys, how many.
+// steps, the steps; for a key that leads to more keys, the name of the group
+// they are (command_key_group), or how many there are if it has none.
 static Status describe(Editor *ed, const Keymap *km, const KeymapNode *node, StrBuf *out) {
     isize i;
     if (node->command == KEYMAP_NO_COMMAND) {
         const KeymapNode *under[1];
         isize more = keymap_children(km, (i32)(node - km->items), under, 1);
-        return strbuf_appendf(out, "+%d more key%s", (int)more, more == 1 ? "" : "s");
+        StrBuf keys;
+        Str group;
+        strbuf_init(&keys, ed->scratch);
+        TRY(key_format_sequence(ed->pending_keys, ed->pending_count, &keys));
+        TRY(strbuf_append_byte(&keys, ' '));
+        TRY(key_format(node->key, &keys));
+        group = command_key_group(strbuf_str(&keys));
+        if (group.len > 0) {
+            return strbuf_appendf(out, "+%.*s", (int)group.len, (const char *)group.ptr);
+        }
+        return strbuf_appendf(out, "+%d key%s", (int)more, more == 1 ? "" : "s");
     }
     if (node->command < command_count()) {
         return strbuf_append(out, str_from_cstr(command_at(node->command)->doc));
@@ -145,7 +156,10 @@ Status which_key_render(Editor *ed, Grid *g) {
     const Keymap *km = &ed->keymaps[ed->mode];
     const KeymapNode *children[WHICH_KEY_ROWS_MAX];
     InfoRow rows[WHICH_KEY_ROWS_MAX];
-    isize count, shown = 0, i;
+    StrBuf keys[WHICH_KEY_ROWS_MAX];
+    i32 commands[WHICH_KEY_ROWS_MAX];
+    isize count, shown = 0, i, k;
+    Str group;
     isize placeholder = command_find(S("not_implemented"));
     StrBuf title;
     i32 height = editor_view_height(ed);
@@ -159,27 +173,36 @@ Status which_key_render(Editor *ed, Grid *g) {
     if (!ed->which_key.enabled || !ed->which_key.shown || ed->key_state == 0) return CX_OK;
     count = keymap_children(km, ed->key_state, children, WHICH_KEY_ROWS_MAX);
     if (count > WHICH_KEY_ROWS_MAX) count = WHICH_KEY_ROWS_MAX;
-    for (i = 0; i < count; i++) {
-        StrBuf key, text;
-        // Keys kept for features still to come say only that: not worth a line.
-        if (children[i]->command == placeholder && placeholder >= 0) continue;
-        strbuf_init(&key, ed->scratch);
-        TRY(key_format(children[i]->key, &key));
-        strbuf_init(&text, ed->scratch);
-        TRY(describe(ed, km, children[i], &text));
-        rows[shown++] = (InfoRow){strbuf_str(&key), strbuf_str(&text)};
-    }
     // The keymap keeps a prefix's keys newest first; shown in the order
     // they were bound, related keys stay together as the default table
-    // has them.
-    for (i = 0; i < shown / 2; i++) {
-        InfoRow swap = rows[i];
-        rows[i] = rows[shown - 1 - i];
-        rows[shown - 1 - i] = swap;
+    // has them. Keys that run the same command share a line.
+    for (i = count - 1; i >= 0; i--) {
+        i32 command = children[i]->command;
+        StrBuf text;
+        // Keys kept for features still to come say only that: not worth a line.
+        if (command == placeholder && placeholder >= 0) continue;
+        k = 0;
+        while (k < shown && (command == KEYMAP_NO_COMMAND || commands[k] != command)) k++;
+        if (k < shown) {
+            TRY(strbuf_append(&keys[k], S(", ")));
+            TRY(key_format(children[i]->key, &keys[k]));
+            continue;
+        }
+        strbuf_init(&keys[shown], ed->scratch);
+        TRY(key_format(children[i]->key, &keys[shown]));
+        strbuf_init(&text, ed->scratch);
+        TRY(describe(ed, km, children[i], &text));
+        commands[shown] = command;
+        rows[shown++].text = strbuf_str(&text);
     }
-    // The keys typed so far, as the title.
+    for (i = 0; i < shown; i++) rows[i].key = strbuf_str(&keys[i]);
+    // The keys typed so far, and the name of their group, as the title.
     strbuf_init(&title, ed->scratch);
     TRY(key_format_sequence(ed->pending_keys, ed->pending_count, &title));
+    group = command_key_group(strbuf_str(&title));
+    if (group.len > 0) {
+        TRY(strbuf_appendf(&title, ": %.*s", (int)group.len, (const char *)group.ptr));
+    }
     return info_box_render(strbuf_str(&title), rows, shown, &ed->theme, ed->scratch, g, 0,
                            editor_view_top(ed), ed->width, height);
 }

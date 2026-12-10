@@ -42,6 +42,23 @@ void picker_destroy(Picker *p) {
     *p = (Picker){0};
 }
 
+void picker_clear_items(Picker *p) {
+    arena_reset(&p->arena);
+    arena_reset(&p->match_arena);
+    p->items = NULL;
+    p->count = 0;
+    p->cap = 0;
+    p->note = (Str){0};
+    p->matches = NULL;
+    p->match_count = 0;
+    p->match_cap = 0;
+    p->selected = 0;
+    p->top = 0;
+    p->filtered_len = -1;
+    p->filtered_count = 0;
+    p->working = false;
+}
+
 Status picker_add(Picker *p, Str text, i64 data) {
     PickerItem item = {{0}, data};
     TRY(str_copy(&p->arena, text, &item.text));

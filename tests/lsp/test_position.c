@@ -69,6 +69,16 @@ void test_position(void) {
     CHECK(offset(r, LSP_ENCODING_UTF16, 2, 1) == 8);
     CHECK(offset(r, LSP_ENCODING_UTF8, 2, 2) == 8 && offset(r, LSP_ENCODING_UTF8, 1, 1) == 4);
 
+    // Along a string of its own: an emoji is four bytes and two units.
+    {
+        Str label = S("f(\xF0\x9F\x98\x80, b)");
+        CHECK(lsp_units_to_bytes(label, 2, LSP_ENCODING_UTF16) == 2);
+        CHECK(lsp_units_to_bytes(label, 4, LSP_ENCODING_UTF16) == 6);
+        CHECK(lsp_units_to_bytes(label, 3, LSP_ENCODING_UTF16) == 2); // half an emoji
+        CHECK(lsp_units_to_bytes(label, 6, LSP_ENCODING_UTF8) == 6);
+        CHECK(lsp_units_to_bytes(label, 99, LSP_ENCODING_UTF16) == label.len);
+    }
+
     // An empty text has one place.
     {
         Rope empty = rope_empty(&pool);

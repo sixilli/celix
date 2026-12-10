@@ -4,15 +4,16 @@
 #include "core/num.h"
 #include "core/strbuf.h"
 
-// A space on either side of the text inside the frame, and between the
-// key column and the text.
+// A space on either side of the text inside the frame; the columns between
+// a key and its text, and between one column of lines and the next.
 #define PAD 1
 #define GAP 2
+#define COLUMN_GAP 3
 
 Status info_box_render(Str title, const InfoRow *rows, isize count, const Theme *theme,
                        Arena *scratch, Grid *g, i32 x, i32 y, i32 width, i32 height) {
     ArenaMark mark = arena_mark(scratch);
-    isize key_width = 0, text_width = 0, i, shown;
+    isize key_width = 0, text_width = 0, i, shown, cell, columns, per;
     i32 box_width, box_height, inner, left, top;
     Status st = CX_OK;
 
@@ -20,39 +21,51 @@ Status info_box_render(Str title, const InfoRow *rows, isize count, const Theme 
         key_width = num_max(key_width, grapheme_str_width(rows[i].key));
         text_width = num_max(text_width, grapheme_str_width(rows[i].text));
     }
+    if (count == 0 || height < 3) return CX_OK;
+    // One column of lines if they fit in the height; otherwise as many as
+    // they need, of those the width has room for.
+    cell = key_width + GAP + text_width;
+    columns = num_min((count + height - 3) / (height - 2),
+                      (width - 2 - 2 * PAD + COLUMN_GAP) / (cell + COLUMN_GAP));
+    columns = num_max(columns, 1);
+    per = num_min((count + columns - 1) / columns, height - 2);
     // Wide enough for its lines and its title; no wider than allowed.
-    inner = (i32)num_max(PAD + key_width + GAP + text_width + PAD,
+    inner = (i32)num_max(PAD + columns * cell + (columns - 1) * COLUMN_GAP + PAD,
                          grapheme_str_width(title) + (isize)2 * PAD + 2);
-    box_width = (i32)num_min(num_min(inner + 2, INFO_BOX_MAX_WIDTH), width);
-    box_height = (i32)num_min(count + 2, height);
-    if (count == 0 || box_width < 10 || box_height < 3) return CX_OK;
+    box_width = (i32)num_min(inner + 2, columns > 1 ? width : num_min(INFO_BOX_MAX_WIDTH, width));
+    box_height = (i32)per + 2;
+    if (box_width < 10) return CX_OK;
     inner = box_width - 2;
     left = x + width - box_width;
     top = y + height - box_height;
-    // The rows there is room for; if not all, the last says how many more.
-    shown = box_height - 2;
+    // The lines there is room for; if not all, the last place says how many more.
+    shown = num_min(count, per * columns);
     if (shown < count) shown--;
 
     grid_fill(g, left, top, box_width, box_height, theme->info);
     TRY(grid_put_frame(g, left, top, box_width, box_height, title, theme->info));
-    for (i = 0; i < shown && st == CX_OK; i++) {
-        i32 row = top + 1 + (i32)i;
-        i32 key_columns = (i32)num_min(key_width, inner - 2 * PAD);
-        i32 text_at = PAD + key_columns + GAP;
-        st = grid_put_text_within(g, left + 1 + PAD, row, key_columns, rows[i].key, theme->info_key,
-                                  NULL);
-        if (st == CX_OK && inner - text_at - PAD > 0) {
-            st = grid_put_text_within(g, left + 1 + text_at, row, inner - text_at - PAD,
-                                      rows[i].text, theme->info, NULL);
+    for (i = 0; i <= shown && i < per * columns && st == CX_OK; i++) {
+        i32 row = top + 1 + (i32)(i % per);
+        i32 at = PAD + (i32)((i / per) * (cell + COLUMN_GAP));
+        i32 key_columns = (i32)num_min(key_width, inner - at - PAD);
+        i32 text_at = at + key_columns + GAP;
+        i32 text_columns = (i32)num_min(text_width, inner - text_at - PAD);
+        if (i == shown) {
+            StrBuf more;
+            if (shown == count) break;
+            strbuf_init(&more, scratch);
+            st = strbuf_appendf(&more, "... and %d more", (int)(count - shown));
+            if (st == CX_OK) {
+                st = grid_put_text_within(g, left + 1 + at, row, inner - at - PAD,
+                                          strbuf_str(&more), theme->info, NULL);
+            }
+            break;
         }
-    }
-    if (st == CX_OK && shown < count) {
-        StrBuf more;
-        strbuf_init(&more, scratch);
-        st = strbuf_appendf(&more, "... and %d more", (int)(count - shown));
-        if (st == CX_OK) {
-            st = grid_put_text_within(g, left + 1 + PAD, top + 1 + (i32)shown, inner - 2 * PAD,
-                                      strbuf_str(&more), theme->info, NULL);
+        st = grid_put_text_within(g, left + 1 + at, row, key_columns, rows[i].key, theme->info_key,
+                                  NULL);
+        if (st == CX_OK && text_columns > 0) {
+            st = grid_put_text_within(g, left + 1 + text_at, row, text_columns, rows[i].text,
+                                      theme->info, NULL);
         }
     }
     arena_rewind(mark);

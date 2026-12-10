@@ -56,6 +56,15 @@ isize motion_prev_word_start(Rope r, isize pos, bool big);
 // or of the next word if `pos` is already at an end or between words.
 isize motion_next_word_end(Rope r, isize pos, bool big);
 
+// The starts of the words that begin in [from, to), in order, as the motions
+// above see words: a cluster that is not blank or a line break and is of
+// another kind than the one before it. Writes at most `cap` to `out` and
+// returns how many. `from` is a cluster boundary.
+isize motion_word_starts(Rope r, isize from, isize to, bool big, isize *out, isize cap);
+// The end of the word that starts at `pos` (a start from motion_word_starts):
+// the position just past its last character.
+isize motion_word_end(Rope r, isize pos, bool big);
+
 // --- Paragraphs ------------------------------------------------------------------
 //
 // A paragraph is a run of lines with something on them, together with the

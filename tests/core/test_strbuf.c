@@ -23,6 +23,8 @@ void test_strbuf(void) {
     CHECK(strbuf_appendf(&b, " %d-%s-%.*s", 42, "x", (int)name.len, (const char *)name.ptr) ==
           CX_OK);
     CHECK(str_eq(strbuf_str(&b), S("hello world 42-x-celix")));
+    strbuf_truncate(&b, 5);
+    CHECK(strbuf_append(&b, S("!")) == CX_OK && str_eq(strbuf_str(&b), S("hello!")));
 
     // Formatting text longer than any internal buffer.
     strbuf_clear(&b);

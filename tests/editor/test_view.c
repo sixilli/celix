@@ -6,6 +6,7 @@
 #include "editor/view.h"
 
 #include "core/str.h"
+#include "core/wrap.h"
 
 #include "editor_fixture.h"
 
@@ -348,10 +349,10 @@ static void test_view_soft_wrap(void) {
     CHECK(style_at(&g, 25, 1, style_over(t->text, t->cursorline)));
     CHECK(style_at(&g, TEXT_X + 9, 4, style_over(t->text, t->ruler)));
     // A cell is read as what is drawn there.
-    CHECK(view_byte_at(f.ed.view, f.ed.doc->text, 30, 4, TEXT_X + 2, 1, true) == 25);
-    CHECK(view_byte_at(f.ed.view, f.ed.doc->text, 30, 4, TEXT_X, 1, true) == 25);
-    CHECK(view_byte_at(f.ed.view, f.ed.doc->text, 30, 4, 29, 0, true) == 24);
-    CHECK(view_byte_at(f.ed.view, f.ed.doc->text, 30, 4, 29, 1, true) == 34);
+    CHECK(view_byte_at(f.ed.view, f.ed.doc, 30, 4, TEXT_X + 2, 1, true) == 25);
+    CHECK(view_byte_at(f.ed.view, f.ed.doc, 30, 4, TEXT_X, 1, true) == 25);
+    CHECK(view_byte_at(f.ed.view, f.ed.doc, 30, 4, 29, 0, true) == 24);
+    CHECK(view_byte_at(f.ed.view, f.ed.doc, 30, 4, 29, 1, true) == 34);
     fixture_end(&f);
 }
 
@@ -379,7 +380,197 @@ static void test_view_soft_wrap_scroll(void) {
     fixture_end(&f);
 }
 
+// A diagnostic at the end of a line, or of the text, covers no character:
+// it is shown on a cell of its own there.
+static void test_view_diagnostic_at_line_end(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor;
+    Diagnostic items[2] = {
+        {.from = 2, .to = 2, .severity = DIAGNOSTIC_ERROR, .message = S_INIT("missing ;")},
+        {.from = 5, .to = 5, .severity = DIAGNOSTIC_WARNING, .message = S_INIT("no line break")}};
+
+    if (!start_with(&f, "ab\ncd")) return;
+    CHECK(diagnostics_set(&f.ed.doc->diagnostics, items, 2, 5) == CX_OK);
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(grid_cell(&g, TEXT_X + 2, 0)->style.attrs & ATTR_UNDERLINE);
+    CHECK(grid_cell(&g, TEXT_X + 2, 1)->style.attrs & ATTR_UNDERLINE);
+    CHECK(!(grid_cell(&g, TEXT_X + 1, 0)->style.attrs & ATTR_UNDERLINE));
+    CHECK(!(grid_cell(&g, TEXT_X + 3, 0)->style.attrs & ATTR_UNDERLINE));
+    fixture_end(&f);
+}
+
+// A diagnostic that began above the view and reaches into it is drawn
+// there, among others that do not.
+static void test_view_diagnostic_from_above(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor;
+    StrBuf text;
+    Diagnostic items[3] = {
+        {.from = 0, .to = 80, .severity = DIAGNOSTIC_WARNING, .message = S_INIT("long")},
+        {.from = 3, .to = 4, .severity = DIAGNOSTIC_ERROR, .message = S_INIT("short")},
+        {.from = 6, .to = 7, .severity = DIAGNOSTIC_ERROR, .message = S_INIT("short")}};
+    int i;
+
+    if (!fixture_start(&f)) return;
+    strbuf_init(&text, &f.perm);
+    for (i = 0; i < 30; i++) CHECK(strbuf_append(&text, S("ab\n")) == CX_OK);
+    CHECK(command_insert_text(&f.ed, strbuf_str(&text)) == CX_OK);
+    CHECK(diagnostics_set(&f.ed.doc->diagnostics, items, 3, 90) == CX_OK);
+    press(&f, "g g 2 0 j");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line > 10);
+    CHECK(grid_cell(&g, TEXT_X, 0)->style.attrs & ATTR_UNDERLINE);
+    fixture_end(&f);
+}
+
+// One line of 1 MB: "0123456789" over and over.
+#define LONG_LEN 1048580
+
+// Starts an editor holding the line of LONG_LEN bytes, with the cursor on
+// its last character.
+static bool start_long_line(Fixture *f) {
+    StrBuf text;
+    isize i;
+    bool ok = true;
+    if (!fixture_start(f)) return false;
+    strbuf_init(&text, &f->perm);
+    for (i = 0; i < LONG_LEN / 10 && ok; i++) ok = strbuf_append(&text, S("0123456789")) == CX_OK;
+    press(f, "i");
+    CHECK(ok && command_insert_text(&f->ed, strbuf_str(&text)) == CX_OK);
+    press(f, "esc g l");
+    return ok;
+}
+
+// The end of a line of 1 MB, scrolled to sideways, is drawn from where it is
+// shown, with the cursor's column, as the view goes on from what it worked
+// out last frame: through typing at the end, moving back, and an edit
+// before what is shown.
+static void test_view_long_line(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor;
+    i32 cx = -1, cy = -1;
+
+    if (!start_long_line(&f)) return;
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1<5678901234567890123456789"));
+    CHECK(find_cursor(&f, &g, &cx, &cy) && cx == 29 && row_has(&g, 6, "1:1048580/1"));
+    press(&f, "a");
+    type(&f, "xyz");
+    press(&f, "esc");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1<901234567890123456789xyz"));
+    CHECK(row_has(&g, 6, "1:1048584/1")); // the cursor is past the "z"
+    press(&f, "2 0 h");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1<901234567890123456789xyz"));
+    CHECK(find_cursor(&f, &g, &cx, &cy) && cx == 9 && row_has(&g, 6, "1:1048564/1"));
+    press(&f, "3 0 h");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1<345678901234567890123456>"));
+    CHECK(find_cursor(&f, &g, &cx, &cy) && cx == 5 && row_has(&g, 6, "1:1048534/1"));
+    // A wide character at the start: every column after it moves by one less
+    // than its bytes.
+    press(&f, "g h i");
+    type(&f, "\xE6\x97\xA5");
+    press(&f, "esc g l");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1<8901234567890123456789xyz"));
+    CHECK(row_has(&g, 6, "1:1048585/1"));
+    press(&f, "g h");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1 \xE6\x97\xA5" "0123456789012345678901>"));
+    fixture_end(&f);
+}
+
+// With soft wrap, the end of a line of 1 MB is drawn in its last rows, and
+// stays right as text is typed there.
+static void test_view_long_line_wrapped(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor;
+
+    if (!start_long_line(&f)) return;
+    command(&f, "set soft-wrap true");
+    // The first row holds 25 characters, each continuation 23.
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 5, "     \xE2\x86\xAA 23456789"));
+    CHECK(row_is(&g, 4, "     \xE2\x86\xAA 90123456789012345678901"));
+    CHECK(row_has(&g, 6, "1:1048580/1"));
+    press(&f, "a");
+    type(&f, "xyz");
+    press(&f, "esc");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 5, "     \xE2\x86\xAA 23456789xyz"));
+    CHECK(row_has(&g, 6, "1:1048584/1"));
+    fixture_end(&f);
+}
+
+// What a frame worked out of a wrapped line is offered to whoever walks its
+// rows, while the text before it is as it was, and not after an edit there.
+static void test_view_row_hint(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor;
+    isize pos, hint;
+    i32 wrap_at;
+
+    if (!start_long_line(&f)) return;
+    command(&f, "set soft-wrap true");
+    pos = f.ed.doc->text.len - 1;
+    wrap_at = view_wrap_width(f.ed.doc->text, editor_window_area(&f.ed, f.ed.window).width);
+    CHECK(view_row_hint(f.ed.view, f.ed.doc, pos, wrap_at, 4) < 0);
+    CHECK(draw(&f, &g, &cursor));
+    hint = view_row_hint(f.ed.view, f.ed.doc, pos, wrap_at, 4);
+    CHECK(hint > 1000 && hint <= pos);
+    CHECK(wrap_row_start(f.ed.doc->text, pos, hint, wrap_at, 4) ==
+          wrap_row_start(f.ed.doc->text, pos, -1, wrap_at, 4));
+    CHECK(view_row_hint(f.ed.view, f.ed.doc, pos, wrap_at + 1, 4) < 0);
+    CHECK(view_row_hint(f.ed.view, f.ed.doc, 0, wrap_at, 4) < 0);
+
+    press(&f, "g h i");
+    type(&f, "xyz");
+    press(&f, "esc g l");
+    pos = f.ed.doc->text.len - 1;
+    CHECK(view_row_hint(f.ed.view, f.ed.doc, pos, wrap_at, 4) < 0);
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(view_row_hint(f.ed.view, f.ed.doc, pos, wrap_at, 4) > 1000);
+    fixture_end(&f);
+}
+
+// Scrolling and moving up in one line of 1 MB, after its first frame, looks
+// at the rows moved and a few more, not at the rows before them: the rows
+// looked at are counted, and the first frame's walk of the line (some 45,000
+// rows) is what a return to walking it from its start would cost each time.
+static void test_view_long_line_up(void) {
+    static Fixture f; // too big for the stack
+    static const char *const UP[] = {"C-y", "C-u", "pageup", "k", "C-y"};
+    Grid g;
+    ViewCursor cursor;
+    isize first, i, k;
+    i32 wrap_at;
+
+    if (!start_long_line(&f)) return;
+    command(&f, "set soft-wrap true");
+    CHECK(draw(&f, &g, &cursor));
+    first = f.ed.view->rows.walked;
+    CHECK(first > 20000);
+    wrap_at = view_wrap_width(f.ed.doc->text, editor_window_area(&f.ed, f.ed.window).width);
+    for (k = 0; k < (isize)ARRAY_COUNT(UP); k++) {
+        for (i = 0; i < 12; i++) {
+            Rope text = f.ed.doc->text;
+            isize top;
+            i32 x, y;
+            press(&f, UP[k]);
+            CHECK(draw(&f, &g, &cursor) && find_cursor(&f, &g, &x, &y));
+            top = rope_line_to_byte(text, f.ed.view->top_line) + f.ed.view->top_offset;
+            CHECK(wrap_row_start(text, top, -1, wrap_at, 4) == top);
+        }
+    }
+    CHECK(f.ed.view->rows.walked - first < 2000);
+    fixture_end(&f);
+}
+
 void test_view(void) {
+    test_view_long_line_up();
+    test_view_row_hint();
+    test_view_diagnostic_at_line_end();
+    test_view_diagnostic_from_above();
+    test_view_long_line();
+    test_view_long_line_wrapped();
     test_view_soft_wrap();
     test_view_soft_wrap_scroll();
     test_view_no_width();

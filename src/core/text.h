@@ -131,6 +131,11 @@ typedef enum CharClass {
 
 CharClass text_char_class(u32 codepoint);
 
+// The start of the run of word characters (CHAR_WORD) that ends at `at`, as
+// far as the word being typed reaches back: `at` itself if what comes before
+// it is not one.
+isize text_word_start(Rope r, isize at);
+
 // What kind of thing a word motion sees at a code point: TEXT_WORD_BLANK for
 // spaces and tabs, TEXT_WORD_BREAK for line breaks, otherwise a value shared
 // by characters that belong to the same kind of word. With `big`, all

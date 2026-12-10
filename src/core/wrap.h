@@ -16,8 +16,12 @@
 // (its line break, or the end of the text) takes one column, so that a
 // cursor there has a cell. A row holds at least one cluster, however wide.
 //
-// Nothing here remembers anything: what is known of a line's rows is worked
-// out again from its start, or from a row start the caller already has.
+// The functions that take no WrapRows remember nothing: what is known of a
+// line's rows is worked out again from its start, or from a row start the
+// caller already has. A WrapRows, kept by the caller for one line, is what
+// makes going back up a long line cost the rows moved and not the line's
+// length: rows can only be found going forward, so the starts of some of
+// them are kept.
 #ifndef CELIX_CORE_WRAP_H
 #define CELIX_CORE_WRAP_H
 
@@ -42,8 +46,10 @@ i32 wrap_prefix(Rope r, isize line_start, i32 width, i32 tab_width);
 // the end of the line, with `*out_next` set to `line_end`.
 bool wrap_row(Rope r, isize from, isize line_end, i32 room, i32 tab_width, isize *out_next);
 
-// The start of the row that holds `pos`. Walks the line from its start.
-isize wrap_row_start(Rope r, isize pos, i32 width, i32 tab_width);
+// The start of the row that holds `pos`. Walks the line from its start, or,
+// if `known` is not negative, from `known`: a row start in the line of
+// `pos` that is not after it, which the caller has from an earlier walk.
+isize wrap_row_start(Rope r, isize pos, isize known, i32 width, i32 tab_width);
 
 // Moves `*row`, a row start, `count` rows down (up, if negative), across
 // lines, stopping at the text's first or last row. Returns the rows moved,
@@ -64,6 +70,54 @@ isize wrap_at_column(Rope r, isize row, isize column, i32 width, i32 tab_width);
 // where the rows allow, as motion_down does for lines. `*goal_column`
 // carries the column aimed for, counting a continuation's prefix; pass a
 // negative value to start a run. `pos` itself if there is no row to go to.
-isize wrap_move(Rope r, isize pos, isize count, i32 width, i32 tab_width, isize *goal_column);
+// `known` is as for wrap_row_start; moving up a row of the line from there
+// looks no further back than it, if the rows asked for lie after it, so that
+// the cost is the distance from `known` and not the length of the line.
+isize wrap_move(Rope r, isize pos, isize count, isize known, i32 width, i32 tab_width,
+                isize *goal_column);
+
+// The rows of one line whose starts are known, numbered from 0 at the line's
+// start. Zeroed, it knows nothing. `grid` holds the start of every
+// `stride`th row from the first (stride doubles when it fills); `near` the
+// starts of a run of consecutive rows, numbers `near_first` and on, which
+// is where the last lookup ended. Valid for one text, width and tab width:
+// the owner clears it when the width or tab width changes and calls
+// wrap_rows_forget when the text does.
+#define WRAP_ROWS_GRID 256
+#define WRAP_ROWS_NEAR 64
+
+typedef struct WrapRows {
+    isize grid_count;
+    isize stride;
+    isize grid[WRAP_ROWS_GRID];
+    isize near_first;
+    isize near_count;
+    isize near[WRAP_ROWS_NEAR];
+    isize walked; // rows looked at since it was made, so that tests can count the work
+} WrapRows;
+
+// The position before which the text, as it is, decides that a row starts
+// at `row`: a line's start needs only what is before it; any other row
+// start depends on the clusters after it that the row before looked at to
+// break between words (WRAP_REACH_MAX of them and the one that did not fit),
+// and the line's end, taken as one more, if they reach it.
+isize wrap_row_extent(Rope r, isize row);
+
+// Forgets the starts in `w` that depend on text at or after `valid_to`, the
+// position before which the text is as it was when they were found.
+void wrap_rows_forget(WrapRows *w, Rope r, isize valid_to);
+
+// As wrap_row_start, from the nearest start `w` has before `pos` and not
+// from the line's start; what it walks is added to `w`, which is made over
+// if it is of another line.
+isize wrap_rows_start(WrapRows *w, Rope r, isize pos, i32 width, i32 tab_width);
+
+// As wrap_step. Going up within a line, the row is found from the nearest
+// start `w` has before it, not from the line's start.
+isize wrap_rows_step(WrapRows *w, Rope r, isize *row, isize count, i32 width, i32 tab_width);
+
+// As wrap_move, without a `known`, but for the use of `w` as wrap_rows_step has.
+isize wrap_rows_move(WrapRows *w, Rope r, isize pos, isize count, i32 width, i32 tab_width,
+                     isize *goal_column);
 
 #endif

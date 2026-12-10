@@ -110,11 +110,14 @@ static void test_changeset_basics(Arena *a, RopePool *pool) {
         isize from, to;
         // The last place changed, in the new text: the "?" put at the end.
         CHECK(changeset_last_change(&cs, &from, &to) && from == 12 && to == 13);
+        CHECK(changeset_first_change(&cs) == 0);
         // Where text was only taken away, an empty stretch.
         CHECK(changeset_from_edits(a, 11, &edits[1], 1, &cs) == CX_OK);
         CHECK(changeset_last_change(&cs, &from, &to) && from == 5 && to == 5);
+        CHECK(changeset_first_change(&cs) == 5);
         CHECK(changeset_identity(a, 11, &cs) == CX_OK);
         CHECK(!changeset_last_change(&cs, &from, &to) && from == 0 && to == 0);
+        CHECK(changeset_first_change(&cs) == 11);
     }
 
     // No edits at all is the identity; so is an empty document.

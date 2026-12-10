@@ -696,9 +696,9 @@ static void test_command_line_completion(void) {
     // The doc string, while the first word names a command.
     press(&f, ":");
     type(&f, "w");
-    CHECK(draw(&f, &g, &cursor) && row_has(&g, 3, "write") && row_has(&g, 4, "Save the doc"));
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 3, "write") && row_has(&g, 4, "Save, to a file"));
     type(&f, " a/b");
-    CHECK(draw(&f, &g, &cursor) && row_has(&g, 4, "Save the doc"));
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 4, "Save, to a file"));
     press(&f, "C-u");
     type(&f, "wx");
     CHECK(draw(&f, &g, &cursor) && row_is(&g, 4, "~"));
@@ -833,7 +833,7 @@ static void test_command_table(void) {
     for (i = 0; i < default_binding_count(); i++) {
         const DefaultBinding *b = default_binding_at(i);
         if (command_find(str_from_cstr(b->command)) < 0) ok = 0;
-        if (b->modes == 0 || b->modes >= (1U << MODE_COUNT)) ok = 0;
+        if (b->modes == 0 || b->modes >= (1U << KEYMAP_COUNT)) ok = 0;
     }
     CHECK(ok);
 }
@@ -918,8 +918,11 @@ static void test_diagnostic_message_line(void) {
     static Fixture f; // too big for the stack
     Grid g;
     ViewCursor cursor = {0, 0, false};
-    Diagnostic d = {0, 3, DIAGNOSTIC_ERROR, S_INIT("0123456789 0123456789 0123456789"),
-                    S_INIT("clang")};
+    Diagnostic d = {.from = 0,
+                    .to = 3,
+                    .severity = DIAGNOSTIC_ERROR,
+                    .message = S_INIT("0123456789 0123456789 0123456789"),
+                    .source = S_INIT("clang")};
     if (!start_with(&f, "abc\n")) return;
 
     CHECK(diagnostics_set(&f.ed.doc->diagnostics, &d, 1, 4) == CX_OK);

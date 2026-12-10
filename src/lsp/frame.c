@@ -15,9 +15,16 @@ void lsp_frame_destroy(LspFrame *f) {
 Status lsp_frame_feed(LspFrame *f, Str bytes) {
     u8 *to;
     if (f->broken || bytes.len <= 0) return CX_OK;
-    // Everything taken out: start again from the beginning of the memory.
-    if (f->start > 0 && (usize)f->start == f->arena.used) {
+    // Everything taken out, or more than a megabyte of it: what is left
+    // moves to the beginning of the memory, so that a stream that never
+    // runs dry does not keep all it ever sent.
+    if (f->start > 0 && ((usize)f->start == f->arena.used || f->start >= (isize)MB(1))) {
+        usize left = f->arena.used - (usize)f->start;
+        const u8 *from = f->arena.base + f->start;
         arena_reset(&f->arena);
+        to = arena_push(&f->arena, left, 1);
+        if (!to) return CX_ERR_OOM;
+        memmove(to, from, left);
         f->start = 0;
     }
     to = arena_push(&f->arena, (usize)bytes.len, 1);

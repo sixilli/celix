@@ -376,7 +376,30 @@ static void test_text_objects_without(void) {
     fixture_end(&f);
 }
 
+// With a tree, a bracket in a string or a comment is not counted; the
+// cursor in a string counts the string's own. (Without a tree, every bracket
+// is: see test_brackets.)
+static void test_brackets_from_tree(void) {
+    static const char CALL[] = "int g(void) { return f(1, \")\", /* ) */ 2); }\n";
+    static Fixture f; // too big for the stack
+    isize open = (isize)(strstr(CALL, "f(1") - CALL) + 1;
+    isize close = (isize)(strstr(CALL, "2)") - CALL) + 1;
+    char want[32];
+    CHECK(open_source(&f, PROBE, CALL));
+    if (!f.ready) return;
+    CHECK(editor_syntax_ready(&f.ed));
+    cursor_at(&f, open);
+    press(&f, "m m");
+    snprintf(want, sizeof want, "%d-%d", (int)close, (int)close + 1);
+    CHECK(sel_is(&f, want));
+    press(&f, "m m");
+    snprintf(want, sizeof want, "%d-%d", (int)open, (int)open + 1);
+    CHECK(sel_is(&f, want));
+    close_probe(&f);
+}
+
 void test_tree_select(void) {
+    test_brackets_from_tree();
     test_tree_expand_shrink();
     test_tree_siblings();
     test_tree_without();

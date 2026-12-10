@@ -7,6 +7,7 @@
 #include "core/path.h"
 #include "core/strbuf.h"
 #include "editor/editor.h"
+#include "lsp/settings.h"
 #include "platform/file.h"
 
 // A list of languages longer than this is not a list of languages.
@@ -247,8 +248,37 @@ static Status read_language(Reader *r, Str name, toml_datum_t table) {
             }
         } else if (str_eq(key, S("indent"))) {
             fine = read_indent(r, name, value, &info);
+        } else if (str_eq(key, S("format-on-save"))) {
+            fine = value.type == TOML_BOOLEAN;
+            if (fine) {
+                info.format_on_save = value.u.boolean ? LANGUAGE_SWITCH_ON : LANGUAGE_SWITCH_OFF;
+            } else {
+                problem(r, value.lineno, "[%.*s] format-on-save must be true or false",
+                        (int)name.len, (const char *)name.ptr);
+            }
         } else if (str_eq(key, S("language-server"))) {
             TRY(read_server(r, name, value, &info, &fine));
+        } else if (str_eq(key, S("config"))) {
+            Status made = value.type == TOML_TABLE ? lsp_settings_from_toml(r->scratch, value,
+                                                                           &info.config)
+                                                   : CX_ERR_INVALID_ARG;
+            if (made == CX_ERR_OOM) return made;
+            fine = made == CX_OK;
+            if (!fine) {
+                problem(r, value.lineno,
+                        "[%.*s.config] must be a table of settings, with no dates or times",
+                        (int)name.len, (const char *)name.ptr);
+            }
+        } else if (str_eq(key, S("timeout"))) {
+            fine = value.type == TOML_INT64 && value.u.int64 >= 1 &&
+                   value.u.int64 <= LANGUAGE_SERVER_TIMEOUT_MAX_S;
+            if (fine) {
+                info.server_timeout_s = (i32)value.u.int64;
+            } else {
+                problem(r, value.lineno,
+                        "[%.*s] timeout is the seconds the language server has, from 1 to %d",
+                        (int)name.len, (const char *)name.ptr, LANGUAGE_SERVER_TIMEOUT_MAX_S);
+            }
         } else if (str_eq(key, S("comment-token"))) {
             fine = read_string(r, name, key, value, &info.comment_token);
             if (fine && info.comment_token.len == 0) {

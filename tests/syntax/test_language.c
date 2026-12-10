@@ -26,7 +26,7 @@ static void test_language_lookup(void) {
     {
         LanguageInfo more = {S_INIT("c"), S_INIT("c h inc"), S_INIT("https://example.invalid/c"),
                              S_INIT("abc123"), S_INIT("sub"), S_INIT(""), NULL, 0,
-                             {0}, {0}, {0}, {0}, {0}, {0}, {0}};
+                             {0}, {0}, {0}, {0}, {0}, {0}, {0}, 0, {0}, 0};
         Language *before = languages_by_name(&l, S("c"));
         CHECK(languages_add(&l, &more) == CX_OK && l.count == 2);
         CHECK(languages_by_name(&l, S("c")) == before && languages_for_path(&l, S("x.inc"), (Str){0}) == before);
@@ -53,7 +53,7 @@ static void test_language_lookup(void) {
     CHECK(languages_for_path(&l, S("Main.Rs"), (Str){0}) == languages_by_name(&l, S("rust")));
     {
         LanguageInfo cxx = {S_INIT("cxx"), S_INIT("C cc"), {0}, {0}, {0}, {0}, NULL, 0,
-                            {0}, {0}, {0}, {0}, {0}, {0}, {0}};
+                            {0}, {0}, {0}, {0}, {0}, {0}, {0}, 0, {0}, 0};
         Language *cxx_language;
         CHECK(languages_add(&l, &cxx) == CX_OK);
         cxx_language = languages_by_name(&l, S("cxx"));
@@ -66,7 +66,7 @@ static void test_language_lookup(void) {
     {
         LanguageInfo sh = {S_INIT("sh"), S_INIT("sh"), {0}, {0}, {0}, {0}, NULL, 0,
                            {0}, {0}, {0}, S_INIT("Makefile .shrc"), S_INIT("sh bash"),
-                           S_INIT("shellscript"), {4, 2, true}};
+                           S_INIT("shellscript"), {0}, 0, {4, 2, true}, 0};
         Language *shell;
         CHECK(languages_add(&l, &sh) == CX_OK);
         shell = languages_by_name(&l, S("sh"));

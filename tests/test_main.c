@@ -29,7 +29,9 @@ int main(void) {
     test_grapheme();
     test_regex();
     test_reflow();
+    test_markdown();
     test_rope();
+    test_snippet();
     test_sort();
     test_glob();
     test_ignore();
@@ -43,8 +45,10 @@ int main(void) {
     test_textobject();
     test_autopair();
     test_motion();
+    test_jump_label();
     test_wrap();
     test_key();
+    test_byte_ring();
     test_last_line();
     test_layout();
     test_line_edit();
@@ -61,10 +65,15 @@ int main(void) {
     test_tty();
     test_frame();
     test_position();
+    test_edit();
     test_uri();
+    test_settings();
     test_client();
     test_diagnostics();
     test_which_key();
+    test_popup();
+    test_menu();
+    test_snippet_session();
     test_language_servers();
     test_scope();
     test_language();
@@ -83,8 +92,10 @@ int main(void) {
     test_picker_commands();
     test_macros();
     test_picker();
+    test_preview();
     test_registers();
     test_search();
+    test_shell();
     test_view();
     test_mouse();
     test_windows();

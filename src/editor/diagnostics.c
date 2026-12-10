@@ -29,9 +29,13 @@ Status diagnostics_set(Diagnostics *d, const Diagnostic *items, isize count, isi
         to->from = num_clamp(items[i].from, 0, text_len);
         to->to = num_clamp(items[i].to, 0, text_len);
         if (to->to < to->from) to->to = to->from;
+        d->longest = num_max(d->longest, num_max(to->to - to->from, 1));
         if ((u32)to->severity >= DIAGNOSTIC_SEVERITY_COUNT) to->severity = DIAGNOSTIC_ERROR;
         if (str_copy(&d->arena, items[i].message, &to->message) != CX_OK ||
-            str_copy(&d->arena, items[i].source, &to->source) != CX_OK) {
+            str_copy(&d->arena, items[i].source, &to->source) != CX_OK ||
+            str_copy(&d->arena, items[i].said, &to->said) != CX_OK ||
+            str_copy(&d->arena, items[i].code, &to->code) != CX_OK ||
+            str_copy(&d->arena, items[i].data, &to->data) != CX_OK) {
             diagnostics_clear(d);
             return CX_ERR_OOM;
         }
@@ -47,6 +51,7 @@ void diagnostics_clear(Diagnostics *d) {
     if (d->arena.base) arena_reset(&d->arena);
     d->items = NULL;
     d->count = 0;
+    d->longest = 0;
     for (s = 0; s < DIAGNOSTIC_SEVERITY_COUNT; s++) d->by_severity[s] = 0;
 }
 
@@ -57,6 +62,7 @@ void diagnostics_destroy(Diagnostics *d) {
 
 void diagnostics_map(Diagnostics *d, const ChangeSet *changes) {
     isize i;
+    d->longest = d->count > 0 ? 1 : 0;
     for (i = 0; i < d->count; i++) {
         Diagnostic *item = &d->items[i];
         // Text typed at either end is not what was complained of: the
@@ -65,6 +71,7 @@ void diagnostics_map(Diagnostics *d, const ChangeSet *changes) {
         isize to = changeset_map_pos(changes, item->to, ASSOC_BEFORE);
         item->from = from;
         item->to = to < from ? from : to;
+        d->longest = num_max(d->longest, item->to - item->from);
     }
     // Mapping keeps the order of starts: nothing to sort.
 }
@@ -95,10 +102,10 @@ const Diagnostic *diagnostics_next(const Diagnostics *d, isize pos, bool backwar
     return &d->items[0];
 }
 
-DiagnosticSeverity diagnostics_worst_in(const Diagnostics *d, isize from, isize to) {
-    DiagnosticSeverity worst = DIAGNOSTIC_SEVERITY_COUNT;
-    isize lo = 0, hi = d->count, i;
-    // Items are sorted by start: find the first that starts in [from, to).
+// The index of the first item that starts at `from` or after; items are
+// sorted by start.
+static isize first_starting_at(const Diagnostics *d, isize from) {
+    isize lo = 0, hi = d->count;
     while (lo < hi) {
         isize mid = lo + (hi - lo) / 2;
         if (d->items[mid].from < from) {
@@ -107,7 +114,17 @@ DiagnosticSeverity diagnostics_worst_in(const Diagnostics *d, isize from, isize 
             hi = mid;
         }
     }
-    for (i = lo; i < d->count && d->items[i].from < to; i++) {
+    return lo;
+}
+
+isize diagnostics_first_reaching(const Diagnostics *d, isize pos) {
+    return first_starting_at(d, pos - d->longest + 1);
+}
+
+DiagnosticSeverity diagnostics_worst_in(const Diagnostics *d, isize from, isize to) {
+    DiagnosticSeverity worst = DIAGNOSTIC_SEVERITY_COUNT;
+    isize i;
+    for (i = first_starting_at(d, from); i < d->count && d->items[i].from < to; i++) {
         if (d->items[i].severity < worst) worst = d->items[i].severity;
     }
     return worst;

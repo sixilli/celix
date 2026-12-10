@@ -347,6 +347,15 @@ CharClass text_char_class(u32 codepoint) {
     return CHAR_PUNCT;
 }
 
+isize text_word_start(Rope r, isize at) {
+    while (at > 0) {
+        isize prev = text_prev_codepoint(r, at);
+        if (text_char_class(text_codepoint_at(r, prev).codepoint) != CHAR_WORD) break;
+        at = prev;
+    }
+    return at;
+}
+
 u32 text_to_upper(u32 codepoint) {
     if (codepoint < 0x80) return codepoint >= 'a' && codepoint <= 'z' ? codepoint - 32 : codepoint;
     return (u32)utf8proc_toupper((utf8proc_int32_t)codepoint);

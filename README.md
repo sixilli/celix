@@ -192,8 +192,9 @@ repository or are written here, never from Helix (see Licensing).
   seconds for all of them), but loading them and reading their highlight
   queries has not been checked. A query may use conditions celix does not
   know, or scope names it draws plainly.
-- **Text objects exist for C only** (`m a f` and the like): the grammars'
-  repositories do not have such queries.
+- **Text objects exist for nine languages** (`m a f` and the like: C, Go,
+  Java, JavaScript, Lua, Python, Rust, TypeScript, Zig): the grammars'
+  repositories do not have such queries, so each is written here.
 - **Grammars with a part written in C++ are refused.** None of the
   fifteen has one.
 - **A query that is already installed is kept** when a grammar is built
@@ -422,10 +423,21 @@ something are listed, as `:reg` lists them.
 
 ### Default keys
 
-The default keymap follows Helix: someone who knows Helix should find the
+The goal is to do everything Helix does, not to put it on the same keys.
+Today the default keymap follows Helix: someone who knows Helix finds the
 same key doing the same job in normal, select and insert mode, in the `g`,
 `m`, `z`, space and bracket prefixes, and on the command line (`:w`, `:q`,
-`:wq`).
+`:wq`). That will change where a clearer arrangement is worth it:
+
+- **Decided (2026-12-09): logical grouping is worth an extra keystroke**,
+  above all for actions used now and then. The `space` menu is to become
+  groups of related commands, each a key deeper (files, search, code,
+  buffers, windows, version control), as LazyVim arranges its leader
+  key, so that the which-key box reads as a short list of groups and
+  each group as a short list of actions. Keys pressed all day (motions,
+  editing, `g d`) stay one or two keys.
+- The regrouping is not done yet; it is in ROADMAP.md under "Helix keymap
+  parity".
 
 - The layout comes from Helix's published keymap documentation. It is a
   description of which key does what, written out afresh as our own table
@@ -436,6 +448,36 @@ same key doing the same job in normal, select and insert mode, in the `g`,
   one place (`src/editor/command.c`). ROADMAP.md lists them.
 - Behaviour behind a key is ours and can differ in detail. Known
   differences are listed in ROADMAP.md under "Helix keymap parity".
+
+### Shell commands
+
+- `|` pipes each selection through a command line and puts what it writes
+  in its place (`:pipe`); `A-|` pipes and ignores the output (`:pipe-to`);
+  `!` and `A-!` run the command once and put its output before or after
+  each selection (`:insert-output`, `:append-output`); `$` keeps the
+  selections for which the command ends with 0. `:sh` (`:run-shell-command`)
+  shows the output, in the message line if it is one line that fits and in
+  a popup if not.
+- The line is given to the `shell` setting's words, `sh -c` by default and
+  `cmd /C` on Windows, as one argument. This is the one place a program is
+  run from a shell string: the line is the user's own.
+- Commands run on the event loop and the editor goes on; `esc` or `C-c` in
+  normal mode stops them (`[keys.shell]` rebinds). The result is one undo
+  step. It is dropped, and said to be, if the text changed meanwhile, a
+  command ended with other than 0 (the first line of its error output is
+  shown), it ran for more than 30 seconds, or it wrote more than 16 MB.
+- One line break at the end of the output is dropped unless the selection
+  ends in one, so a word piped through `tr` stays a word. Line endings
+  become the document's.
+
+### Going to a word on screen
+
+- `g w` draws a two-letter label over each word in the window, nearest the
+  cursor first; typing a label selects that word (in select mode, extends
+  the selection to it) and records a jump. Any other key, or `esc`,
+  cancels.
+- `jump-label-alphabet` under `[editor]` sets the letters used (2 to 32
+  printable ASCII characters); the theme name is `ui.virtual.jump-label`.
 
 ### Jumps
 
@@ -518,6 +560,11 @@ mouse = true              # the default; false leaves the mouse to the terminal
 escape-delay = 25         # milliseconds a lone ESC waits for the rest of a sequence
 file-picker-show-hidden = false   # the default; true lists hidden files too
 soft-wrap = false         # the default; true continues long lines on the next row
+picker-preview = true     # the default; false shows pickers without the file beside the list
+format-on-save = false    # the default; true has the language server format before a save
+language-server-timeout = 20   # seconds a language server is given to answer
+shell = ["sh", "-c"]      # what runs a shell command line; ["cmd", "/C"] on Windows
+jump-label-alphabet = "abcdefghijklmnopqrstuvwxyz"   # the letters `g w` labels words with
 ```
 
 - The bracket that pairs with the one under the cursor is drawn in
@@ -624,10 +671,18 @@ It is not shown on a screen of three rows or fewer.
 
 While a key sequence is half typed (`g`, `space`, `m`, `[`, `]`, `z`, and
 any of your own), a box in the bottom right corner lists the keys that can
-follow and what each does: the description of the command it runs, the
-steps of a binding of several, or "+3 more keys" for a key that leads
-further. Its title is the keys typed so far. It goes when the sequence ends
-or is abandoned.
+follow and what each does, in a few words: the description of the command
+it runs, the steps of a binding of several, or the name of the group a key
+leads to ("+Window" for `space w`; "+3 keys" for a prefix of your own).
+Keys that run the same command share a line (`h, C-h, left`). Its title is
+the keys typed so far and the name of their group. A list taller than the
+screen goes on in further columns. It goes when the sequence ends or is
+abandoned.
+
+The command palette (`space ?`) lists the same descriptions with their
+keys, to choose from by typing. It leaves out what a list is no use for:
+commands a single key of the mode runs, and commands that belong to
+another mode or keymap (typing, the command line, a picker, a menu).
 
 ```toml
 [editor]
@@ -647,10 +702,11 @@ able to show their own. Its look is `ui.popup.info` (the box) and
 
 - **Keys bound to a feature not written yet are left out**, so a prefix's
   list can look shorter than Helix's.
-- **No group names**: a key that leads further says how many keys follow
-  it, not what they are for, since bindings have no names for their groups.
-- **One column**: a prefix with more keys than fit in the height of the
-  screen shows as many as do and how many more there are.
+- **Group names are for the default prefixes only** (`g`, `z`, `m`, `[`,
+  `]`, `space`, `C-w`, `space w`): the configuration cannot name a group
+  yet, so a prefix of your own says how many keys follow it.
+- **A list too long for the screen even in columns** shows as many as fit
+  and how many more there are.
 - **Commands waiting for a character** (`f`, `t`, `r`, `m a`) show no
   box: any character will do there.
 
@@ -702,8 +758,7 @@ does; the typing, matching, scrolling, drawing and keys come with it.
     query. `enter` and the movement keys do not wait for a frame: they
     finish the matching on the spot, so that they act on the right list.
 - **Known limits:**
-  - The file list arrives all at once, when the whole walk is done, not
-    file by file; and it stops at 200,000 files (the picker then says
+  - The file list stops at 200,000 files (the picker then says
     there are more). Before the editor has its event loop, and in tests,
     the walk is on the main thread and stops at 50,000.
   - Items may arrive while the picker is open (global search does this);
@@ -724,8 +779,9 @@ does; the typing, matching, scrolling, drawing and keys come with it.
   - Items longer than 512 bytes match but all rank last, and a word of the
     query longer than 64 bytes matches nothing. A query has at most eight
     words; more are ignored.
-  - No preview of the item under the cursor, and a chosen file opens in
-    the one window there is.
+  - The preview beside the list (a picker at least 72 columns wide; the
+    `picker-preview` setting, `C-t` to toggle) shows files of up to 1 MB;
+    a larger one, a binary file or a directory gets a note.
 
 ### Syntax
 
@@ -829,8 +885,8 @@ tree-sitter, and is coloured from it.
   code in Markdown) are not parsed.
 - **Finer scopes than the editor's fixed set cannot be told apart**, in
   queries or in themes: "keyword.control" is drawn as "keyword".
-- **Text objects for C only**, and of the kinds above only. C has no
-  tests, so `T` finds nothing in it. A language with no
+- **Text objects for nine languages**, and of the kinds above only. C
+  has no tests, so `T` finds nothing in it. A language with no
   `textobjects.scm` says so.
 - **Inside a function or a type includes its braces.**
 - **Around the last parameter takes no comma**: the one before it is
@@ -993,13 +1049,59 @@ to get them.
     shown, typing began, or another such question was asked is dropped.
   - `:lsp-restart` starts the file's server again (or tries again to
     start one that could not be); `:lsp-stop` stops it.
+  - `space k` asks what is under the cursor and shows the answer in a
+    popup at the cursor (`C-d`/`C-u` scroll it, any other key puts it
+    away; `[keys.popup]` rebinds). `:format` asks the server to format
+    the document and applies its edits as one undo step.
+  - `space s` lists the symbols of the file in a picker, and `space S`
+    those of the project, asked again as you type; `space r` renames the
+    thing under the cursor everywhere, in files that are not open too
+    (they are opened, changed and left for you to save). A server's edits
+    are made all or none: one that would create, rename or delete a file
+    is refused, as is one for a text older than the one on screen.
+  - `space a` asks what the server offers to do with the selection (a
+    fix for a diagnostic there, a refactoring) and lists it in a menu at
+    the cursor; `enter` does the one selected, any key not the menu's
+    puts it away. Actions the server marks as disabled are left out.
+  - `space h` selects every place in the file where the thing under the
+    cursor is named. `space D` lists what is wrong in every open file,
+    as `space d` does for this one. `=` has the server format each
+    selection (at most eight at once), all or none.
+  - In insert mode, completions are offered in a menu at the cursor as
+    you type (from the second character of a word, or one of the server's
+    trigger characters) and on `C-x`; `tab`/`C-n` and `S-tab`/`C-p` move,
+    `enter` accepts, `C-c` closes (`[keys.menu]` rebinds), and what the
+    server says of the selected item is shown beside the menu. Accepting
+    is part of the typing's undo step, and is done at every cursor.
+    A snippet is put in with its first tab stop selected: typing
+    replaces a placeholder, `tab` and `S-tab` go to the next and the
+    previous stop (`[keys.snippet]` rebinds), and the last stop, `esc`
+    or moving out of the snippet ends it.
+  - The signature of the call being typed is shown above the cursor, the
+    parameter being written marked (`ui.popup.active`), after the
+    server's trigger characters and on `A-s`. It stays up beside the
+    completion menu and what is said of the item selected there.
+  - With `format-on-save = true` (under `[editor]`, or for one language
+    in `languages.toml`) a save asks the server to format first, waits at
+    most a second, and otherwise saves as it is and says so.
+  - A server is given 20 seconds to answer: `language-server-timeout`
+    under `[editor]`, or `timeout` for one language, changes that.
+  - What a server says it is doing is in the status line ("clangd:
+    indexing 42%"); `:lsp-log` shows the last 64 KB it logged or wrote
+    to its error stream.
+  - A `[<language>.config]` table in `languages.toml` is given to the
+    server as its initialisation options and when it asks for settings.
 - **When**: a server starts the first time a file of its language is
   shown, once the first frame is up, never at startup; one per language
   and workspace (the nearest directory up with `.git`, `.hg`, `.jj`,
   `.svn` or `.celix`). While it starts the status line says so; if it
-  cannot start, or dies, the message line says why, with the last line
-  it wrote to its error stream, and it is not tried again until
-  `:lsp-restart`.
+  cannot start, the message line says why, with the last line it wrote
+  to its error stream, and it is not tried again until `:lsp-restart`.
+  One that dies after it was ready is started again after half a
+  second, then two, then eight; after three crashes in a row it is left
+  until `:lsp-restart`. A server none of whose files is open any more is
+  stopped. On quitting, servers are asked to shut down and given half a
+  second.
 - **Keeping it in step**: each change is sent before the next frame is
   drawn, as a list of the places changed (or the whole text, if the
   server asks for that or a single step changed more than 256 places).
@@ -1017,29 +1119,19 @@ to get them.
 
 **Known limits:**
 
-- **Only diagnostics and going to places.** No completion, hover,
-  signature help, rename, code actions, formatting, symbols,
-  inlay hints or semantic tokens yet. Hover and completion need the popup
-  and menu components, which do not exist yet.
+- **No inlay hints or semantic tokens yet.** In a snippet, a tab stop
+  written twice starts empty at its second place, and a variable
+  (`$TM_FILENAME`) is put in as its name or its default, not its value.
 - **One server per language.** Helix can run several for one language
   (a linter beside a type checker); here `language-server` names one.
   C and C++ each start their own `clangd`, even in the same project.
-- **No settings for servers.** Nothing is sent as initialisation
-  options, and a server that asks for its settings is told there are
-  none, so it runs on its own defaults (and on its own configuration
-  files, such as clangd's `.clangd` and `compile_commands.json`).
-- **The language id sent is the language's name in `languages.toml`.**
-  Most servers expect exactly that (`c`, `cpp`, `rust`, `python`,
-  `typescript`, ...); some want another (`shellscript` for bash,
-  `typescriptreact` for `.tsx`), and may then treat the file as
-  something else or ignore it.
-- **A server that never answers is waited for without end.** There is
-  no timeout and no cancelling: `g d` to such a server does nothing, and
-  after eight unanswered questions the next is refused ("too many
-  questions waiting"). `:lsp-restart` is the way out.
-- **A file is opened in its server when it is first shown**, not when
-  it is loaded: a file opened on the command line but never looked at
-  is not known to the server.
+- **The language id sent is the language's name in `languages.toml`**
+  unless the language gives a `language-id`. Most servers expect exactly
+  the name (`c`, `cpp`, `rust`, `python`, `typescript`, ...); some want
+  another (`shellscript` for bash, `typescriptreact` for `.tsx`).
+- **A server has 20 seconds to answer anything**, the greeting and the
+  request to shut down included; a question given up on is cancelled in
+  the server. The limit is not a setting yet.
 - **Diagnostics for files that are not open are dropped**, so there is
   no list for the whole project. A report that arrives after edits the
   server has not yet seen is assumed to be about the text it was last
@@ -1275,7 +1367,7 @@ The fuzzy matcher scores matches the way the fzy program does (MIT). That
 is an algorithm, described in its documentation and reimplemented in many
 tools; the code here was written for this project and is not a copy.
 
-celix's own licence will be chosen later.
+celix itself is under the Apache License 2.0 (`LICENSE`).
 
 ## Performance
 

@@ -25,13 +25,13 @@ void test_which_key(void) {
     editor_resize(&f.ed, 100, 30);
 
     // Nothing half typed: no box.
-    CHECK(draw(&f, &g, &cursor) && !frame_has(&f, &g, "Go to the first line"));
+    CHECK(draw(&f, &g, &cursor) && !frame_has(&f, &g, "Go to file start"));
     // "g": at once, a box titled with the key, each key that can follow
     // and what it does, against the bottom right above the status line.
     press(&f, "g");
     CHECK(f.ed.which_key.shown && draw(&f, &g, &cursor));
-    CHECK(frame_has(&f, &g, "g  Go to the first line, or to the line given as a count"));
-    CHECK(frame_has(&f, &g, "d  Go to where the thing under the cursor is defined"));
+    CHECK(frame_has(&f, &g, "g  Go to file start"));
+    CHECK(frame_has(&f, &g, "d  Go to definition") && frame_has(&f, &g, "g: Goto"));
     CHECK(frame_has(&f, &g, "e  "));
     // Keys kept for features still to come are left out.
     CHECK(!frame_has(&f, &g, "not implemented"));
@@ -48,7 +48,7 @@ void test_which_key(void) {
     }
     // The sequence ends: the box goes.
     press(&f, "g");
-    CHECK(!f.ed.which_key.shown && draw(&f, &g, &cursor) && !frame_has(&f, &g, "Go to the first"));
+    CHECK(!f.ed.which_key.shown && draw(&f, &g, &cursor) && !frame_has(&f, &g, "Go to file start"));
     // Escape out of a sequence: gone too.
     press(&f, "space");
     CHECK(draw(&f, &g, &cursor) && frame_has(&f, &g, "space") && frame_has(&f, &g, "f  "));
@@ -60,11 +60,26 @@ void test_which_key(void) {
                    "\"C-k\" = { a = \"move_left\", b = { c = \"move_right\", d = [\"move_up\", "
                    "\":w\"] } }\n"));
     press(&f, "C-k");
-    CHECK(draw(&f, &g, &cursor) && frame_has(&f, &g, "b  +2 more keys"));
+    CHECK(draw(&f, &g, &cursor) && frame_has(&f, &g, "b  +2 keys"));
     CHECK(frame_has(&f, &g, "a  Move left"));
     press(&f, "b");
     CHECK(draw(&f, &g, &cursor) && frame_has(&f, &g, "C-k b")); // the keys so far
     CHECK(frame_has(&f, &g, "d  move_up, :w"));                 // several steps
+    press(&f, "esc");
+
+    // A key that leads to a group of the default bindings names it, and keys
+    // that run one command share a line.
+    press(&f, "space");
+    CHECK(draw(&f, &g, &cursor) && frame_has(&f, &g, "  +Window"));
+    press(&f, "w");
+    CHECK(draw(&f, &g, &cursor) && frame_has(&f, &g, "space w: Window"));
+    CHECK(frame_has(&f, &g, "h, C-h, left  ") && frame_has(&f, &g, "  Window left"));
+    press(&f, "esc");
+
+    // More keys than fit in the height go on in a second column.
+    editor_resize(&f.ed, 100, 16);
+    press(&f, "g");
+    CHECK(draw(&f, &g, &cursor) && frame_has(&f, &g, "e  ") && !frame_has(&f, &g, "... and "));
     press(&f, "esc");
 
     // More keys than fit: as many as do, and how many more.
@@ -77,7 +92,7 @@ void test_which_key(void) {
     // Turned off: never.
     CHECK(load_config(&f, "[editor]\nwhich-key = false\n"));
     press(&f, "g");
-    CHECK(!f.ed.which_key.shown && draw(&f, &g, &cursor) && !frame_has(&f, &g, "Go to the first"));
+    CHECK(!f.ed.which_key.shown && draw(&f, &g, &cursor) && !frame_has(&f, &g, "Go to file start"));
     press(&f, "esc");
 
     // Put off: not at once, but once the delay is up, with a frame asked for.
@@ -86,9 +101,9 @@ void test_which_key(void) {
     if (fixture_attach_loop(&f, NULL, NULL)) {
         press(&f, "g");
         CHECK(!f.ed.which_key.shown && f.ed.which_key.timer != NULL);
-        CHECK(draw(&f, &g, &cursor) && !frame_has(&f, &g, "Go to the first"));
+        CHECK(draw(&f, &g, &cursor) && !frame_has(&f, &g, "Go to file start"));
         CHECK(loop_run(f.loop) == CX_OK && f.ed.which_key.shown && f.ed.which_key.timer == NULL);
-        CHECK(draw(&f, &g, &cursor) && frame_has(&f, &g, "Go to the first"));
+        CHECK(draw(&f, &g, &cursor) && frame_has(&f, &g, "Go to file start"));
         press(&f, "esc");
         // Typed through before the delay is up: never shown.
         press(&f, "g");

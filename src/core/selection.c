@@ -91,6 +91,15 @@ Status selection_copy(Arena *a, const Selection *s, Selection *out) {
     return CX_OK;
 }
 
+bool selection_eq(const Selection *a, const Selection *b) {
+    isize i;
+    if (a->len != b->len || a->primary != b->primary) return false;
+    for (i = 0; i < a->len; i++) {
+        if (!range_eq(a->items[i], b->items[i])) return false;
+    }
+    return true;
+}
+
 bool selection_is_valid(const Selection *s, isize doc_len) {
     isize i;
     if (s->len < 1 || s->primary < 0 || s->primary >= s->len) return false;

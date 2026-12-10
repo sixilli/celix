@@ -13,6 +13,7 @@
 #define PROBE_SCRIPT "celix_highlight_script"
 #define PROBE_UPPER "celix_highlight_upper.C"
 #define PROBE_INDENTED "celix_highlight_indented.py"
+#define PROBE_JSON "celix_highlight_tabs.json"
 #define BAD_RUNTIME "celix_highlight_runtime"
 
 static const char SOURCE[] = "// note\n"
@@ -179,6 +180,85 @@ static void test_highlight_scrolled(void) {
     fixture_end(&f);
 }
 
+// The column of the first cell of row `y` from which the cells spell
+// `part`, ASCII; -1 if none does.
+static i32 cells_spell(const Grid *g, i32 y, const char *part) {
+    i32 x, k, len = (i32)strlen(part);
+    for (x = 0; x + len <= g->width; x++) {
+        for (k = 0; k < len; k++) {
+            Str t = grid_cell_text(g, grid_cell_const(g, x + k, y));
+            if (t.len != 1 || t.ptr[0] != (u8)part[k]) break;
+        }
+        if (k == len) return x;
+    }
+    return -1;
+}
+
+// The line is mostly one comment, so that parsing it is quick on any build.
+// A line far longer than VIEW_HIGHLIGHT_MAX_BYTES has its colour wherever
+// the view shows it, with soft wrap or without, and the colour asked for is
+// that of what is drawn, not of the line from its start.
+static void test_highlight_long_line(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    StrBuf text;
+    i32 at;
+    int i;
+    bool ok = true;
+
+    if (!fixture_start(&f)) return;
+    editor_resize(&f.ed, 60, 10);
+    strbuf_init(&text, &f.perm);
+    ok = strbuf_append(&text, S("/*")) == CX_OK;
+    for (i = 0; i < 150000 && ok; i++) ok = strbuf_append(&text, S("x ")) == CX_OK;
+    if (ok) ok = strbuf_append(&text, S("*/ ")) == CX_OK;
+    for (i = 0; i < 200 && ok; i++) ok = strbuf_append(&text, S("int a; ")) == CX_OK;
+    CHECK(ok && test_write_file(&f.check, S(PROBE), strbuf_str(&text)));
+    CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
+    command(&f, "o " PROBE);
+    press(&f, "g l");
+    CHECK(draw(&f, &g, &cursor) && syntax_is_current(&f.ed.doc->syntax));
+    at = cells_spell(&g, 0, "int");
+    CHECK(at > 0 && cells_are(&f, &g, at, 0, 3, SCOPE_TYPE));
+    CHECK(f.ed.doc->syntax.cache_to - f.ed.doc->syntax.cache_from < 100);
+    command(&f, "set soft-wrap true");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_offset > (isize)VIEW_HIGHLIGHT_MAX_BYTES);
+    at = cells_spell(&g, 0, "int");
+    CHECK(at > 0 && cells_are(&f, &g, at, 0, 3, SCOPE_TYPE));
+    at = cells_spell(&g, 7, "int");
+    CHECK(at > 0 && cells_are(&f, &g, at, 7, 3, SCOPE_TYPE));
+    CHECK(f.ed.doc->syntax.cache_to - f.ed.doc->syntax.cache_from < 1000);
+
+    remove_file(&f, PROBE);
+    fixture_end(&f);
+}
+
+// A language's `indent.tab-width` sets the tab stops of its files: a tab is
+// drawn to them, and the cursor's column and the column a move down keeps
+// are counted by them.
+static void test_highlight_language_tab_width(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+
+    if (!fixture_start(&f)) return;
+    editor_resize(&f.ed, 60, 10);
+    CHECK(test_write_file(&f.check, S(PROBE_JSON), S("\tab\n  xy\n")));
+    CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
+    command(&f, "o " PROBE_JSON);
+    CHECK(draw(&f, &g, &cursor) && f.ed.doc->syntax.language);
+    CHECK(f.ed.tab_width == 4 && editor_tab_width(&f.ed) == 2); // json's
+    CHECK(row_is(&g, 0, "   1   ab"));
+    press(&f, "l");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 8, "1:3/"));
+    press(&f, "j");
+    CHECK(sel_is(&f, "6-7"));
+
+    remove_file(&f, PROBE_JSON);
+    fixture_end(&f);
+}
+
 static const char *const BAD_RUNTIME_TREE[] = {
     BAD_RUNTIME "/",
     BAD_RUNTIME "/queries/",
@@ -231,9 +311,12 @@ static void test_highlight_out_of_memory(void) {
 
     if (!fixture_start(&f)) return;
     editor_resize(&f.ed, 60, 10);
-    // One line whose colours take more memory than `small` holds.
+    // Three long lines: the colours of a screen of them run from the first
+    // line's start into the third, and take more memory than `small` holds.
     strbuf_init(&text, &f.perm);
-    for (i = 0; i < 2000 && ok; i++) ok = strbuf_append(&text, S("int a; ")) == CX_OK;
+    for (i = 0; i < 6000 && ok; i++) {
+        ok = strbuf_append(&text, i % 2000 == 1999 ? S("int a;\n") : S("int a; ")) == CX_OK;
+    }
     CHECK(ok && test_write_file(&f.check, S(PROBE), strbuf_str(&text)));
     CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
     command(&f, "o " PROBE);
@@ -401,6 +484,8 @@ void test_highlight(void) {
     test_highlight_background();
     test_highlight_frames();
     test_highlight_scrolled();
+    test_highlight_long_line();
+    test_highlight_language_tab_width();
     test_highlight_broken();
     test_highlight_out_of_memory();
 }

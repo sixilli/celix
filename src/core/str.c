@@ -28,6 +28,21 @@ bool str_starts_with(Str s, Str prefix) {
     return s.len >= prefix.len && str_eq((Str){s.ptr, prefix.len}, prefix);
 }
 
+bool str_ends_with(Str s, Str suffix) {
+    // Not by pointer arithmetic on an empty `s`, whose pointer may be NULL.
+    return suffix.len == 0 ||
+           (s.len >= suffix.len &&
+            memcmp(s.ptr + s.len - suffix.len, suffix.ptr, (usize)suffix.len) == 0);
+}
+
+isize str_find(Str s, Str needle) {
+    isize at;
+    for (at = 0; at + needle.len <= s.len; at++) {
+        if (str_eq((Str){s.ptr + at, needle.len}, needle)) return at;
+    }
+    return -1;
+}
+
 static bool is_blank_or_break(u8 c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }

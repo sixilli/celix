@@ -6,10 +6,20 @@
 #include "editor/workspace.h"
 #include "platform/os.h"
 
+// The file an item names, from its top.
+static Status place_of_file(Editor *ed, const PickerItem *item, PickerPlace *out) {
+    *out = (PickerPlace){0, {0}, -1};
+    if (ed->file_picker.root.len == 0) {
+        out->path = item->text;
+        return CX_OK;
+    }
+    return path_join(ed->scratch, ed->file_picker.root, item->text, &out->path);
+}
+
 static Status open_picked_file(Editor *ed, const PickerItem *item) {
-    Str path = item->text;
-    if (ed->file_picker.root.len > 0) TRY(path_join(ed->scratch, ed->file_picker.root, path, &path));
-    return editor_go_to_file(ed, path);
+    PickerPlace where;
+    TRY(place_of_file(ed, item, &where));
+    return editor_go_to_file(ed, where.path);
 }
 
 static bool picker_is_ours(const Editor *ed) {
@@ -201,6 +211,7 @@ Status file_picker_open(Editor *ed, Str from, bool from_workspace_root) {
 
     TRY(picker_begin(&ed->picker, "Open file", open_picked_file));
     ed->picker.cut_left = true;
+    ed->picker.place = place_of_file;
     // Paths from the current directory open as they stand, and keep their
     // short names; from anywhere else they need the root in front.
     fp->root = (Str){0};

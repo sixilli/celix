@@ -163,6 +163,11 @@ typedef enum SyntaxStep {
 bool syntax_step(const Syntax *s, SyntaxStep step, isize from, isize to, isize *out_from,
                  isize *out_to);
 
+// True if the byte at `pos` is in a string, a character literal or a comment
+// (what is substituted into a string, "${x}" or an f-string's "{x}", is
+// not). False with no tree that is up to date.
+bool syntax_in_literal(const Syntax *s, isize pos);
+
 typedef struct SyntaxSpan {
     isize from;
     isize to;

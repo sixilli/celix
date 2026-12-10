@@ -104,6 +104,19 @@ void test_motion(void) {
     CHECK(motion_next_word_end(r, 20, false) == 26);
     CHECK(motion_skip_line_breaks(r, 20, true) == 21 && motion_skip_line_breaks(r, 21, false) == 20);
     CHECK(motion_skip_line_breaks(r, 5, true) == 5 && motion_skip_line_breaks(r, 5, false) == 5);
+    // The starts of the words in a range: not a word's middle, however the
+    // range begins; nothing from blanks or line breaks.
+    {
+        isize starts[16];
+        CHECK(motion_word_starts(r, 0, r.len, false, starts, 16) == 9 && starts[8] == 23);
+        CHECK(starts[0] == 0 && starts[1] == 3 && starts[5] == 13 && starts[7] == 19);
+        CHECK(motion_word_starts(r, 5, 14, false, starts, 16) == 3 && starts[0] == 7);
+        CHECK(motion_word_starts(r, 0, r.len, true, starts, 16) == 3 && starts[1] == 16);
+        CHECK(motion_word_starts(r, 0, r.len, false, starts, 3) == 3 && starts[2] == 4);
+        CHECK(motion_word_starts(r, 14, 16, false, starts, 16) == 0);
+        CHECK(motion_word_end(r, 0, false) == 3 && motion_word_end(r, 3, false) == 4);
+        CHECK(motion_word_end(r, 16, true) == 20 && motion_word_end(r, 23, false) == 26);
+    }
     rope_release(&r);
 
     // Words in other scripts: letters with marks and ideographs are word

@@ -24,23 +24,31 @@ static i64 pack(isize path_len, isize line, isize column) {
     return (i64)(((u64)line << 32) | ((u64)column << 16) | (u64)path_len);
 }
 
-static Status open_result(Editor *ed, const PickerItem *item) {
+// The file of a result, from the top of the search, and its line.
+static Status place_of_result(Editor *ed, const PickerItem *item, PickerPlace *out) {
     u64 packed = (u64)item->data;
-    isize path_len = (isize)(packed & 0xFFFF), column = (isize)((packed >> 16) & 0xFFFF);
-    isize line = (isize)(packed >> 32), pos, end;
-    Str path = {item->text.ptr, path_len};
+    Str path = {item->text.ptr, (isize)(packed & 0xFFFF)};
+    isize line = (isize)(packed >> 32);
+    *out = (PickerPlace){0, {0}, line > 0 ? line - 1 : 0};
+    if (ed->global_search.root.len == 0) {
+        out->path = path;
+        return CX_OK;
+    }
+    return path_join(ed->scratch, ed->global_search.root, path, &out->path);
+}
+
+static Status open_result(Editor *ed, const PickerItem *item) {
+    isize column = (isize)(((u64)item->data >> 16) & 0xFFFF), line, pos, end;
+    PickerPlace place;
     Range where;
     Rope text;
 
-    if (ed->global_search.root.len > 0) {
-        TRY(path_join(ed->scratch, ed->global_search.root, path, &path));
-    }
-    TRY(editor_go_to_file(ed, path));
+    TRY(place_of_result(ed, item, &place));
+    TRY(editor_go_to_file(ed, place.path));
     // The file may have changed since it was searched: as near as can be.
     text = ed->doc->text;
-    if (line < 1) line = 1;
-    if (line - 1 > text.newlines) line = text.newlines + 1;
-    pos = rope_line_to_byte(text, line - 1);
+    line = place.line > text.newlines ? text.newlines : place.line;
+    pos = rope_line_to_byte(text, line);
     end = text_line_end(text, pos);
     pos += column > 0 ? column - 1 : 0;
     if (pos > end) pos = end;
@@ -307,6 +315,7 @@ Status global_search_start(Editor *ed, Str pattern, Str root, const GlobalSearch
     spawn.user = ed;
 
     TRY(picker_begin(&ed->picker, "Global search", open_result));
+    ed->picker.place = place_of_result;
     g->root = (Str){0};
     if (!str_eq(root, S("."))) TRY(str_copy(&ed->picker.arena, root, &g->root));
     g->found = 0;

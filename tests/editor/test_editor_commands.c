@@ -474,6 +474,12 @@ static void test_brackets(void) {
     CHECK(sel_is(&f, "6-7"));
     fixture_end(&f);
 
+    // With no tree, a bracket in a string counts like any other.
+    if (!start_with(&f, "f(\")\", 1)\n")) return;
+    press(&f, "l m m");
+    CHECK(sel_is(&f, "3-4"));
+    fixture_end(&f);
+
     // A bracket with no partner.
     if (!start_with(&f, "(((\n")) return;
     press(&f, "m m");
@@ -843,8 +849,7 @@ static void test_comments(void) {
 // Keys that belong to features not built yet say so, rather than doing
 // nothing or, worse, something else.
 static void test_keys_to_come(void) {
-    static const char *const KEYS[] = {"space g", "space s", "g m", "space k",
-                                       "] x",     "[ e",     "$",   "|"};
+    static const char *const KEYS[] = {"space g", "g m", "] x", "[ e", "] g", "[ G"};
     static Fixture f; // too big for the stack
     usize i;
     if (!start_with(&f, "text\n")) return;
@@ -1086,6 +1091,103 @@ static void test_sort_and_reflow(void) {
     fixture_end(&f);
 }
 
+// `g w` draws a two-letter label over the first two cells of each word on
+// screen, nearest the cursor first, and the next two keys choose one.
+static void test_goto_word(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor;
+
+    if (!start_with(&f, "alpha beta gamma\nxx yy\n")) return;
+    press(&f, "g w");
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(row_is(&g, 0, "   1 aapha abta acmma"));
+    CHECK(row_is(&g, 1, "   2 ad ae"));
+    CHECK(style_eq(grid_cell(&g, 5, 0)->style, f.ed.theme.jump_label));
+    CHECK(style_eq(grid_cell(&g, 6, 0)->style, f.ed.theme.jump_label));
+    CHECK(text_is(&f, "alpha beta gamma\nxx yy\n") && sel_is(&f, "0-1"));
+    press(&f, "a c");
+    CHECK(sel_is(&f, "11-16") && f.ed.mode == MODE_NORMAL);
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1 alpha beta gamma"));
+    press(&f, "C-o");
+    CHECK(sel_is(&f, "0-1"));
+    fixture_end(&f);
+
+    // After the first key only the labels that begin with it are shown.
+    if (!start_with(&f, "one two three four five\n")) return;
+    command(&f, "set jump-label-alphabet ab");
+    press(&f, "g w");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1 aae abo baree bbur five"));
+    press(&f, "b");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1 one two baree bbur five"));
+    press(&f, "b");
+    CHECK(sel_is(&f, "14-18"));
+    fixture_end(&f);
+
+    // In select mode the selection reaches to the word, from either side.
+    if (!start_with(&f, "alpha beta gamma\nxx yy\n")) return;
+    press(&f, "v g w a c");
+    CHECK(sel_is(&f, "0-16") && f.ed.mode == MODE_SELECT);
+    press(&f, "esc");
+    cursor_at(&f, 11);
+    press(&f, "v g w a d");
+    CHECK(sel_is(&f, "12-0"));
+    fixture_end(&f);
+
+    // A key that is no label, or escape, cancels and changes nothing.
+    if (!start_with(&f, "alpha beta gamma\n")) return;
+    press(&f, "g w z");
+    CHECK(sel_is(&f, "0-1") && f.ed.next_key == NULL);
+    press(&f, "l");
+    CHECK(sel_is(&f, "1-2"));
+    press(&f, "g w a z");
+    CHECK(sel_is(&f, "1-2") && f.ed.next_key == NULL);
+    press(&f, "g w a esc");
+    CHECK(sel_is(&f, "1-2") && f.ed.next_key == NULL);
+    press(&f, "g w esc");
+    CHECK(sel_is(&f, "1-2") && f.ed.next_key == NULL);
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1 alpha beta gamma"));
+    fixture_end(&f);
+
+    // Rows of a wrapped line, and a continuation's prefix.
+    if (!start_with(&f, "kkkk llll mmmm nnnn oooo pppp qqqq\n")) return;
+    command(&f, "set soft-wrap true");
+    press(&f, "g w");
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(row_is(&g, 0, "   1 aakk abll acmm adnn aeoo"));
+    CHECK(row_is(&g, 1, "     \xE2\x86\xAA afpp agqq"));
+    press(&f, "a g");
+    CHECK(sel_is(&f, "30-34"));
+    fixture_end(&f);
+
+    // A tab is blank cells; a wide character is two cells; sideways
+    // scrolling leaves labels only over the words in view.
+    if (!start_with(&f, "\tword other\n\xE6\xBC\xA2\xE5\xAD\x97 xy zw\n")) return;
+    press(&f, "g w");
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(row_is(&g, 0, "   1     aard abher"));
+    CHECK(row_is(&g, 1, "   2 ac\xE5\xAD\x97 ad ae"));
+    press(&f, "esc");
+    fixture_end(&f);
+
+    if (!start_with(&f, "kkkk llll mmmm nnnn oooo pppp qqqq rrrr\n")) return;
+    press(&f, "g l");
+    CHECK(draw(&f, &g, &cursor));
+    press(&f, "g w");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1< aenn adoo acpp abqq aarr"));
+    press(&f, "a d");
+    CHECK(sel_is(&f, "20-24"));
+    fixture_end(&f);
+
+    // Nothing to label: no word on screen is two cells wide.
+    if (!start_with(&f, "a b c\n  \n")) return;
+    press(&f, "g w");
+    CHECK(message_text(&f, "No word on screen") && f.ed.next_key == NULL);
+    press(&f, "l");
+    CHECK(sel_is(&f, "1-2"));
+    fixture_end(&f);
+}
+
 void test_editor_commands(void) {
     test_sort_and_reflow();
     test_escape();
@@ -1110,4 +1212,5 @@ void test_editor_commands(void) {
     test_numbers();
     test_last_modification();
     test_view_keys();
+    test_goto_word();
 }

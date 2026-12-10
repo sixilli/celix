@@ -29,7 +29,9 @@ set(SYSTEM_HEADERS_core utf8proc.h pcre2.h)
 # callback and touches no files.
 set(SYSTEM_HEADERS_syntax tree_sitter/api.h)
 # yyjson: JSON. Only lsp/ sees it; it works on memory it is given.
-set(SYSTEM_HEADERS_lsp yyjson.h)
+# tomlc17: lsp/settings.h turns a TOML table (read by editor/) into JSON.
+# float.h: DBL_MAX, to refuse the numbers JSON has no value for.
+set(SYSTEM_HEADERS_lsp yyjson.h tomlc17.h float.h)
 set(SYSTEM_HEADERS_editor tomlc17.h) # pure when given text: only toml_parse is used
 
 set(violations "")

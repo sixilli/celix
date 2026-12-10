@@ -24,7 +24,7 @@ static void mouse(Fixture *f, MouseButton button, MouseAction action, i32 column
 
 static bool byte_at(Fixture *f, i32 width, i32 column, i32 row, isize want) {
     isize have =
-        view_byte_at(f->ed.view, f->ed.doc->text, width, f->ed.tab_width, column, row, false);
+        view_byte_at(f->ed.view, f->ed.doc, width, f->ed.tab_width, column, row, false);
     if (have != want) {
         fprintf(stderr, "  cell %d,%d is byte %d, wanted %d\n", (int)column, (int)row, (int)have,
                 (int)want);

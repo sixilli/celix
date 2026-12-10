@@ -34,7 +34,7 @@ isize command_find(Str name);
 // --- The default key bindings ----------------------------------------------------
 
 typedef struct DefaultBinding {
-    u32 modes;           // one bit per Mode the binding applies in: 1 << mode
+    u32 modes;           // one bit per keymap it is in: 1 << Mode, 1 << KEYMAP_POPUP
     const char *keys;    // in key notation, space-separated for a sequence
     const char *command; // a command name
 } DefaultBinding;
@@ -94,9 +94,18 @@ MUST_CHECK Status command_reflow_selections(Editor *ed, isize width);
 // Undoing it brings back the old line breaks but not the old ending.
 MUST_CHECK Status command_set_line_ending(Editor *ed, TextLineEnding ending);
 
+// The name of the group of commands that follow `keys`, a key sequence of the
+// default bindings in key notation that leads to more keys ("space w" is
+// "Window"); empty for keys that have none.
+Str command_key_group(Str keys);
+
 // True while a command waits for a register's name (`"`, or `C-r` in insert
 // mode), which is when the registers are listed.
 bool command_awaits_register(const Editor *ed);
+
+// True while `goto_word` waits for the keys of a label, which is when the
+// window being edited shows them (`ed->jump_labels`).
+bool command_awaits_jump_label(const Editor *ed);
 
 // Inserts pasted text at every cursor, as it is. Not a command, because it
 // takes the text as an argument.
@@ -109,6 +118,11 @@ MUST_CHECK Status command_insert_text(Editor *ed, Str text);
 // already next to the cursor is typed over. Every cursor ends up after the
 // character typed.
 MUST_CHECK Status command_insert_char(Editor *ed, u32 codepoint);
+
+// Opens the command line for `kind` of input, holding `text` (its first
+// line), with the cursor at its end. A command line already open is
+// abandoned first.
+MUST_CHECK Status command_open_prompt(Editor *ed, PromptKind kind, Str text);
 
 // After a command in normal or select mode: makes sure every range covers
 // at least one character, as those modes require.

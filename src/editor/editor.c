@@ -95,7 +95,7 @@ Str editor_display_path(Editor *ed, Str path) {
 static Status bind_defaults(Editor *ed, Err *err) {
     isize i;
     int mode;
-    for (mode = 0; mode < MODE_COUNT; mode++) {
+    for (mode = 0; mode < KEYMAP_COUNT; mode++) {
         TRY(keymap_init(&ed->keymaps[mode], &ed->config_arena));
     }
     for (i = 0; i < default_binding_count(); i++) {
@@ -106,7 +106,7 @@ static Status bind_defaults(Editor *ed, Err *err) {
         if (command < 0) {
             return ERR(err, CX_ERR_NOT_FOUND, "default keymap: no command named '%s'", b->command);
         }
-        for (mode = 0; mode < MODE_COUNT; mode++) {
+        for (mode = 0; mode < KEYMAP_COUNT; mode++) {
             Status st;
             if (!(b->modes & (1U << mode))) continue;
             st = keymap_bind_text(&ed->keymaps[mode], &ed->config_arena, keys, (i32)command);
@@ -119,6 +119,7 @@ static Status bind_defaults(Editor *ed, Err *err) {
 #define DEFAULT_TAB_WIDTH 4
 #define DEFAULT_SCROLLOFF 5
 #define DEFAULT_ESCAPE_DELAY_MS 25
+#define DEFAULT_LANGUAGE_SERVER_TIMEOUT_S 20
 #define CONFIG_FILE_MAX_BYTES MB(4)
 // How long a frame spends matching a picker's list before it is drawn
 // with the list as it was and the matching carried on afterwards.
@@ -132,7 +133,13 @@ static Status bind_defaults(Editor *ed, Err *err) {
 
 // Everything configurable back to how the program ships.
 static Status reset_config(Editor *ed, Err *err) {
+    static const char *const SHELL_DEFAULT[] = {CX_SHELL};
+    usize w;
     arena_reset(&ed->config_arena);
+    for (w = 0; w < ARRAY_COUNT(SHELL_DEFAULT); w++) {
+        ed->shell.words[w] = str_from_cstr(SHELL_DEFAULT[w]);
+    }
+    ed->shell.word_count = (isize)ARRAY_COUNT(SHELL_DEFAULT);
     ed->config = (ConfigReport){0};
     ed->actions.items = NULL;
     ed->actions.len = 0;
@@ -144,6 +151,7 @@ static Status reset_config(Editor *ed, Err *err) {
     ed->mouse = true;
     ed->escape_delay_ms = DEFAULT_ESCAPE_DELAY_MS;
     ed->scrolloff = DEFAULT_SCROLLOFF;
+    ed->language_server_timeout_s = DEFAULT_LANGUAGE_SERVER_TIMEOUT_S;
     ed->line_numbers = VIEW_NUMBERS_ABSOLUTE;
     ed->bufferline = EDITOR_BUFFERLINE_MULTIPLE;
     ed->cursor_shapes[MODE_NORMAL] = CURSOR_BLOCK;
@@ -155,7 +163,10 @@ static Status reset_config(Editor *ed, Err *err) {
     ed->whitespace = VIEW_WHITESPACE_NONE;
     ed->indent_guides = false;
     ed->soft_wrap = false;
+    ed->format_on_save = false;
+    ed->jump_label_alphabet = S(JUMP_LABEL_ALPHABET_DEFAULT);
     ed->file_picker.show_hidden = false;
+    ed->preview.enabled = true;
     ed->theme = theme_default();
     which_key_stop(ed);
     ed->which_key = (WhichKey){true, 0, false, NULL, false};
@@ -348,9 +359,12 @@ Status editor_init(Editor *ed, Arena *perm, Arena *scratch, Err *err) {
     ed->tab_width = DEFAULT_TAB_WIDTH;
     ed->mouse = true;
     ed->scrolloff = DEFAULT_SCROLLOFF;
+    ed->language_server_timeout_s = DEFAULT_LANGUAGE_SERVER_TIMEOUT_S;
     ed->line_numbers = VIEW_NUMBERS_ABSOLUTE;
+    ed->jump_label_alphabet = S(JUMP_LABEL_ALPHABET_DEFAULT);
     ed->width = 80;
     ed->height = 24;
+    ed->shell.timeout_ms = SHELL_TIMEOUT_MS;
     line_edit_init(&ed->prompt, ed->prompt_buf, EDITOR_PROMPT_MAX);
     languages_init(&ed->languages);
 
@@ -411,7 +425,9 @@ void editor_destroy(Editor *ed) {
     which_key_stop(ed);
     grammar_install_destroy(&ed->grammar_install);
     global_search_stop(ed);
+    shell_destroy(ed);
     file_picker_stop(ed);
+    preview_forget(ed);
     stop_picker_timer(ed);
     while (ed->buffer_count > 0) buffer_destroy(ed, ed->buffers[ed->buffer_count - 1]);
     ed->buffer = NULL;
@@ -419,10 +435,16 @@ void editor_destroy(Editor *ed) {
     ed->view = NULL;
     // Parses the documents had going in the background have been told to
     // stop; they are waited for, since what they are using is about to go.
-    while (ed->loop && (ed->languages.parses_running > 0 || file_picker_running(ed) > 0)) {
+    while (ed->loop && (ed->languages.parses_running > 0 || file_picker_running(ed) > 0 ||
+                        preview_running(ed) > 0)) {
         loop_turn(ed->loop);
     }
     file_picker_destroy(ed);
+    popup_hide(ed);
+    popup_hide_signature(ed);
+    menu_destroy(&ed->menu);
+    snippet_session_destroy(&ed->snippet);
+    preview_destroy(ed);
     languages_destroy(&ed->languages); // after the documents: their trees are made by grammars
     if (ed->ropes.nodes.pool.arena) rope_pool_destroy(&ed->ropes);
     arena_destroy(&ed->rope_arena);
@@ -453,6 +475,23 @@ void editor_destroy(Editor *ed) {
     ed->ropes = (RopePool){0};
 }
 
+// Closes the command line before another buffer or window is edited, unless
+// it is about no buffer in particular (a typed command, a search of the
+// project). A pattern's preview is taken back from the text it was applied
+// to; a rename or a shell line would otherwise act on the cursor or
+// selection of the text that is shown by then.
+static Status close_prompt_for_text(Editor *ed) {
+    if (ed->mode != MODE_PROMPT || ed->prompt_kind == PROMPT_COMMAND ||
+        ed->prompt_kind == PROMPT_GLOBAL_SEARCH || ed->prompt_kind == PROMPT_GLOBAL_SEARCH_HERE) {
+        return CX_OK;
+    }
+    line_edit_clear(&ed->prompt);
+    ed->mode = ed->prompt_return;
+    ed->key_state = 0;
+    ed->pending_count = 0;
+    return prompt_kind_previews(ed->prompt_kind) ? search_prompt_cancel(ed) : CX_OK;
+}
+
 // The window being edited takes the document's own selection of `b`: another
 // window showing `b` with it parks it first. The buffer left behind keeps
 // the window's view for the next window to show it.
@@ -460,6 +499,7 @@ Status editor_show_buffer(Editor *ed, Buffer *b) {
     Window *w = ed->window;
     isize i;
     if (b == ed->buffer) return CX_OK;
+    TRY(close_prompt_for_text(ed));
     // What was being typed there becomes an undo step of its own.
     if (ed->buffer) TRY(document_commit(&ed->buffer->doc, ed->now_ms));
     for (i = 0; i < LAYOUT_NODES_MAX; i++) {
@@ -480,9 +520,6 @@ Status editor_show_buffer(Editor *ed, Buffer *b) {
     // Whatever was half done belonged to the other buffer.
     ed->next_key = NULL;
     ed->goals_live = false;
-    // A pattern's command line remembers a selection in the buffer it was
-    // opened over; it must not be put back into this one.
-    if (ed->mode == MODE_PROMPT) ed->prompt_kind = PROMPT_COMMAND;
     return CX_OK;
 }
 
@@ -615,7 +652,7 @@ Status editor_open_at(Editor *ed, Str path, isize line, isize column, Err *err) 
     TRY(editor_open(ed, path, err));
     text = ed->doc->text;
     at = rope_line_to_byte(text, num_clamp(line - 1, 0, text.newlines));
-    if (column > 1) at = text_at_column(text, at, column - 1, ed->tab_width);
+    if (column > 1) at = text_at_column(text, at, column - 1, editor_tab_width(ed));
     moved = cursor_move(text, selection_primary(&ed->doc->selection), at, false);
     st = editor_select(ed, &moved, 1, 0);
     if (st != CX_OK) return ERR(err, st, "cannot move to line %d of the file", (int)line);
@@ -642,6 +679,20 @@ Status editor_open_text(Editor *ed, Str text, Err *err) {
         return ERR(err, st, "cannot take in the text: %s", status_name(st));
     }
     return show_new_buffer(ed, b, replaced, last_before);
+}
+
+Status editor_load_hidden(Editor *ed, Str path, Buffer **out, Err *err) {
+    Buffer *b;
+    Status st = buffer_create(ed, &b);
+    *out = NULL;
+    if (st != CX_OK) return ERR(err, st, "cannot open another buffer: %s", status_name(st));
+    st = document_load(&b->doc, ed->scratch, path, ed->now_ms, err);
+    if (st != CX_OK) {
+        buffer_destroy(ed, b);
+        return st;
+    }
+    *out = b;
+    return CX_OK;
 }
 
 Status editor_select(Editor *ed, const Range *ranges, isize count, isize primary) {
@@ -752,6 +803,7 @@ Status editor_focus_window(Editor *ed, Window *w) {
     Status st;
 
     if (w == ed->window) return CX_OK;
+    TRY(close_prompt_for_text(ed));
     TRY(document_commit(ed->doc, ed->now_ms));
     if (w->parked) {
         for (i = 0; i < LAYOUT_NODES_MAX; i++) {
@@ -780,7 +832,6 @@ Status editor_focus_window(Editor *ed, Window *w) {
     // Whatever was half done belonged to the other window.
     ed->next_key = NULL;
     ed->goals_live = false;
-    if (ed->mode == MODE_PROMPT) ed->prompt_kind = PROMPT_COMMAND;
     return CX_OK;
 }
 
@@ -832,6 +883,7 @@ void editor_close_picker(Editor *ed) {
     if (ed->mode != MODE_PICKER) return;
     global_search_stop(ed); // if that is what was filling it
     file_picker_stop(ed);   // likewise
+    preview_forget(ed);
     stop_picker_timer(ed);
     ed->mode = ed->picker_return;
     ed->key_state = 0;
@@ -911,16 +963,32 @@ i32 editor_indent(const Editor *ed) {
     return document_indent(ed, ed->doc);
 }
 
+// editor_tab_width for `d`, shown in any window.
+static i32 document_tab_width(const Editor *ed, const Document *d) {
+    const Language *language = d->syntax.language;
+    return language && language->indent.tab_width > 0 ? language->indent.tab_width : ed->tab_width;
+}
+
+i32 editor_tab_width(const Editor *ed) {
+    return document_tab_width(ed, ed->doc);
+}
+
 // editor_indent_width for `d`, shown in any window.
 static i32 document_indent_width(const Editor *ed, const Document *d) {
-    const Language *language = d->syntax.language;
     i32 indent = document_indent(ed, d);
-    if (indent > 0) return indent;
-    return language && language->indent.tab_width > 0 ? language->indent.tab_width : ed->tab_width;
+    return indent > 0 ? indent : document_tab_width(ed, d);
 }
 
 i32 editor_indent_width(const Editor *ed) {
     return document_indent_width(ed, ed->doc);
+}
+
+i32 editor_buffer_indent(const Editor *ed, const Buffer *b) {
+    return document_indent(ed, &b->doc);
+}
+
+i32 editor_buffer_indent_width(const Editor *ed, const Buffer *b) {
+    return document_indent_width(ed, &b->doc);
 }
 
 // The mode whose look the text has: the mode itself, or, while a picker or
@@ -1087,6 +1155,59 @@ static void handle_key(Editor *ed, Key key) {
         return;
     }
 
+    // The text popup takes the keys of its own keymap; any other puts it away
+    // and goes on as usual. Of a sequence begun there that comes to nothing,
+    // only the last key goes on. One left up when the mode changed with no
+    // key (a picker opened by an answer) is put away. The signature is left
+    // for whoever put it up to settle (language_servers_settle_signature).
+    if (ed->popup.shown && ed->key_state == 0) {
+        step = ed->mode == MODE_NORMAL || ed->mode == MODE_SELECT
+                   ? keymap_step(&ed->keymaps[KEYMAP_POPUP], &ed->popup.key_state, key, &command)
+                   : KEYMAP_UNBOUND;
+        if (step == KEYMAP_PENDING) return;
+        if (step == KEYMAP_MATCHED) {
+            run_command(ed, command);
+            return;
+        }
+        popup_hide(ed);
+    }
+
+    // While shell commands run, the keys of their keymap stop them; any
+    // other goes on as usual.
+    if (shell_running(ed) && ed->key_state == 0 &&
+        (ed->mode == MODE_NORMAL || ed->mode == MODE_SELECT)) {
+        step = keymap_step(&ed->keymaps[KEYMAP_SHELL], &ed->shell.key_state, key, &command);
+        if (step == KEYMAP_PENDING) return;
+        if (step == KEYMAP_MATCHED) {
+            run_command(ed, command);
+            return;
+        }
+    }
+
+    // A menu takes the keys of its own keymap; any other goes on as usual,
+    // and a menu for a word follows what it did (editor_handle_key), while a
+    // plain list is put away first.
+    if (ed->menu.shown && ed->key_state == 0 && ed->mode == (Mode)ed->menu.mode) {
+        step = keymap_step(&ed->keymaps[KEYMAP_MENU], &ed->menu.key_state, key, &command);
+        if (step == KEYMAP_PENDING) return;
+        if (step == KEYMAP_MATCHED) {
+            run_command(ed, command);
+            return;
+        }
+        if (ed->menu.listed) menu_hide(ed);
+    }
+
+    // So does a snippet being filled in, after the menu, which keeps its
+    // keys while it is up (snippet_session_follow).
+    if (ed->snippet.active && ed->key_state == 0 && ed->mode == MODE_INSERT) {
+        step = keymap_step(&ed->keymaps[KEYMAP_SNIPPET], &ed->snippet.key_state, key, &command);
+        if (step == KEYMAP_PENDING) return;
+        if (step == KEYMAP_MATCHED) {
+            run_command(ed, command);
+            return;
+        }
+    }
+
     // A number before a command, in the modes that take one and not in the
     // middle of a key sequence. A leading zero is not a count.
     if ((ed->mode == MODE_NORMAL || ed->mode == MODE_SELECT) && ed->key_state == 0 &&
@@ -1109,7 +1230,10 @@ static void handle_key(Editor *ed, Key key) {
     plain_char = ed->pending_count == 1 && key_is_char(key) &&
                  !(key.mods & (KEY_MOD_CTRL | KEY_MOD_ALT | KEY_MOD_SUPER));
     if (plain_char && ed->mode == MODE_INSERT) {
-        settle(ed, command_insert_char(ed, key.code), "insert");
+        Status st = snippet_session_replace(ed);
+        if (st == CX_OK) st = command_insert_char(ed, key.code);
+        if (st == CX_OK) st = language_servers_typed(ed, key.code);
+        settle(ed, st, "insert");
         ed->goals_live = false;
     } else if (plain_char && (ed->mode == MODE_PROMPT || ed->mode == MODE_PICKER)) {
         // The picker's list is not matched against the query here but when
@@ -1136,7 +1260,7 @@ static void run_replay(Editor *ed) {
 
 void editor_handle_key(Editor *ed, Key key) {
     Mode mode_before = ed->mode;
-    Status st = CX_OK;
+    Status st = CX_OK, followed;
     i32 i;
 
     key = key_normalize(key);
@@ -1151,6 +1275,9 @@ void editor_handle_key(Editor *ed, Key key) {
     if (ed->macro_recording) st = tape_push(&ed->macro, key);
 
     handle_key(ed, key);
+    followed = menu_follow(ed);
+    if (followed != CX_OK) settle(ed, followed, "menu");
+    snippet_session_follow(ed);
 
     // A stay in insert mode is kept, from the keys of the command that
     // began it to the key that ended it, so that it can be repeated. One
@@ -1176,6 +1303,8 @@ void editor_handle_key(Editor *ed, Key key) {
     // Not for the key that opened the line: there is nothing typed yet.
     if (mode_before == MODE_PROMPT) prompt_changed(ed);
     run_replay(ed);
+    popup_settle(ed);
+    language_servers_settle_signature(ed);
     which_key_after_key(ed);
 }
 
@@ -1185,6 +1314,8 @@ void editor_handle_paste(Editor *ed, Str text) {
     arena_reset(ed->scratch);
     ed->message[0] = 0;
     ed->next_key = NULL;
+    popup_hide(ed);
+    popup_hide_signature(ed);
     if (text.len == 0) return;
 
     st = text_convert_line_breaks(ed->scratch, text,
@@ -1199,7 +1330,10 @@ void editor_handle_paste(Editor *ed, Str text) {
         if (ed->mode == MODE_PROMPT) prompt_changed(ed);
         return;
     }
-    st = command_insert_text(ed, text);
+    st = snippet_session_replace(ed);
+    if (st == CX_OK) st = command_insert_text(ed, text);
+    if (st == CX_OK) st = menu_follow(ed);
+    snippet_session_follow(ed);
     settle(ed, st, "paste");
     ed->goals_live = false;
 }
@@ -1295,7 +1429,7 @@ static Status render_status(Editor *ed, Grid *g, const Window *w, i32 x, i32 y, 
     if (doc->syntax.language) TRY(strbuf_appendf(&right, "%s  ", doc->syntax.language->name));
     if (doc->line_ending == TEXT_LINE_ENDING_CRLF) TRY(strbuf_append(&right, S("CRLF  ")));
     TRY(strbuf_appendf(&right, "%d:%d/%d ", (int)rope_byte_to_line(text, cursor) + 1,
-                       (int)text_column_at(text, cursor, ed->tab_width) + 1,
+                       (int)view_column(&w->view, doc, cursor, document_tab_width(ed, doc)) + 1,
                        (int)rope_line_count(text)));
     right_width = (i32)grapheme_str_width(strbuf_str(&right));
     right_x = width - right_width > used ? width - right_width : used;
@@ -1492,7 +1626,7 @@ void editor_handle_mouse(Editor *ed, const InputEvent *e) {
     ed->message[0] = 0;
     area = editor_window_area(ed, ed->window);
     text = ed->doc->text;
-    pos = view_byte_at(ed->view, text, area.width, ed->tab_width,
+    pos = view_byte_at(ed->view, ed->doc, area.width, editor_tab_width(ed),
                        (i32)num_clamp(e->column - area.x, 0, area.width - 1),
                        (i32)num_clamp(e->row - area.y, 0, area.height - 1), ed->soft_wrap);
     if (block && pos > text_line_start(text, pos) && pos == text_line_end(text, pos)) {
@@ -1524,6 +1658,12 @@ static Str prompt_label(PromptKind kind) {
     case PROMPT_REMOVE: return S("remove:");
     case PROMPT_GLOBAL_SEARCH: return S("global search:");
     case PROMPT_GLOBAL_SEARCH_HERE: return S("search here:");
+    case PROMPT_RENAME: return S("rename to:");
+    case PROMPT_SHELL_PIPE: return S("pipe:");
+    case PROMPT_SHELL_PIPE_TO: return S("pipe-to:");
+    case PROMPT_SHELL_INSERT_OUTPUT: return S("insert-output:");
+    case PROMPT_SHELL_APPEND_OUTPUT: return S("append-output:");
+    case PROMPT_SHELL_KEEP: return S("keep-pipe:");
     }
     return S(":");
 }
@@ -1675,20 +1815,23 @@ static void on_parsed(void *user) {
     editor_wake(user);
 }
 
+Status editor_update_syntax(Editor *ed, Document *d, Err *err) {
+    SyntaxBackground background = {ed->loop, on_parsed, ed};
+    if (ed->languages.runtime_dir_count == 0) return CX_OK;
+    document_set_language(d, d->language_chosen ? d->language_chosen
+                                                : document_detect_language(d, &ed->languages));
+    return syntax_update(&d->syntax, &ed->languages, ed->scratch, d->text,
+                         ed->loop ? PARSE_BUDGET_MS : PARSE_BUDGET_ALONE_MS,
+                         ed->loop ? &background : NULL, err);
+}
+
 // Brings the syntax tree of a document on screen up to date. Whatever goes
 // wrong leaves the text plain, and is said once: the tree and the language
 // each remember that they are not to be tried again.
 static void refresh_syntax(Editor *ed, Document *d) {
-    SyntaxBackground background = {ed->loop, on_parsed, ed};
     Err err = {0};
     const char *problems;
-    Status st;
-    if (ed->languages.runtime_dir_count == 0) return;
-    document_set_language(d, d->language_chosen ? d->language_chosen
-                                                : document_detect_language(d, &ed->languages));
-    st = syntax_update(&d->syntax, &ed->languages, ed->scratch, d->text,
-                       ed->loop ? PARSE_BUDGET_MS : PARSE_BUDGET_ALONE_MS,
-                       ed->loop ? &background : NULL, &err);
+    Status st = editor_update_syntax(ed, d, &err);
     if (st != CX_OK) {
         editor_message(ed, true, "%s", err.msg[0] ? err.msg : status_name(st));
     } else if (d->syntax.language && (problems = language_note_problems(d->syntax.language))) {
@@ -1768,13 +1911,16 @@ bool editor_syntax_ready(Editor *ed) {
 // a separator column between windows side by side. The window being edited
 // draws its cursors as the mode has them; the others draw every cursor as
 // selected text and no cursor line, so that one place only looks like where
-// keys go. Each window is first scrolled to its primary cursor.
-static Status render_windows(Editor *ed, Grid *g, ViewCursor *out_cursor) {
+// keys go. Each window is first scrolled to its primary cursor, and the cell
+// of the one being edited goes in `*out_primary`.
+static Status render_windows(Editor *ed, Grid *g, ViewCursor *out_cursor,
+                             ViewCursor *out_primary) {
     LayoutRect rects[LAYOUT_NODES_MAX];
     bool fits = editor_place_windows(ed, rects), block = mode_has_block_cursor(ed);
     i32 status_rows = ed->height > 2 ? 1 : 0;
     ViewOptions options = {ed->tab_width,  ed->line_numbers, !block, ed->cursorline, ed->rulers,
-                           ed->ruler_count, NULL,           ed->whitespace, 0, ed->soft_wrap};
+                           ed->ruler_count, NULL,           ed->whitespace, 0, ed->soft_wrap,
+                           NULL,           0};
     bool terminal_cursor = ed->mode == MODE_INSERT || (ed->mode <= MODE_SELECT &&
                                                        editor_cursor_shape(ed) != CURSOR_BLOCK);
     Theme theme = ed->theme, others = ed->theme;
@@ -1793,12 +1939,12 @@ static Status render_windows(Editor *ed, Grid *g, ViewCursor *out_cursor) {
         Range primary;
         if (!w || rects[i].width == 0) continue;
         primary = selection_primary(window_selection(w));
-        view_scroll_to(&w->view, w->buffer->doc.text,
+        refresh_syntax(ed, &w->buffer->doc);
+        view_scroll_to(&w->view, &w->buffer->doc,
                        w == ed->window && !block ? primary.head
                                                  : cursor_pos(w->buffer->doc.text, primary),
-                       rects[i].width, rects[i].height - status_rows, ed->tab_width,
-                       ed->scrolloff, ed->soft_wrap);
-        refresh_syntax(ed, &w->buffer->doc);
+                       rects[i].width, rects[i].height - status_rows,
+                       document_tab_width(ed, &w->buffer->doc), ed->scrolloff, ed->soft_wrap);
     }
     // Before drawing: the server hears of the latest change as soon as
     // it is on screen, and a document just shown is opened in it.
@@ -1813,7 +1959,12 @@ static Status render_windows(Editor *ed, Grid *g, ViewCursor *out_cursor) {
         if (!w || r.width == 0) continue;
         o.insert_mode = focused && !block;
         o.cursorline = focused && ed->cursorline;
+        o.tab_width = document_tab_width(ed, &w->buffer->doc);
         if (ed->indent_guides) o.indent_guides = document_indent_width(ed, &w->buffer->doc);
+        if (focused && command_awaits_jump_label(ed)) {
+            o.labels = ed->jump_labels;
+            o.label_count = ed->jump_label_count;
+        }
         TRY(view_render(&w->view, &w->buffer->doc, window_selection(w), focused ? &theme : &others,
                         ed->scratch, o, g, r.x, r.y, r.width, r.height - status_rows,
                         &text_cursor, &highlight));
@@ -1825,6 +1976,7 @@ static Status render_windows(Editor *ed, Grid *g, ViewCursor *out_cursor) {
         // for it (a bar in insert mode by default), and on the command line
         // while typing there.
         if (focused && terminal_cursor) *out_cursor = text_cursor;
+        if (focused) *out_primary = text_cursor;
         if (status_rows > 0) {
             TRY(render_status(ed, g, w, r.x, r.y + r.height - 1, r.width));
         }
@@ -1846,6 +1998,7 @@ static Status render_windows(Editor *ed, Grid *g, ViewCursor *out_cursor) {
 
 Status editor_render(Editor *ed, Grid *g, ViewCursor *out_cursor) {
     i32 view_top = editor_view_top(ed), view_height = editor_view_height(ed);
+    ViewCursor primary = {0, 0, false};
 
     arena_reset(ed->scratch);
     *out_cursor = (ViewCursor){0, 0, false};
@@ -1853,7 +2006,9 @@ Status editor_render(Editor *ed, Grid *g, ViewCursor *out_cursor) {
     // Start from a clean grid; this also empties its store of long clusters,
     // which would otherwise grow from frame to frame.
     grid_clear(g, ed->theme.text);
-    TRY(render_windows(ed, g, out_cursor));
+    TRY(render_windows(ed, g, out_cursor, &primary));
+    TRY(menu_render(ed, g, primary));
+    TRY(popup_render(ed, g, primary));
     if (view_top > 0) TRY(render_bufferline(ed, g, 0));
     if (ed->height > 2) {
         TRY(render_bottom(ed, g, ed->height - 1, out_cursor));
@@ -1862,10 +2017,17 @@ Status editor_render(Editor *ed, Grid *g, ViewCursor *out_cursor) {
     }
     if (ed->mode == MODE_PICKER) {
         refresh_picker(ed);
-        // Over the text, leaving a margin where there is room for one.
+        // Over the text, leaving a margin where there is room for one; the
+        // preview, where there is room for it, takes the right half.
         i32 margin_x = ed->width >= 60 ? 4 : 0, margin_y = view_height >= 12 ? 1 : 0;
+        i32 width = ed->width - 2 * margin_x, list_width = width;
+        if (ed->preview.enabled && ed->picker.place && width >= PREVIEW_MIN_WIDTH) {
+            list_width = width / 2;
+            TRY(preview_render(ed, g, margin_x + list_width, view_top + margin_y,
+                               width - list_width, view_height - 2 * margin_y));
+        }
         TRY(picker_render(&ed->picker, &ed->theme, ed->scratch, g, margin_x, view_top + margin_y,
-                          ed->width - 2 * margin_x, view_height - 2 * margin_y, out_cursor));
+                          list_width, view_height - 2 * margin_y, out_cursor));
     }
     TRY(which_key_render(ed, g));
     TRY(render_command_doc(ed, g));

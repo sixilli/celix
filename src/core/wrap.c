@@ -50,9 +50,12 @@ static i32 row_room(Rope r, isize row, i32 width, i32 tab_width) {
     return row == start ? width : width - wrap_prefix(r, start, width, tab_width);
 }
 
-isize wrap_row_start(Rope r, isize pos, i32 width, i32 tab_width) {
-    isize start = text_line_start(r, pos), end = text_line_end(r, pos), row = start, next;
-    i32 room = width, continued = width - wrap_prefix(r, start, width, tab_width);
+isize wrap_row_start(Rope r, isize pos, isize known, i32 width, i32 tab_width) {
+    isize start = text_line_start(r, pos), end = text_line_end(r, pos), next;
+    isize row = known < 0 ? start : known;
+    i32 continued = width - wrap_prefix(r, start, width, tab_width);
+    i32 room = row == start ? width : continued;
+    ASSERT(known < 0 || (known >= start && known <= pos));
     while (wrap_row(r, row, end, room, tab_width, &next) && next <= pos) {
         row = next;
         room = continued;
@@ -60,13 +63,15 @@ isize wrap_row_start(Rope r, isize pos, i32 width, i32 tab_width) {
     return row;
 }
 
-// Walks the rows of the line starting at `start` that start before
-// `before`. Returns how many there are; the start of the one numbered
-// `index`, counting from 0, goes in `*out_row` if there is such a row.
-static isize line_rows(Rope r, isize start, isize before, isize index, i32 width, i32 tab_width,
-                       isize *out_row) {
-    isize end = text_line_end(r, start), row = start, n = 0, next;
-    i32 room = width, continued = width - wrap_prefix(r, start, width, tab_width);
+// Walks the rows of the line starting at `start`, from its row starting at
+// `from`, that start before `before`. Returns how many there are; the start
+// of the one numbered `index`, counting from 0 at `from`, goes in `*out_row`
+// if there is such a row.
+static isize line_rows(Rope r, isize start, isize from, isize before, isize index, i32 width,
+                       i32 tab_width, isize *out_row) {
+    isize end = text_line_end(r, start), row = from, n = 0, next;
+    i32 continued = width - wrap_prefix(r, start, width, tab_width);
+    i32 room = from == start ? width : continued;
     while (row < before) {
         if (n == index) *out_row = row;
         n++;
@@ -77,7 +82,10 @@ static isize line_rows(Rope r, isize start, isize before, isize index, i32 width
     return n;
 }
 
-isize wrap_step(Rope r, isize *row, isize count, i32 width, i32 tab_width) {
+// wrap_step, going up from a row of the line starting at `known`, a row
+// start of the line before `*row`, with the rows before it not looked for
+// unless the move needs them; negative if there is none.
+static isize step_from(Rope r, isize *row, isize count, isize known, i32 width, i32 tab_width) {
     isize moved = 0;
     while (moved < count) {
         isize end = text_line_end(r, *row), next;
@@ -91,19 +99,29 @@ isize wrap_step(Rope r, isize *row, isize count, i32 width, i32 tab_width) {
         moved++;
     }
     while (moved < -count) {
-        isize start = text_line_start(r, *row), before, take;
+        isize start = text_line_start(r, *row), before, take, from = start;
         if (*row == start) {
             if (start == 0) break;
-            *row = wrap_row_start(r, text_line_end(r, start - 1), width, tab_width);
+            *row = wrap_row_start(r, text_line_end(r, start - 1), -1, width, tab_width);
             moved++;
             continue;
         }
-        before = line_rows(r, start, *row, -1, width, tab_width, row);
+        if (known > start && known < *row) from = known;
+        before = line_rows(r, start, from, *row, -1, width, tab_width, row);
+        if (from != start && before < -count - moved) {
+            from = start;
+            before = line_rows(r, start, from, *row, -1, width, tab_width, row);
+        }
         take = num_min(before, -count - moved);
-        line_rows(r, start, *row, before - take, width, tab_width, row);
+        line_rows(r, start, from, *row, before - take, width, tab_width, row);
         moved += take;
+        known = -1;
     }
     return count < 0 ? -moved : moved;
+}
+
+isize wrap_step(Rope r, isize *row, isize count, i32 width, i32 tab_width) {
+    return step_from(r, row, count, -1, width, tab_width);
 }
 
 isize wrap_count(Rope r, isize from, isize to, isize limit, i32 width, i32 tab_width) {
@@ -125,8 +143,13 @@ isize wrap_at_column(Rope r, isize row, isize column, i32 width, i32 tab_width) 
     return more && at >= next ? text_prev_grapheme(r, next) : at;
 }
 
-isize wrap_move(Rope r, isize pos, isize count, i32 width, i32 tab_width, isize *goal_column) {
-    isize row = wrap_row_start(r, pos, width, tab_width);
+// wrap_move and wrap_rows_move: with `w`, rows are found by it, otherwise
+// from `known`.
+static isize move_rows(WrapRows *w, Rope r, isize pos, isize count, isize known, i32 width,
+                       i32 tab_width, isize *goal_column) {
+    isize row = w ? wrap_rows_start(w, r, pos, width, tab_width)
+                  : wrap_row_start(r, pos, known, width, tab_width);
+    isize moved;
     if (*goal_column < 0) {
         isize start = text_line_start(r, pos), at = row, column = 0;
         while (at < pos) {
@@ -136,6 +159,160 @@ isize wrap_move(Rope r, isize pos, isize count, i32 width, i32 tab_width, isize 
         }
         *goal_column = column + (row == start ? 0 : wrap_prefix(r, start, width, tab_width));
     }
-    if (wrap_step(r, &row, count, width, tab_width) == 0) return pos;
+    moved = w ? wrap_rows_step(w, r, &row, count, width, tab_width)
+              : step_from(r, &row, count, known, width, tab_width);
+    if (moved == 0) return pos;
     return wrap_at_column(r, row, *goal_column, width, tab_width);
+}
+
+isize wrap_move(Rope r, isize pos, isize count, isize known, i32 width, i32 tab_width,
+                isize *goal_column) {
+    return move_rows(NULL, r, pos, count, known, width, tab_width, goal_column);
+}
+
+isize wrap_rows_move(WrapRows *w, Rope r, isize pos, isize count, i32 width, i32 tab_width,
+                     isize *goal_column) {
+    return move_rows(w, r, pos, count, -1, width, tab_width, goal_column);
+}
+
+isize wrap_row_extent(Rope r, isize row) {
+    isize end = text_line_end(r, row), keep = row;
+    int k;
+    if (row == text_line_start(r, row)) return row;
+    for (k = 0; k < WRAP_REACH_MAX + 2 && keep < end; k++) keep = text_next_grapheme(r, keep);
+    return keep == end ? end + 1 : keep;
+}
+
+static bool row_forgotten(Rope r, isize row, isize valid_to) {
+    return row > valid_to || wrap_row_extent(r, row) > valid_to;
+}
+
+static isize near_start(const WrapRows *w, isize number) {
+    return w->near[number % WRAP_ROWS_NEAR];
+}
+
+void wrap_rows_forget(WrapRows *w, Rope r, isize valid_to) {
+    while (w->grid_count > 0 && row_forgotten(r, w->grid[w->grid_count - 1], valid_to)) {
+        w->grid_count--;
+    }
+    if (w->grid_count == 0) w->near_count = 0;
+    while (w->near_count > 0 &&
+           row_forgotten(r, near_start(w, w->near_first + w->near_count - 1), valid_to)) {
+        w->near_count--;
+    }
+}
+
+// Remembers that row `number` starts at `start`, a row the walk has just got to.
+static void rows_note(WrapRows *w, isize number, isize start) {
+    if (number == w->grid_count * w->stride) {
+        if (w->grid_count == WRAP_ROWS_GRID) {
+            isize i;
+            for (i = 0; i < WRAP_ROWS_GRID / 2; i++) w->grid[i] = w->grid[2 * i];
+            w->grid_count = WRAP_ROWS_GRID / 2;
+            w->stride *= 2;
+        }
+        w->grid[w->grid_count++] = start;
+    }
+    if (number >= w->near_first && number < w->near_first + w->near_count) return;
+    if (w->near_count == 0 || number != w->near_first + w->near_count) {
+        w->near_first = number;
+        w->near_count = 0;
+    }
+    if (w->near_count == WRAP_ROWS_NEAR) {
+        w->near_first++;
+    } else {
+        w->near_count++;
+    }
+    w->near[number % WRAP_ROWS_NEAR] = start;
+}
+
+// Finds a row of the line `w` is for, going on from the nearest row it knows
+// at or before the target: the row numbered `want`, if that is not negative,
+// else the one holding `pos`. If the line has no row `want` the last. Walks a
+// few rows past the one found, so that a next lookup nearby needs no walk.
+// Returns the row's start, and its number in `*out_number`.
+static isize rows_find(WrapRows *w, Rope r, isize pos, isize want, i32 width, i32 tab_width,
+                       isize *out_number) {
+    isize start = w->grid[0], end = text_line_end(r, start), row = start, number = 0, next, i;
+    isize found = -1, found_number = 0, ahead = 0;
+    i32 continued = width - wrap_prefix(r, start, width, tab_width), room;
+    bool near_base = false;
+
+    if (want >= 0) {
+        if (want >= w->near_first && want < w->near_first + w->near_count) {
+            *out_number = want;
+            return near_start(w, want);
+        }
+        i = num_min(want / w->stride, w->grid_count - 1);
+        row = w->grid[i];
+        number = i * w->stride;
+    } else {
+        for (i = 0; i < w->grid_count && w->grid[i] <= pos; i++) {
+            row = w->grid[i];
+            number = i * w->stride;
+        }
+        for (i = w->near_first; i < w->near_first + w->near_count && near_start(w, i) <= pos; i++) {
+            if (near_start(w, i) < row) continue;
+            row = near_start(w, i);
+            number = i;
+            near_base = i + 1 < w->near_first + w->near_count;
+        }
+        if (near_base) {
+            *out_number = number;
+            return row;
+        }
+    }
+    room = number == 0 ? width : continued;
+    for (;;) {
+        bool more;
+        w->walked++;
+        rows_note(w, number, row);
+        more = wrap_row(r, row, end, room, tab_width, &next);
+        if (found < 0 && (want >= 0 ? number == want : !more || next > pos)) {
+            found = row;
+            found_number = number;
+        }
+        if (!more || (found >= 0 && ahead++ == WRAP_ROWS_NEAR / 2)) break;
+        row = next;
+        number++;
+        room = continued;
+    }
+    *out_number = found >= 0 ? found_number : number;
+    return found >= 0 ? found : row;
+}
+
+// The row holding `pos`, and its number in its line, with `w` made over if it is for another line.
+static isize rows_of(WrapRows *w, Rope r, isize pos, i32 width, i32 tab_width,
+                     isize *out_number) {
+    isize start = text_line_start(r, pos);
+    if (w->grid_count == 0 || w->grid[0] != start) {
+        *w = (WrapRows){.stride = 1, .walked = w->walked};
+        w->grid[0] = start;
+        w->grid_count = 1;
+    }
+    return rows_find(w, r, pos, -1, width, tab_width, out_number);
+}
+
+isize wrap_rows_start(WrapRows *w, Rope r, isize pos, i32 width, i32 tab_width) {
+    isize number;
+    return rows_of(w, r, pos, width, tab_width, &number);
+}
+
+isize wrap_rows_step(WrapRows *w, Rope r, isize *row, isize count, i32 width, i32 tab_width) {
+    isize moved = 0;
+    if (count >= 0) return wrap_step(r, row, count, width, tab_width);
+    while (moved < -count) {
+        isize start = text_line_start(r, *row), number, take;
+        if (*row == start) {
+            if (start == 0) break;
+            *row = wrap_rows_start(w, r, text_line_end(r, start - 1), width, tab_width);
+            moved++;
+            continue;
+        }
+        rows_of(w, r, *row, width, tab_width, &number);
+        take = num_min(number, -count - moved);
+        *row = rows_find(w, r, -1, number - take, width, tab_width, &number);
+        moved += take;
+    }
+    return -moved;
 }
