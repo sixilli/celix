@@ -2,11 +2,13 @@
 
 #include <process.h>
 
+#include "core/path.h"
 #include "core/str.h"
 #include "platform/file.h"
 #include "platform/win32_internal.h"
 
 #include "port/clock.h"
+#include "port/std_dir.h"
 #include "port/thread.h"
 #include "port/vm.h"
 
@@ -54,6 +56,14 @@ void thread_join(Thread *t) {
     t->handle = 0;
 }
 
+ThreadId thread_self(void) {
+    return (ThreadId){(u64)GetCurrentThreadId()};
+}
+
+bool thread_is_self(ThreadId id) {
+    return id.value == (u64)GetCurrentThreadId();
+}
+
 Status vm_reserve(usize size, void **out) {
     *out = VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_NOACCESS);
     return *out ? CX_OK : CX_ERR_OOM;
@@ -90,6 +100,14 @@ u64 clock_process_age_ns(void) {
     c = ((u64)created.dwHighDateTime << 32) | created.dwLowDateTime;
     n = ((u64)now.dwHighDateTime << 32) | now.dwLowDateTime;
     return n > c ? (n - c) * 100 : 0; // FILETIME counts 100 ns units
+}
+
+i64 clock_unix_ms(void) {
+    // FILETIME counts 100 ns units from 1601-01-01, 11644473600 s before 1970.
+    FILETIME now;
+    GetSystemTimePreciseAsFileTime(&now);
+    return (i64)((((u64)now.dwHighDateTime << 32) | now.dwLowDateTime) / 10000) -
+           11644473600000LL;
 }
 
 Status os_env_get(Arena *a, Str name, Str *out) {
@@ -224,6 +242,21 @@ Status os_home_dir(Arena *a, Str *out) {
     return os_env_get(a, S("USERPROFILE"), out);
 }
 
-Status os_config_dir(Arena *a, Str *out) {
-    return os_env_get(a, S("APPDATA"), out);
+// The configuration roams with the user's profile; the rest stays on the
+// machine, under one directory.
+Status std_dir_get(Arena *a, StdDir which, Str *out) {
+    static const Str KINDS[] = {
+        [STD_DIR_DATA] = S_INIT("data"),
+        [STD_DIR_CACHE] = S_INIT("cache"),
+        [STD_DIR_LOG] = S_INIT("log"),
+    };
+    Str base, ours;
+    *out = (Str){0};
+    TRY(os_env_get(a, which == STD_DIR_CONFIG ? S("APPDATA") : S("LOCALAPPDATA"), &base));
+    TRY(path_join(a, base, S("celix"), &ours));
+    if (which == STD_DIR_CONFIG) {
+        *out = ours;
+        return CX_OK;
+    }
+    return path_join(a, ours, KINDS[which], out);
 }

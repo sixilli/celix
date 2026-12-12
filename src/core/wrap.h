@@ -16,6 +16,10 @@
 // (its line break, or the end of the text) takes one column, so that a
 // cursor there has a cell. A row holds at least one cluster, however wide.
 //
+// Every function that takes `virt` counts the virtual text it lists
+// (core/virtual_text.h; NULL for none) among the columns: a piece and the
+// cluster after it are one, which a row holds whole or not at all.
+//
 // The functions that take no WrapRows remember nothing: what is known of a
 // line's rows is worked out again from its start, or from a row start the
 // caller already has. A WrapRows, kept by the caller for one line, is what
@@ -27,6 +31,8 @@
 
 #include "base/base.h"
 #include "core/rope.h"
+#include "core/text.h"
+#include "core/virtual_text.h"
 
 // The most columns a row is left short of its width to break between words.
 #define WRAP_REACH_MAX 20
@@ -38,51 +44,58 @@
 // with: the line's indentation and WRAP_MARK_COLUMNS, but never more than
 // half of `width`, so that the text keeps at least half. Reads no more of
 // the indentation than that.
-i32 wrap_prefix(Rope r, isize line_start, i32 width, i32 tab_width);
+i32 wrap_prefix(Rope r, isize line_start, i32 width, TextColumns cols);
 
 // The row that starts at `from`, in a line whose text ends at `line_end`,
 // with `room` columns for its text (at least 1). True if the line goes on
 // in another row, whose start is then `*out_next`; false if this row holds
 // the end of the line, with `*out_next` set to `line_end`.
-bool wrap_row(Rope r, isize from, isize line_end, i32 room, i32 tab_width, isize *out_next);
+bool wrap_row(Rope r, isize from, isize line_end, i32 room, TextColumns cols,
+              const VirtualTexts *virt, isize *out_next);
 
 // The start of the row that holds `pos`. Walks the line from its start, or,
 // if `known` is not negative, from `known`: a row start in the line of
 // `pos` that is not after it, which the caller has from an earlier walk.
-isize wrap_row_start(Rope r, isize pos, isize known, i32 width, i32 tab_width);
+isize wrap_row_start(Rope r, isize pos, isize known, i32 width, TextColumns cols,
+                     const VirtualTexts *virt);
 
 // Moves `*row`, a row start, `count` rows down (up, if negative), across
 // lines, stopping at the text's first or last row. Returns the rows moved,
 // negative going up.
-isize wrap_step(Rope r, isize *row, isize count, i32 width, i32 tab_width);
+isize wrap_step(Rope r, isize *row, isize count, i32 width, TextColumns cols,
+                const VirtualTexts *virt);
 
 // The rows from the row starting at `from` down to the row that holds `to`,
 // which is not before it; `limit` if there are more.
-isize wrap_count(Rope r, isize from, isize to, isize limit, i32 width, i32 tab_width);
+isize wrap_count(Rope r, isize from, isize to, isize limit, i32 width, TextColumns cols,
+                 const VirtualTexts *virt);
 
 // The position drawn at `column` of the row starting at `row`, counting the
 // prefix of a continuation: the row's first cluster for a column in the
-// prefix; the cluster covering the column; past the row's text, its last
-// cluster if the line goes on, otherwise the end of the line.
-isize wrap_at_column(Rope r, isize row, isize column, i32 width, i32 tab_width);
+// prefix; the cluster covering the column, or following the virtual text
+// that does; past the row's text, its last cluster if the line goes on,
+// otherwise the end of the line.
+isize wrap_at_column(Rope r, isize row, isize column, i32 width, TextColumns cols,
+                     const VirtualTexts *virt);
 
 // `count` rows down (up, if negative) from `pos`, keeping the screen column
 // where the rows allow, as motion_down does for lines. `*goal_column`
-// carries the column aimed for, counting a continuation's prefix; pass a
-// negative value to start a run. `pos` itself if there is no row to go to.
+// carries the column aimed for, counting a continuation's prefix and the
+// virtual text before `pos`; pass a negative value to start a run. `pos`
+// itself if there is no row to go to.
 // `known` is as for wrap_row_start; moving up a row of the line from there
 // looks no further back than it, if the rows asked for lie after it, so that
 // the cost is the distance from `known` and not the length of the line.
-isize wrap_move(Rope r, isize pos, isize count, isize known, i32 width, i32 tab_width,
-                isize *goal_column);
+isize wrap_move(Rope r, isize pos, isize count, isize known, i32 width, TextColumns cols,
+                const VirtualTexts *virt, isize *goal_column);
 
 // The rows of one line whose starts are known, numbered from 0 at the line's
 // start. Zeroed, it knows nothing. `grid` holds the start of every
 // `stride`th row from the first (stride doubles when it fills); `near` the
 // starts of a run of consecutive rows, numbers `near_first` and on, which
-// is where the last lookup ended. Valid for one text, width and tab width:
-// the owner clears it when the width or tab width changes and calls
-// wrap_rows_forget when the text does.
+// is where the last lookup ended. Valid for one text, width, TextColumns and
+// virtual text: the owner clears it when the width, TextColumns or virtual
+// text changes and calls wrap_rows_forget when the text does.
 #define WRAP_ROWS_GRID 256
 #define WRAP_ROWS_NEAR 64
 
@@ -110,14 +123,16 @@ void wrap_rows_forget(WrapRows *w, Rope r, isize valid_to);
 // As wrap_row_start, from the nearest start `w` has before `pos` and not
 // from the line's start; what it walks is added to `w`, which is made over
 // if it is of another line.
-isize wrap_rows_start(WrapRows *w, Rope r, isize pos, i32 width, i32 tab_width);
+isize wrap_rows_start(WrapRows *w, Rope r, isize pos, i32 width, TextColumns cols,
+                      const VirtualTexts *virt);
 
 // As wrap_step. Going up within a line, the row is found from the nearest
 // start `w` has before it, not from the line's start.
-isize wrap_rows_step(WrapRows *w, Rope r, isize *row, isize count, i32 width, i32 tab_width);
+isize wrap_rows_step(WrapRows *w, Rope r, isize *row, isize count, i32 width, TextColumns cols,
+                     const VirtualTexts *virt);
 
 // As wrap_move, without a `known`, but for the use of `w` as wrap_rows_step has.
-isize wrap_rows_move(WrapRows *w, Rope r, isize pos, isize count, i32 width, i32 tab_width,
-                     isize *goal_column);
+isize wrap_rows_move(WrapRows *w, Rope r, isize pos, isize count, i32 width, TextColumns cols,
+                     const VirtualTexts *virt, isize *goal_column);
 
 #endif

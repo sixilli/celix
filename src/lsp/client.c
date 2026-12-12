@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <yyjson.h>
 
+#include "core/log.h"
+#include "core/number.h"
 #include "core/path.h"
 #include "core/str.h"
 #include "core/utf8.h"
@@ -31,8 +33,35 @@ enum {
     PENDING_CODE_ACTIONS,
     PENDING_CODE_ACTION_RESOLVE, // codeAction/resolve: one action, to the `code_actions` function
     PENDING_EXECUTE,
+    PENDING_INLAY_HINTS,
+    PENDING_WORKSPACE_DIAGNOSTICS,
+    PENDING_DIAGNOSTIC,
+    PENDING_TOKENS,
+    PENDING_CODE_LENS,
+    PENDING_CODE_LENS_RESOLVE, // codeLens/resolve: one lens, to the `code_lenses` function
+    // Call hierarchy, all answered to the `calls` function: the item at a
+    // place, then what calls it and what it calls.
+    PENDING_PREPARE_CALLS,
+    PENDING_INCOMING_CALLS,
+    PENDING_OUTGOING_CALLS,
     PENDING_EXIT
 };
+
+#define PENDING_IS_CALLS(kind) ((kind) >= PENDING_PREPARE_CALLS && (kind) <= PENDING_OUTGOING_CALLS)
+
+// The token types and modifiers the editor knows of, as the protocol names
+// them; a server may name others in its legend.
+static const char *const TOKEN_TYPES[] = {
+    "namespace", "type",     "class",    "enum",     "interface", "struct", "typeParameter",
+    "parameter", "variable", "property", "enumMember", "event",   "function", "method",
+    "macro",     "keyword",  "modifier", "comment",  "string",    "number", "regexp",
+    "operator",  "decorator", "label"};
+static const char *const TOKEN_MODIFIERS[] = {
+    "declaration", "definition", "readonly",     "static",        "deprecated",
+    "abstract",    "async",      "modification", "documentation", "defaultLibrary"};
+
+// The most modifiers of a legend that are kept: one for each bit of a token's.
+#define TOKEN_MODIFIERS_MAX 32
 
 // Each question about places, by LspLocationKind: what it is called on the
 // wire, the name the editor says it can ask it under, and the name the
@@ -105,6 +134,25 @@ static void cancel_pending(LspClient *c) {
             p.code_actions(p.user, CX_ERR_CANCELLED, NULL, 0, (Str){0});
         }
         if (p.id != 0 && p.kind == PENDING_EXECUTE) p.done(p.user, CX_ERR_CANCELLED, (Str){0});
+        if (p.id != 0 && p.kind == PENDING_INLAY_HINTS) {
+            p.inlay_hints(p.user, CX_ERR_CANCELLED, NULL, 0, (Str){0});
+        }
+        if (p.id != 0 && p.kind == PENDING_WORKSPACE_DIAGNOSTICS) {
+            p.workspace_diagnostics(p.user, CX_ERR_CANCELLED, NULL, 0, (Str){0});
+        }
+        if (p.id != 0 && p.kind == PENDING_DIAGNOSTIC) {
+            p.diagnostic_report(p.user, CX_ERR_CANCELLED, false, (Str){0}, NULL, 0, NULL, 0,
+                                (Str){0});
+        }
+        if (p.id != 0 && p.kind == PENDING_TOKENS) {
+            p.tokens(p.user, CX_ERR_CANCELLED, NULL, (Str){0});
+        }
+        if (p.id != 0 && PENDING_IS_CALLS(p.kind)) {
+            p.calls(p.user, CX_ERR_CANCELLED, NULL, 0, (Str){0});
+        }
+        if (p.id != 0 && (p.kind == PENDING_CODE_LENS || p.kind == PENDING_CODE_LENS_RESOLVE)) {
+            p.code_lenses(p.user, CX_ERR_CANCELLED, NULL, 0, (Str){0});
+        }
     }
 }
 
@@ -264,6 +312,21 @@ static void on_timer(void *user) {
             p.code_actions(p.user, CX_ERR_TIMEOUT, NULL, 0, (Str){0});
         }
         if (p.kind == PENDING_EXECUTE) p.done(p.user, CX_ERR_TIMEOUT, (Str){0});
+        if (p.kind == PENDING_INLAY_HINTS) {
+            p.inlay_hints(p.user, CX_ERR_TIMEOUT, NULL, 0, (Str){0});
+        }
+        if (p.kind == PENDING_WORKSPACE_DIAGNOSTICS) {
+            p.workspace_diagnostics(p.user, CX_ERR_TIMEOUT, NULL, 0, (Str){0});
+        }
+        if (p.kind == PENDING_DIAGNOSTIC) {
+            p.diagnostic_report(p.user, CX_ERR_TIMEOUT, false, (Str){0}, NULL, 0, NULL, 0,
+                                (Str){0});
+        }
+        if (p.kind == PENDING_TOKENS) p.tokens(p.user, CX_ERR_TIMEOUT, NULL, (Str){0});
+        if (PENDING_IS_CALLS(p.kind)) p.calls(p.user, CX_ERR_TIMEOUT, NULL, 0, (Str){0});
+        if (p.kind == PENDING_CODE_LENS || p.kind == PENDING_CODE_LENS_RESOLVE) {
+            p.code_lenses(p.user, CX_ERR_TIMEOUT, NULL, 0, (Str){0});
+        }
     }
 }
 
@@ -363,7 +426,7 @@ static Status send_initialize(LspClient *c) {
     yyjson_mut_val *capabilities, *general, *encodings, *document, *sync, *workspace, *info;
     yyjson_mut_val *hover, *formats, *window, *workspace_edit, *rename;
     yyjson_mut_val *parameter, *information, *signature;
-    yyjson_mut_val *completion, *item, *resolve, *properties;
+    yyjson_mut_val *completion, *item, *resolve, *properties, *pull;
     i64 id = ++c->next_id;
     int kind;
 
@@ -418,6 +481,13 @@ static Status send_initialize(LspClient *c) {
     yyjson_mut_obj_add_val(out.doc, document, "formatting", yyjson_mut_obj(out.doc));
     yyjson_mut_obj_add_val(out.doc, document, "rangeFormatting", yyjson_mut_obj(out.doc));
     yyjson_mut_obj_add_val(out.doc, document, "documentHighlight", yyjson_mut_obj(out.doc));
+    yyjson_mut_obj_add_val(out.doc, document, "inlayHint", yyjson_mut_obj(out.doc));
+    pull = yyjson_mut_obj(out.doc);
+    yyjson_mut_obj_add_bool(out.doc, pull, "relatedDocumentSupport", true);
+    yyjson_mut_obj_add_val(out.doc, document, "diagnostic", pull);
+    pull = yyjson_mut_obj(out.doc);
+    yyjson_mut_obj_add_bool(out.doc, pull, "refreshSupport", true);
+    yyjson_mut_obj_add_val(out.doc, workspace, "diagnostics", pull);
     hover = yyjson_mut_obj(out.doc);
     formats = yyjson_mut_arr(out.doc);
     yyjson_mut_arr_add_str(out.doc, formats, "markdown");
@@ -482,6 +552,46 @@ static Status send_initialize(LspClient *c) {
         yyjson_mut_obj_add_val(out.doc, action, "resolveSupport", resolve);
         yyjson_mut_obj_add_val(out.doc, document, "codeAction", action);
     }
+    // Semantic tokens of whole documents, as changes too; one token at a
+    // place, none over a line break; those of a server that does not know the
+    // editor's types are coloured as the theme names them, or not at all.
+    {
+        yyjson_mut_val *tokens = yyjson_mut_obj(out.doc), *requests = yyjson_mut_obj(out.doc);
+        yyjson_mut_val *full = yyjson_mut_obj(out.doc), *list = yyjson_mut_arr(out.doc);
+        size_t k;
+        yyjson_mut_obj_add_bool(out.doc, full, "delta", true);
+        yyjson_mut_obj_add_val(out.doc, requests, "full", full);
+        yyjson_mut_obj_add_bool(out.doc, requests, "range", false);
+        yyjson_mut_obj_add_val(out.doc, tokens, "requests", requests);
+        for (k = 0; k < ARRAY_COUNT(TOKEN_TYPES); k++) {
+            yyjson_mut_arr_add_str(out.doc, list, TOKEN_TYPES[k]);
+        }
+        yyjson_mut_obj_add_val(out.doc, tokens, "tokenTypes", list);
+        list = yyjson_mut_arr(out.doc);
+        for (k = 0; k < ARRAY_COUNT(TOKEN_MODIFIERS); k++) {
+            yyjson_mut_arr_add_str(out.doc, list, TOKEN_MODIFIERS[k]);
+        }
+        yyjson_mut_obj_add_val(out.doc, tokens, "tokenModifiers", list);
+        list = yyjson_mut_arr(out.doc);
+        yyjson_mut_arr_add_str(out.doc, list, "relative");
+        yyjson_mut_obj_add_val(out.doc, tokens, "formats", list);
+        yyjson_mut_obj_add_bool(out.doc, tokens, "overlappingTokenSupport", false);
+        yyjson_mut_obj_add_bool(out.doc, tokens, "multilineTokenSupport", false);
+        yyjson_mut_obj_add_bool(out.doc, tokens, "serverCancelSupport", true);
+        yyjson_mut_obj_add_bool(out.doc, tokens, "augmentsSyntaxTokens", true);
+        yyjson_mut_obj_add_val(out.doc, document, "semanticTokens", tokens);
+        tokens = yyjson_mut_obj(out.doc);
+        yyjson_mut_obj_add_bool(out.doc, tokens, "refreshSupport", true);
+        yyjson_mut_obj_add_val(out.doc, workspace, "semanticTokens", tokens);
+    }
+    yyjson_mut_obj_add_val(out.doc, document, "callHierarchy", yyjson_mut_obj(out.doc));
+    // Code lenses, and asking for them again when the server says to.
+    {
+        yyjson_mut_val *lens = yyjson_mut_obj(out.doc);
+        yyjson_mut_obj_add_val(out.doc, document, "codeLens", yyjson_mut_obj(out.doc));
+        yyjson_mut_obj_add_bool(out.doc, lens, "refreshSupport", true);
+        yyjson_mut_obj_add_val(out.doc, workspace, "codeLens", lens);
+    }
     yyjson_mut_obj_add_val(out.doc, capabilities, "textDocument", document);
     yyjson_mut_obj_add_val(out.doc, out.params, "capabilities", capabilities);
     if (c->settings) {
@@ -494,6 +604,31 @@ static Status send_initialize(LspClient *c) {
 
     TRY(send_doc(c, out.doc));
     return remember(c, (LspPending){.id = id, .kind = PENDING_INITIALIZE});
+}
+
+// The first `max` names of `list`, a list of a semantic token legend, copied
+// into the client's arena. CX_ERR_INVALID_ARG if it is not a list of strings.
+static Status legend_names(LspClient *c, yyjson_val *list, isize max, const Str **out,
+                           isize *out_count) {
+    isize size = (isize)yyjson_arr_size(list), n = 0;
+    Str *names;
+    yyjson_val *name;
+    size_t index, count;
+    *out = NULL;
+    *out_count = 0;
+    if (!yyjson_is_arr(list)) return CX_ERR_INVALID_ARG;
+    names = ARENA_ARRAY(&c->arena, Str, size > 0 ? size : 1);
+    if (!names) return CX_ERR_OOM;
+    yyjson_arr_foreach(list, index, count, name) {
+        if (n == max) break;
+        if (!yyjson_is_str(name)) return CX_ERR_INVALID_ARG;
+        TRY(str_copy(&c->arena, (Str){(const u8 *)yyjson_get_str(name), (isize)yyjson_get_len(name)},
+                     &names[n]));
+        n++;
+    }
+    *out = names;
+    *out_count = n;
+    return CX_OK;
 }
 
 // The server's answer to the greeting: what it can do.
@@ -537,6 +672,8 @@ static void on_initialized(LspClient *c, yyjson_val *result) {
                        yyjson_get_bool(yyjson_obj_get(capabilities, "documentHighlightProvider"));
     c->can_hover = yyjson_is_obj(yyjson_obj_get(capabilities, "hoverProvider")) ||
                    yyjson_get_bool(yyjson_obj_get(capabilities, "hoverProvider"));
+    c->can_inlay_hint = yyjson_is_obj(yyjson_obj_get(capabilities, "inlayHintProvider")) ||
+                        yyjson_get_bool(yyjson_obj_get(capabilities, "inlayHintProvider"));
     symbols = yyjson_obj_get(capabilities, "documentSymbolProvider");
     c->can_document_symbols = yyjson_is_obj(symbols) || yyjson_get_bool(symbols);
     symbols = yyjson_obj_get(capabilities, "workspaceSymbolProvider");
@@ -582,6 +719,58 @@ static void on_initialized(LspClient *c, yyjson_val *result) {
         yyjson_val *action = yyjson_obj_get(capabilities, "codeActionProvider");
         c->can_code_action = yyjson_is_obj(action) || yyjson_get_bool(action);
         c->can_resolve_code_action = yyjson_get_bool(yyjson_obj_get(action, "resolveProvider"));
+    }
+    c->commands_len = 0;
+    yyjson_arr_foreach(yyjson_obj_get(yyjson_obj_get(capabilities, "executeCommandProvider"),
+                                      "commands"),
+                       index, max, trigger) {
+        size_t len = yyjson_get_len(trigger);
+        if (yyjson_is_str(trigger) && len > 0 &&
+            c->commands_len + (isize)len + 1 <= LSP_COMMANDS_BYTES) {
+            memcpy(c->commands + c->commands_len, yyjson_get_str(trigger), len);
+            c->commands_len += (isize)len;
+            c->commands[c->commands_len++] = 0;
+        }
+    }
+    {
+        yyjson_val *pull = yyjson_obj_get(capabilities, "diagnosticProvider");
+        c->can_pull_diagnostics = yyjson_is_obj(pull) || yyjson_get_bool(pull);
+    }
+    c->can_workspace_diagnostics = yyjson_get_bool(
+        yyjson_obj_get(yyjson_obj_get(capabilities, "diagnosticProvider"), "workspaceDiagnostics"));
+    // Semantic tokens of whole documents only (not of a range), with a legend
+    // that can be read; without one they would mean nothing.
+    {
+        yyjson_val *tokens = yyjson_obj_get(capabilities, "semanticTokensProvider");
+        yyjson_val *full = yyjson_obj_get(tokens, "full");
+        yyjson_val *legend = yyjson_obj_get(tokens, "legend");
+        yyjson_val *types = yyjson_obj_get(legend, "tokenTypes");
+        Status read = CX_OK;
+        c->can_tokens = yyjson_is_obj(full) || yyjson_get_bool(full);
+        if (c->can_tokens) {
+            read = legend_names(c, types, (isize)yyjson_arr_size(types), &c->token_types,
+                                &c->token_type_count);
+        }
+        if (c->can_tokens && read == CX_OK) {
+            read = legend_names(c, yyjson_obj_get(legend, "tokenModifiers"), TOKEN_MODIFIERS_MAX,
+                                &c->token_modifiers, &c->token_modifier_count);
+        }
+        if (read != CX_OK) {
+            log_write(c->events.log, LOG_WARN, "%s: its semantic tokens are not used: %s",
+                      c->name, read == CX_ERR_INVALID_ARG ? "its legend cannot be read"
+                                                          : status_name(read));
+            c->can_tokens = false;
+        }
+        c->can_tokens_delta = c->can_tokens && yyjson_get_bool(yyjson_obj_get(full, "delta"));
+    }
+    c->can_call_hierarchy =
+        yyjson_is_obj(yyjson_obj_get(capabilities, "callHierarchyProvider")) ||
+        yyjson_get_bool(yyjson_obj_get(capabilities, "callHierarchyProvider"));
+    // Code lenses are offered by options only.
+    {
+        yyjson_val *lens = yyjson_obj_get(capabilities, "codeLensProvider");
+        c->can_code_lens = yyjson_is_obj(lens);
+        c->can_resolve_code_lens = yyjson_get_bool(yyjson_obj_get(lens, "resolveProvider"));
     }
 
     if (begin(c, "initialized", 0, &out) != CX_OK || send_doc(c, out.doc) != CX_OK) {
@@ -655,6 +844,57 @@ static void answer_highlights(LspClient *c, LspPending p, yyjson_val *result) {
         if (yyjson_is_obj(range)) items[count++] = range_from_json(range);
     }
     p.ranges(p.user, CX_OK, items, count, (Str){0});
+}
+
+// The answer to a question about inlay hints: a list of InlayHints, or null
+// for none. A label is a string or a list of parts, each with its `value`,
+// which are joined in the incoming arena. A hint without a position or a
+// label that can be read is passed over.
+static void answer_inlay_hints(LspClient *c, LspPending p, yyjson_val *result) {
+    isize cap = (isize)yyjson_arr_size(result), count = 0;
+    LspInlayHint *items = ARENA_ARRAY(&c->incoming, LspInlayHint, cap > 0 ? cap : 1);
+    yyjson_val *item;
+    size_t index, max;
+    if (!items) {
+        p.inlay_hints(p.user, CX_ERR_OOM, NULL, 0, (Str){0});
+        return;
+    }
+    yyjson_arr_foreach(result, index, max, item) {
+        yyjson_val *position = yyjson_obj_get(item, "position");
+        yyjson_val *line = yyjson_obj_get(position, "line");
+        yyjson_val *character = yyjson_obj_get(position, "character");
+        yyjson_val *label = yyjson_obj_get(item, "label"), *part;
+        LspInlayHint hint = {0};
+        size_t k, parts;
+        if (!yyjson_is_int(line) || !yyjson_is_int(character) || yyjson_get_sint(line) < 0 ||
+            yyjson_get_sint(character) < 0) {
+            continue;
+        }
+        hint.position.line = (isize)yyjson_get_sint(line);
+        hint.position.character = (isize)yyjson_get_sint(character);
+        if (yyjson_is_str(label)) {
+            hint.label = (Str){(const u8 *)yyjson_get_str(label), (isize)yyjson_get_len(label)};
+        } else if (yyjson_is_arr(label)) {
+            StrBuf joined;
+            Status st = CX_OK;
+            strbuf_init(&joined, &c->incoming);
+            yyjson_arr_foreach(label, k, parts, part) {
+                if (st == CX_OK) st = strbuf_append(&joined, json_str(part, "value"));
+            }
+            if (st != CX_OK) {
+                p.inlay_hints(p.user, st, NULL, 0, (Str){0});
+                return;
+            }
+            hint.label = strbuf_str(&joined);
+        } else {
+            continue;
+        }
+        hint.kind = (i32)yyjson_get_sint(yyjson_obj_get(item, "kind"));
+        hint.padding_left = yyjson_get_bool(yyjson_obj_get(item, "paddingLeft"));
+        hint.padding_right = yyjson_get_bool(yyjson_obj_get(item, "paddingRight"));
+        items[count++] = hint;
+    }
+    p.inlay_hints(p.user, CX_OK, items, count, (Str){0});
 }
 
 // A list of TextEdits, or null for none, in `a`. CX_ERR_INVALID_ARG, with
@@ -1076,6 +1316,343 @@ static void answer_code_actions(LspClient *c, LspPending p, yyjson_val *result) 
     p.code_actions(p.user, st, items, count, (Str){0});
 }
 
+// A diagnostic's relatedInformation, a list of {location, message}, kept in
+// `a`: the first LSP_RELATED_MAX of them. Nothing if it is absent. A list
+// that is not one, or with an entry that has no place or message, is
+// CX_ERR_INVALID_ARG, and nothing is kept of it.
+static Status related_from_json(Arena *a, yyjson_val *list, const LspRelated **out,
+                                isize *out_count) {
+    LspRelated *items;
+    isize count = 0;
+    yyjson_val *item;
+    size_t index, max;
+    *out = NULL;
+    *out_count = 0;
+    if (!list) return CX_OK;
+    if (!yyjson_is_arr(list)) return CX_ERR_INVALID_ARG;
+    items = ARENA_ARRAY(a, LspRelated, LSP_RELATED_MAX);
+    if (!items) return CX_ERR_OOM;
+    yyjson_arr_foreach(list, index, max, item) {
+        if (count == LSP_RELATED_MAX) break;
+        items[count].message = json_str(item, "message");
+        if (!yyjson_is_obj(item) || !location_from_json(yyjson_obj_get(item, "location"),
+                                                        &items[count].location)) {
+            return CX_ERR_INVALID_ARG;
+        }
+        count++;
+    }
+    *out = items;
+    *out_count = count;
+    return CX_OK;
+}
+
+// A list of Diagnostics, as a report on a document holds them, read into the
+// incoming arena. One with no range is passed over; so is related
+// information that cannot be read, and the diagnostic kept.
+static Status diagnostics_from_json(LspClient *c, yyjson_val *list, LspDiagnostic **out,
+                                    isize *out_count) {
+    isize cap = (isize)yyjson_arr_size(list), count = 0;
+    LspDiagnostic *items = ARENA_ARRAY(&c->incoming, LspDiagnostic, cap > 0 ? cap : 1);
+    yyjson_val *item;
+    size_t index, max;
+    *out = NULL;
+    *out_count = 0;
+    if (!items) return CX_ERR_OOM;
+    yyjson_arr_foreach(list, index, max, item) {
+        yyjson_val *range = yyjson_obj_get(item, "range");
+        yyjson_val *severity = yyjson_obj_get(item, "severity");
+        yyjson_val *code = yyjson_obj_get(item, "code");
+        yyjson_val *data = yyjson_obj_get(item, "data");
+        yyjson_val *tag, *tags = yyjson_obj_get(item, "tags");
+        size_t tag_index, tag_max;
+        i64 level = yyjson_is_int(severity) ? yyjson_get_sint(severity) : 0;
+        Status dropped;
+        if (!yyjson_is_obj(range)) continue;
+        items[count].code = json_str(item, "code");
+        items[count].code_number = yyjson_is_int(code);
+        if (yyjson_is_int(code)) {
+            // A number is kept as its digits.
+            u8 digits[NUMBER_FORMAT_MAX];
+            isize n = number_format_i64(yyjson_get_sint(code), digits);
+            if (str_copy(&c->incoming, (Str){digits, n}, &items[count].code) != CX_OK) {
+                items[count].code = (Str){0};
+            }
+        }
+        items[count].data = (Str){0};
+        if (data) {
+            yyjson_alc alc = lsp_json_alc(&c->incoming);
+            size_t len = 0;
+            char *text = yyjson_val_write_opts(data, 0, &alc, &len, NULL);
+            if (!text) return CX_ERR_OOM;
+            items[count].data = (Str){(const u8 *)text, (isize)len};
+        }
+        items[count].unnecessary = items[count].deprecated = false;
+        yyjson_arr_foreach(tags, tag_index, tag_max, tag) {
+            if (yyjson_is_int(tag) && yyjson_get_sint(tag) == 1) items[count].unnecessary = true;
+            if (yyjson_is_int(tag) && yyjson_get_sint(tag) == 2) items[count].deprecated = true;
+        }
+        // A list that cannot be read is left empty, and the report is kept.
+        dropped = related_from_json(&c->incoming, yyjson_obj_get(item, "relatedInformation"),
+                                    &items[count].related, &items[count].related_count);
+        (void)dropped;
+        items[count].range = range_from_json(range);
+        // A diagnostic with no severity is for the client to weigh: an error.
+        items[count].severity =
+            level >= LSP_ERROR && level <= LSP_HINT ? (LspSeverity)level : LSP_ERROR;
+        items[count].message = json_str(item, "message");
+        items[count].source = json_str(item, "source");
+        count++;
+    }
+    *out = items;
+    *out_count = count;
+    return CX_OK;
+}
+
+// The answer to a question about what is wrong across the project: a report
+// whose `items` are each a whole report on a document ("kind": "full") or one
+// that says nothing has changed, which is passed over, as is one that names no
+// document. CX_ERR_INVALID_ARG if there is no list of them.
+static void answer_workspace_diagnostics(LspClient *c, LspPending p, yyjson_val *result) {
+    yyjson_val *list = yyjson_obj_get(result, "items"), *item;
+    isize cap = (isize)yyjson_arr_size(list), count = 0;
+    LspDocumentDiagnostics *documents =
+        ARENA_ARRAY(&c->incoming, LspDocumentDiagnostics, cap > 0 ? cap : 1);
+    size_t index, max;
+    Status st = !yyjson_is_arr(list) ? CX_ERR_INVALID_ARG : documents ? CX_OK : CX_ERR_OOM;
+    yyjson_arr_foreach(list, index, max, item) {
+        LspDiagnostic *items;
+        Str uri = json_str(item, "uri");
+        if (st != CX_OK || uri.len == 0 || !str_eq(json_str(item, "kind"), S("full"))) continue;
+        st = diagnostics_from_json(c, yyjson_obj_get(item, "items"), &items,
+                                   &documents[count].count);
+        documents[count].uri = uri;
+        documents[count++].items = items;
+    }
+    if (st != CX_OK) count = 0;
+    p.workspace_diagnostics(p.user, st, documents, count,
+                            st == CX_ERR_INVALID_ARG ? S("the answer cannot be read") : (Str){0});
+}
+
+// The answer to a question about what is wrong with one document: a report
+// that is whole ("full") or says nothing has changed ("unchanged"), with, for
+// a server that knows of others, whole reports on those under
+// `relatedDocuments`, by their names. CX_ERR_INVALID_ARG if it is neither.
+static void answer_diagnostic(LspClient *c, LspPending p, yyjson_val *result) {
+    Str kind = json_str(result, "kind");
+    Str result_id = json_str(result, "resultId");
+    yyjson_val *related = yyjson_obj_get(result, "relatedDocuments"), *key, *report;
+    LspDocumentDiagnostics *documents = NULL;
+    LspDiagnostic *items = NULL;
+    isize count = 0, document_count = 0;
+    bool unchanged = str_eq(kind, S("unchanged"));
+    Status st = unchanged || str_eq(kind, S("full")) ? CX_OK : CX_ERR_INVALID_ARG;
+    yyjson_obj_iter iter;
+
+    if (st == CX_OK && !unchanged) {
+        st = diagnostics_from_json(c, yyjson_obj_get(result, "items"), &items, &count);
+    }
+    if (st == CX_OK && yyjson_is_obj(related)) {
+        isize room = (isize)yyjson_obj_size(related);
+        documents = ARENA_ARRAY(&c->incoming, LspDocumentDiagnostics, room > 0 ? room : 1);
+        if (!documents) st = CX_ERR_OOM;
+    }
+    iter = yyjson_obj_iter_with(related);
+    while (st == CX_OK && yyjson_is_obj(related) && (key = yyjson_obj_iter_next(&iter))) {
+        LspDiagnostic *listed;
+        report = yyjson_obj_iter_get_val(key);
+        if (!str_eq(json_str(report, "kind"), S("full"))) continue;
+        st = diagnostics_from_json(c, yyjson_obj_get(report, "items"), &listed,
+                                   &documents[document_count].count);
+        documents[document_count].uri = (Str){(const u8 *)yyjson_get_str(key),
+                                              (isize)yyjson_get_len(key)};
+        documents[document_count++].items = listed;
+    }
+    if (st != CX_OK) {
+        items = NULL;
+        count = 0;
+        document_count = 0;
+    }
+    p.diagnostic_report(p.user, st, unchanged, st == CX_OK ? result_id : (Str){0}, items, count,
+                        documents, document_count,
+                        st == CX_ERR_INVALID_ARG ? S("the answer cannot be read") : (Str){0});
+}
+
+// The numbers of `list`, each a whole number of 32 bits, in the incoming
+// arena. CX_ERR_INVALID_ARG if it is not a list of such numbers.
+static Status token_numbers(LspClient *c, yyjson_val *list, const u32 **out, isize *out_count) {
+    isize size = (isize)yyjson_arr_size(list), n = 0;
+    u32 *numbers = ARENA_ARRAY(&c->incoming, u32, size > 0 ? size : 1);
+    yyjson_val *number;
+    size_t index, max;
+    *out = NULL;
+    *out_count = 0;
+    if (!yyjson_is_arr(list)) return CX_ERR_INVALID_ARG;
+    if (!numbers) return CX_ERR_OOM;
+    yyjson_arr_foreach(list, index, max, number) {
+        if (!yyjson_is_uint(number) || yyjson_get_uint(number) > 0xFFFFFFFFu) {
+            return CX_ERR_INVALID_ARG;
+        }
+        numbers[n++] = (u32)yyjson_get_uint(number);
+    }
+    *out = numbers;
+    *out_count = n;
+    return CX_OK;
+}
+
+// The answer to a question about semantic tokens: all of them
+// (SemanticTokens), changes to an earlier answer (SemanticTokensDelta), or
+// null for none.
+static void answer_tokens(LspClient *c, LspPending p, yyjson_val *result) {
+    LspTokensAnswer answer = {0};
+    yyjson_val *edits = yyjson_obj_get(result, "edits"), *edit;
+    size_t index, max;
+    Status st = CX_OK;
+    answer.result_id = json_str(result, "resultId");
+    if (yyjson_is_arr(edits)) {
+        isize size = (isize)yyjson_arr_size(edits);
+        LspTokenEdit *items = ARENA_ARRAY(&c->incoming, LspTokenEdit, size > 0 ? size : 1);
+        answer.delta = true;
+        answer.edits = items;
+        if (!items) st = CX_ERR_OOM;
+        yyjson_arr_foreach(edits, index, max, edit) {
+            yyjson_val *start = yyjson_obj_get(edit, "start");
+            yyjson_val *deleted = yyjson_obj_get(edit, "deleteCount");
+            yyjson_val *data = yyjson_obj_get(edit, "data");
+            LspTokenEdit *e = items ? &items[answer.edit_count] : NULL;
+            if (st != CX_OK) break;
+            if (!yyjson_is_uint(start) || !yyjson_is_uint(deleted) ||
+                yyjson_get_uint(start) > 0xFFFFFFFFu || yyjson_get_uint(deleted) > 0xFFFFFFFFu) {
+                st = CX_ERR_INVALID_ARG;
+                break;
+            }
+            *e = (LspTokenEdit){(isize)yyjson_get_uint(start), (isize)yyjson_get_uint(deleted),
+                                NULL, 0};
+            if (data) st = token_numbers(c, data, &e->data, &e->count);
+            answer.edit_count++;
+        }
+    } else if (!yyjson_is_null(result)) {
+        st = token_numbers(c, yyjson_obj_get(result, "data"), &answer.data, &answer.count);
+    }
+    p.tokens(p.user, st, st == CX_OK ? &answer : NULL,
+             st == CX_ERR_INVALID_ARG ? S("the answer cannot be read") : (Str){0});
+}
+
+// One CallHierarchyItem, read into the incoming arena. CX_ERR_INVALID_ARG if
+// it has no name or no document.
+static Status call_item_from_json(LspClient *c, yyjson_val *value, LspCallItem *out) {
+    yyjson_alc alc = lsp_json_alc(&c->incoming);
+    size_t len = 0;
+    char *json;
+    *out = (LspCallItem){0};
+    out->name = json_str(value, "name");
+    out->uri = json_str(value, "uri");
+    if (out->name.len == 0 || out->uri.len == 0) return CX_ERR_INVALID_ARG;
+    out->kind = (i32)yyjson_get_sint(yyjson_obj_get(value, "kind"));
+    out->detail = json_str(value, "detail");
+    out->range = range_from_json(yyjson_obj_get(value, "range"));
+    out->selection = range_from_json(yyjson_obj_get(value, "selectionRange"));
+    json = yyjson_val_write_opts(value, 0, &alc, &len, NULL);
+    if (!json) return CX_ERR_OOM;
+    out->json = (Str){(const u8 *)json, (isize)len};
+    return CX_OK;
+}
+
+// The answer to a question about calls: a list, or null for none. Of the
+// item at a place, CallHierarchyItems; of calls, each the item that calls
+// ("from") or is called ("to") with the places of the calls ("fromRanges").
+static void answer_calls(LspClient *c, LspPending p, yyjson_val *result) {
+    isize size = (isize)yyjson_arr_size(result), count = 0;
+    LspCall *items = ARENA_ARRAY(&c->incoming, LspCall, size > 0 ? size : 1);
+    const char *key = p.kind == PENDING_INCOMING_CALLS   ? "from"
+                      : p.kind == PENDING_OUTGOING_CALLS ? "to"
+                                                         : NULL;
+    yyjson_val *value;
+    size_t index, max;
+    Status st = items ? CX_OK : CX_ERR_OOM;
+    yyjson_arr_foreach(result, index, max, value) {
+        yyjson_val *ranges = yyjson_obj_get(value, "fromRanges"), *range;
+        LspRange *places;
+        size_t k, places_max;
+        isize n = 0;
+        Status one = st == CX_OK ? call_item_from_json(c, key ? yyjson_obj_get(value, key) : value,
+                                                       &items[count].item)
+                                 : st;
+        if (one == CX_ERR_INVALID_ARG) continue;
+        st = one;
+        if (st != CX_OK) continue;
+        places = ARENA_ARRAY(&c->incoming, LspRange, yyjson_arr_size(ranges) + 1);
+        if (!places) {
+            st = CX_ERR_OOM;
+            continue;
+        }
+        yyjson_arr_foreach(ranges, k, places_max, range) {
+            if (yyjson_is_obj(range)) places[n++] = range_from_json(range);
+        }
+        items[count].ranges = places;
+        items[count++].range_count = n;
+    }
+    if (st != CX_OK) count = 0;
+    p.calls(p.user, st, items, count, (Str){0});
+}
+
+// One CodeLens, read into the incoming arena. CX_ERR_INVALID_ARG if its
+// range's start is not two whole numbers of 0 or more, or it has a command
+// without a title.
+static Status code_lens_from_json(LspClient *c, yyjson_val *value, LspCodeLens *out) {
+    yyjson_alc alc = lsp_json_alc(&c->incoming);
+    yyjson_val *range = yyjson_obj_get(value, "range");
+    yyjson_val *start = yyjson_obj_get(range, "start");
+    yyjson_val *line = yyjson_obj_get(start, "line");
+    yyjson_val *character = yyjson_obj_get(start, "character");
+    yyjson_val *command = yyjson_obj_get(value, "command");
+    size_t len = 0;
+    char *json;
+    *out = (LspCodeLens){0};
+    if (!yyjson_is_int(line) || !yyjson_is_int(character) || yyjson_get_sint(line) < 0 ||
+        yyjson_get_sint(character) < 0) {
+        return CX_ERR_INVALID_ARG;
+    }
+    out->range = range_from_json(range);
+    out->has_command = yyjson_is_obj(command);
+    out->title = json_str(command, "title");
+    if (out->has_command && out->title.len == 0) return CX_ERR_INVALID_ARG;
+    json = yyjson_val_write_opts(value, 0, &alc, &len, NULL);
+    if (!json) return CX_ERR_OOM;
+    out->json = (Str){(const u8 *)json, (isize)len};
+    return CX_OK;
+}
+
+// The answer to a question about code lenses: a list, or null for none; to
+// codeLens/resolve, the one lens, which must now have a command.
+static void answer_code_lenses(LspClient *c, LspPending p, yyjson_val *result) {
+    isize size = (isize)yyjson_arr_size(result), count = 0;
+    LspCodeLens *items;
+    yyjson_val *value;
+    size_t index, max;
+    Status st = CX_OK;
+    if (p.kind == PENDING_CODE_LENS_RESOLVE) {
+        LspCodeLens lens;
+        st = code_lens_from_json(c, result, &lens);
+        if (st == CX_OK && !lens.has_command) st = CX_ERR_INVALID_ARG;
+        p.code_lenses(p.user, st, st == CX_OK ? &lens : NULL, st == CX_OK ? 1 : 0,
+                      st == CX_ERR_INVALID_ARG ? S("the lens it gave back has no command")
+                                               : (Str){0});
+        return;
+    }
+    items = ARENA_ARRAY(&c->incoming, LspCodeLens, size > 0 ? size : 1);
+    if (!items) st = CX_ERR_OOM;
+    yyjson_arr_foreach(result, index, max, value) {
+        Status one = st == CX_OK ? code_lens_from_json(c, value, &items[count]) : st;
+        if (one == CX_OK) {
+            count++;
+        } else if (one != CX_ERR_INVALID_ARG) {
+            st = one;
+        }
+    }
+    if (st != CX_OK) count = 0;
+    p.code_lenses(p.user, st, items, count, (Str){0});
+}
+
 static void on_response(LspClient *c, yyjson_val *message) {
     yyjson_val *id = yyjson_obj_get(message, "id");
     yyjson_val *result = yyjson_obj_get(message, "result");
@@ -1190,58 +1767,77 @@ static void on_response(LspClient *c, yyjson_val *message) {
         }
         break;
     case PENDING_EXECUTE: p.done(p.user, error ? CX_ERR_IO : CX_OK, error_text); break;
-    default: break; // an answer to nothing: passed over
+    case PENDING_INLAY_HINTS:
+        if (error) {
+            p.inlay_hints(p.user, CX_ERR_IO, NULL, 0, error_text);
+        } else {
+            answer_inlay_hints(c, p, result);
+        }
+        break;
+    case PENDING_WORKSPACE_DIAGNOSTICS:
+        if (error) {
+            p.workspace_diagnostics(p.user, CX_ERR_IO, NULL, 0, error_text);
+        } else {
+            answer_workspace_diagnostics(c, p, result);
+        }
+        break;
+    case PENDING_DIAGNOSTIC:
+        if (error) {
+            // ServerCancelled (-32802), with `retriggerRequest`: the server
+            // could not answer now and wants to be asked again.
+            bool retrigger = yyjson_get_sint(yyjson_obj_get(error, "code")) == -32802 &&
+                             yyjson_get_bool(yyjson_obj_get(yyjson_obj_get(error, "data"),
+                                                            "retriggerRequest"));
+            p.diagnostic_report(p.user, retrigger ? CX_ERR_RETRY : CX_ERR_IO, false, (Str){0}, NULL,
+                                0, NULL, 0, error_text);
+        } else {
+            answer_diagnostic(c, p, result);
+        }
+        break;
+    case PENDING_TOKENS:
+        if (error) {
+            p.tokens(p.user, CX_ERR_IO, NULL, error_text);
+        } else {
+            answer_tokens(c, p, result);
+        }
+        break;
+    case PENDING_PREPARE_CALLS:
+    case PENDING_INCOMING_CALLS:
+    case PENDING_OUTGOING_CALLS:
+        if (error) {
+            p.calls(p.user, CX_ERR_IO, NULL, 0, error_text);
+        } else {
+            answer_calls(c, p, result);
+        }
+        break;
+    case PENDING_CODE_LENS:
+    case PENDING_CODE_LENS_RESOLVE:
+        if (error) {
+            p.code_lenses(p.user, CX_ERR_IO, NULL, 0, error_text);
+        } else {
+            answer_code_lenses(c, p, result);
+        }
+        break;
+    default: // an answer to nothing (given up on, or never asked): passed over
+        log_write(c->events.log, LOG_DEBUG, "%s answered question %lld, which nothing waits for",
+                  c->name, (long long)yyjson_get_sint(id));
+        break;
     }
 }
 
 static void on_diagnostics(LspClient *c, yyjson_val *params) {
     Str uri = json_str(params, "uri");
-    yyjson_val *list = yyjson_obj_get(params, "diagnostics"), *item;
-    isize cap = (isize)yyjson_arr_size(list), count = 0;
     yyjson_val *version = yyjson_obj_get(params, "version");
     LspDiagnostic *items;
-    size_t index, max;
+    isize count;
+    Status st;
 
     if (!c->events.diagnostics || uri.len == 0) return;
-    items = ARENA_ARRAY(&c->incoming, LspDiagnostic, cap > 0 ? cap : 1);
-    if (!items) return;
-    yyjson_arr_foreach(list, index, max, item) {
-        yyjson_val *range = yyjson_obj_get(item, "range");
-        yyjson_val *severity = yyjson_obj_get(item, "severity");
-        yyjson_val *code = yyjson_obj_get(item, "code");
-        yyjson_val *data = yyjson_obj_get(item, "data");
-        yyjson_val *tag, *tags = yyjson_obj_get(item, "tags");
-        size_t tag_index, tag_max;
-        i64 level = yyjson_is_int(severity) ? yyjson_get_sint(severity) : 0;
-        if (!yyjson_is_obj(range)) continue;
-        items[count].code = json_str(item, "code");
-        items[count].code_number = yyjson_is_int(code);
-        if (yyjson_is_int(code)) {
-            // A number is kept as its digits.
-            char *digits = arena_push(&c->incoming, 24, 1);
-            int n = digits ? snprintf(digits, 24, "%lld", (long long)yyjson_get_sint(code)) : 0;
-            if (n > 0) items[count].code = (Str){(const u8 *)digits, n};
-        }
-        items[count].data = (Str){0};
-        if (data) {
-            yyjson_alc alc = lsp_json_alc(&c->incoming);
-            size_t len = 0;
-            char *text = yyjson_val_write_opts(data, 0, &alc, &len, NULL);
-            if (!text) return;
-            items[count].data = (Str){(const u8 *)text, (isize)len};
-        }
-        items[count].unnecessary = items[count].deprecated = false;
-        yyjson_arr_foreach(tags, tag_index, tag_max, tag) {
-            if (yyjson_is_int(tag) && yyjson_get_sint(tag) == 1) items[count].unnecessary = true;
-            if (yyjson_is_int(tag) && yyjson_get_sint(tag) == 2) items[count].deprecated = true;
-        }
-        items[count].range = range_from_json(range);
-        // A diagnostic with no severity is for the client to weigh: an error.
-        items[count].severity =
-            level >= LSP_ERROR && level <= LSP_HINT ? (LspSeverity)level : LSP_ERROR;
-        items[count].message = json_str(item, "message");
-        items[count].source = json_str(item, "source");
-        count++;
+    st = diagnostics_from_json(c, yyjson_obj_get(params, "diagnostics"), &items, &count);
+    if (st != CX_OK) {
+        log_write(c->events.log, LOG_ERROR, "diagnostics from %s were dropped: %s", c->name,
+                  status_name(st));
+        return;
     }
     c->events.diagnostics(c->events.user, c, uri,
                           yyjson_is_int(version) ? yyjson_get_sint(version) : LSP_VERSION_UNKNOWN,
@@ -1290,6 +1886,15 @@ static void on_request(LspClient *c, yyjson_val *message, Str method) {
         yyjson_mut_obj_add_bool(doc, result, "applied", st == CX_OK);
         if (st != CX_OK) yyjson_mut_obj_add_str(doc, result, "failureReason", why.msg);
         yyjson_mut_obj_add_val(doc, root, "result", result);
+    } else if (str_eq(method, S("workspace/diagnostic/refresh"))) {
+        if (c->events.diagnostics_refresh) c->events.diagnostics_refresh(c->events.user, c);
+        yyjson_mut_obj_add_null(doc, root, "result");
+    } else if (str_eq(method, S("workspace/semanticTokens/refresh"))) {
+        if (c->events.tokens_refresh) c->events.tokens_refresh(c->events.user, c);
+        yyjson_mut_obj_add_null(doc, root, "result");
+    } else if (str_eq(method, S("workspace/codeLens/refresh"))) {
+        if (c->events.lenses_refresh) c->events.lenses_refresh(c->events.user, c);
+        yyjson_mut_obj_add_null(doc, root, "result");
     } else if (str_eq(method, S("client/registerCapability")) ||
                str_eq(method, S("client/unregisterCapability")) ||
                str_eq(method, S("window/workDoneProgress/create"))) {
@@ -1297,6 +1902,8 @@ static void on_request(LspClient *c, yyjson_val *message, Str method) {
         yyjson_mut_obj_add_null(doc, root, "result");
     } else {
         yyjson_mut_val *error = yyjson_mut_obj(doc);
+        log_write(c->events.log, LOG_INFO, "%s asked for %.*s, which celix does not do", c->name,
+                  (int)method.len, (const char *)method.ptr);
         yyjson_mut_obj_add_sint(doc, error, "code", -32601); // "method not found"
         yyjson_mut_obj_add_str(doc, error, "message", "celix does not do this");
         yyjson_mut_obj_add_val(doc, root, "error", error);
@@ -1353,6 +1960,12 @@ static void on_progress(LspClient *c, yyjson_val *params) {
     } else if (!p) {
         return;
     } else if (str_eq(kind, S("end"))) {
+        c->progress_ended = *p;
+        c->progress_ended.message[0] = 0;
+        if (yyjson_is_str(message)) {
+            snprintf(c->progress_ended.message, sizeof c->progress_ended.message, "%s",
+                     yyjson_get_str(message));
+        }
         *p = (LspProgress){0};
     }
     if (p->active) {
@@ -1363,6 +1976,7 @@ static void on_progress(LspClient *c, yyjson_val *params) {
         p->stamp = ++c->progress_stamp;
     }
     if (c->events.progress) c->events.progress(c->events.user, c);
+    c->progress_ended = (LspProgress){0};
 }
 
 static void on_notification(LspClient *c, yyjson_val *message, Str method) {
@@ -1379,8 +1993,10 @@ static void on_notification(LspClient *c, yyjson_val *message, Str method) {
         // 1 is an error, 2 a warning; the rest is news.
         c->events.message(c->events.user, c, yyjson_get_sint(type) == 1,
                           json_str(params, "message"));
+    } else if (!str_eq(method, S("window/showMessage"))) {
+        log_write(c->events.log, LOG_DEBUG, "%s sent %.*s, which celix does not take", c->name,
+                  (int)method.len, (const char *)method.ptr);
     }
-    // Everything else (logs, progress) is not shown anywhere yet.
 }
 
 // One whole message from the server.
@@ -1396,7 +2012,11 @@ static void on_message(LspClient *c, Str body) {
     // message.
     arena_reset(&c->incoming);
     copy = arena_push_zero(&c->incoming, (usize)body.len + YYJSON_PADDING_SIZE, 1);
-    if (!copy) return;
+    if (!copy) {
+        log_write(c->events.log, LOG_ERROR, "a message of %lld bytes from %s was dropped: %s",
+                  (long long)body.len, c->name, status_name(CX_ERR_OOM));
+        return;
+    }
     memcpy(copy, body.ptr, (usize)body.len);
     doc = yyjson_read_opts(copy, (size_t)body.len, YYJSON_READ_INSITU, &alc, NULL);
     root = doc ? yyjson_doc_get_root(doc) : NULL;
@@ -1739,6 +2359,20 @@ Status lsp_document_highlight(LspClient *c, Str uri, LspPosition position, LspRa
         c, (LspPending){.id = id, .kind = PENDING_HIGHLIGHT, .ranges = fn, .user = user});
 }
 
+Status lsp_inlay_hints(LspClient *c, Str uri, LspRange range, LspInlayHintsFn fn, void *user) {
+    Outgoing out;
+    i64 id;
+    if (c->state != LSP_READY || !free_pending(c)) return CX_ERR_BUSY;
+    if (!c->can_inlay_hint) return CX_ERR_UNSUPPORTED;
+    id = ++c->next_id;
+    TRY(begin(c, "textDocument/inlayHint", id, &out));
+    add_document(&out, out.params, "textDocument", uri);
+    yyjson_mut_obj_add_val(out.doc, out.params, "range", range_json(&out, range));
+    TRY(send_doc(c, out.doc));
+    return remember(
+        c, (LspPending){.id = id, .kind = PENDING_INLAY_HINTS, .inlay_hints = fn, .user = user});
+}
+
 Status lsp_prepare_rename(LspClient *c, Str uri, LspPosition position, LspPrepareRenameFn fn,
                           void *user) {
     Outgoing out;
@@ -1848,6 +2482,126 @@ Status lsp_workspace_symbols(LspClient *c, Str query, LspSymbolsFn fn, void *use
     TRY(send_doc(c, out.doc));
     return remember(c,
                     (LspPending){.id = id, .kind = PENDING_SYMBOLS, .symbols = fn, .user = user});
+}
+
+Status lsp_workspace_diagnostics(LspClient *c, LspWorkspaceDiagnosticsFn fn, void *user) {
+    Outgoing out;
+    i64 id;
+    if (c->state != LSP_READY || !free_pending(c)) return CX_ERR_BUSY;
+    if (!c->can_workspace_diagnostics) return CX_ERR_UNSUPPORTED;
+    id = ++c->next_id;
+    TRY(begin(c, "workspace/diagnostic", id, &out));
+    yyjson_mut_obj_add_val(out.doc, out.params, "previousResultIds", yyjson_mut_arr(out.doc));
+    TRY(send_doc(c, out.doc));
+    return remember(c, (LspPending){.id = id,
+                                    .kind = PENDING_WORKSPACE_DIAGNOSTICS,
+                                    .workspace_diagnostics = fn,
+                                    .user = user});
+}
+
+Status lsp_diagnostic(LspClient *c, Str uri, Str previous, LspDiagnosticReportFn fn, void *user) {
+    Outgoing out;
+    i64 id;
+    if (c->state != LSP_READY || !free_pending(c)) return CX_ERR_BUSY;
+    if (!c->can_pull_diagnostics) return CX_ERR_UNSUPPORTED;
+    id = ++c->next_id;
+    TRY(begin(c, "textDocument/diagnostic", id, &out));
+    add_document(&out, out.params, "textDocument", uri);
+    if (previous.len > 0) {
+        yyjson_mut_obj_add_strn(out.doc, out.params, "previousResultId", (const char *)previous.ptr,
+                                (size_t)previous.len);
+    }
+    TRY(send_doc(c, out.doc));
+    return remember(c, (LspPending){.id = id,
+                                    .kind = PENDING_DIAGNOSTIC,
+                                    .diagnostic_report = fn,
+                                    .user = user});
+}
+
+Status lsp_semantic_tokens(LspClient *c, Str uri, Str previous, LspTokensFn fn, void *user) {
+    bool delta = previous.len > 0 && c->can_tokens_delta;
+    Outgoing out;
+    i64 id;
+    if (c->state != LSP_READY || !free_pending(c)) return CX_ERR_BUSY;
+    if (!c->can_tokens) return CX_ERR_UNSUPPORTED;
+    id = ++c->next_id;
+    TRY(begin(c,
+              delta ? "textDocument/semanticTokens/full/delta" : "textDocument/semanticTokens/full",
+              id, &out));
+    add_document(&out, out.params, "textDocument", uri);
+    if (delta) {
+        yyjson_mut_obj_add_strn(out.doc, out.params, "previousResultId", (const char *)previous.ptr,
+                                (size_t)previous.len);
+    }
+    TRY(send_doc(c, out.doc));
+    return remember(c, (LspPending){.id = id, .kind = PENDING_TOKENS, .tokens = fn, .user = user});
+}
+
+Status lsp_prepare_calls(LspClient *c, Str uri, LspPosition position, LspCallsFn fn, void *user) {
+    Outgoing out;
+    i64 id;
+    if (c->state != LSP_READY || !free_pending(c)) return CX_ERR_BUSY;
+    if (!c->can_call_hierarchy) return CX_ERR_UNSUPPORTED;
+    id = ++c->next_id;
+    TRY(begin(c, "textDocument/prepareCallHierarchy", id, &out));
+    add_document(&out, out.params, "textDocument", uri);
+    yyjson_mut_obj_add_val(out.doc, out.params, "position", position_json(&out, position));
+    TRY(send_doc(c, out.doc));
+    return remember(
+        c, (LspPending){.id = id, .kind = PENDING_PREPARE_CALLS, .calls = fn, .user = user});
+}
+
+Status lsp_calls(LspClient *c, Str item, bool incoming, LspCallsFn fn, void *user) {
+    yyjson_alc alc = lsp_json_alc(&c->message);
+    yyjson_doc *doc;
+    Outgoing out;
+    char *copy;
+    i64 id;
+    if (c->state != LSP_READY || !free_pending(c)) return CX_ERR_BUSY;
+    if (!c->can_call_hierarchy) return CX_ERR_UNSUPPORTED;
+    id = ++c->next_id;
+    TRY(begin(c, incoming ? "callHierarchy/incomingCalls" : "callHierarchy/outgoingCalls", id,
+              &out));
+    TRY(str_to_cstr(&c->message, item, &copy));
+    doc = yyjson_read_opts(copy, (size_t)item.len, 0, &alc, NULL);
+    if (!doc) return CX_ERR_INVALID_ARG;
+    if (!yyjson_mut_obj_add_val(out.doc, out.params, "item",
+                                yyjson_val_mut_copy(out.doc, yyjson_doc_get_root(doc)))) {
+        return CX_ERR_OOM;
+    }
+    TRY(send_doc(c, out.doc));
+    return remember(c, (LspPending){.id = id,
+                                    .kind = incoming ? PENDING_INCOMING_CALLS
+                                                     : PENDING_OUTGOING_CALLS,
+                                    .calls = fn,
+                                    .user = user});
+}
+
+Status lsp_code_lenses(LspClient *c, Str uri, LspCodeLensFn fn, void *user) {
+    Outgoing out;
+    i64 id;
+    if (c->state != LSP_READY || !free_pending(c)) return CX_ERR_BUSY;
+    if (!c->can_code_lens) return CX_ERR_UNSUPPORTED;
+    id = ++c->next_id;
+    TRY(begin(c, "textDocument/codeLens", id, &out));
+    add_document(&out, out.params, "textDocument", uri);
+    TRY(send_doc(c, out.doc));
+    return remember(
+        c, (LspPending){.id = id, .kind = PENDING_CODE_LENS, .code_lenses = fn, .user = user});
+}
+
+Status lsp_code_lens_resolve(LspClient *c, Str lens, LspCodeLensFn fn, void *user) {
+    Outgoing out;
+    i64 id;
+    if (c->state != LSP_READY || !free_pending(c)) return CX_ERR_BUSY;
+    if (!c->can_resolve_code_lens) return CX_ERR_UNSUPPORTED;
+    id = ++c->next_id;
+    TRY(begin_with_params(c, "codeLens/resolve", id, lens, &out));
+    TRY(send_doc(c, out.doc));
+    return remember(c, (LspPending){.id = id,
+                                    .kind = PENDING_CODE_LENS_RESOLVE,
+                                    .code_lenses = fn,
+                                    .user = user});
 }
 
 void lsp_cancel(LspClient *c, const void *user) {
@@ -1994,6 +2748,36 @@ Status lsp_execute_command(LspClient *c, Str action, LspDoneFn fn, void *user) {
                            yyjson_val_mut_copy(out.doc, yyjson_obj_get(command, "command")));
     if (arguments && !yyjson_mut_obj_add_val(out.doc, out.params, "arguments",
                                              yyjson_val_mut_copy(out.doc, arguments))) {
+        return CX_ERR_OOM;
+    }
+    TRY(send_doc(c, out.doc));
+    return remember(c, (LspPending){.id = id, .kind = PENDING_EXECUTE, .done = fn, .user = user});
+}
+
+Status lsp_workspace_command(LspClient *c, Str name, Str arguments, LspDoneFn fn, void *user) {
+    yyjson_alc alc = lsp_json_alc(&c->message);
+    yyjson_doc *doc = NULL;
+    Outgoing out;
+    char *copy;
+    isize at;
+    bool listed = false;
+    i64 id;
+    for (at = 0; at < c->commands_len && !listed; at += (isize)strlen(c->commands + at) + 1) {
+        listed = str_eq(str_from_cstr(c->commands + at), name);
+    }
+    if (!listed) return CX_ERR_UNSUPPORTED;
+    if (c->state != LSP_READY || !free_pending(c)) return CX_ERR_BUSY;
+    id = ++c->next_id;
+    TRY(begin(c, "workspace/executeCommand", id, &out));
+    if (arguments.len > 0) {
+        TRY(str_to_cstr(&c->message, arguments, &copy));
+        doc = yyjson_read_opts(copy, (size_t)arguments.len, 0, &alc, NULL);
+        if (!doc || !yyjson_is_arr(yyjson_doc_get_root(doc))) return CX_ERR_INVALID_ARG;
+    }
+    if (!yyjson_mut_obj_add_strncpy(out.doc, out.params, "command", (const char *)name.ptr,
+                                    (size_t)name.len) ||
+        (doc && !yyjson_mut_obj_add_val(out.doc, out.params, "arguments",
+                                        yyjson_val_mut_copy(out.doc, yyjson_doc_get_root(doc))))) {
         return CX_ERR_OOM;
     }
     TRY(send_doc(c, out.doc));

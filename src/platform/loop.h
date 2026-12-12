@@ -52,7 +52,8 @@ MUST_CHECK Status loop_create(Arena *perm, Loop **out, Err *err);
 void loop_destroy(Loop *l);
 
 // Runs until loop_stop is called or there is nothing left to wait for
-// (no timer, no job, no child process, no input).
+// (no timer, no job, no child process, no input; a file watch does not
+// count).
 MUST_CHECK Status loop_run(Loop *l);
 // Waits for one thing to happen, runs its callbacks, and returns: for
 // code that must wait for something of its own to finish (jobs it has

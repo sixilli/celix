@@ -1,5 +1,6 @@
 #include "term/screen.h"
 
+#include "core/color.h"
 #include "core/input.h"
 #include "core/str.h"
 #include "platform/tty.h"
@@ -17,12 +18,15 @@ static bool contains(Str haystack, Str needle) {
 TermCaps term_caps_from_environment(Str colorterm, Str term, bool windows_terminal) {
     static const char *const TRUE_COLOR_NAMES[] = {"kitty",  "alacritty", "foot", "wezterm",
                                                    "ghostty", "rio",       "contour"};
-    TermCaps caps = {COLOR_LEVEL_256, false, false, COLOR_DEFAULT};
+    TermCaps caps = {COLOR_LEVEL_256, false, false, COLOR_DEFAULT, false, COLOR_DEFAULT};
     usize i;
     bool named_true = false;
     for (i = 0; i < ARRAY_COUNT(TRUE_COLOR_NAMES); i++) {
         if (contains(term, str_from_cstr(TRUE_COLOR_NAMES[i]))) named_true = true;
     }
+    // The terminals named draw styled and coloured underlines too, and so
+    // does Windows Terminal (from 1.19).
+    caps.styled_underline = named_true || windows_terminal;
     // COLORTERM is the convention terminals use to announce 24-bit colour.
     // Windows Terminal does not set it but has always supported it. The
     // named terminals are the ones that draw 24-bit colour but, over SSH,
@@ -122,6 +126,7 @@ Status screen_enter(Screen *s) {
     arena_reset(&s->out);
     strbuf_init(&out, &s->out);
     TRY(term_encode_enter(&s->caps, &s->modes, &out));
+    if (s->caps.colors != COLOR_LEVEL_NONE) TRY(term_encode_query_background(&out));
     TRY(send(s, &out));
     s->entered = true;
     s->shown_valid = false;
@@ -160,6 +165,13 @@ Status screen_query(Screen *s) {
 
 Status screen_take_reply(Screen *s, const InputEvent *reply) {
     StrBuf out;
+    Color reported;
+    if (reply->reply_final == ']') {
+        if (reply->reply_param[0] == 11 && color_parse_xterm(reply->text, &reported) == CX_OK) {
+            s->caps.reported_background = reported;
+        }
+        return CX_OK;
+    }
     if (!reply->reply_private) return CX_OK;
     switch (reply->reply_final) {
     case 'y':
@@ -174,6 +186,10 @@ Status screen_take_reply(Screen *s, const InputEvent *reply) {
     case 'u':
         if (s->caps.kitty_keyboard) return CX_OK;
         s->caps.kitty_keyboard = true;
+        // Every terminal known to have the kitty keyboard protocol draws
+        // styled underlines; what is on screen was sent without them.
+        if (!s->caps.styled_underline) s->shown_valid = false;
+        s->caps.styled_underline = true;
         if (!s->entered) return CX_OK;
         // What undoes it is in place before it is done: popping flags that
         // were never pushed does nothing.

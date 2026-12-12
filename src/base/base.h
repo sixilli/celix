@@ -65,10 +65,18 @@ typedef size_t usize;
 // tells the compilers and analyzers that what an ASSERT checks holds after it.
 _Noreturn void assert_fail_(const char *expr, const char *file, int line);
 
-// A function to call before a failed assertion reports itself and aborts:
-// the terminal layer uses it to put the screen back so the report can be
-// seen. One hook for the process; NULL removes it.
-void panic_set_hook(void (*hook)(void));
+// Functions to call before a failed assertion reports itself and aborts, in
+// the order they were added, on whichever thread failed: the terminal layer
+// puts the screen back so the report can be seen, the application writes
+// what it can of the user's work. Each is given the assertion's expression
+// and where it is. An assertion that fails inside a hook, or while another
+// thread is in them, skips them all. At most PANIC_HOOKS_MAX; adding one
+// more is a programmer error.
+#define PANIC_HOOKS_MAX 4
+typedef void (*PanicHook)(void *user, const char *expr, const char *file, int line);
+void panic_add_hook(PanicHook hook, void *user);
+// Removes the hook added with the same `hook` and `user`, if there is one.
+void panic_remove_hook(PanicHook hook, void *user);
 
 #ifdef CELIX_DEBUG
 #define ASSERT(c) ((c) ? (void)0 : assert_fail_(#c, __FILE__, __LINE__))
@@ -97,6 +105,8 @@ typedef enum Status {
     CX_ERR_IS_DIR,    // a directory where a file was wanted
     CX_ERR_BAD_NAME,  // a name the system cannot have: reserved characters, too long
     CX_ERR_TIMEOUT,   // no answer came in the time allowed
+    CX_ERR_ENCODING,  // bytes not in the encoding, or a character it cannot hold
+    CX_ERR_RETRY,     // the other side could not answer now and asks to be asked again
     CX_STATUS_COUNT
 } Status;
 

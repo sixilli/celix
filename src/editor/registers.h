@@ -17,6 +17,15 @@
 // with a special meaning come to under seventy.
 #define REGISTERS_MAX 128
 
+// The history of yanks is kept in slots of its own, named from this above
+// the last code point so that no register can have such a name. It is a ring
+// of REGISTERS_HISTORY_MAX entries; an entry is a register's whole list of
+// values. The newest entries are kept while their text comes to no more than
+// REGISTERS_HISTORY_BYTES; one larger than that is not kept at all.
+#define REGISTERS_HISTORY_BASE 0x110000u
+#define REGISTERS_HISTORY_MAX 16
+#define REGISTERS_HISTORY_BYTES MB(1)
+
 typedef struct RegisterSlot {
     u32 name; // a code point
     Str *values;
@@ -33,6 +42,8 @@ typedef struct Registers {
     Arena arena[2];
     i32 live;         // which of the two holds the text
     usize live_bytes; // how much of it is in use
+    u64 history_pushes; // entries ever pushed; entry n is in the slot named base + n % max
+    isize history_len;  // entries still held, at most REGISTERS_HISTORY_MAX
 } Registers;
 
 MUST_CHECK Status registers_init(Registers *r);
@@ -48,6 +59,19 @@ MUST_CHECK Status registers_set(Registers *r, u32 name, const Str *values, isize
 // has never been written. The values stay valid until the next
 // registers_set.
 bool registers_get(const Registers *r, u32 name, const Str **out_values, isize *out_count);
+
+// Adds `values` to the history of yanks as its newest entry, forgetting the
+// oldest as the bounds say. Text equal to the newest entry, empty text and
+// text over REGISTERS_HISTORY_BYTES are not added, and that is not an
+// error. The text is copied into the same arenas as the registers', which
+// live as long as `r`.
+MUST_CHECK Status registers_history_push(Registers *r, const Str *values, isize count);
+
+// The history's entry `index`, 0 being the newest; false, and nothing, past
+// the oldest. The values stay valid until the next registers_set or
+// registers_history_push.
+bool registers_history_get(const Registers *r, isize index, const Str **out_values,
+                           isize *out_count);
 
 // The first value of register `name`, or an empty string.
 Str registers_first(const Registers *r, u32 name);

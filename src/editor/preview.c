@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 
+#include "core/encoding.h"
 #include "core/str.h"
 #include "core/text.h"
 #include "editor/editor.h"
@@ -20,13 +21,16 @@ static void release_file(PreviewFile *f) {
     }
     f->doc = (Document){0};
     f->path = (Str){0};
+    f->has_id = false;
     f->ready = false;
 }
 
-// On a worker thread: reads the slot's file, or says why it is not shown.
+// On a worker thread: reads the slot's file and converts it to UTF-8 as
+// document_load does, or says why it is not shown.
 static void read_work(Job *job, void *user) {
     PreviewFile *f = user;
     Err err = {0};
+    isize bom_len, bad;
     Status st;
     (void)job;
     f->bytes = (Str){0};
@@ -41,6 +45,14 @@ static void read_work(Job *job, void *user) {
                  (int)(PREVIEW_MAX_BYTES / KB(1)));
     } else if (st != CX_OK) {
         snprintf(f->note, sizeof f->note, "%s", err.msg[0] ? err.msg : status_name(st));
+    } else {
+        Encoding encoding = encoding_detect(f->bytes, &bom_len);
+        st = encoding_decode(&f->arena, encoding,
+                             (Str){f->bytes.ptr + bom_len, f->bytes.len - bom_len}, &f->bytes,
+                             &bad);
+        if (st != CX_OK) {
+            snprintf(f->note, sizeof f->note, "Cannot be shown: %s", status_name(st));
+        }
     }
 }
 
@@ -87,6 +99,7 @@ static void read_done(void *user, bool cancelled) {
 static Status find_file(Editor *ed, Str path, PreviewFile **out) {
     Preview *pv = &ed->preview;
     PreviewFile *f = NULL;
+    FileId want;
     Err err = {0};
     isize i;
     Status st;
@@ -94,8 +107,17 @@ static Status find_file(Editor *ed, Str path, PreviewFile **out) {
     *out = NULL;
     for (i = 0; i < PREVIEW_KEPT; i++) {
         PreviewFile *k = &pv->files[i];
-        if (k->path.len > 0 && !k->cancelled &&
-            (str_eq(k->path, path) || file_same(ed->scratch, k->path, path))) {
+        if (k->path.len > 0 && !k->cancelled && str_eq(k->path, path)) {
+            k->used = ++pv->clock;
+            *out = k;
+            return CX_OK;
+        }
+    }
+    st = file_id(ed->scratch, path, &want);
+    for (i = 0; i < PREVIEW_KEPT && st == CX_OK; i++) {
+        PreviewFile *k = &pv->files[i];
+        if (k->has_id && !k->cancelled && k->id.volume == want.volume &&
+            k->id.index == want.index) {
             k->used = ++pv->clock;
             *out = k;
             return CX_OK;
@@ -115,6 +137,8 @@ static Status find_file(Editor *ed, Str path, PreviewFile **out) {
     if (!f->arena.base) TRY(arena_init(&f->arena, PREVIEW_ARENA_SIZE));
     arena_reset(&f->arena);
     TRY(str_copy(&f->arena, path, &f->path));
+    f->has_id = st == CX_OK;
+    f->id = f->has_id ? want : (FileId){0};
     f->bytes_from = arena_mark(&f->arena);
     f->editor = ed;
     f->used = ++pv->clock;
@@ -127,6 +151,7 @@ static Status find_file(Editor *ed, Str path, PreviewFile **out) {
         if (st != CX_OK) {
             f->running = false;
             f->path = (Str){0};
+            f->has_id = false;
             return st;
         }
     }
@@ -184,9 +209,11 @@ Status preview_render(Editor *ed, Grid *g, i32 x, i32 y, i32 width, i32 height) 
         isize pos = line >= 0 ? rope_line_to_byte(text, line) : 0;
         // The line is marked as the cursor's line is; the cursor itself is
         // drawn as plain text, as in insert mode.
-        ViewOptions options = {ed->tab_width, VIEW_NUMBERS_ABSOLUTE, true, line >= 0, NULL, 0,
-                               NULL,          VIEW_WHITESPACE_NONE,  0,    false, NULL, 0};
-        View view = {0};
+        TextColumns cols = {ed->tab_width, ed->ambiguous_wide};
+        ViewOptions options = {cols,          VIEW_NUMBERS_ABSOLUTE, true, line >= 0, NULL, 0,
+                               NULL,          VIEW_WHITESPACE_NONE,  0,    false, NULL, 0,
+                               false, ed->rainbow_brackets};
+        View view = {.gutters = &ed->gutters};
         ViewCursor cursor;
         Selection at;
         // A preview that cannot be coloured is drawn plain, and opening the
@@ -194,7 +221,7 @@ Status preview_render(Editor *ed, Grid *g, i32 x, i32 y, i32 width, i32 height) 
         Status parsed = editor_update_syntax(ed, d, NULL), coloured;
         TRY(selection_point(ed->scratch, pos, &at));
         if (line >= 0) {
-            view_align(&view, d, pos, inner_height / 2, inner_width, ed->tab_width, false);
+            view_align(&view, d, pos, inner_height / 2, inner_width, cols, false);
         }
         TRY(view_render(&view, d, &at, &ed->theme, ed->scratch, options, g, x + 1, y + 1,
                         inner_width, inner_height, &cursor, &coloured));

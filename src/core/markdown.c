@@ -2,6 +2,15 @@
 
 #include "core/strbuf.h"
 
+Status markdown_append_cell(StrBuf *out, Str text) {
+    isize i;
+    for (i = 0; i < text.len; i++) {
+        if (text.ptr[i] == '|') TRY(strbuf_append_byte(out, '\\'));
+        TRY(strbuf_append_byte(out, text.ptr[i]));
+    }
+    return CX_OK;
+}
+
 Status markdown_to_text(Arena *a, Str text, Str *out) {
     StrBuf buf;
     bool copying = false;

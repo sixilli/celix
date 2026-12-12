@@ -16,6 +16,7 @@ struct TtyInput {
     uv_signal_t resize;
     TtyInputFn on_input;
     TtyResizeFn on_resize;
+    TtyEndFn on_end;
     void *user;
     bool resize_started;
     u8 buffer[4096];
@@ -32,9 +33,8 @@ static void read_cb(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf) {
     if (nread > 0) {
         t->on_input(t->user, (Str){(const u8 *)buf->base, (isize)nread});
     } else if (nread < 0) {
-        // End of input or a read error: the terminal has gone away. Stop
-        // reading; with nothing left to wait for, the loop will end.
         (void)uv_read_stop(stream);
+        t->on_end(t->user);
     }
 }
 
@@ -45,7 +45,7 @@ static void resize_cb(uv_signal_t *handle, int signum) {
 }
 
 Status tty_input_start(Loop *l, Arena *perm, TtyInputFn on_input, TtyResizeFn on_resize,
-                       void *user, TtyInput **out, Err *err) {
+                       TtyEndFn on_end, void *user, TtyInput **out, Err *err) {
     uv_loop_t *uv = &l->uv;
     TtyInput *t;
     int rc;
@@ -55,6 +55,7 @@ Status tty_input_start(Loop *l, Arena *perm, TtyInputFn on_input, TtyResizeFn on
     if (!t) return ERR(err, CX_ERR_OOM, "cannot allocate terminal input");
     t->on_input = on_input;
     t->on_resize = on_resize;
+    t->on_end = on_end;
     t->user = user;
 
     rc = uv_tty_init(uv, &t->tty, 0, 0); // file descriptor 0: standard input

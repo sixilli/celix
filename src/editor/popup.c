@@ -4,8 +4,10 @@
 #include "core/grapheme.h"
 #include "core/num.h"
 #include "core/strbuf.h"
+#include "core/str.h"
 #include "core/text.h"
 #include "core/wrap.h"
+#include "editor/command.h"
 #include "editor/editor.h"
 
 // A space between the frame's left side and the text. On the right, the
@@ -56,6 +58,38 @@ Status popup_show(Editor *ed, Str text) {
     return show(ed, &ed->popup, text);
 }
 
+Status popup_show_centred(Editor *ed, Str text) {
+    TRY(show(ed, &ed->popup, text));
+    ed->popup.centred = true;
+    return CX_OK;
+}
+
+Status popup_ask(Editor *ed, Str question, const PopupAnswer *answers, i32 count) {
+    PopupDialog *d = &ed->dialog;
+    i32 i;
+    ASSERT(count >= 1 && count <= POPUP_ANSWERS_MAX);
+    for (i = 0; i < count; i++) {
+        if (answers[i].label.len >= POPUP_LABEL_MAX || answers[i].line.len >= POPUP_LINE_MAX) {
+            return CX_ERR_OVERFLOW;
+        }
+    }
+    TRY(show(ed, &d->box, question));
+    d->box.centred = true;
+    for (i = 0; i < count; i++) {
+        PopupChoice *c = &d->choices[i];
+        ASSERT(answers[i].label.len > 0 && answers[i].line.len > 0);
+        memcpy(c->label, answers[i].label.ptr, (usize)answers[i].label.len);
+        c->label[answers[i].label.len] = 0;
+        memcpy(c->line, answers[i].line.ptr, (usize)answers[i].line.len);
+        c->line[answers[i].line.len] = 0;
+    }
+    memcpy(d->choices[count].label, "Cancel", sizeof "Cancel");
+    d->choices[count].line[0] = 0;
+    d->count = count + 1;
+    d->chosen = 0;
+    return CX_OK;
+}
+
 Status popup_show_signature(Editor *ed, Str text, isize mark_from, isize mark_to, isize anchor) {
     Popup *p = &ed->signature;
     TRY(show(ed, p, text));
@@ -75,42 +109,68 @@ void popup_hide_signature(Editor *ed) {
     hide(&ed->signature);
 }
 
-// Draws `p`, one of the editor's popups, as popup_render says.
+void popup_hide_dialog(Editor *ed) {
+    hide(&ed->dialog.box);
+    ed->dialog.count = 0;
+}
+
+// The space between two buttons of the dialog; each also has a space either
+// side of its label.
+#define BUTTON_GAP 2
+
+// The columns the dialog's row of buttons takes.
+static i32 buttons_width(const PopupDialog *d, bool ambiguous_wide) {
+    i32 i, width = BUTTON_GAP * (d->count - 1);
+    for (i = 0; i < d->count; i++) {
+        width += (i32)grapheme_str_width(str_from_cstr(d->choices[i].label), ambiguous_wide) + 2;
+    }
+    return width;
+}
+
+// Draws `p`, one of the editor's popups, as popup_render and
+// popup_render_dialog say.
 static Status render(Editor *ed, Grid *g, ViewCursor at, Popup *p) {
     Rope r = p->text;
     const Theme *theme = &ed->theme;
     const Menu *menu = &ed->menu;
+    const PopupDialog *dialog = p == &ed->dialog.box ? &ed->dialog : NULL;
     i32 top = editor_view_top(ed), bottom = top + editor_view_height(ed);
-    bool signature = p == &ed->signature;
+    bool signature = p == &ed->signature, centred = p->centred;
     // The text popup beside a menu drawn in insert mode, on the side with more
     // room; the signature above the menu where the menu is above the line.
-    bool beside = !signature && ed->mode == MODE_INSERT && menu->width > 0;
+    bool beside = !signature && !centred && ed->mode == MODE_INSERT && menu->width > 0;
     i32 ceiling = signature && menu->width > 0 && menu->y < at.y ? menu->y : at.y;
     i32 right = ed->width - menu->x - menu->width;
     i32 room =
         (i32)num_min(beside ? num_max(right, menu->x) : ed->width, POPUP_WIDTH_MAX) - 2 - PAD;
+    // Under the text of a dialog: a blank row, and its buttons.
+    i32 extra = dialog ? 2 : 0;
     i32 width, box_width, wanted, below, above, height, x, y;
+    TextColumns cols = {POPUP_TAB_WIDTH, ed->ambiguous_wide};
     ARRAY_OF(PopupRow) rows = {0};
     isize widest = 0, line, k;
     ArenaMark mark;
     Status st = CX_OK;
 
     p->rows_shown = 0;
-    if (p->shown && (p->doc != ed->doc || p->at != selection_primary(&ed->doc->selection).head)) {
+    if (p->shown && !centred &&
+        (p->doc != ed->doc || p->at != selection_primary(&ed->doc->selection).head)) {
         hide(p);
     }
     if (!p->shown || room < 1) return CX_OK;
-    if (!beside &&
-        (!at.visible || (signature ? ed->mode != MODE_INSERT
-                                   : ed->mode != MODE_NORMAL && ed->mode != MODE_SELECT))) {
+    if (centred ? !dialog && ed->mode != MODE_NORMAL && ed->mode != MODE_SELECT
+                : !beside && (!at.visible ||
+                              (signature ? ed->mode != MODE_INSERT
+                                         : ed->mode != MODE_NORMAL && ed->mode != MODE_SELECT))) {
         return CX_OK;
     }
-    // As wide as the longest line and the column its end takes, if there
-    // is room for that.
+    // As wide as the longest line and the column its end takes, and as the
+    // buttons, if there is room for that.
     for (line = 0; line < rope_line_count(r); line++) {
         isize end = text_line_end(r, rope_line_to_byte(r, line));
-        widest = num_max(widest, text_column_at(r, end, POPUP_TAB_WIDTH) + 1);
+        widest = num_max(widest, text_column_at(r, end, cols) + 1);
     }
+    if (dialog) widest = num_max(widest, buttons_width(dialog, ed->ambiguous_wide) - PAD);
     width = (i32)num_min(widest, room);
     mark = arena_mark(ed->scratch);
     for (line = 0; st == CX_OK && line < rope_line_count(r); line++) {
@@ -118,7 +178,7 @@ static Status render(Editor *ed, Grid *g, ViewCursor at, Popup *p) {
         bool more;
         do {
             PopupRow row;
-            more = wrap_row(r, from, end, width, POPUP_TAB_WIDTH, &next);
+            more = wrap_row(r, from, end, width, cols, NULL, &next);
             row = (PopupRow){from, next};
             st = ARRAY_PUSH(ed->scratch, &rows, &row);
             from = next;
@@ -126,11 +186,15 @@ static Status render(Editor *ed, Grid *g, ViewCursor at, Popup *p) {
     }
     if (st != CX_OK) goto done;
 
-    wanted = (i32)num_min(rows.len, POPUP_ROWS_MAX) + 2;
+    wanted = (i32)num_min(rows.len, POPUP_ROWS_MAX) + 2 + extra;
     below = bottom - at.y - 1;
     above = ceiling - top;
     box_width = width + 2 + PAD;
-    if (beside) {
+    if (centred) {
+        height = (i32)num_min(wanted, bottom - top);
+        y = top + (bottom - top - height) / 2;
+        x = (ed->width - box_width) / 2;
+    } else if (beside) {
         height = (i32)num_min(wanted, bottom - menu->y);
         y = menu->y;
         x = right >= menu->x ? menu->x + menu->width : menu->x - box_width;
@@ -143,14 +207,16 @@ static Status render(Editor *ed, Grid *g, ViewCursor at, Popup *p) {
         y = ceiling - height;
         x = (i32)num_min(at.x, ed->width - box_width);
     }
+    // A dialog short of rows keeps its buttons, then the frame, before its text.
+    if (dialog && height - 2 - extra < 1) extra = 1;
     if (height < 3) goto done;
-    p->rows_shown = height - 2;
+    p->rows_shown = height - 2 - extra;
     p->rows_total = rows.len;
     p->scroll = num_max(0, num_min(p->scroll, rows.len - p->rows_shown));
 
     grid_fill(g, x, y, box_width, height, theme->popup);
     st = grid_put_frame(g, x, y, box_width, height, S(""), theme->popup_border);
-    if (st == CX_OK && rows.len > p->rows_shown) {
+    if (st == CX_OK && rows.len > p->rows_shown && p->rows_shown > 0) {
         // How far down the text the box has got, in the bottom of the frame.
         StrBuf tail;
         strbuf_init(&tail, ed->scratch);
@@ -166,10 +232,10 @@ static Status render(Editor *ed, Grid *g, ViewCursor at, Popup *p) {
         // Tabs and characters with no width of their own are left blank.
         while (st == CX_OK && pos < row.to) {
             isize next = num_min(text_next_grapheme(r, pos), row.to);
-            isize columns = text_cluster_columns(r, pos, next, column, POPUP_TAB_WIDTH);
+            isize columns = text_cluster_columns(r, pos, next, column, cols);
             u8 buf[64];
             Str cluster = text_slice(r, pos, next, buf, (isize)sizeof buf);
-            i32 cells = grapheme_width(cluster);
+            i32 cells = grapheme_width(cluster, cols.ambiguous_wide);
             bool marked = signature && pos >= p->mark_from && pos < p->mark_to;
             if (cells > 0 && column + cells <= width) {
                 st = grid_put_cluster(g, x + 1 + PAD + (i32)column, y + 1 + (i32)k, cluster, cells,
@@ -179,14 +245,37 @@ static Status render(Editor *ed, Grid *g, ViewCursor at, Popup *p) {
             pos = next;
         }
     }
+    if (dialog) {
+        // Centred in the row above the frame's bottom, cut at its right side.
+        i32 inner = box_width - 2, bx = x + 1 + (i32)num_max(0, inner - buttons_width(dialog, ed->ambiguous_wide)) / 2;
+        i32 i;
+        for (i = 0; st == CX_OK && i < dialog->count && bx < x + 1 + inner; i++) {
+            u8 button[POPUP_LABEL_MAX + 2];
+            isize len = (isize)strlen(dialog->choices[i].label);
+            i32 used = 0;
+            button[0] = ' ';
+            memcpy(button + 1, dialog->choices[i].label, (usize)len);
+            button[len + 1] = ' ';
+            st = grid_put_text_within(g, bx, y + height - 2, x + 1 + inner - bx,
+                                      (Str){button, len + 2},
+                                      i == dialog->chosen ? theme->menu_selected : theme->popup,
+                                      &used);
+            bx += used + BUTTON_GAP;
+        }
+    }
 done:
     arena_rewind(mark);
     return st;
 }
 
-Status popup_render(Editor *ed, Grid *g, ViewCursor at) {
-    TRY(render(ed, g, at, &ed->signature));
-    return render(ed, g, at, &ed->popup);
+Status popup_render(Editor *ed, Grid *g, LayerFrame *f) {
+    TRY(render(ed, g, f->primary, &ed->signature));
+    return render(ed, g, f->primary, &ed->popup);
+}
+
+Status popup_render_dialog(Editor *ed, Grid *g, LayerFrame *f) {
+    (void)f;
+    return render(ed, g, (ViewCursor){0, 0, false}, &ed->dialog.box);
 }
 
 Status popup_scroll_down(Editor *ed) {
@@ -204,5 +293,42 @@ Status popup_scroll_up(Editor *ed) {
 
 Status popup_close(Editor *ed) {
     popup_hide(ed);
+    return CX_OK;
+}
+
+// Puts the dialog away and runs the line of its answer `index`. The line is
+// copied out first: it may ask another question. With no dialog up (the
+// command bound elsewhere) nothing happens.
+static Status answer(Editor *ed, i32 index) {
+    PopupDialog *d = &ed->dialog;
+    Str line;
+    if (d->count == 0) return CX_OK;
+    ASSERT(index >= 0 && index < d->count);
+    TRY(str_copy(ed->scratch, str_from_cstr(d->choices[index].line), &line));
+    popup_hide_dialog(ed);
+    return typed_command_run(ed, line);
+}
+
+Status popup_dialog_yes(Editor *ed) {
+    return answer(ed, 0);
+}
+
+Status popup_dialog_no(Editor *ed) {
+    return answer(ed, ed->dialog.count - 1);
+}
+
+Status popup_dialog_accept(Editor *ed) {
+    return answer(ed, ed->dialog.chosen);
+}
+
+Status popup_dialog_next(Editor *ed) {
+    PopupDialog *d = &ed->dialog;
+    if (d->count > 0) d->chosen = (d->chosen + 1) % d->count;
+    return CX_OK;
+}
+
+Status popup_dialog_previous(Editor *ed) {
+    PopupDialog *d = &ed->dialog;
+    if (d->count > 0) d->chosen = (d->chosen + d->count - 1) % d->count;
     return CX_OK;
 }

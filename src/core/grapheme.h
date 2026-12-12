@@ -28,17 +28,22 @@ isize grapheme_prev_checked(Str s, isize at, bool *out_certain);
 
 // Columns one cluster occupies in a terminal: 0, 1 or 2. Control characters
 // (including tab and newline) are 0; the renderer decides how to show them.
-i32 grapheme_width(Str cluster);
+// A character of East Asian ambiguous width (Unicode's class A: Greek and
+// Cyrillic letters, many symbols, the box-drawing lines) is 1, or 2 if
+// `ambiguous_wide`: how the terminal draws them, which every width the
+// editor works out for one screen has to agree on (the `ambiguous-width`
+// setting). Every function here that measures takes it.
+i32 grapheme_width(Str cluster, bool ambiguous_wide);
 
 // Total display width of `s`.
-isize grapheme_str_width(Str s);
+isize grapheme_str_width(Str s, bool ambiguous_wide);
 
 // The longest start of `s`, in whole clusters, that is no wider than
 // `columns` (>= 0), as a view into `s`.
-Str grapheme_fit_head(Str s, isize columns);
+Str grapheme_fit_head(Str s, isize columns, bool ambiguous_wide);
 
 // The longest end of `s`, in whole clusters, that is no wider than `columns`
 // (>= 0), as a view into `s`.
-Str grapheme_fit_tail(Str s, isize columns);
+Str grapheme_fit_tail(Str s, isize columns, bool ambiguous_wide);
 
 #endif

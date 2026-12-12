@@ -41,3 +41,41 @@
 [(line_comment) (block_comment)] @comment.inside
 
 [(line_comment) (block_comment)]+ @comment.around
+
+; An entry: an element of an array or tuple, a field of a struct literal or
+; declaration, a variant, a parameter, an argument. Around takes the comma
+; after it.
+(array_expression
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(tuple_expression
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(field_initializer_list
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(field_declaration_list
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(enum_variant_list
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(parameters
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(arguments
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))

@@ -10,11 +10,32 @@
 #include "base/base.h"
 #include "core/grid.h"
 #include "core/jump_label.h"
+#include "core/text.h"
 #include "core/wrap.h"
 #include "editor/document.h"
 #include "editor/theme.h"
 
 typedef struct Regex Regex;
+
+// The columns of a view's gutter, drawn left to right in the order a
+// ViewGutters lists them: the mark of the worst diagnostic on a line; its
+// number, right-aligned in as many columns as the last line's number needs
+// (three at least); the diff's mark, which takes a column only while the
+// document has one (VcsDiff.column); a blank column.
+typedef enum ViewGutter {
+    VIEW_GUTTER_DIAGNOSTICS,
+    VIEW_GUTTER_LINE_NUMBERS,
+    VIEW_GUTTER_DIFF,
+    VIEW_GUTTER_SPACER
+} ViewGutter;
+
+// The most columns a gutter can be made of.
+#define VIEW_GUTTERS_MAX 8
+
+typedef struct ViewGutters {
+    ViewGutter items[VIEW_GUTTERS_MAX];
+    i32 count;
+} ViewGutters;
 
 // With soft wrap (core/wrap) a line too long for the view goes on in the
 // rows below it, and the view's first row may be any row of a line: it
@@ -27,17 +48,27 @@ typedef struct Regex Regex;
 // lines shown, because view_scroll_to keeps what it worked out of the text
 // for the next frame to go on from (`known` and the fields after it). That
 // holds while the text before `known_to` is as it was at the document's
-// change `known_changes` (document_unchanged_before) and the tab width is
-// `known_tab_width`. `mark` is a cluster start in the line of the cursor the
+// change `known_changes` (document_unchanged_before) and columns are counted
+// as `known_cols` says. `mark` is a cluster start in the line of the cursor the
 // view was scrolled to, at column `mark_column` of that line: without soft
 // wrap the cluster drawn in the view's first column, with it the start of the
 // cursor's row. With soft wrap, the view's first row is known to start where
 // it does while it is still at `known_top` and rows are `known_wrap_width`
 // columns wide. `rows` keeps the starts of some rows of one line, for going
 // back up it (wrap_rows_start); it is for `rows_wrap_width` and
-// `rows_tab_width` and, but for what a change reached, the text as it was at
-// the document's change `rows_changes`. A view belongs to one document: to
-// show another, start from a zeroed one.
+// `rows_cols` and, but for what a change reached, the text as it was at
+// the document's change `rows_changes`. All of it holds only while the
+// document's inlay hints are of the generation it was worked out with
+// (`known_virtual`, `rows_virtual`; InlayHints.generation). A view belongs to
+// one document: to show another, start from a zeroed one.
+//
+// `gutters` is what the gutter beside the text is made of, NULL for no
+// gutter; it is owned by whoever shows the view. A gutter is drawn only
+// where it leaves the text at least four columns.
+//
+// The document's inlay hints are virtual text (core/virtual_text.h), and
+// every function here counts them where it counts columns: drawing, soft
+// wrap, scrolling, the column of a position and the position at a cell.
 typedef struct View {
     isize top_line;    // first line shown
     isize top_offset;  // with soft wrap: where in `top_line` the first row starts; else 0
@@ -45,7 +76,7 @@ typedef struct View {
     bool known;        // false until view_scroll_to has worked anything out
     u64 known_changes;
     isize known_to;
-    i32 known_tab_width;
+    TextColumns known_cols;
     i32 known_wrap_width; // 0 without soft wrap
     isize known_top;
     isize mark;
@@ -53,7 +84,10 @@ typedef struct View {
     WrapRows rows;
     u64 rows_changes;
     i32 rows_wrap_width;
-    i32 rows_tab_width;
+    TextColumns rows_cols;
+    u64 known_virtual;
+    u64 rows_virtual;
+    const ViewGutters *gutters;
 } View;
 
 // What the gutter numbers lines by.
@@ -72,7 +106,7 @@ typedef enum ViewWhitespace {
 } ViewWhitespace;
 
 typedef struct ViewOptions {
-    i32 tab_width;
+    TextColumns cols;
     ViewNumbers numbers;
     // In insert mode the cursor is a bar between characters, shown by the
     // terminal's own cursor, rather than a highlighted character.
@@ -101,6 +135,13 @@ typedef struct ViewOptions {
     // drawn.
     const JumpLabel *labels;
     isize label_count;
+    // The column of the primary cursor's character in its row (with soft
+    // wrap, counting the continuation's prefix; with virtual text, after
+    // what is drawn before it) is drawn in the theme's cursorcolumn on
+    // every row, past the end of the text too.
+    bool cursorcolumn;
+    // Brackets are drawn by depth (Syntax's `rainbow`).
+    bool rainbow;
 } ViewOptions;
 
 // Where the terminal's cursor should be put, in grid coordinates.
@@ -110,14 +151,25 @@ typedef struct ViewCursor {
     bool visible; // false if the primary cursor is scrolled out of view
 } ViewCursor;
 
+// What the layers of a frame (the editor's LAYERS) hand up to those drawn after
+// them: the cell of the primary cursor of the window being edited, which
+// popups stand beside, and where the terminal's own cursor is wanted. A layer
+// that wants the cursor sets it, so the highest that does has it. It lives here
+// because every module that draws a layer already includes this header for
+// ViewCursor.
+typedef struct LayerFrame {
+    ViewCursor primary;
+    ViewCursor cursor;
+} LayerFrame;
+
 // The lines kept between the cursor and the top or bottom of a view
 // `height` lines tall, when `scrolloff` are asked for: as many as leave
 // the cursor a line of its own.
 i32 view_margin(i32 height, i32 scrolloff);
 
-// The columns soft wrap breaks rows at in a view `width` wide: those left
-// for text once the gutter has its share, but never less than one.
-i32 view_wrap_width(Rope text, i32 width);
+// The columns soft wrap breaks rows at in view `v` of `d`, `width` wide:
+// those left for text once the gutter has its share, but never less than one.
+i32 view_wrap_width(const View *v, const Document *d, i32 width);
 
 // Scrolls as little as needed to bring `pos` into a view of the given
 // size, with `scrolloff` rows between it and the top and bottom rows
@@ -129,15 +181,17 @@ i32 view_wrap_width(Rope text, i32 width);
 // changes and before drawing or asking where rows are. `d` is the document
 // the view shows; what is worked out of its text is kept in the view (see
 // View) for drawing and for the next call.
-void view_scroll_to(View *v, const Document *d, isize pos, i32 width, i32 height, i32 tab_width,
+void view_scroll_to(View *v, const Document *d, isize pos, i32 width, i32 height, TextColumns cols,
                     i32 scrolloff, bool wrap);
 
-// The column of `pos` in its line, as text_column_at counts it, for the
-// document `d` the view shows: counted from what the view last worked out
-// of the line (View) where that still holds, which costs in proportion to
-// the distance from the view's first column or the cursor's row, rather
-// than from the line's start.
-isize view_column(const View *v, const Document *d, isize pos, i32 tab_width);
+// The column of `pos` in its line, as text_column_at counts it (the line's
+// virtual text not counted), for the document `d` the view shows: counted
+// from what the view last worked out of the line (View) where that still
+// holds, it is near and the line has no virtual text, which costs in
+// proportion to the distance from the view's first column or the cursor's
+// row; otherwise from the document's column index (document_column), never
+// from the line's start.
+isize view_column(const View *v, const Document *d, isize pos, TextColumns cols);
 
 // With soft wrap at `wrap_at` columns (view_wrap_width): a row start in the
 // line of `pos`, not after it, to go on from in walking the line's rows
@@ -145,15 +199,15 @@ isize view_column(const View *v, const Document *d, isize pos, i32 tab_width);
 // out: the view's first row or the cursor's, whichever comes first in the
 // line, while the text up to where that row's start was decided is as it
 // was. -1 if there is none, or the view has not been scrolled with these
-// columns and `tab_width`.
-isize view_row_hint(const View *v, const Document *d, isize pos, i32 wrap_at, i32 tab_width);
+// columns and `cols`.
+isize view_row_hint(const View *v, const Document *d, isize pos, i32 wrap_at, TextColumns cols);
 
 // wrap_move for the document `d` the view shows, with soft wrap at `wrap_at`
 // columns: going down, from view_row_hint; going up, from the row starts the
 // view has found in the line (View.rows), so that either costs in proportion
 // to the rows moved, once the line has been walked.
 isize view_wrap_move(View *v, const Document *d, isize pos, isize count, i32 wrap_at,
-                     i32 tab_width, isize *goal_column);
+                     TextColumns cols, isize *goal_column);
 
 // The functions below take the document `d` the view shows, and with soft
 // wrap use and add to what the view has found of the rows of a long line
@@ -161,37 +215,45 @@ isize view_wrap_move(View *v, const Document *d, isize pos, isize count, i32 wra
 
 // Scrolls the view `rows` rows down (up, if negative), no further up than
 // the text's first row and no further down than its last.
-void view_scroll(View *v, const Document *d, isize rows, i32 width, i32 tab_width, bool wrap);
+void view_scroll(View *v, const Document *d, isize rows, i32 width, TextColumns cols, bool wrap);
 
 // Scrolls the view so that the row holding `pos` is `row` rows from its
 // top, or as near as the start of the text allows.
-void view_align(View *v, const Document *d, isize pos, isize row, i32 width, i32 tab_width,
+void view_align(View *v, const Document *d, isize pos, isize row, i32 width, TextColumns cols,
                 bool wrap);
 
 // The start of the row drawn `row` rows from the view's top: a line start,
 // without soft wrap. The start of the text's last row if the text ends
 // sooner.
-isize view_row_start(View *v, const Document *d, isize row, i32 width, i32 tab_width, bool wrap);
+isize view_row_start(View *v, const Document *d, isize row, i32 width, TextColumns cols, bool wrap);
 
 // How many rows below the view's top the row holding `pos` is drawn,
 // negative if above it, counting no further than `limit` either way.
-isize view_row_of(View *v, const Document *d, isize pos, isize limit, i32 width, i32 tab_width,
+isize view_row_of(View *v, const Document *d, isize pos, isize limit, i32 width, TextColumns cols,
                   bool wrap);
+
+// True if a jump label (ViewOptions.labels) at `pos`, which is in the rows
+// shown by a view `width` wide and `height` rows tall, would be drawn: its
+// two cells are both in the text area, not scrolled off to the left, nor
+// cut by the right edge or the last column of a row.
+bool view_label_fits(View *v, const Document *d, isize pos, i32 width, i32 height, TextColumns cols,
+                     bool wrap);
 
 // Scrolls sideways so that `pos` is in the middle column of the text in a
 // view `width` columns wide (the gutter included), or as near it as the
 // start of the line allows.
-void view_center_column(View *v, Rope text, isize pos, i32 width, i32 tab_width);
+void view_center_column(View *v, const Document *d, isize pos, i32 width, TextColumns cols);
 
 // The byte of the character that view_render draws at the cell (`column`,
 // `row`), counted from the top left of a view `width` wide: the reverse of
-// what it draws. All columns of a wide character, of a tab, and of a
-// character with no width (drawn as one column) give its start. A cell in the
+// what it draws. All columns of a wide character, of a tab, of a character
+// with no width (drawn as one column), and of the virtual text drawn just
+// before a character, give its start. A cell in the
 // gutter, or in a continuation's prefix, is read as the first text column
 // of its row; one past the end of a row's text as the row's last character
 // if the line goes on, otherwise as the end of the line's text (before its
 // line break); one below the last row as that row.
-isize view_byte_at(View *v, const Document *d, i32 width, i32 tab_width, i32 column, i32 row,
+isize view_byte_at(View *v, const Document *d, i32 width, TextColumns cols, i32 column, i32 row,
                    bool wrap);
 
 // How much text one frame will ask the syntax tree about: the bytes from
@@ -205,7 +267,7 @@ isize view_byte_at(View *v, const Document *d, i32 width, i32 tab_width, i32 col
 // tall, as [*out_from, *out_to): from the first drawn in the first row to the
 // end of the last row, and no more than VIEW_HIGHLIGHT_MAX_BYTES. Empty if
 // the view has no room for text.
-void view_visible_range(const View *v, Document *d, i32 width, i32 height, i32 tab_width,
+void view_visible_range(const View *v, Document *d, i32 width, i32 height, TextColumns cols,
                         bool wrap, isize *out_from, isize *out_to);
 
 // Draws the document, with `selection` (the document's own, or another

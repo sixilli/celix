@@ -73,7 +73,8 @@ MUST_CHECK Status tty_suspend(void);
 // From tty_raw_enter until tty_raw_leave the terminal is guarded: if the
 // program ends abnormally (a crash, a failed assertion, a kill signal, the
 // terminal window being closed) the terminal's settings are put back first,
-// so the user is not left with a shell that does not echo.
+// so the user is not left with a shell that does not echo. The handlers
+// are platform/crash.h's, installed by tty_raw_enter.
 
 #define TTY_EXIT_SEQUENCE_MAX 256
 
@@ -108,10 +109,15 @@ typedef void (*TtyInputFn)(void *user, Str bytes);
 // Called when the terminal has been resized; ask tty_size for the new size.
 typedef void (*TtyResizeFn)(void *user);
 
+// Called once, when input has ended or failed to be read: the terminal has
+// gone away without a hangup signal. Nothing more is delivered after it.
+typedef void (*TtyEndFn)(void *user);
+
 // Starts delivering input and resize notices. The terminal must already be
 // in raw mode. `on_resize` may be NULL.
 MUST_CHECK Status tty_input_start(Loop *l, Arena *perm, TtyInputFn on_input,
-                                  TtyResizeFn on_resize, void *user, TtyInput **out, Err *err);
+                                  TtyResizeFn on_resize, TtyEndFn on_end, void *user,
+                                  TtyInput **out, Err *err);
 // Stops them. The loop must still be alive.
 void tty_input_stop(TtyInput *t);
 

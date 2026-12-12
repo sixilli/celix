@@ -16,4 +16,8 @@
 // it found it.
 MUST_CHECK Status workspace_root(Arena *a, Arena *scratch, Str start, Str *out);
 
+// The workspace's own configuration file for `start`: `.celix/config.toml`
+// under its root (workspace_root), which may not exist. In `a`.
+MUST_CHECK Status workspace_config_path(Arena *a, Arena *scratch, Str start, Str *out);
+
 #endif

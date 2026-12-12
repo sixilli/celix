@@ -21,21 +21,21 @@ isize motion_left(Rope r, isize pos, isize count) {
 // Between lines
 // ---------------------------------------------------------------------------
 
-static isize move_lines(Rope r, isize pos, isize delta, i32 tab_width, isize *goal_column) {
+static isize move_lines(Rope r, isize pos, isize delta, TextColumns cols, isize *goal_column) {
     isize line = rope_byte_to_line(r, pos);
     isize target = line + delta;
-    if (*goal_column < 0) *goal_column = text_column_at(r, pos, tab_width);
+    if (*goal_column < 0) *goal_column = text_column_at(r, pos, cols);
     target = num_clamp(target, 0, r.newlines);
     if (target == line) return pos;
-    return text_at_column(r, rope_line_to_byte(r, target), *goal_column, tab_width);
+    return text_at_column(r, rope_line_to_byte(r, target), *goal_column, cols);
 }
 
-isize motion_down(Rope r, isize pos, isize count, i32 tab_width, isize *goal_column) {
-    return count > 0 ? move_lines(r, pos, count, tab_width, goal_column) : pos;
+isize motion_down(Rope r, isize pos, isize count, TextColumns cols, isize *goal_column) {
+    return count > 0 ? move_lines(r, pos, count, cols, goal_column) : pos;
 }
 
-isize motion_up(Rope r, isize pos, isize count, i32 tab_width, isize *goal_column) {
-    return count > 0 ? move_lines(r, pos, -count, tab_width, goal_column) : pos;
+isize motion_up(Rope r, isize pos, isize count, TextColumns cols, isize *goal_column) {
+    return count > 0 ? move_lines(r, pos, -count, cols, goal_column) : pos;
 }
 
 // ---------------------------------------------------------------------------
@@ -120,6 +120,96 @@ isize motion_word_starts(Rope r, isize from, isize to, bool big, isize *out, isi
 
 isize motion_word_end(Rope r, isize pos, bool big) {
     return motion_skip_forward(r, pos, big, kind_at(r, pos, big));
+}
+
+// ---------------------------------------------------------------------------
+// Sub-words
+// ---------------------------------------------------------------------------
+
+// What a sub-word motion sees at a code point. Blanks and underscores are
+// the gaps between parts.
+enum {
+    SW_BREAK = TEXT_WORD_BREAK,
+    SW_GAP = TEXT_WORD_BLANK,
+    SW_LOWER,
+    SW_UPPER,
+    SW_DIGIT,
+    SW_PUNCT
+};
+
+static int subword_kind_of(u32 codepoint) {
+    switch (text_char_class(codepoint)) {
+    case CHAR_EOL: return SW_BREAK;
+    case CHAR_SPACE: return SW_GAP;
+    case CHAR_PUNCT: return SW_PUNCT;
+    case CHAR_WORD: break;
+    }
+    if (codepoint == '_') return SW_GAP;
+    if (codepoint >= '0' && codepoint <= '9') return SW_DIGIT;
+    return text_to_lower(codepoint) != codepoint ? SW_UPPER : SW_LOWER;
+}
+
+static int subword_at(Rope r, isize pos) {
+    return subword_kind_of(text_codepoint_at(r, pos).codepoint);
+}
+
+static int subword_before(Rope r, isize pos) {
+    return subword_at(r, text_prev_codepoint(r, pos));
+}
+
+// `pos` moved over code points of `kind`, forwards or backwards.
+static isize subword_skip(Rope r, isize pos, int kind, bool forward) {
+    if (forward) {
+        while (pos < r.len && subword_at(r, pos) == kind) pos += text_codepoint_at(r, pos).len;
+    } else {
+        while (pos > 0 && subword_before(r, pos) == kind) pos = text_prev_codepoint(r, pos);
+    }
+    return pos;
+}
+
+// The end of the part that starts at `pos`: a run of one kind, where a run
+// of capitals followed by a small letter leaves its last capital to start
+// the next part (HTTPServer is HTTP and Server), and a single capital
+// takes the small letters after it.
+static isize subword_part_end(Rope r, isize pos) {
+    int kind = subword_at(r, pos);
+    isize end = subword_skip(r, pos, kind, true);
+    if (kind != SW_UPPER || end >= r.len || subword_at(r, end) != SW_LOWER) return end;
+    if (text_prev_codepoint(r, end) > pos) return text_prev_codepoint(r, end);
+    return subword_skip(r, end, SW_LOWER, true);
+}
+
+// The start of the part that ends at `pos`, as subword_part_end divides.
+static isize subword_part_start(Rope r, isize pos) {
+    int kind = subword_before(r, pos);
+    isize start = subword_skip(r, pos, kind, false);
+    if (kind == SW_LOWER && start > 0 && subword_before(r, start) == SW_UPPER) {
+        start = text_prev_codepoint(r, start);
+    }
+    return start;
+}
+
+isize motion_next_subword_start(Rope r, isize pos) {
+    pos = motion_skip_line_breaks(r, pos, true);
+    if (pos >= r.len) return r.len;
+    if (subword_at(r, pos) != SW_GAP) pos = subword_part_end(r, pos);
+    return subword_skip(r, pos, SW_GAP, true);
+}
+
+isize motion_prev_subword_start(Rope r, isize pos) {
+    pos = motion_skip_line_breaks(r, pos, false);
+    if (pos <= 0) return 0;
+    pos = subword_skip(r, pos, SW_GAP, false);
+    if (pos == 0 || subword_before(r, pos) == SW_BREAK) return pos;
+    return subword_part_start(r, pos);
+}
+
+isize motion_next_subword_end(Rope r, isize pos) {
+    pos = motion_skip_line_breaks(r, pos, true);
+    if (pos >= r.len) return r.len;
+    pos = subword_skip(r, pos, SW_GAP, true);
+    if (pos >= r.len || subword_at(r, pos) == SW_BREAK) return pos;
+    return subword_part_end(r, pos);
 }
 
 // ---------------------------------------------------------------------------

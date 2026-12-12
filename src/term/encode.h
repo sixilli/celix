@@ -35,6 +35,14 @@ typedef struct TermCaps {
     // this one (no colour, or 16), is drawn reversed so that it still
     // stands out: the cursor, the selection and the status line.
     Color base_background;
+    // Underlines of other shapes than a line, and in a colour of their own,
+    // can be drawn (SGR 4:x and 58). Without, every underline is a plain
+    // line in the text's colour.
+    bool styled_underline;
+    // The colour the terminal reported as its own background, asked for
+    // before it was changed (term_encode_query_background); COLOR_DEFAULT
+    // until it answers, and for ever if it does not.
+    Color reported_background;
 } TermCaps;
 
 // The nearest colour the terminal can show.
@@ -114,5 +122,12 @@ MUST_CHECK Status term_encode_kitty_keyboard(bool on, StrBuf *out);
 // the last, so its answer means no other is still to come; nothing waits
 // for it. A terminal ignores a question it does not know.
 MUST_CHECK Status term_encode_query(StrBuf *out);
+
+// Asks the terminal for its background colour (OSC 11). It must be sent
+// before anything that changes that colour (term_encode_background): the
+// terminal answers with what it has when it reaches the question, so one sent
+// ahead of the first frame is answered with the colour the user chose, and
+// one sent after it with ours. A terminal ignores a question it does not know.
+MUST_CHECK Status term_encode_query_background(StrBuf *out);
 
 #endif

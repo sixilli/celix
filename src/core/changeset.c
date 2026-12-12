@@ -1,6 +1,7 @@
 #include "core/changeset.h"
 
 #include "core/array.h"
+#include "core/text.h"
 
 // ---------------------------------------------------------------------------
 // Building
@@ -28,15 +29,22 @@ Status changeset_delete(Arena *a, ChangeSet *cs, isize n) {
     return push_span(a, cs, CHANGE_DELETE, n);
 }
 
-// Adds an insert of `len` bytes and returns where its text goes, for the
-// caller to fill in. Keeps the change set in canonical order: at any one
-// position, inserted text comes before deleted text. "Delete then insert"
-// and "insert then delete" produce the same text, and storing them one way
-// means positions map the same way whichever order the steps arrived in.
-static Status insert_slot(Arena *a, ChangeSet *cs, isize len, u8 **out_text) {
+// Adds an insert of `len` bytes, its step in `a`. With `shared`, the step's
+// text is those bytes, which are not copied; otherwise room for the text is
+// taken in `into` and returned in `*out_text`, for the caller to fill in.
+// Either way the insert joins the one before it where its bytes follow that
+// one's in memory, or can be made to by growing that one's in place (when
+// its text is the newest thing in `into`), instead of adding a step.
+//
+// Keeps the change set in canonical order: at any one position, inserted
+// text comes before deleted text. "Delete then insert" and "insert then
+// delete" produce the same text, and storing them one way means positions
+// map the same way whichever order the steps arrived in.
+static Status insert_step(Arena *a, Arena *into, ChangeSet *cs, u8 *shared, isize len,
+                          u8 **out_text) {
     ChangeOp held = {CHANGE_DELETE, 0, NULL};
     bool have_held = false;
-    u8 *text = NULL;
+    u8 *dst = NULL;
 
     *out_text = NULL;
     // Room for one more step, taken before the text is allocated so that
@@ -48,32 +56,32 @@ static Status insert_slot(Arena *a, ChangeSet *cs, isize len, u8 **out_text) {
     }
 
     if (cs->len > 0 && cs->items[cs->len - 1].kind == CHANGE_INSERT) {
-        // Appending to the previous insert: if its text is still the newest
-        // thing in the arena, grow it in place instead of adding a step.
         ChangeOp *last = &cs->items[cs->len - 1];
-        if (arena_try_extend(a, last->text, (usize)last->len, (usize)(last->len + len))) {
-            text = last->text + last->len;
+        if (shared ? last->text + last->len == shared
+                   : arena_try_extend(into, last->text, (usize)last->len,
+                                      (usize)(last->len + len))) {
+            dst = last->text + last->len;
             last->len += len;
         }
     }
-    if (!text) {
-        text = arena_push(a, (usize)len, 1);
-        if (text) {
-            ChangeOp op = {CHANGE_INSERT, len, text};
+    if (!dst) {
+        dst = shared ? shared : arena_push(into, (usize)len, 1);
+        if (dst) {
+            ChangeOp op = {CHANGE_INSERT, len, dst};
             cs->items[cs->len++] = op;
         }
     }
     if (have_held) cs->items[cs->len++] = held;
-    if (!text) return CX_ERR_OOM;
+    if (!dst) return CX_ERR_OOM;
     cs->len_after += len;
-    *out_text = text;
+    *out_text = dst;
     return CX_OK;
 }
 
 Status changeset_insert(Arena *a, ChangeSet *cs, Str text) {
     u8 *dst;
     if (text.len == 0) return CX_OK;
-    TRY(insert_slot(a, cs, text.len, &dst));
+    TRY(insert_step(a, a, cs, NULL, text.len, &dst));
     memcpy(dst, text.ptr, (usize)text.len);
     return CX_OK;
 }
@@ -143,6 +151,34 @@ bool changeset_last_change(const ChangeSet *cs, isize *out_from, isize *out_to) 
     return found;
 }
 
+bool changeset_single_edit(const ChangeSet *cs, TextEdit *out) {
+    isize pos = 0, i;
+    bool found = false;
+    *out = (TextEdit){0};
+    for (i = 0; i < cs->len; i++) {
+        ChangeOp op = cs->items[i];
+        if (op.kind == CHANGE_RETAIN) {
+            pos += op.len;
+            continue;
+        }
+        if (!found) {
+            out->from = out->to = pos;
+            found = true;
+        } else if (cs->items[i - 1].kind == CHANGE_RETAIN ||
+                   (op.kind == CHANGE_INSERT && out->text.len > 0)) {
+            *out = (TextEdit){0};
+            return false;
+        }
+        if (op.kind == CHANGE_INSERT) {
+            out->text = (Str){op.text, op.len};
+        } else {
+            out->to += op.len;
+            pos += op.len;
+        }
+    }
+    return found;
+}
+
 isize changeset_first_change(const ChangeSet *cs) {
     if (cs->len == 0) return cs->len_before;
     return cs->items[0].kind == CHANGE_RETAIN ? cs->items[0].len : 0;
@@ -152,40 +188,31 @@ isize changeset_first_change(const ChangeSet *cs) {
 // Apply, invert
 // ---------------------------------------------------------------------------
 
+// One pass: the kept stretches of `text` and the inserted text go into a
+// builder in order, which shares every node of `text` lying wholly inside
+// a kept stretch.
 Status changeset_apply(const ChangeSet *cs, Rope text, Rope *out) {
-    Rope current, next = rope_empty(text.pool);
+    RopeBuilder b;
     Status st = CX_OK;
     isize pos = 0, i;
 
     *out = rope_empty(text.pool);
     if (cs->len_before != text.len) return CX_ERR_INVALID_ARG;
 
-    current = rope_retain(text);
+    rope_builder_init(&b, text.pool);
     for (i = 0; i < cs->len && st == CX_OK; i++) {
         ChangeOp op = cs->items[i];
         switch (op.kind) {
         case CHANGE_RETAIN:
-            pos += op.len;
-            continue;
-        case CHANGE_DELETE:
-            st = rope_delete(current, pos, pos + op.len, &next);
-            break;
-        case CHANGE_INSERT:
-            st = rope_insert(current, pos, (Str){op.text, op.len}, &next);
+            st = rope_builder_append_rope(&b, text, pos, pos + op.len);
             pos += op.len;
             break;
-        }
-        if (st == CX_OK) {
-            rope_release(&current);
-            current = next;
+        case CHANGE_DELETE: pos += op.len; break;
+        case CHANGE_INSERT: st = rope_builder_append(&b, (Str){op.text, op.len}); break;
         }
     }
-    if (st != CX_OK) {
-        rope_release(&current);
-        return st;
-    }
-    *out = current;
-    return CX_OK;
+    // The builder keeps the first failure, and finish reports it.
+    return rope_builder_finish(&b, out);
 }
 
 Status changeset_invert(Arena *a, const ChangeSet *cs, Rope original, ChangeSet *out) {
@@ -207,7 +234,7 @@ Status changeset_invert(Arena *a, const ChangeSet *cs, Rope original, ChangeSet 
         case CHANGE_DELETE: {
             // Put back what was deleted, read from the original text.
             u8 *deleted;
-            TRY(insert_slot(a, out, op.len, &deleted));
+            TRY(insert_step(a, a, out, NULL, op.len, &deleted));
             rope_copy(original, pos, pos + op.len, deleted);
             pos += op.len;
             break;
@@ -221,7 +248,13 @@ Status changeset_invert(Arena *a, const ChangeSet *cs, Rope original, ChangeSet 
 // Compose
 // ---------------------------------------------------------------------------
 
-Status changeset_compose(Arena *a, const ChangeSet *first, const ChangeSet *second,
+// Below this many bytes, text is copied into `a` rather than kept in `text`:
+// a short piece costs less to copy than the step it would add, and copies
+// placed side by side in `a` join into one step, as typing at many cursors
+// makes them.
+#define CHANGESET_SHARE_MIN ((isize)KB(1))
+
+Status changeset_compose(Arena *a, Arena *text, const ChangeSet *first, const ChangeSet *second,
                          ChangeSet *out) {
     // `first` turns text X into Y; `second` turns Y into Z. Walk both at
     // once: `first` says where each stretch of Y came from, `second` says
@@ -245,7 +278,10 @@ Status changeset_compose(Arena *a, const ChangeSet *first, const ChangeSet *seco
         }
         // Text `second` inserts comes from nowhere in Y.
         if (opb && opb->kind == CHANGE_INSERT) {
-            TRY(changeset_insert(a, out, (Str){opb->text, opb->len}));
+            u8 *dst;
+            TRY(insert_step(a, opb->len >= CHANGESET_SHARE_MIN ? text : a, out, NULL, opb->len,
+                            &dst));
+            memcpy(dst, opb->text, (usize)opb->len);
             ib++;
             continue;
         }
@@ -265,7 +301,13 @@ Status changeset_compose(Arena *a, const ChangeSet *first, const ChangeSet *seco
                 TRY(changeset_delete(a, out, n));
             }
         } else if (opb->kind == CHANGE_RETAIN) {
-            TRY(changeset_insert(a, out, (Str){opa->text + ua, n}));
+            u8 *piece = opa->text + ua, *dst;
+            if (arena_holds(text, opa->text)) {
+                TRY(insert_step(a, text, out, piece, n, &dst));
+            } else {
+                TRY(insert_step(a, n >= CHANGESET_SHARE_MIN ? text : a, out, NULL, n, &dst));
+                memcpy(dst, piece, (usize)n);
+            }
         }
         // Otherwise: inserted by `first`, deleted by `second`. Nothing.
 
@@ -287,17 +329,7 @@ Status changeset_compose(Arena *a, const ChangeSet *first, const ChangeSet *seco
 // Mapping positions
 // ---------------------------------------------------------------------------
 
-// Walks a change set once to map a non-decreasing series of positions.
-typedef struct ChangeMapper {
-    const ChangeSet *cs;
-    isize op;      // current step
-    isize old_pos; // where that step starts in the old text
-    isize new_pos; // and in the new text
-} ChangeMapper;
-
-// Positions must be passed in non-decreasing order; for equal positions,
-// ASSOC_BEFORE calls must come before ASSOC_AFTER ones.
-static isize mapper_map(ChangeMapper *m, isize pos, Assoc assoc) {
+isize changeset_mapper_map(ChangeMapper *m, isize pos, Assoc assoc) {
     const ChangeSet *cs = m->cs;
     ASSERT(pos >= 0 && pos <= cs->len_before);
     // The walk only gets ahead of a position by crossing a deletion that
@@ -327,9 +359,31 @@ static isize mapper_map(ChangeMapper *m, isize pos, Assoc assoc) {
     return m->new_pos + (pos - m->old_pos);
 }
 
+ChangeLines changeset_lines(const ChangeSet *cs, Rope text) {
+    return (ChangeLines){cs, text, 0, 0, -1, -1};
+}
+
+bool changeset_lines_touch(ChangeLines *w, isize pos) {
+    const ChangeSet *cs = w->cs;
+    while (w->to < pos && w->op < cs->len) {
+        isize start;
+        if (cs->items[w->op].kind == CHANGE_RETAIN) {
+            w->at += cs->items[w->op++].len;
+            continue;
+        }
+        start = w->at;
+        for (; w->op < cs->len && cs->items[w->op].kind != CHANGE_RETAIN; w->op++) {
+            if (cs->items[w->op].kind == CHANGE_DELETE) w->at += cs->items[w->op].len;
+        }
+        w->from = text_line_start(w->text, start);
+        w->to = text_line_end(w->text, w->at);
+    }
+    return pos >= w->from && pos <= w->to;
+}
+
 isize changeset_map_pos(const ChangeSet *cs, isize pos, Assoc assoc) {
     ChangeMapper m = {cs, 0, 0, 0};
-    return mapper_map(&m, pos, assoc);
+    return changeset_mapper_map(&m, pos, assoc);
 }
 
 Status changeset_map_selection(Arena *a, const ChangeSet *cs, const Selection *sel,
@@ -349,11 +403,11 @@ Status changeset_map_selection(Arena *a, const ChangeSet *cs, const Selection *s
             return CX_ERR_INVALID_ARG;
         }
         if (range_is_empty(r)) {
-            from = to = mapper_map(&m, r.head, ASSOC_AFTER);
+            from = to = changeset_mapper_map(&m, r.head, ASSOC_AFTER);
         } else {
             // Text inserted at either end stays outside the range.
-            from = mapper_map(&m, range_from(r), ASSOC_AFTER);
-            to = mapper_map(&m, range_to(r), ASSOC_BEFORE);
+            from = changeset_mapper_map(&m, range_from(r), ASSOC_AFTER);
+            to = changeset_mapper_map(&m, range_to(r), ASSOC_BEFORE);
             if (to < from) to = from; // everything in between was deleted
         }
         out->items[i] = range_is_forward(r) ? range_new(from, to) : range_new(to, from);

@@ -13,4 +13,8 @@ u64 clock_now_ns(void);
 // the loader and C runtime.
 u64 clock_process_age_ns(void);
 
+// Wall clock: milliseconds since 1970-01-01T00:00:00Z. It can go back when
+// the system's time is set; measure intervals with clock_now_ns.
+i64 clock_unix_ms(void);
+
 #endif

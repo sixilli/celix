@@ -38,3 +38,25 @@
 (comment) @comment.inside
 
 (comment)+ @comment.around
+
+; An entry: an element of an initialiser list or an enum, a parameter, an
+; argument. Around takes the comma after it, as for a parameter.
+(initializer_list
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(enumerator_list
+  ((enumerator) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(parameter_list
+  ((parameter_declaration) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(argument_list
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))

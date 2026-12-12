@@ -8,6 +8,8 @@
 #define CJK "\xE6\x97\xA5"
 #define FLAG "\xF0\x9F\x87\xAB\xF0\x9F\x87\xB7"
 
+static const TextColumns TAB4 = {4, false};
+
 typedef isize (*WordMotion)(Rope r, isize pos, bool big);
 
 // Applies a word motion repeatedly from `start` and checks each position it
@@ -20,6 +22,20 @@ static bool visits(Rope r, WordMotion motion, bool big, isize start, const isize
     }
     return true;
 }
+
+typedef isize (*SubwordMotion)(Rope r, isize pos);
+
+static bool subword_visits(Rope r, SubwordMotion motion, isize start, const isize *want) {
+    isize pos = start, i;
+    for (i = 0; want[i] >= 0; i++) {
+        pos = motion(r, pos);
+        if (pos != want[i]) return false;
+    }
+    return true;
+}
+
+#define SUBWORD_VISITS(r, motion, start, ...) \
+    subword_visits(r, motion, start, (const isize[]){__VA_ARGS__, -1})
 
 #define VISITS(r, motion, big, start, ...)                                     \
     visits(r, motion, big, start, (const isize[]){__VA_ARGS__, -1})
@@ -56,23 +72,23 @@ void test_motion(void) {
     //   line 3: "a" + wide + "cdefghijkl"
     CHECK(rope_from_str(&pool, S("a long first line\nab\n\na" CJK "cdefghijkl"), &r) == CX_OK);
     goal = -1;
-    CHECK(motion_down(r, 10, 1, 4, &goal) == 20); // line 1 is short: its end
+    CHECK(motion_down(r, 10, 1, TAB4, &goal) == 20); // line 1 is short: its end
     CHECK(goal == 10);
-    CHECK(motion_down(r, 20, 1, 4, &goal) == 21); // the empty line
-    CHECK(motion_down(r, 21, 1, 4, &goal) == 33); // column 10 again, past the wide character
-    CHECK(motion_down(r, 33, 1, 4, &goal) == 33); // already on the last line
-    CHECK(motion_up(r, 33, 3, 4, &goal) == 10);   // and back to where it began
-    CHECK(motion_up(r, 10, 1, 4, &goal) == 10);   // already on the first line
-    CHECK(motion_down(r, 10, 99, 4, &goal) == 33); // clamped to the last line
+    CHECK(motion_down(r, 20, 1, TAB4, &goal) == 21); // the empty line
+    CHECK(motion_down(r, 21, 1, TAB4, &goal) == 33); // column 10 again, past the wide character
+    CHECK(motion_down(r, 33, 1, TAB4, &goal) == 33); // already on the last line
+    CHECK(motion_up(r, 33, 3, TAB4, &goal) == 10);   // and back to where it began
+    CHECK(motion_up(r, 10, 1, TAB4, &goal) == 10);   // already on the first line
+    CHECK(motion_down(r, 10, 99, TAB4, &goal) == 33); // clamped to the last line
 
     // A goal that falls inside a wide character lands before it.
     goal = -1;
-    CHECK(motion_down(r, 2, 3, 4, &goal) == 23);
+    CHECK(motion_down(r, 2, 3, TAB4, &goal) == 23);
     CHECK(goal == 2);
     // A fresh run takes its goal from where it starts.
     goal = -1;
-    CHECK(motion_up(r, 22, 1, 4, &goal) == 21 && goal == 0);
-    CHECK(motion_down(r, 5, 0, 4, &goal) == 5);
+    CHECK(motion_up(r, 22, 1, TAB4, &goal) == 21 && goal == 0);
+    CHECK(motion_down(r, 5, 0, TAB4, &goal) == 5);
     rope_release(&r);
 
     // --- Words ---
@@ -127,6 +143,13 @@ void test_motion(void) {
     CHECK(VISITS(r, motion_next_word_end, false, 0, 6, 13, 21, 22));
     rope_release(&r);
 
+    // --- Sub-words: camelCase and snake_case parts, runs of capitals, digits ---
+    CHECK(rope_from_str(&pool, S("fooBar_baz2 HTTPServer\nx"), &r) == CX_OK);
+    CHECK(SUBWORD_VISITS(r, motion_next_subword_start, 0, 3, 7, 10, 12, 16, 22, 24, 24));
+    CHECK(SUBWORD_VISITS(r, motion_prev_subword_start, 24, 23, 16, 12, 10, 7, 3, 0, 0));
+    CHECK(SUBWORD_VISITS(r, motion_next_subword_end, 0, 3, 6, 10, 11, 16, 22, 24, 24));
+    rope_release(&r);
+
     // --- Paragraphs: the lines with something on them and the blank lines after ---
     // Line starts: 0 2 4 5 7 9 11 12; the text is 13 bytes.
     CHECK(rope_from_str(&pool, S("a\nb\n\n \nc\nd\n\ne"), &r) == CX_OK);
@@ -145,7 +168,7 @@ void test_motion(void) {
     r = rope_empty(&pool);
     goal = -1;
     CHECK(motion_right(r, 0, 1) == 0 && motion_left(r, 0, 1) == 0);
-    CHECK(motion_down(r, 0, 1, 4, &goal) == 0 && motion_up(r, 0, 1, 4, &goal) == 0);
+    CHECK(motion_down(r, 0, 1, TAB4, &goal) == 0 && motion_up(r, 0, 1, TAB4, &goal) == 0);
     CHECK(motion_next_word_start(r, 0, false) == 0);
     CHECK(motion_prev_word_start(r, 0, false) == 0);
     CHECK(motion_next_word_end(r, 0, false) == 0);

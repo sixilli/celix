@@ -14,29 +14,40 @@
 #include "core/layout.h"
 #include "core/line_edit.h"
 #include "core/line_history.h"
+#include "core/log.h"
 #include "core/regex.h"
 #include "core/rope.h"
 #include "core/strbuf.h"
+#include "core/text.h"
+#include "editor/auto_save.h"
+#include "editor/disk_watch.h"
 #include "editor/document.h"
+#include "editor/explorer.h"
 #include "editor/file_picker.h"
 #include "editor/global_search.h"
 #include "editor/grammar_install.h"
+#include "editor/health.h"
 #include "editor/jumps.h"
 #include "editor/keymap.h"
 #include "editor/language_servers.h"
 #include "editor/languages_file.h"
+#include "editor/marks.h"
 #include "editor/menu.h"
+#include "editor/panel.h"
 #include "editor/picker.h"
 #include "editor/popup.h"
 #include "editor/preview.h"
+#include "editor/recent_files.h"
 #include "editor/registers.h"
 #include "editor/shell.h"
 #include "editor/snippet_session.h"
 #include "editor/theme.h"
+#include "editor/vcs.h"
 #include "editor/view.h"
 #include "editor/which_key.h"
 #include "mem/arena.h"
 #include "mem/pool.h"
+#include "platform/file.h"
 #include "platform/loop.h"
 #include "syntax/language.h"
 #include "term/encode.h"
@@ -55,12 +66,14 @@ const char *mode_name(Mode mode);
 // The keymaps that are not a mode's, for a part of the screen or a piece of
 // work that takes keys of its own while it is up, after the modes' in
 // Editor.keymaps. Named in the configuration as the modes are: [keys.popup],
-// [keys.shell], [keys.menu], [keys.snippet].
+// [keys.shell], [keys.menu], [keys.snippet], [keys.dialog], [keys.explorer].
 enum {
     KEYMAP_POPUP = MODE_COUNT, // while a popup is shown (editor/popup.h)
     KEYMAP_SHELL,              // while shell commands run (editor/shell.h)
     KEYMAP_MENU,               // while a menu is shown (editor/menu.h)
     KEYMAP_SNIPPET,            // while a snippet is filled in (editor/snippet_session.h)
+    KEYMAP_DIALOG,             // while a question is asked (editor/popup.h), the only one
+    KEYMAP_EXPLORER,           // while the file explorer has the focus (editor/explorer.h)
     KEYMAP_COUNT
 };
 
@@ -93,6 +106,19 @@ typedef struct EditorMessage {
     MessageLevel level;
     char text[EDITOR_MESSAGE_MAX];
 } EditorMessage;
+
+// Notifications: messages for what arrives while the user is about something
+// else (editor_notify), shown one row each against the top right of the
+// windows, the newest on top, for `notification-timeout` milliseconds. They
+// take no keys. The most shown at once; a new one puts out the oldest.
+#define EDITOR_NOTIFICATIONS_MAX 4
+
+typedef struct EditorNotification {
+    EditorMessage message;
+    // On the loop's clock, when it goes; 0 until there is a loop, whose
+    // arrival (editor_attach_loop, after the first frame) starts the time.
+    u64 until_ms;
+} EditorNotification;
 
 // What the command line is being used for: what its text means when it is
 // accepted. All but the first take a regular expression (editor/search.h).
@@ -139,6 +165,9 @@ static inline PromptHistory prompt_kind_history(PromptKind kind) {
 
 // The text each history keeps, at most; the oldest lines go to make room.
 #define EDITOR_HISTORY_BYTES KB(16)
+// What the log keeps between writes to its file; enough for every line of
+// the time before the first frame, and of a busy frame.
+#define EDITOR_LOG_BYTES KB(64)
 
 // What a key runs when it is bound, in the configuration, to more than one
 // plain command, or to a macro: a list of steps, each a command, a typed
@@ -158,17 +187,29 @@ typedef struct Action {
     isize count;
 } Action;
 
+// A key sequence the user bound, by the keymap it is in (a Mode, or one of
+// the KEYMAP_ values).
+typedef struct UserBinding {
+    i32 mode;
+    isize depth;
+    Key keys[KEYMAP_MAX_SEQUENCE];
+} UserBinding;
+
 // What was found, and what was wrong, in the configuration file.
 typedef struct ConfigProblem {
     i32 line; // 1-based; 0 if the problem is not tied to a line
     Str text;
+    Str file; // the theme file or the workspace's file it is in; empty for the configuration file
 } ConfigProblem;
 
 #define CONFIG_PROBLEMS_KEPT 64
 
 typedef struct ConfigReport {
-    Str path;   // the file looked for; empty if none could be worked out
-    bool found; // it existed and was read
+    Str path;    // the file looked for; empty if none could be worked out
+    Str reading; // the theme file being read, while one is: see ConfigProblem
+    Str workspace;      // the workspace's file, if one was read; empty otherwise
+    bool in_workspace;  // the workspace's file is being applied, which is not trusted
+    bool found;  // it existed and was read
     ConfigProblem *items;
     isize len;
     isize cap;
@@ -191,6 +232,10 @@ typedef struct Buffer {
     i32 id;    // 1, 2, 3... in the order opened; not reused within a session
     BufferServer server;
     isize history_drops_told; // the document's `history_drops` the user has been told of
+    u64 changes_seen;         // the document's `changes` when edited_at was last worked out
+    u64 edited_at;            // Editor.edit_clock when its text last changed; 0 if never
+    DiskWatchDir *disk_dir;   // the watched directory its file is in, or NULL (editor/disk_watch)
+    AutoSaveState auto_save;  // what editor/auto_save has seen of it
 } Buffer;
 
 // A window: a part of the screen showing a buffer, with its own view of it,
@@ -228,6 +273,9 @@ typedef enum EditorBufferline {
 // count and register keys given before it.
 #define EDITOR_RECENT_MAX (KEYMAP_MAX_SEQUENCE + 24)
 
+// How many macros may be replaying one inside another.
+#define EDITOR_REPLAY_DEPTH_MAX 8
+
 // The longest paste taken in.
 #define EDITOR_PASTE_MAX MB(64)
 // The most text sent to the terminal's clipboard in one yank: terminals
@@ -239,6 +287,49 @@ typedef enum EditorBufferline {
 
 // The most columns the `rulers` setting can mark.
 #define EDITOR_RULERS_MAX 8
+
+// What the status line can show, each a segment named in the settings
+// `statusline-left`, `statusline-center` and `statusline-right`: the mode;
+// the macro being recorded; the file's path, which gives way when the row
+// is short; "[+]" for unsaved changes; "[!]" or "[gone]" for a file changed
+// or removed on disk; the buffer's place among several; "loading N%" while a
+// large file is read, "[partial]" if it could not be read whole, and
+// "parsing..." while one is parsed; what its language server is doing; the branch, left
+// out when it would leave the path too little room; the count and keys of a
+// command being typed; the register chosen; the counts of diagnostics; the
+// number of selections, when more than one; the language; the file's
+// encoding, when it is not UTF-8; "CRLF"; "BOM";
+// the cursor's line and column, and the line count. A segment with nothing
+// to say is left out with its gap.
+typedef enum EditorStatusSegment {
+    EDITOR_STATUS_MODE,
+    EDITOR_STATUS_RECORDING,
+    EDITOR_STATUS_FILE_NAME,
+    EDITOR_STATUS_MODIFIED,
+    EDITOR_STATUS_DISK_STATE,
+    EDITOR_STATUS_BUFFER_INDEX,
+    EDITOR_STATUS_PARSING,
+    EDITOR_STATUS_LANGUAGE_SERVER,
+    EDITOR_STATUS_VERSION_CONTROL,
+    EDITOR_STATUS_PENDING_KEYS,
+    EDITOR_STATUS_REGISTER,
+    EDITOR_STATUS_DIAGNOSTICS,
+    EDITOR_STATUS_SELECTIONS,
+    EDITOR_STATUS_FILE_TYPE,
+    EDITOR_STATUS_ENCODING,
+    EDITOR_STATUS_LINE_ENDING,
+    EDITOR_STATUS_BOM,
+    EDITOR_STATUS_POSITION
+} EditorStatusSegment;
+
+// The most segments one part of the status line can list.
+#define EDITOR_STATUS_SEGMENTS_MAX 16
+
+// The segments of one part of the status line, in the order shown.
+typedef struct EditorStatusList {
+    EditorStatusSegment items[EDITOR_STATUS_SEGMENTS_MAX];
+    i32 count;
+} EditorStatusList;
 
 // The longest the `escape-delay` setting can make the Escape key wait.
 #define EDITOR_ESCAPE_DELAY_MAX_MS 2000
@@ -253,6 +344,19 @@ typedef struct SearchShown {
     Regex regex;
     bool compiled;
 } SearchShown;
+
+// What the search typed on the command line last found (editor/search.c):
+// `pattern`, and where its match began, or -1 if there was none, in the text
+// of `doc` at its change `changes`. A literal pattern that extends it cannot
+// match before there, so the next key's search starts there. Empty (`len`
+// 0) when the line opens.
+typedef struct SearchTyped {
+    const Document *doc;
+    u64 changes;
+    isize found_at;
+    isize len;
+    u8 pattern[EDITOR_PROMPT_MAX];
+} SearchTyped;
 
 struct Editor {
     Arena *perm;    // lives as long as the editor
@@ -288,7 +392,15 @@ struct Editor {
     LanguagesFileReport languages_report; // what was wrong with languages.toml, if anything
 
     Theme theme;
+    Str theme_name; // the theme chosen by name; in config_arena, or a literal
+    bool theme_chosen;   // the configuration or :theme chose or styled a theme
+    bool terminal_light; // the terminal reported a light background
+    bool legacy_keys;    // the terminal is known not to have the kitty keyboard protocol
     i32 tab_width;
+    // The terminal draws East Asian ambiguous characters two columns wide:
+    // every width the editor works out, of text and of what is drawn, counts
+    // them so (TextColumns, Grid.ambiguous_wide).
+    bool ambiguous_wide;
     // One level of indentation: 0 for a tab, else that many spaces. A
     // document whose file shows one of its own uses that instead.
     i32 indent;
@@ -306,6 +418,7 @@ struct Editor {
     // loop; longer for slow links.
     i32 escape_delay_ms;
     bool auto_pairs;          // brackets and quotes are typed in pairs (core/autopair)
+    i32 history_size_mb;      // what the undo history of a document opened from now on may take up
     i32 scrolloff;           // lines kept between the cursor and the view's edges
     // Seconds a language server has to answer, for a language that does not
     // say (Language.server_timeout_s). Read when a server is started.
@@ -316,14 +429,44 @@ struct Editor {
     // by Mode. Block means no terminal cursor: the character is drawn in the
     // theme's cursor style instead.
     CursorShape cursor_shapes[MODE_SELECT + 1];
-    bool cursorline; // the primary cursor's line is drawn in ui.cursorline
+    bool cursorline;   // the primary cursor's line is drawn in ui.cursorline
+    bool cursorcolumn; // and its column in ui.cursorcolumn
     // Text columns, counting from 1, drawn in ui.virtual.ruler.
     i32 rulers[EDITOR_RULERS_MAX];
     i32 ruler_count;
+    ViewGutters gutters; // what every window's gutter is made of (View.gutters)
+    // The status line's segments: from the left edge, in the middle, and
+    // against the right edge.
+    EditorStatusList status_left;
+    EditorStatusList status_center;
+    EditorStatusList status_right;
     ViewWhitespace whitespace; // which blanks are drawn in ui.virtual.whitespace
-    bool indent_guides;        // guides in ui.virtual.indent-guide at each indent stop
+    bool rainbow_brackets;     // brackets drawn by depth, in rainbow.1 and up
+    bool indent_guides;       // guides in ui.virtual.indent-guide at each indent stop
     bool soft_wrap;            // long lines go on in the next rows (core/wrap), not off the edge
     bool format_on_save;       // a save has the language server format the document first
+    bool inlay_hints;          // language servers' inlay hints are asked for and drawn
+    bool code_lens;            // language servers' code lenses are asked for and drawn
+    // How many severities of diagnostics are drawn as text after their line,
+    // the most severe first (0 for none): the `inline-diagnostics` setting,
+    // which each document is given (Document.inline_diagnostics).
+    i32 inline_diagnostics;
+    // Files changed on disk (editor/disk_watch). `auto_reload` is the
+    // setting of that name. `disk_watch_on` is set once the first frame is
+    // out: nothing looks at the disk before. `focus_events_seen` is set by
+    // the first focus report, after which the terminal says when to look;
+    // until then (and while `disk_unsettled`, a file seen being written)
+    // the application polls with disk_watch_poll. Once the loop is attached,
+    // `disk_watch` watches the buffers' directories and the focus report
+    // and the poll look only at the files no watch covers.
+    bool auto_reload;
+    bool disk_watch_on;
+    bool focus_events_seen;
+    bool disk_unsettled;
+    DiskWatch disk_watch;
+    bool insert_final_newline; // a save adds a final line break where it is missing
+    bool trim_trailing_whitespace; // a save takes spaces and tabs off the ends of lines
+    bool editorconfig;         // opening a file reads the .editorconfig files above it
     // goto_word: the characters it labels words with (the `jump-label-alphabet`
     // setting), the labels it has drawn over the window being edited while it
     // waits for the keys that choose one, in ascending order of place, and
@@ -332,23 +475,48 @@ struct Editor {
     JumpLabel jump_labels[JUMP_LABEL_MAX];
     isize jump_label_count;
     u8 jump_label_first;
+    Marks marks;          // named places (editor/mark_picker)
+    RecentFiles recent;   // files opened, here and in earlier sessions (editor/recent_files)
+    // Auto-save (editor/auto_save): the `auto-save-focus-lost` and
+    // `auto-save-delay` settings, and the timer that looks at idle buffers
+    // while the delay is set and there is a loop.
+    bool auto_save_focus_lost;
+    i32 auto_save_delay_ms; // 0 for off
+    LoopTimer *auto_save_timer;
 
     // Everything that comes from configuration lives in one arena, so that
     // reloading is: reset it, bind the defaults, apply the file again.
     Arena config_arena;
     ConfigReport config;
     bool config_is_default; // nothing has been applied since the last reset
+    bool workspace_config;  // the `workspace-config` setting: read the workspace's file too
     struct {
         Action *items;
         isize len;
         isize cap;
     } actions;
+    // The key sequences the user bound, in the configuration or with :bind,
+    // that still stand; the defaults are not here. Reset with `actions`.
+    struct {
+        UserBinding *items;
+        isize len;
+        isize cap;
+    } user_bindings;
 
     Mode mode;
     Keymap keymaps[KEYMAP_COUNT]; // by Mode, then the others (KEYMAP_POPUP, KEYMAP_MENU)
     i32 key_state;                         // position in the current mode's keymap
     Key pending_keys[KEYMAP_MAX_SEQUENCE]; // keys typed so far in a sequence
     i32 pending_count;
+    // A sticky prefix: after a command that a sequence under it ran, the
+    // keymap is back at `sticky_state` (with `sticky_keys` as the keys
+    // typed), until a key that is not bound under it. `sticky_arm`: the
+    // next prefix reached becomes the sticky one (command sticky_prefix).
+    i32 sticky_state;
+    bool sticky_arm;
+    Key sticky_keys[KEYMAP_MAX_SEQUENCE];
+    i32 sticky_count;
+    u64 edit_clock; // counts the buffers' changes, to tell which was changed last
     isize count;        // number typed before a command, 0 if none
     bool goals_live;    // the ranges' goals were set by the command just run (Range)
     bool vertical_move; // set by a command whose goals are to stay live after it
@@ -364,6 +532,7 @@ struct Editor {
     Arena prompt_arena;
     Selection prompt_selection;
     View prompt_view;
+    SearchTyped search_typed;
     // The lines entered before, in buffers from `perm`. While an older line
     // is shown (`prompt_recalled` entries back; 0 while none is), the one
     // that was being typed waits in `prompt_draft`.
@@ -397,17 +566,26 @@ struct Editor {
     EditorWakeFn wake;
     void *wake_user;
     GlobalSearch global_search;
+    // Which external tools there are, probed the first time one is needed
+    // or once start-up is over (editor_probe_health), and not again.
+    Health health;
+    bool health_probed;
+    FileLoads file_loads; // large files being read in the background
+    Vcs vcs;
     FilePicker file_picker;
     LanguageServers language_servers;
     WhichKey which_key; // the hints for a half-typed key sequence
     Popup popup;        // a box of text at the cursor
     Popup signature;    // the signature of the call being typed, above the cursor
-    Shell shell;        // shell commands running, and the `shell` setting
+    PopupDialog dialog; // a question, in the middle of the screen
+    Panel panel;        // the region beside the windows, and its focus
+    Explorer explorer;  // the tree of files the panel shows
+    Shell shell;       // shell commands running, and the `shell` setting
     Menu menu;          // a list at the cursor, in insert mode
     SnippetSession snippet; // the tab stops of a snippet being filled in
     GrammarInstall grammar_install;
+    VcsDiffs vcs_diffs; // the documents' diffs from git's HEAD, and the `diff-gutter` setting
     u32 surround_from; // "m r": the pair being replaced, between its two keys
-    LoopTimer *picker_timer; // set while the picker's matching is to be carried on
     Mode picker_return; // the mode to go back to
 
     // Registers (see the README). `register_name` is the one chosen with
@@ -416,12 +594,21 @@ struct Editor {
     Registers registers;
     u32 register_name;
     bool register_fresh;
+    // The latest paste, for command `paste_cycle`: which entry of the yank
+    // history it put (-1 if it did not come from one), in which buffer,
+    // and the document's `selection_changes` just after. The cycle holds
+    // only while nothing has moved the selection since.
+    i32 put_cycle_buffer; // 0 if there is none
+    u64 put_cycle_changes;
+    isize put_cycle_index;
     SearchShown search_shown;
     Arena cwd_arena;
     Str cwd; // the working directory as of start-up or the last :cd; empty if unknown
     Str home; // the home directory as of start-up; empty if unknown
     bool search_highlight;     // the `search-highlight` setting: matches are drawn
     bool search_hidden;        // :nohlsearch or esc: hidden until the next search
+    bool search_smart_case;    // the `search-smart-case` setting
+    bool search_wrap_around;   // the `search-wrap-around` setting
     // Whether the "+" and "*" registers reach the system's clipboard or are
     // ordinary registers. Off until the application turns it on, so that an
     // editor made for a test never touches the real clipboard.
@@ -459,6 +646,10 @@ struct Editor {
     KeyTape replay;     // to be pressed again when the key in hand is done
     isize replay_at;    // while replaying: the one being pressed
     bool replaying;
+    // The macros being replayed, one inside another, as the index in `replay`
+    // where each ends: `replay_depth` of them, innermost last.
+    isize replay_ends[EDITOR_REPLAY_DEPTH_MAX];
+    isize replay_depth;
 
     // A paste arriving in pieces, kept until its last (editor_paste_piece).
     // The arena is reserved with the first piece ever pasted.
@@ -477,12 +668,30 @@ struct Editor {
     // (messages_said - 1) % EDITOR_MESSAGES_KEPT.
     EditorMessage messages[EDITOR_MESSAGES_KEPT];
     isize messages_said;
+    // The notifications shown, newest first, the timer that puts out the
+    // next to go, and the `notification-timeout` setting.
+    EditorNotification notifications[EDITOR_NOTIFICATIONS_MAX];
+    i32 notification_count;
+    LoopTimer *notification_timer;
+    i32 notification_timeout_ms;
+
+    // The log (core/log). Its lines are kept in memory until the application
+    // calls editor_log_flush, which it does from the first frame on;
+    // `log_path` is the file they go to (editor_log_path), open as
+    // `log_file` from the first write.
+    Log log;
+    Str log_path;
+    File log_file;
 
     i64 now_ms; // set by the caller before each key; stamps history
     bool quit;  // the session should end
+    i32 exit_code; // the process exit status when the session ends (`:cquit`); 0 if not set
     // The `suspend` command asked for the editor to be sent to the
     // background; the application does so, and clears this, after the key.
     bool suspend;
+    // The `redraw` command asked for the whole screen to be drawn again;
+    // the application does so, and clears this, after the key.
+    bool redraw;
 };
 
 MUST_CHECK Status editor_init(Editor *ed, Arena *perm, Arena *scratch, Err *err);
@@ -497,12 +706,18 @@ void editor_destroy(Editor *ed);
 // read, nothing changes and `err` says why: CX_ERR_IS_DIR for a directory,
 // CX_ERR_BAD_NAME for a name the system cannot have, CX_ERR_OVERFLOW when
 // EDITOR_BUFFERS_MAX buffers are open already. A new file in a directory
-// that does not exist is opened, with a warning that says so.
+// that does not exist is opened, with a warning that says so. A file of
+// FILE_LOAD_BACKGROUND_BYTES or more is shown at once with none of its text,
+// which is then read in the background (editor/file_load).
 MUST_CHECK Status editor_open(Editor *ed, Str path, Err *err);
 // editor_open, then the cursor on `line` (from 1; the last line if there are
 // fewer) and `column` (from 1, in display columns; 0 or 1 for the start of
-// the line).
+// the line). A file read in the background has no lines yet: the cursor
+// goes to the place when its line has arrived, unless it was moved meanwhile.
 MUST_CHECK Status editor_open_at(Editor *ed, Str path, isize line, isize column, Err *err);
+// Puts the cursor of `d` (one selection) on `line` and `column` as
+// editor_open_at does, in the text `d` has now.
+MUST_CHECK Status editor_place_cursor(Editor *ed, Document *d, isize line, isize column);
 // Opens and shows a new buffer with no file that holds `text`, as unsaved
 // text; the cursor is at its start. Replaces an untouched scratch buffer
 // as editor_open does.
@@ -534,6 +749,9 @@ Buffer *editor_buffer_by_id(Editor *ed, i32 id);
 Buffer *editor_buffer_for_path(Editor *ed, Str path);
 // How many buffers have changes that are not saved.
 isize editor_modified_count(const Editor *ed);
+// The buffer other than the one being edited whose text changed most
+// recently in this session (saved or not), or NULL if none has.
+Buffer *editor_last_modified_buffer(Editor *ed);
 
 // --- Windows -------------------------------------------------------------------
 
@@ -571,12 +789,18 @@ bool editor_place_windows(const Editor *ed, LayoutRect rects[LAYOUT_NODES_MAX]);
 // Where `w` shows text on the screen (editor_place_windows, less the status
 // line); all zero if it is not shown.
 LayoutRect editor_window_area(const Editor *ed, const Window *w);
+// Makes the window being edited `by` columns wider (`across`) or rows taller,
+// or narrower or shorter for a negative `by`, as layout_resize does with the
+// screen as it is now, each window keeping a column, a row of text and its
+// status line. Nothing changes while not every window is shown.
+void editor_resize_window(Editor *ed, bool across, i32 by);
 
 // Shows the picker, which the caller has just filled (picker_begin,
 // picker_add). With no items there is nothing to pick: says so, using
 // `empty_message`, and opens nothing.
 // (With no message given, an empty picker opens all the same: for one
-// whose items are still to come.)
+// whose items are still to come.) With an event loop and a long list, the
+// matching of a kept query is done on a worker (picker_filter_soon).
 MUST_CHECK Status editor_open_picker(Editor *ed, const char *empty_message);
 // Puts the picker away without choosing.
 void editor_close_picker(Editor *ed);
@@ -591,9 +815,11 @@ void editor_input_insert(Editor *ed, Str text);
 
 // Asks for `keys` to be pressed, `count` times over, as soon as the key
 // being handled is done. They are copied. Asked for while keys are already
-// being replayed, they go in next, ahead of the rest of that replay. There
-// is a limit to how many keys one replay may come to; past it the request
-// is refused with a message.
+// being replayed, they go in next, ahead of the rest of that replay, as one
+// level of nesting deeper than the keys in hand: past EDITOR_REPLAY_DEPTH_MAX
+// the whole replay is stopped, with a message. There is a limit to how many
+// keys one replay may come to; past it the request is refused with a message.
+// Keys with KEY_MOD_PASTE are inserted as pasted text, not pressed.
 MUST_CHECK Status editor_replay_keys(Editor *ed, const Key *keys, isize len, isize count);
 
 // Records where the cursor is as a place to come back to. Commands that
@@ -647,6 +873,16 @@ i32 editor_buffer_indent_width(const Editor *ed, const Buffer *b);
 // drawn to the next stop, and columns (the cursor's, those motions keep)
 // are counted by it.
 i32 editor_tab_width(const Editor *ed);
+// How columns are counted in the document being edited: editor_tab_width
+// and the `ambiguous-width` setting.
+TextColumns editor_columns(const Editor *ed);
+
+// Makes the document of `b` ready to be written: takes the spaces and tabs
+// off the ends of lines and adds a missing final line break, as the document's
+// .editorconfig, else its language, else the `trim-trailing-whitespace` and
+// `insert-final-newline` settings say (document_tidy: one undo step, a
+// read-only document is not touched).
+MUST_CHECK Status editor_tidy_for_save(Editor *ed, Buffer *b);
 
 // A key press. Never fails: whatever goes wrong is reported in the message
 // line and the editor carries on.
@@ -666,7 +902,9 @@ void editor_handle_key(Editor *ed, Key key);
 //   - a left press on a name in the buffer line shows that buffer;
 //   - anything else (the message line, a separator, other buttons, movement)
 //     is ignored.
-void editor_handle_mouse(Editor *ed, const InputEvent *e);
+// Returns whether it did anything, and so asks for a frame: a report that is
+// ignored, or a release, changes nothing on screen.
+bool editor_handle_mouse(Editor *ed, const InputEvent *e);
 // Pasted text, the whole of one paste: one edit and one undo step. Every
 // line break, "\r\n", "\n" or the lone "\r" terminals send, becomes the
 // document's (in a prompt or picker, "\n").
@@ -684,8 +922,21 @@ MUST_CHECK Status editor_render(Editor *ed, Grid *g, ViewCursor *out_cursor);
 
 // Gives the editor the event loop, and a function to call when it has
 // changed something on its own and wants a frame drawn. `wake` may be
-// NULL. Before this, nothing in the editor runs in the background.
+// NULL. Before this, nothing in the editor runs in the background: large
+// files opened before it start being read now (editor/file_load).
 void editor_attach_loop(Editor *ed, Loop *loop, EditorWakeFn wake, void *user);
+
+// Finds out which external tools there are (health_probe) into `health`,
+// unless that has been done: for the first feature that needs one, and for
+// the application once its first frames are out, so that the feature does
+// not have to wait for it.
+MUST_CHECK Status editor_probe_health(Editor *ed);
+
+// The terminal has been given back to this program: what is looked at when
+// that happens (the files on disk, the branch, and whether git's HEAD has
+// moved under the open documents). The first call also records that the
+// terminal reports focus.
+void editor_focus_gained(Editor *ed);
 // Asks for a frame: for the editor's own modules, from loop callbacks.
 void editor_wake(Editor *ed);
 
@@ -704,10 +955,16 @@ Str editor_install_dir(const Editor *ed);
 // if there is no tree to be had: the file is not in a language with a
 // grammar installed, or is still being parsed.
 bool editor_syntax_ready(Editor *ed);
+// Brings the syntax tree of `d` up to date, as for drawing it, when a
+// command may use one but does without. Whatever goes wrong leaves the
+// text plain, and is said once: the tree and the language each remember
+// that they are not to be tried again.
+void editor_refresh_syntax(Editor *ed, Document *d);
 // Brings the syntax tree of `d` up to date for drawing it, as for a window:
 // its language worked out, and a parse that overruns a frame's budget
-// carried on in the background when there is an event loop. What goes wrong
-// is returned and put in `err`, not said.
+// carried on in the background when there is an event loop. Nothing is done
+// while the file is still being read. What goes wrong is returned and put in
+// `err`, not said.
 MUST_CHECK Status editor_update_syntax(Editor *ed, Document *d, Err *err);
 
 // Syntax highlighting is off, and documents are plain text, until there is
@@ -720,6 +977,30 @@ MUST_CHECK Status editor_add_runtime_dir(Editor *ed, Str dir);
 // the program. Call it after the first frame, not before: highlighting is
 // not needed to show text.
 MUST_CHECK Status editor_find_runtime(Editor *ed);
+// The usual runtime directories, in that order, in `a`, without looking at
+// whether they exist: those the system gives no place for are left out.
+#define EDITOR_RUNTIME_DIRS 3
+MUST_CHECK Status editor_runtime_dirs(Arena *a, Str out[EDITOR_RUNTIME_DIRS], isize *out_count);
+// Says that `theme` has changed, so that what each capture of a highlight
+// query is drawn in is worked out again for it.
+void editor_theme_changed(Editor *ed);
+
+// The file the log is written to: `log_path` if the application set one
+// (--log), otherwise celix.log in the log directory (STD_DIR_LOG), which is
+// then kept in `log_path`. CX_ERR_NOT_FOUND if the system gives no log
+// directory.
+MUST_CHECK Status editor_log_path(Editor *ed, Str *out);
+// Appends the lines the log has kept to its file, opening the file (and
+// making its directory) the first time. Never before the first frame: the
+// application calls it from then on. A failure is said once on the message
+// line and turns the log off; the caller is never failed for it.
+void editor_log_flush(Editor *ed);
+
+// Takes the terminal's report of its background: the default theme is One
+// Dark, or `paper` if the terminal is light, until the configuration or
+// :theme chooses one (config_theme), whatever comes first or last. Kept
+// across a reload of the configuration. Returns true if the theme changed.
+bool editor_set_terminal_light(Editor *ed, bool light);
 
 // Sets the message line. printf-style. Control characters become spaces and
 // a message over EDITOR_MESSAGE_MAX bytes is cut with "…". The message is
@@ -729,6 +1010,9 @@ MUST_CHECK Status editor_find_runtime(Editor *ed);
 void editor_message(Editor *ed, bool is_error, const char *fmt, ...) PRINTF_LIKE(3, 4);
 // The same, at the level given.
 void editor_message_at(Editor *ed, MessageLevel level, const char *fmt, ...) PRINTF_LIKE(3, 4);
+// A notification: kept in `messages` as editor_message keeps it, but shown in
+// a corner (EditorNotification) and not on the message line. Asks for a frame.
+void editor_notify(Editor *ed, MessageLevel level, const char *fmt, ...) PRINTF_LIKE(3, 4);
 
 // Reads the working directory from the system into `ed->cwd`, which
 // editor_display_path goes by. Called when the editor starts and by `:cd`,

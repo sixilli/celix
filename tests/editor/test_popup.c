@@ -47,6 +47,87 @@ static void open_menu(Fixture *f) {
     show(f, "int docs");
 }
 
+// The columns from the left and right edges of the screen to the frame of
+// the box whose top row is `y`.
+static bool margins(const Grid *g, i32 y, i32 *out_left, i32 *out_right) {
+    i32 x;
+    *out_left = *out_right = -1;
+    for (x = 0; x < g->width; x++) {
+        Str cell = grid_cell_text(g, grid_cell_const(g, x, y));
+        if (str_eq(cell, S(TOP_LEFT))) *out_left = x;
+        if (str_eq(cell, S("\xE2\x94\x90"))) *out_right = g->width - 1 - x;
+    }
+    return *out_left >= 0 && *out_right >= 0;
+}
+
+// The first row of the drawn frame that contains `part`, or -1.
+static i32 row_of(const Fixture *f, const Grid *g, const char *part) {
+    i32 y;
+    for (y = 0; y < f->ed.height; y++) {
+        char row[512];
+        if (row_text(g, y, row) && strstr(row, part)) return y;
+    }
+    return -1;
+}
+
+// The centred popup, and the dialog: a question in the middle of the
+// screen with a row of answers, which takes every key until it is answered.
+static void test_popup_centred(void) {
+    static Fixture f; // too big for the stack
+    static const PopupAnswer GO[] = {{S_INIT("Line three"), S_INIT("3")},
+                                     {S_INIT("Line five"), S_INIT("5")}};
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    i32 left, right, y = 0;
+
+    if (!start_with(&f, "one\ntwo\nthree\nfour\nfive\nsix\n")) return;
+    editor_resize(&f.ed, 40, 12);
+
+    // In the middle, whatever the cursor; any key puts it away.
+    CHECK(popup_show_centred(&f.ed, S("in the middle")) == CX_OK);
+    CHECK(draw(&f, &g, &cursor) && (y = row_of(&f, &g, "in the middle")) > 1);
+    CHECK(margins(&g, y - 1, &left, &right) && (right - left == 0 || right - left == 1));
+    press(&f, "j");
+    CHECK(!f.ed.popup.shown && sel_is(&f, "4-5"));
+
+    // The question, then its answers and Cancel, the first chosen.
+    CHECK(popup_ask(&f.ed, S("Go where?"), GO, 2) == CX_OK);
+    CHECK(draw(&f, &g, &cursor) && (y = row_of(&f, &g, "Go where?")) > 1);
+    CHECK(margins(&g, y - 1, &left, &right) && (right - left == 0 || right - left == 1));
+    CHECK(row_has(&g, y + 2, " Line three    Line five    Cancel "));
+    CHECK(style_eq(grid_cell_const(&g, left + 2, y + 2)->style, f.ed.theme.menu_selected));
+    // Other keys do nothing; tab moves along, and enter takes the one chosen.
+    press(&f, "j : i");
+    CHECK(f.ed.dialog.box.shown && f.ed.mode == MODE_NORMAL && sel_is(&f, "4-5"));
+    press(&f, "tab");
+    CHECK(f.ed.dialog.chosen == 1);
+    press(&f, "enter");
+    CHECK(!f.ed.dialog.box.shown && sel_is(&f, "19-20"));
+    // y takes the first answer; Cancel, by keys or by n, does nothing.
+    CHECK(popup_ask(&f.ed, S("Go where?"), GO, 2) == CX_OK);
+    press(&f, "y");
+    CHECK(!f.ed.dialog.box.shown && sel_is(&f, "8-9"));
+    CHECK(popup_ask(&f.ed, S("Go where?"), GO, 2) == CX_OK);
+    press(&f, "S-tab");
+    CHECK(f.ed.dialog.chosen == 2);
+    press(&f, "enter");
+    CHECK(!f.ed.dialog.box.shown && sel_is(&f, "8-9"));
+    CHECK(popup_ask(&f.ed, S("Go where?"), GO, 2) == CX_OK);
+    press(&f, "n");
+    CHECK(!f.ed.dialog.box.shown && sel_is(&f, "8-9"));
+    // With no dialog up its commands do nothing.
+    CHECK(popup_dialog_yes(&f.ed) == CX_OK && popup_dialog_next(&f.ed) == CX_OK);
+
+    // Its keys are bound like any others'.
+    CHECK(load_config(&f, "[keys.dialog]\nj = \"dialog_next\"\n"));
+    CHECK(popup_ask(&f.ed, S("Go where?"), GO, 2) == CX_OK);
+    press(&f, "j");
+    CHECK(f.ed.dialog.chosen == 1 && f.ed.dialog.box.shown);
+    press(&f, "esc");
+    CHECK(!f.ed.dialog.box.shown && sel_is(&f, "8-9"));
+    fixture_end(&f);
+}
+
 void test_popup(void) {
     static Fixture f; // too big for the stack
     Grid g;
@@ -196,4 +277,5 @@ void test_popup(void) {
     }
 
     fixture_end(&f);
+    test_popup_centred();
 }

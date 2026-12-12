@@ -4,6 +4,7 @@
 
 #include "core/str.h"
 #include "platform/job.h"
+#include "syntax/scope.h"
 
 #include "editor_fixture.h"
 
@@ -28,7 +29,8 @@ static const char SOURCE[] = "// note\n"
 // True if the `len` cells from (x, y) are all drawn in the colour the
 // theme gives `scope` (the text's own colour for SCOPE_NONE).
 static bool cells_are(const Fixture *f, const Grid *g, i32 x, i32 y, i32 len, Scope scope) {
-    Color want = f->ed.theme.syntax[scope].fg;
+    const Theme *theme = &f->ed.theme;
+    Color want = theme->scopes[theme_scope_for(theme, str_from_cstr(scope_name(scope)))].style.fg;
     i32 i;
     if (want == COLOR_DEFAULT) want = f->ed.theme.text.fg;
     for (i = 0; i < len; i++) {
@@ -108,6 +110,22 @@ static void test_highlight_frames(void) {
     CHECK(grid_cell_const(&g, TEXT_X + 4, 2)->style.bg == f.ed.theme.selection.bg);
     CHECK(grid_cell_const(&g, TEXT_X + 4, 1)->style.bg == f.ed.theme.text.bg);
     press(&f, "esc g g");
+
+    // A theme that styles what the default leaves plain (";" is captured
+    // as "delimiter", another name for punctuation), and one finer than the
+    // query's: the next frame draws in it, with nothing loaded again.
+    CHECK(load_config(&f, "[theme]\npunctuation = \"#010203\"\n"
+                          "\"keyword.control\" = \"#040506\"\n") &&
+          f.ed.config.total == 0);
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(grid_cell_const(&g, TEXT_X + 13, 2)->style.fg == color_rgb(1, 2, 3));
+    CHECK(cells_are(&f, &g, TEXT_X + 4, 2, 6, SCOPE_KEYWORD)); // "return" is @keyword alone
+    CHECK(load_config(&f, "theme = \"paper\"\n") && f.ed.config.total == 0);
+    CHECK(draw(&f, &g, &cursor) && cells_are(&f, &g, TEXT_X + 4, 2, 6, SCOPE_KEYWORD));
+    CHECK(cells_are(&f, &g, TEXT_X + 13, 2, 1, SCOPE_PUNCTUATION));
+    CHECK(grid_cell_const(&g, TEXT_X + 13, 2)->style.fg != f.ed.theme.text.fg);
+    CHECK(load_config(&f, ""));
+    CHECK(draw(&f, &g, &cursor) && cells_are(&f, &g, TEXT_X + 13, 2, 1, SCOPE_NONE));
 
     // A buffer with no file, or a file that is not source, is plain; and a
     // document follows its name. With two buffers open the text starts
@@ -362,10 +380,13 @@ static void test_highlight_background(void) {
     CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
     command(&f, "o " PROBE);
 
-    // The frame does not wait, and says what it is waiting for.
+    // The frame waits neither for the language nor then for the parse, and
+    // says what it is waiting for.
     CHECK(draw(&f, &g, &cursor) && row_has(&g, 1, "int value_00001"));
-    CHECK(row_has(&g, 8, "parsing..."));
-    CHECK(syntax_is_parsing(&f.ed.doc->syntax) && f.wakes == 0);
+    CHECK(f.ed.doc->syntax.language->state == LANGUAGE_LOADING);
+    CHECK(loop_run(f.loop) == CX_OK && f.wakes == 1);
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 8, "parsing..."));
+    CHECK(syntax_is_parsing(&f.ed.doc->syntax) && f.wakes == 1);
     CHECK(cells_are(&f, &g, x0 + 1, 1, 2, SCOPE_NONE));
     // Editing meanwhile is as ever, and still plain.
     press(&f, "i");
@@ -376,7 +397,7 @@ static void test_highlight_background(void) {
     CHECK(cells_are(&f, &g, x0 + 1, 1, 2, SCOPE_NONE));
     // The parse ends, the editor asks for a frame, and that frame has
     // colour, with the edit made meanwhile taken in.
-    CHECK(loop_run(f.loop) == CX_OK && f.wakes == 1);
+    CHECK(loop_run(f.loop) == CX_OK && f.wakes == 2);
     CHECK(draw(&f, &g, &cursor) && f.ed.message[0] == 0);
     // (On a very slow machine, taking in the edit may itself go to the
     // background: wait for that too.)
@@ -397,6 +418,39 @@ static void test_highlight_background(void) {
     command(&f, "o " PROBE);
     CHECK(draw(&f, &g, &cursor) && syntax_is_parsing(&f.ed.doc->syntax));
     CHECK(f.ed.languages.parses_running == 1);
+    remove_file(&f, PROBE);
+    fixture_end(&f);
+}
+
+// With an event loop, the first file of a language is drawn plain at once
+// while the language loads on a worker, and gets its colour and text
+// objects when it is ready. Closing the editor meanwhile waits for the load.
+static void test_highlight_language_loading(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+
+    if (!fixture_start(&f) || !fixture_attach_loop(&f, NULL, NULL)) return;
+    CHECK(test_write_file(&f.check, S(PROBE), str_from_cstr(SOURCE)));
+    CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
+    command(&f, "o " PROBE);
+    CHECK(draw(&f, &g, &cursor) && f.ed.doc->syntax.language->state == LANGUAGE_LOADING);
+    CHECK(f.ed.languages.loads_running == 1);
+    fixture_end(&f);
+
+    if (!fixture_start(&f) || !fixture_attach_loop(&f, NULL, NULL)) return;
+    editor_resize(&f.ed, 60, 10);
+    CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
+    command(&f, "o " PROBE);
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 2, "return 42;"));
+    CHECK(cells_are(&f, &g, TEXT_X + 4, 2, 6, SCOPE_NONE) && f.wakes == 0);
+    press(&f, "j m a f");
+    CHECK(f.ed.message_is_error && message_text(&f, "The c grammar is still being loaded"));
+    CHECK(loop_run(f.loop) == CX_OK && f.wakes == 1);
+    CHECK(draw(&f, &g, &cursor) && cells_are(&f, &g, TEXT_X + 4, 2, 6, SCOPE_KEYWORD));
+    f.ed.message[0] = 0;
+    press(&f, "m a f");
+    CHECK(f.ed.message[0] == 0 && sel_is(&f, "8-41"));
     remove_file(&f, PROBE);
     fixture_end(&f);
 }
@@ -482,6 +536,7 @@ void test_highlight(void) {
     test_highlight_detected_language();
     test_highlight_chosen_language();
     test_highlight_background();
+    test_highlight_language_loading();
     test_highlight_frames();
     test_highlight_scrolled();
     test_highlight_long_line();

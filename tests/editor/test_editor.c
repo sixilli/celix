@@ -658,6 +658,16 @@ static void test_command_line_completion(void) {
     CHECK(prompt_is(&f, "bco!") && f.ed.message[0] == 0);
     press(&f, "esc");
 
+    // The mode of :bind, and the command after "->".
+    press(&f, ":");
+    type(&f, "bind snip");
+    press(&f, "tab");
+    CHECK(prompt_is(&f, "bind snippet"));
+    type(&f, " Q -> wonl");
+    press(&f, "tab");
+    CHECK(prompt_is(&f, "bind snippet Q -> wonly"));
+    press(&f, "esc");
+
     // File names, for the commands that take one. What a failed run left
     // behind goes first.
     test_remove_file(a, S(COMPLETE_DIR "/alpha.txt"));
@@ -732,14 +742,16 @@ static void test_files_and_quit(void) {
     CHECK(!document_is_modified(f.ed.doc));
     CHECK(test_file_is(&f.check, S(EDITOR_FILE), S("saved text\n")));
 
-    // :q refuses while there are unsaved changes; :q! does not.
+    // :q asks while there are unsaved changes; :q! does not.
     press(&f, "g e i");
     type(&f, "more");
     press(&f, "esc");
     command(&f, "q");
-    CHECK(!f.ed.quit && f.ed.message_is_error && strstr(f.ed.message, "Unsaved") != NULL);
+    CHECK(!f.ed.quit && asking(&f, "Unsaved"));
+    press(&f, "esc");
     command(&f, "quit");
     CHECK(!f.ed.quit);
+    press(&f, "esc");
     command(&f, "q!");
     CHECK(f.ed.quit);
 
@@ -838,6 +850,41 @@ static void test_command_table(void) {
     CHECK(ok);
 }
 
+// The log keeps its lines until it is flushed, then appends them to its
+// file, making the directories it goes in; :log-open shows that file. A
+// file that cannot be had is said once, and the log is off.
+static void test_log_file(void) {
+    static Fixture f; // too big for the stack
+    Str text = {0};
+    isize said;
+    if (!fixture_start(&f)) return;
+    CHECK(test_remove_all(&f.check, S("celix_test_log")));
+    f.ed.log_path = S("celix_test_log/sub/celix.log");
+    log_write(&f.ed.log, LOG_ERROR, "before the first frame");
+    CHECK(!file_exists(&f.check, f.ed.log_path));
+    editor_log_flush(&f.ed);
+    CHECK(test_read_file(&f.check, f.ed.log_path, &text) &&
+          str_ends_with(text, S(" ERROR before the first frame\n")));
+    log_write(&f.ed.log, LOG_ERROR, "then this");
+    command(&f, "log-open");
+    CHECK(test_read_file(&f.check, f.ed.log_path, &text) && str_ends_with(text, S(" then this\n")));
+    CHECK(str_ends_with(f.ed.doc->path, S("celix.log")) && f.ed.doc->text.len == text.len);
+    fixture_end(&f);
+
+    if (!fixture_start(&f)) return;
+    CHECK(test_write_file(&f.check, S("celix_test_log/file"), S("")));
+    f.ed.log_path = S("celix_test_log/file/celix.log");
+    log_write(&f.ed.log, LOG_ERROR, "lost");
+    editor_log_flush(&f.ed);
+    CHECK(message_text(&f, "The log is off: cannot make 'celix_test_log/file'"));
+    said = f.ed.messages_said;
+    log_write(&f.ed.log, LOG_ERROR, "lost too");
+    editor_log_flush(&f.ed);
+    CHECK(f.ed.messages_said == said && f.ed.log.len == 0);
+    CHECK(test_remove_all(&f.check, S("celix_test_log")));
+    fixture_end(&f);
+}
+
 static void test_message_line(void) {
     static Fixture f; // too big for the stack
     Grid g;
@@ -888,6 +935,47 @@ static void test_message_line(void) {
     fixture_end(&f);
 }
 
+// Notifications: one row each against the top right, newest on top, kept
+// with the messages but not on the message line, taking no keys, at most
+// EDITOR_NOTIFICATIONS_MAX, and gone `notification-timeout` after the loop
+// comes, not before.
+static void test_notifications(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    char row[512];
+    int i;
+    if (!start_with(&f, "one\ntwo\n")) return;
+
+    editor_notify(&f.ed, MESSAGE_ERROR, "server: broke");
+    CHECK(f.ed.notification_count == 1 && f.ed.message[0] == 0 && f.ed.messages_said == 1);
+    CHECK(strcmp(f.ed.messages[0].text, "server: broke") == 0);
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "one") && row_has(&g, 0, "server: broke"));
+    CHECK(str_eq(grid_cell_text(&g, grid_cell_const(&g, 28, 0)), S("e")));
+    CHECK(style_eq(grid_cell(&g, 29, 0)->style,
+                   style_over(f.ed.theme.popup, f.ed.theme.message_error)));
+    press(&f, "j");
+    CHECK(sel_is(&f, "4-5") && f.ed.notification_count == 1);
+
+    // Wider than three quarters of the screen: cut, with an ellipsis.
+    editor_notify(&f.ed, MESSAGE_INFO, "a notification much too long to fit");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "\xE2\x80\xA6") && row_has(&g, 1, "broke"));
+    for (i = 0; i < EDITOR_NOTIFICATIONS_MAX; i++) editor_notify(&f.ed, MESSAGE_INFO, "n%d", i);
+    CHECK(f.ed.notification_count == EDITOR_NOTIFICATIONS_MAX);
+    CHECK(strcmp(f.ed.notifications[0].message.text, "n3") == 0 &&
+          strcmp(f.ed.notifications[3].message.text, "n0") == 0);
+    CHECK(f.ed.notifications[0].until_ms == 0);
+
+    command(&f, "set notification-timeout 1");
+    command(&f, "set notification-timeout 0");
+    CHECK(f.ed.message_is_error);
+    if (!fixture_attach_loop(&f, NULL, NULL)) return;
+    CHECK(f.ed.notifications[0].until_ms > 0);
+    CHECK(loop_run(f.loop) == CX_OK && f.ed.notification_count == 0);
+    CHECK(draw(&f, &g, &cursor) && row_text(&g, 0, row) && strstr(row, "n3") == NULL);
+    fixture_end(&f);
+}
+
 static void test_status_line(void) {
     static Fixture f; // too big for the stack
     Grid g;
@@ -912,6 +1000,22 @@ static void test_status_line(void) {
     fixture_end(&f);
 }
 
+// The status line's parts hold the segments the settings list: the centre
+// part in the middle, the right part against the edge.
+static void test_status_segments(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    if (!start_with(&f, "one\ntwo\n")) return;
+
+    CHECK(load_config(&f, "[editor]\nstatusline-left = [\"mode\"]\n"
+                          "statusline-center = [\"position\"]\n"
+                          "statusline-right = [\"file-name\"]\n") &&
+          f.ed.config.total == 0);
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 6, " NOR        1:1/3   [scratch]"));
+    fixture_end(&f);
+}
+
 // A diagnostic under the cursor is said on the message line, cut with an
 // ellipsis when it does not fit.
 static void test_diagnostic_message_line(void) {
@@ -925,7 +1029,7 @@ static void test_diagnostic_message_line(void) {
                     .source = S_INIT("clang")};
     if (!start_with(&f, "abc\n")) return;
 
-    CHECK(diagnostics_set(&f.ed.doc->diagnostics, &d, 1, 4) == CX_OK);
+    CHECK(diagnostics_set(&f.ed.doc->diagnostics, 0, &d, 1, 4) == CX_OK);
     CHECK(draw(&f, &g, &cursor));
     CHECK(row_is(&g, 7, "clang: 0123456789 0123456789 \xE2\x80\xA6"));
     CHECK(style_eq(grid_cell(&g, 0, 7)->style, f.ed.theme.diagnostic[DIAGNOSTIC_ERROR]));
@@ -1047,7 +1151,7 @@ static void test_hints_over_picker(void) {
     bool found = false;
     if (!start_with(&f, "ab\n")) return;
     editor_resize(&f.ed, 100, 30);
-    press(&f, "% y \" b d space b");
+    press(&f, "% y \" b d space b b");
     CHECK(f.ed.mode == MODE_PICKER);
     f.ed.which_key.registers_listed = true;
     CHECK(draw(&f, &g, &cursor));
@@ -1059,8 +1163,11 @@ static void test_hints_over_picker(void) {
 }
 
 void test_editor(void) {
+    test_log_file();
     test_message_line();
+    test_notifications();
     test_status_line();
+    test_status_segments();
     test_display_path_directory();
     test_display_path_home();
     test_diagnostic_message_line();

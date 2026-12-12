@@ -33,3 +33,20 @@
 (comment) @comment.inside
 
 (comment)+ @comment.around
+
+; An entry: an element, or a key and its value, of a composite literal; a
+; parameter; an argument. Around takes the comma after it.
+(literal_value
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(parameter_list
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(argument_list
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))

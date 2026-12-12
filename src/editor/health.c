@@ -10,11 +10,14 @@ typedef struct HealthToolInfo {
     Str exe;
     const char *name;
     const char *purpose;
+    const char *home; // where to read how to install it
 } HealthToolInfo;
 
 static const HealthToolInfo TOOLS[HEALTH_TOOL_COUNT] = {
-    [HEALTH_RG] = {S_INIT("rg" CX_EXE_SUFFIX), "ripgrep", "global search"},
-    [HEALTH_GIT] = {S_INIT("git" CX_EXE_SUFFIX), "git", "installing grammars"},
+    [HEALTH_RG] = {S_INIT("rg" CX_EXE_SUFFIX), "ripgrep", "global search",
+                   "https://github.com/BurntSushi/ripgrep#installation"},
+    [HEALTH_GIT] = {S_INIT("git" CX_EXE_SUFFIX), "git", "installing grammars and the diff gutter",
+                    "https://git-scm.com/downloads"},
 };
 
 Status health_probe(Health *h, Arena *perm, Arena *scratch) {
@@ -57,4 +60,13 @@ void health_print(const Health *h, FILE *f) {
         fprintf(f, "  %-9s ok       %s\n", "clipboard", h->clipboard);
     }
     fprintf(f, "probe took %.3f ms\n", (double)h->probe_ns / 1e6);
+}
+
+Status health_missing_text(HealthTool tool, StrBuf *out) {
+    const HealthToolInfo *t = &TOOLS[tool];
+    return strbuf_appendf(out,
+                          "%s (%.*s) is not installed.\n"
+                          "Without it, %s is unavailable. Install it and put it on PATH:\n%s",
+                          t->name, (int)t->exe.len, (const char *)t->exe.ptr, t->purpose,
+                          t->home);
 }

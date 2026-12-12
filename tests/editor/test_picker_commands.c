@@ -32,15 +32,32 @@ static void test_jump_picker(void) {
     if (!start_with(&f, "one\ntwo\n  three\n")) return;
     f.ed.window->jumps.len = 0;
     f.ed.window->jumps.current = 0;
-    press(&f, "space j");
+    press(&f, "space s j");
     CHECK(f.ed.mode == MODE_NORMAL && message_text(&f, "No jumps recorded"));
 
     press(&f, "3 G");
     CHECK(sel_is(&f, "8-9"));
-    press(&f, "space j");
+    press(&f, "space s j");
     CHECK(f.ed.mode == MODE_PICKER && screen_has(&f, "[scratch]:1  one"));
     press(&f, "enter");
     CHECK(f.ed.mode == MODE_NORMAL && sel_is(&f, "0-1") && f.ed.window->jumps.len == 2);
+    fixture_end(&f);
+}
+
+static void test_register_picker(void) {
+    static Fixture f;
+    if (!start_with(&f, "one\ntwo\n")) return;
+    press(&f, "space s r");
+    CHECK(f.ed.mode == MODE_NORMAL && message_text(&f, "No registers hold anything"));
+
+    press(&f, "x \" a y j x y");
+    press(&f, "space s r");
+    CHECK(f.ed.mode == MODE_PICKER && picker_has(&f, "a  one\\n") && picker_has(&f, "\"  two\\n"));
+    type(&f, "one");
+    press(&f, "enter");
+    CHECK(f.ed.mode == MODE_NORMAL && f.ed.register_name == 'a');
+    press(&f, "p");
+    CHECK(text_is(&f, "one\ntwo\none\n"));
     fixture_end(&f);
 }
 
@@ -50,12 +67,28 @@ static void test_command_palette(void) {
     static Fixture f;
     if (!start_with(&f, "abc\ndef")) return;
     press(&f, "space ?");
-    CHECK(f.ed.mode == MODE_PICKER && picker_has(&f, "Command palette               space ?"));
+    CHECK(f.ed.mode == MODE_PICKER && picker_has(&f, "Command palette               space"));
     CHECK(!picker_has(&f, "Move left") && !picker_has(&f, "Delete char") &&
           !picker_has(&f, "Not implemented") && !picker_has(&f, "command_palette"));
     type(&f, "Go to last line");
     press(&f, "enter");
     CHECK(f.ed.mode == MODE_NORMAL && selection_primary(&f.ed.doc->selection).head >= 4);
+    fixture_end(&f);
+}
+
+// The explorer's own commands are listed, with its keys, while its panel is
+// shown, and not otherwise; the dialog's never are.
+static void test_command_palette_explorer(void) {
+    static Fixture f;
+    if (!start_with(&f, "abc\n")) return;
+    press(&f, "space ?");
+    CHECK(f.ed.mode == MODE_PICKER && !picker_has(&f, "Next entry"));
+    press(&f, "esc");
+
+    f.ed.panel.shown = true;
+    press(&f, "space ?");
+    CHECK(f.ed.mode == MODE_PICKER && picker_has(&f, "Next entry                    down, j"));
+    CHECK(picker_has(&f, "Delete entry") && !picker_has(&f, "Answer yes"));
     fixture_end(&f);
 }
 
@@ -69,7 +102,7 @@ static void test_last_picker(void) {
     command(&f, "o celix_pc_b1.txt");
     command(&f, "o celix_pc_b2.txt");
     command(&f, "o celix_pc_b3.txt");
-    press(&f, "space b");
+    press(&f, "space b b");
     type(&f, "b2");
     press(&f, "enter");
     CHECK(f.ed.mode == MODE_NORMAL && str_eq(f.ed.doc->path, S("celix_pc_b2.txt")));
@@ -78,7 +111,8 @@ static void test_last_picker(void) {
     item = picker_selected(&f.ed.picker);
     CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 3 &&
           str_eq(line_edit_text(&f.ed.picker.query), S("b2")));
-    CHECK(item && str_eq(item->text, S("celix_pc_b2.txt")) && f.ed.picker.match_count == 1);
+    CHECK(item && str_eq(picker_item_field(item, 1), S("celix_pc_b2.txt")) &&
+          f.ed.picker.match_count == 1);
     fixture_end(&f);
 }
 
@@ -102,7 +136,9 @@ static void test_goto_file(void) {
 
 void test_picker_commands(void) {
     test_jump_picker();
+    test_register_picker();
     test_command_palette();
+    test_command_palette_explorer();
     test_last_picker();
     test_goto_file();
 }

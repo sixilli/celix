@@ -33,9 +33,9 @@ static bool row_is(Arena *scratch, const Grid *g, i32 y, Str want) {
 void test_grid(void) {
     Arena a, scratch;
     Grid g, h;
-    Style plain = {COLOR_DEFAULT, COLOR_DEFAULT, 0};
-    Style red = {color_rgb(255, 0, 0), COLOR_DEFAULT, ATTR_BOLD};
-    Style blue = {color_indexed(4), color_indexed(7), 0};
+    Style plain = {COLOR_DEFAULT, COLOR_DEFAULT, 0, COLOR_DEFAULT};
+    Style red = {color_rgb(255, 0, 0), COLOR_DEFAULT, ATTR_BOLD, COLOR_DEFAULT};
+    Style blue = {color_indexed(4), color_indexed(7), 0, color_indexed(1)};
     i32 columns = -1;
 
     CHECK(arena_init(&a, MB(4)) == CX_OK);
@@ -49,8 +49,11 @@ void test_grid(void) {
     CHECK(style_eq(red, red) && !style_eq(red, blue));
     // Laid over: the default colours leave what is beneath, attributes add up.
     CHECK(style_eq(style_over(blue, red),
-                   (Style){color_rgb(255, 0, 0), color_indexed(7), ATTR_BOLD}));
+                   (Style){color_rgb(255, 0, 0), color_indexed(7), ATTR_BOLD, color_indexed(1)}));
     CHECK(style_eq(style_over(red, plain), red));
+    CHECK(style_over(red, blue).underline == color_indexed(1) && !style_eq(blue, plain));
+    blue.underline = COLOR_DEFAULT;
+    CHECK(!style_eq(blue, (Style){color_indexed(4), color_indexed(7), 0, color_indexed(1)}));
 
     CHECK(grid_init(&g, &a, 10, 3) == CX_OK);
     CHECK(g.width == 10 && g.height == 3);
@@ -78,15 +81,29 @@ void test_grid(void) {
     CHECK(row_is(&scratch, &g, 0, S("ab" E_ACUTE CJK ".c    ")));
 
     // Characters with no width are skipped.
-    grid_clear(&g, plain);
+    grid_clear(&g, plain, false);
     CHECK(grid_put_text(&g, 0, 0, S("a\tb\nc"), plain, &columns) == CX_OK);
     CHECK(columns == 3 && row_is(&scratch, &g, 0, S("abc       ")));
     // Bytes that are not UTF-8 are kept as U+FFFD.
     CHECK(grid_put_text(&g, 0, 1, S("a\xFF" "b"), plain, &columns) == CX_OK);
     CHECK(columns == 3 && row_is(&scratch, &g, 1, S("a\xEF\xBF\xBD" "b       ")));
+    // A frame that counts ambiguous characters wide gives them two cells.
+    grid_clear(&g, plain, true);
+    CHECK(grid_put_text(&g, 0, 0, S("a\xC2\xB0" "b"), plain, &columns) == CX_OK);
+    CHECK(columns == 4 && row_is(&scratch, &g, 0, S("a\xC2\xB0" ".b      ")));
+
+    // Where ambiguous characters are wide, a frame is drawn in ASCII, so that
+    // it stays aligned; where they are narrow, with box-drawing characters.
+    grid_clear(&g, plain, true);
+    CHECK(grid_put_frame(&g, 0, 0, 4, 3, S(""), plain) == CX_OK);
+    CHECK(row_is(&scratch, &g, 0, S("+--+      ")) && row_is(&scratch, &g, 1, S("|  |      ")));
+    CHECK(row_is(&scratch, &g, 2, S("+--+      ")));
+    grid_clear(&g, plain, false);
+    CHECK(grid_put_frame(&g, 0, 0, 4, 3, S(""), plain) == CX_OK);
+    CHECK(row_is(&scratch, &g, 1, S("\xE2\x94\x82  \xE2\x94\x82      ")));
 
     // Overwriting half of a wide character blanks the other half.
-    grid_clear(&g, plain);
+    grid_clear(&g, plain, false);
     CHECK(grid_put_text(&g, 2, 0, S(CJK CJK), plain, NULL) == CX_OK);
     CHECK(row_is(&scratch, &g, 0, S("  " CJK "." CJK ".    ")));
     CHECK(grid_put_cluster(&g, 2, 0, S("L"), 1, plain) == CX_OK); // left half
@@ -100,7 +117,7 @@ void test_grid(void) {
     CHECK(row_is(&scratch, &g, 1, S(" " CJK ".       ")));
 
     // Clusters too long for a cell are kept whole in the overflow buffer.
-    grid_clear(&g, plain);
+    grid_clear(&g, plain, false);
     CHECK(grid_put_text(&g, 1, 0, S("a" FAMILY4 "b"), plain, &columns) == CX_OK);
     CHECK(columns == 4);
     CHECK(row_is(&scratch, &g, 0, S(" a" FAMILY4 ".b     ")));
@@ -118,7 +135,7 @@ void test_grid(void) {
     CHECK(!grid_cell_eq(&g, grid_cell(&g, 9, 2), &h, grid_cell(&h, 9, 0)));
 
     // Fill, clipped; fill also splits wide characters cleanly.
-    grid_clear(&g, plain);
+    grid_clear(&g, plain, false);
     CHECK(grid_put_text(&g, 0, 0, S(CJK CJK CJK), plain, NULL) == CX_OK);
     grid_fill(&g, 1, 0, 2, 1, blue);
     CHECK(row_is(&scratch, &g, 0, S("    " CJK ".    ")));

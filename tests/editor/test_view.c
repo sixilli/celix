@@ -16,6 +16,8 @@
 // a space.
 #define TEXT_X 5
 
+static const TextColumns TAB4 = {4, false};
+
 static bool cell_is(const Grid *g, i32 x, i32 y, const char *want) {
     Str have = grid_cell_text(g, grid_cell_const(g, x, y));
     bool ok = str_eq(have, str_from_cstr(want));
@@ -86,6 +88,37 @@ static void test_view_wide_at_edge(void) {
     press(&f, "g l");
     CHECK(draw(&f, &g, &cursor));
     CHECK(find_cursor(&f, &g, &cx, &cy) && cx == 28 && cell_is(&g, 28, 0, "\xE6\x97\xA5"));
+    fixture_end(&f);
+}
+
+// With ambiguous-width wide, an ambiguous character ("°") takes two cells,
+// and the cursor's cell and the column a move down keeps count it so; a
+// configuration loaded after that does not set it puts it back to narrow.
+static void test_view_ambiguous_width(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor;
+    i32 cx = -1, cy = -1;
+
+    if (!start_with(&f, "\xC2\xB0" "b\nxyz\n")) return;
+    CHECK(load_config(&f, "[editor]\nambiguous-width = \"wide\"\n") && f.ed.config.total == 0);
+    press(&f, "l");
+    CHECK(draw(&f, &g, &cursor) && find_cursor(&f, &g, &cx, &cy) && cx == TEXT_X + 2);
+    CHECK(grid_cell_const(&g, TEXT_X + 1, 0)->width == 0);
+    press(&f, "j");
+    CHECK(sel_is(&f, "6-7"));
+    CHECK(load_config(&f, "") && !f.ed.ambiguous_wide);
+    fixture_end(&f);
+}
+
+// A jump label is not drawn over a character cut by the left edge.
+static void test_view_label_fits(void) {
+    static Fixture f; // too big for the stack
+    if (!start_with(&f, "x\xE6\xBC\xA2\xE5\xAD\x97 yy zz\n")) return;
+    CHECK(view_label_fits(f.ed.view, f.ed.doc, 1, 30, 8, TAB4, false));
+    f.ed.view->left_column = 2;
+    CHECK(!view_label_fits(f.ed.view, f.ed.doc, 1, 30, 8, TAB4, false));
+    CHECK(view_label_fits(f.ed.view, f.ed.doc, 4, 30, 8, TAB4, false));
     fixture_end(&f);
 }
 
@@ -171,6 +204,61 @@ static void test_view_cursorline_and_rulers(void) {
     fixture_end(&f);
 }
 
+// The cursor's column on every row, past the end of the text too: the column
+// it is drawn in, after the inlay hints before it and, under soft wrap, in
+// its row, after a continuation's prefix.
+static void test_view_cursorcolumn(void) {
+    static Fixture f; // too big for the stack
+    static const InlayHint HINT[] = {{1, S_INIT(": T"), INLAY_HINT_TYPE, false, false}};
+    const Theme *t = &f.ed.theme;
+    Grid g;
+    ViewCursor cursor;
+    Style column;
+    i32 cx = -1, cy = -1;
+
+    if (!start_with(&f, "abc\nx\n")) return;
+    column = style_over(t->text, t->cursorcolumn);
+    press(&f, "l l");
+    CHECK(draw(&f, &g, &cursor) && style_at(&g, TEXT_X + 2, 1, t->text));
+    command(&f, "set cursorcolumn true");
+    CHECK(draw(&f, &g, &cursor) && style_at(&g, TEXT_X + 2, 1, column));
+    CHECK(style_at(&g, TEXT_X + 2, 2, column) && style_at(&g, TEXT_X + 1, 1, t->text));
+    CHECK(inlay_hints_set(&f.ed.doc->inlay_hints, f.ed.scratch, HINT, 1, f.ed.doc->text,
+                          false) == CX_OK);
+    CHECK(draw(&f, &g, &cursor) && style_at(&g, TEXT_X + 5, 1, column));
+    CHECK(style_at(&g, TEXT_X + 2, 1, t->text));
+    fixture_end(&f);
+
+    if (!start_with(&f, "aaaaaaaaaa bbbbbbbbbb cccc dd\nx")) return;
+    command(&f, "set soft-wrap true");
+    command(&f, "set cursorcolumn true");
+    press(&f, "g l");
+    CHECK(draw(&f, &g, &cursor) && find_cursor(&f, &g, &cx, &cy) && cx == TEXT_X + 8 && cy == 1);
+    CHECK(style_at(&g, TEXT_X + 8, 0, column) && style_at(&g, TEXT_X + 8, 2, column));
+    CHECK(style_at(&g, TEXT_X + 6, 2, t->text));
+    fixture_end(&f);
+}
+
+// The gutter is the columns the `gutters` setting lists, in its order; a
+// click and soft wrap go by what it leaves the text.
+static void test_view_gutters(void) {
+    static Fixture f; // too big for the stack
+    Diagnostic d = {.from = 0, .to = 1, .severity = DIAGNOSTIC_ERROR};
+    Grid g;
+    ViewCursor cursor;
+
+    if (!start_with(&f, "abc\n")) return;
+    CHECK(diagnostics_set(&f.ed.doc->diagnostics, 0, &d, 1, 4) == CX_OK);
+    CHECK(load_config(&f, "[editor]\ngutters = [\"line-numbers\", \"diagnostics\", \"spacer\"]\n"));
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "  1\xE2\x97\x8F abc"));
+    CHECK(view_byte_at(f.ed.view, f.ed.doc, 30, TAB4, TEXT_X + 1, 0, false) == 1);
+    CHECK(load_config(&f, "[editor]\ngutters = []\n") && f.ed.config.total == 0);
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "abc"));
+    CHECK(view_byte_at(f.ed.view, f.ed.doc, 30, TAB4, 1, 0, false) == 1);
+    CHECK(view_wrap_width(f.ed.view, f.ed.doc, 30) == 30);
+    fixture_end(&f);
+}
+
 // Spaces, tabs and line breaks drawn as marks: all of them, or only those
 // a line ends with.
 static void test_view_whitespace(void) {
@@ -211,6 +299,10 @@ static void test_view_indent_guides(void) {
     command(&f, "set indent 2");
     CHECK(draw(&f, &g, &cursor));
     CHECK(row_is(&g, 1, "   2 \xE2\x94\x82 \xE2\x94\x82 a"));
+    // Where ambiguous characters are wide the guides are ASCII, one cell.
+    command(&f, "set ambiguous-width wide");
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(row_is(&g, 1, "   2 | | a"));
     fixture_end(&f);
 }
 
@@ -349,10 +441,10 @@ static void test_view_soft_wrap(void) {
     CHECK(style_at(&g, 25, 1, style_over(t->text, t->cursorline)));
     CHECK(style_at(&g, TEXT_X + 9, 4, style_over(t->text, t->ruler)));
     // A cell is read as what is drawn there.
-    CHECK(view_byte_at(f.ed.view, f.ed.doc, 30, 4, TEXT_X + 2, 1, true) == 25);
-    CHECK(view_byte_at(f.ed.view, f.ed.doc, 30, 4, TEXT_X, 1, true) == 25);
-    CHECK(view_byte_at(f.ed.view, f.ed.doc, 30, 4, 29, 0, true) == 24);
-    CHECK(view_byte_at(f.ed.view, f.ed.doc, 30, 4, 29, 1, true) == 34);
+    CHECK(view_byte_at(f.ed.view, f.ed.doc, 30, TAB4, TEXT_X + 2, 1, true) == 25);
+    CHECK(view_byte_at(f.ed.view, f.ed.doc, 30, TAB4, TEXT_X, 1, true) == 25);
+    CHECK(view_byte_at(f.ed.view, f.ed.doc, 30, TAB4, 29, 0, true) == 24);
+    CHECK(view_byte_at(f.ed.view, f.ed.doc, 30, TAB4, 29, 1, true) == 34);
     fixture_end(&f);
 }
 
@@ -391,12 +483,12 @@ static void test_view_diagnostic_at_line_end(void) {
         {.from = 5, .to = 5, .severity = DIAGNOSTIC_WARNING, .message = S_INIT("no line break")}};
 
     if (!start_with(&f, "ab\ncd")) return;
-    CHECK(diagnostics_set(&f.ed.doc->diagnostics, items, 2, 5) == CX_OK);
+    CHECK(diagnostics_set(&f.ed.doc->diagnostics, 0, items, 2, 5) == CX_OK);
     CHECK(draw(&f, &g, &cursor));
-    CHECK(grid_cell(&g, TEXT_X + 2, 0)->style.attrs & ATTR_UNDERLINE);
-    CHECK(grid_cell(&g, TEXT_X + 2, 1)->style.attrs & ATTR_UNDERLINE);
-    CHECK(!(grid_cell(&g, TEXT_X + 1, 0)->style.attrs & ATTR_UNDERLINE));
-    CHECK(!(grid_cell(&g, TEXT_X + 3, 0)->style.attrs & ATTR_UNDERLINE));
+    CHECK(grid_cell(&g, TEXT_X + 2, 0)->style.attrs & ATTR_UNDERLINES);
+    CHECK(grid_cell(&g, TEXT_X + 2, 1)->style.attrs & ATTR_UNDERLINES);
+    CHECK(!(grid_cell(&g, TEXT_X + 1, 0)->style.attrs & ATTR_UNDERLINES));
+    CHECK(!(grid_cell(&g, TEXT_X + 3, 0)->style.attrs & ATTR_UNDERLINES));
     fixture_end(&f);
 }
 
@@ -417,10 +509,10 @@ static void test_view_diagnostic_from_above(void) {
     strbuf_init(&text, &f.perm);
     for (i = 0; i < 30; i++) CHECK(strbuf_append(&text, S("ab\n")) == CX_OK);
     CHECK(command_insert_text(&f.ed, strbuf_str(&text)) == CX_OK);
-    CHECK(diagnostics_set(&f.ed.doc->diagnostics, items, 3, 90) == CX_OK);
+    CHECK(diagnostics_set(&f.ed.doc->diagnostics, 0, items, 3, 90) == CX_OK);
     press(&f, "g g 2 0 j");
     CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line > 10);
-    CHECK(grid_cell(&g, TEXT_X, 0)->style.attrs & ATTR_UNDERLINE);
+    CHECK(grid_cell(&g, TEXT_X, 0)->style.attrs & ATTR_UNDERLINES);
     fixture_end(&f);
 }
 
@@ -511,23 +603,23 @@ static void test_view_row_hint(void) {
     if (!start_long_line(&f)) return;
     command(&f, "set soft-wrap true");
     pos = f.ed.doc->text.len - 1;
-    wrap_at = view_wrap_width(f.ed.doc->text, editor_window_area(&f.ed, f.ed.window).width);
-    CHECK(view_row_hint(f.ed.view, f.ed.doc, pos, wrap_at, 4) < 0);
+    wrap_at = view_wrap_width(f.ed.view, f.ed.doc, editor_window_area(&f.ed, f.ed.window).width);
+    CHECK(view_row_hint(f.ed.view, f.ed.doc, pos, wrap_at, TAB4) < 0);
     CHECK(draw(&f, &g, &cursor));
-    hint = view_row_hint(f.ed.view, f.ed.doc, pos, wrap_at, 4);
+    hint = view_row_hint(f.ed.view, f.ed.doc, pos, wrap_at, TAB4);
     CHECK(hint > 1000 && hint <= pos);
-    CHECK(wrap_row_start(f.ed.doc->text, pos, hint, wrap_at, 4) ==
-          wrap_row_start(f.ed.doc->text, pos, -1, wrap_at, 4));
-    CHECK(view_row_hint(f.ed.view, f.ed.doc, pos, wrap_at + 1, 4) < 0);
-    CHECK(view_row_hint(f.ed.view, f.ed.doc, 0, wrap_at, 4) < 0);
+    CHECK(wrap_row_start(f.ed.doc->text, pos, hint, wrap_at, TAB4, NULL) ==
+          wrap_row_start(f.ed.doc->text, pos, -1, wrap_at, TAB4, NULL));
+    CHECK(view_row_hint(f.ed.view, f.ed.doc, pos, wrap_at + 1, TAB4) < 0);
+    CHECK(view_row_hint(f.ed.view, f.ed.doc, 0, wrap_at, TAB4) < 0);
 
     press(&f, "g h i");
     type(&f, "xyz");
     press(&f, "esc g l");
     pos = f.ed.doc->text.len - 1;
-    CHECK(view_row_hint(f.ed.view, f.ed.doc, pos, wrap_at, 4) < 0);
+    CHECK(view_row_hint(f.ed.view, f.ed.doc, pos, wrap_at, TAB4) < 0);
     CHECK(draw(&f, &g, &cursor));
-    CHECK(view_row_hint(f.ed.view, f.ed.doc, pos, wrap_at, 4) > 1000);
+    CHECK(view_row_hint(f.ed.view, f.ed.doc, pos, wrap_at, TAB4) > 1000);
     fixture_end(&f);
 }
 
@@ -548,7 +640,7 @@ static void test_view_long_line_up(void) {
     CHECK(draw(&f, &g, &cursor));
     first = f.ed.view->rows.walked;
     CHECK(first > 20000);
-    wrap_at = view_wrap_width(f.ed.doc->text, editor_window_area(&f.ed, f.ed.window).width);
+    wrap_at = view_wrap_width(f.ed.view, f.ed.doc, editor_window_area(&f.ed, f.ed.window).width);
     for (k = 0; k < (isize)ARRAY_COUNT(UP); k++) {
         for (i = 0; i < 12; i++) {
             Rope text = f.ed.doc->text;
@@ -557,14 +649,117 @@ static void test_view_long_line_up(void) {
             press(&f, UP[k]);
             CHECK(draw(&f, &g, &cursor) && find_cursor(&f, &g, &x, &y));
             top = rope_line_to_byte(text, f.ed.view->top_line) + f.ed.view->top_offset;
-            CHECK(wrap_row_start(text, top, -1, wrap_at, 4) == top);
+            CHECK(wrap_row_start(text, top, -1, wrap_at, TAB4, NULL) == top);
         }
     }
     CHECK(f.ed.view->rows.walked - first < 2000);
     fixture_end(&f);
 }
 
+// Inlay hints are drawn among the text in their style, never selected; the
+// cursor steps over them from character to character, a click on one is a
+// click on the character after it, and soft wrap moves one to the next row
+// with that character.
+static void test_view_inlay_hints(void) {
+    static Fixture f; // too big for the stack
+    static const InlayHint HINTS[] = {{1, S_INIT(": T"), INLAY_HINT_TYPE, false, false},
+                                      {3, S_INIT("p:"), INLAY_HINT_PARAMETER, false, true},
+                                      {5, S_INIT("= 1"), INLAY_HINT_OTHER, true, false}};
+    static const InlayHint WRAPPED[] = {{22, S_INIT("zz:"), INLAY_HINT_OTHER, false, true}};
+    Grid g;
+    ViewCursor cursor;
+    i32 cx = -1, cy = -1, wrap_at, prefix;
+
+    if (!start_with(&f, "ab cd\nxy")) return;
+    CHECK(inlay_hints_set(&f.ed.doc->inlay_hints, f.ed.scratch, HINTS, 3, f.ed.doc->text,
+                          false) == CX_OK);
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "a: Tb p: cd = 1"));
+    CHECK(grid_cell(&g, TEXT_X + 1, 0)->style.fg == f.ed.theme.inlay_hint.fg);
+    CHECK(grid_cell(&g, TEXT_X + 1, 0)->style.attrs & ATTR_ITALIC);
+    CHECK(find_cursor(&f, &g, &cx, &cy) && cx == TEXT_X);
+    press(&f, "l");
+    CHECK(draw(&f, &g, &cursor) && find_cursor(&f, &g, &cx, &cy) && cx == TEXT_X + 4);
+    press(&f, "l l");
+    CHECK(draw(&f, &g, &cursor) && find_cursor(&f, &g, &cx, &cy) && cx == TEXT_X + 9);
+    CHECK(view_byte_at(f.ed.view, f.ed.doc, 30, TAB4, TEXT_X + 2, 0, false) == 1);
+    CHECK(view_byte_at(f.ed.view, f.ed.doc, 30, TAB4, TEXT_X + 7, 0, false) == 3);
+    CHECK(view_byte_at(f.ed.view, f.ed.doc, 30, TAB4, TEXT_X + 10, 0, false) == 4);
+    CHECK(view_byte_at(f.ed.view, f.ed.doc, 30, TAB4, TEXT_X + 12, 0, false) == 5);
+    press(&f, "x");
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(grid_cell(&g, TEXT_X, 0)->style.bg == f.ed.theme.selection.bg);
+    CHECK(grid_cell(&g, TEXT_X + 1, 0)->style.bg != f.ed.theme.selection.bg);
+    fixture_end(&f);
+
+    if (!start_with(&f, "aaaaaaaaaa bbbbbbbbbb cc")) return;
+    command(&f, "set soft-wrap true");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "bbbbbbbbbb cc"));
+    CHECK(inlay_hints_set(&f.ed.doc->inlay_hints, f.ed.scratch, WRAPPED, 1, f.ed.doc->text,
+                          false) == CX_OK);
+    CHECK(draw(&f, &g, &cursor) && !row_has(&g, 0, "zz") && row_has(&g, 1, "zz: cc"));
+    wrap_at = view_wrap_width(f.ed.view, f.ed.doc, 30);
+    prefix = wrap_prefix(f.ed.doc->text, 0, wrap_at, TAB4);
+    CHECK(view_byte_at(f.ed.view, f.ed.doc, 30, TAB4, TEXT_X + prefix + 1, 1, true) == 22);
+    press(&f, "g l");
+    CHECK(draw(&f, &g, &cursor) && find_cursor(&f, &g, &cx, &cy) && cy == 1);
+    CHECK(cx == TEXT_X + prefix + 5);
+    fixture_end(&f);
+}
+
+// With `inline-diagnostics`, a line that diagnostics start on ends in the first
+// line of the message of the most severe of them, styled by its severity and
+// no further than the least severity asked for. It sits after a hint at the
+// line's end, goes with the text through an edit, is cut short with an
+// ellipsis where the window ends, and under soft wrap takes no further row.
+static void test_view_inline_diagnostics(void) {
+    static Fixture f; // too big for the stack
+    static const Diagnostic ITEMS[] = {
+        {.from = 0, .to = 2, .severity = DIAGNOSTIC_INFO, .message = S_INIT("fine\nmore")},
+        {.from = 3, .to = 4, .severity = DIAGNOSTIC_WARNING, .message = S_INIT("careful")},
+        {.from = 6, .to = 7, .severity = DIAGNOSTIC_ERROR, .message = S_INIT("broken")},
+        {.from = 9, .to = 10, .severity = DIAGNOSTIC_INFO, .message = S_INIT("one\ntwo")}};
+    static const InlayHint HINT[] = {{5, S_INIT("h:"), INLAY_HINT_OTHER, true, false}};
+    Grid g;
+    ViewCursor cursor;
+
+    if (!start_with(&f, "ab cd\nxy\nlast")) return;
+    CHECK(diagnostics_set(&f.ed.doc->diagnostics, 0, ITEMS, 4, 13) == CX_OK);
+    CHECK(draw(&f, &g, &cursor) && !row_has(&g, 0, "careful"));
+    command(&f, "set inline-diagnostics warning");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "ab cd  careful") && row_has(&g, 1, "xy  broken"));
+    CHECK(!row_has(&g, 2, "one"));
+    CHECK(grid_cell(&g, TEXT_X + 7, 0)->style.fg == f.ed.theme.diagnostic[DIAGNOSTIC_WARNING].fg);
+    command(&f, "set inline-diagnostics info");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 2, "last  one") && !row_has(&g, 2, "two"));
+    command(&f, "set inline-diagnostics off");
+    CHECK(draw(&f, &g, &cursor) && !row_has(&g, 1, "broken"));
+
+    command(&f, "set inline-diagnostics error");
+    CHECK(inlay_hints_set(&f.ed.doc->inlay_hints, f.ed.scratch, HINT, 1, f.ed.doc->text,
+                          false) == CX_OK);
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "ab cd h:") && !row_has(&g, 0, "careful"));
+    command(&f, "set inline-diagnostics warning");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "ab cd h:  careful"));
+    press(&f, "i");
+    type(&f, "X");
+    press(&f, "esc");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "Xab cd  careful"));
+    CHECK(row_has(&g, 1, "xy  broken"));
+    fixture_end(&f);
+
+    if (!start_with(&f, "ab cd\nxy")) return;
+    CHECK(diagnostics_set(&f.ed.doc->diagnostics, 0, ITEMS, 2, 8) == CX_OK);
+    command(&f, "set inline-diagnostics hint");
+    editor_resize(&f.ed, 14, 10);
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "ab cd  c\xE2\x80\xA6"));
+    command(&f, "set soft-wrap true");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "ab cd  c\xE2\x80\xA6") && row_has(&g, 1, "xy"));
+    fixture_end(&f);
+}
+
 void test_view(void) {
+    test_view_inline_diagnostics();
+    test_view_inlay_hints();
     test_view_long_line_up();
     test_view_row_hint();
     test_view_diagnostic_at_line_end();
@@ -577,9 +772,13 @@ void test_view(void) {
     test_view_invalid_utf8();
     test_view_binary_file();
     test_view_wide_at_edge();
+    test_view_label_fits();
+    test_view_ambiguous_width();
     test_view_edge_marks();
     test_view_cursor_on_tab();
     test_view_cursorline_and_rulers();
+    test_view_cursorcolumn();
+    test_view_gutters();
     test_view_whitespace();
     test_view_indent_guides();
     test_view_matching_bracket();

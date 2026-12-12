@@ -5,13 +5,17 @@
 //   Windows   the clipboard API;
 //   macOS     the pbcopy and pbpaste programs;
 //   elsewhere a helper program: wl-copy / wl-paste under Wayland, or xclip
-//             or xsel under X11, whichever is installed.
+//             or xsel under X11, whichever is installed; under WSL, after
+//             those, the Windows clipboard through win32yank.exe or
+//             powershell.exe (found on the PATH; PowerShell starts slowly,
+//             so it is given longer than CLIPBOARD_TIMEOUT_MS).
 //
 // These calls block: on Windows for microseconds; where a helper program is
 // run, for as long as it takes to start one (milliseconds). A helper that
 // does not answer is given up on after CLIPBOARD_TIMEOUT_MS.
 //
-// Text goes in and comes out as it is: line endings are not converted.
+// Text goes in and comes out as it is: line endings are not converted (what
+// comes from Windows may have CRLF; a paste converts them to the document's).
 #ifndef CELIX_PLATFORM_CLIPBOARD_H
 #define CELIX_PLATFORM_CLIPBOARD_H
 

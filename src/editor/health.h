@@ -5,8 +5,9 @@
 
 #include <stdio.h>
 
-#include "mem/arena.h"
 #include "base/base.h"
+#include "core/strbuf.h"
+#include "mem/arena.h"
 
 typedef enum HealthTool {
     HEALTH_RG,
@@ -25,5 +26,9 @@ typedef struct Health {
 MUST_CHECK Status health_probe(Health *h, Arena *perm, Arena *scratch);
 
 void health_print(const Health *h, FILE *f);
+
+// Appends to `out`, for a person, that `tool` is not installed, what is
+// unavailable without it, and where to get it: a few lines, for a popup.
+MUST_CHECK Status health_missing_text(HealthTool tool, StrBuf *out);
 
 #endif

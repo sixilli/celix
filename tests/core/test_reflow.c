@@ -9,7 +9,8 @@ static bool reflows_to(Str text, isize width, Str eol, const char *want) {
     Str out;
     bool ok;
     if (arena_init(&a, MB(1)) != CX_OK) return false;
-    ok = reflow_text(&a, text, width, 4, eol, &out) == CX_OK && str_eq(out, str_from_cstr(want));
+    ok = reflow_text(&a, text, width, (TextColumns){4, false}, eol, &out) == CX_OK &&
+         str_eq(out, str_from_cstr(want));
     if (!ok) fprintf(stderr, "  reflowed to \"%.*s\"\n", (int)out.len, (const char *)out.ptr);
     arena_destroy(&a);
     return ok;

@@ -1,0 +1,30 @@
+# Sepia: brown ink on old paper. An example of a theme file: it inherits
+# the built-in "paper" and changes the background, the text and a few
+# kinds of source text. Choose it with `theme = "sepia"` in config.toml,
+# or `:theme sepia`.
+inherits = "paper"
+
+"ui.background" = { bg = "page" }
+"ui.text" = "ink"
+"ui.selection" = { bg = "wash" }
+"ui.cursorline" = { bg = "shade" }
+"ui.statusline" = { fg = "ink", bg = "wash" }
+
+comment = { fg = "faded", modifiers = ["italic"] }
+keyword = "oxblood"
+"keyword.return" = { fg = "oxblood", modifiers = ["bold"] }
+string = "moss"
+function = "indigo"
+type = "umber"
+"diagnostic.error" = { underline = { style = "curl", color = "oxblood" } }
+
+[palette]
+page = "#f4ecd8"
+shade = "#ebe0c6"
+wash = "#e0d3b4"
+ink = "#433422"
+faded = "#8a7a5e"
+oxblood = "#8b2c23"
+moss = "#4f6b2a"
+indigo = "#33508a"
+umber = "#7a5524"

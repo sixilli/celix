@@ -55,6 +55,11 @@ static void test_windows_vsplit(void) {
     CHECK(row_count(&g, 0, "hello") == 2 && row_count(&g, 1, "world") == 2);
     CHECK(row_has(&g, 5, "\xE2\x94\x82") && grid_cell_const(&g, 40, 5)->width == 1);
     CHECK(row_count(&g, 22, "[scratch]") == 2 && row_count(&g, 22, "NOR") == 1);
+    command(&f, "set ambiguous-width wide");
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(row_has(&g, 5, "|") && !row_has(&g, 5, "\xE2\x94\x82"));
+    command(&f, "set ambiguous-width narrow");
+    CHECK(draw(&f, &g, &cursor));
     CHECK(find_cursor(&f, &g, &x, &y) && x == 41 + TEXT_X && y == 0);
 
     press(&f, "j i");
@@ -161,11 +166,13 @@ static void test_windows_close(void) {
     CHECK(f.ed.layout.window_count == 1 && !f.ed.quit);
     press(&f, "C-w s");
     command(&f, "qa");
-    CHECK(!f.ed.quit && message_text(&f, "Unsaved changes"));
+    CHECK(!f.ed.quit && asking(&f, "Unsaved changes"));
+    press(&f, "esc");
     command(&f, "q");
     CHECK(f.ed.layout.window_count == 1 && !f.ed.quit);
     command(&f, "q");
-    CHECK(!f.ed.quit);
+    CHECK(!f.ed.quit && asking(&f, "Unsaved changes"));
+    press(&f, "esc");
     command(&f, "q!");
     CHECK(f.ed.quit);
     fixture_end(&f);
@@ -277,6 +284,41 @@ static void test_windows_swap(void) {
     fixture_end(&f);
 }
 
+// C-w > < + - make the window wider, narrower, taller and shorter, by four
+// or by the count, from its neighbours; C-w = evens them out again. The
+// window alone on the screen does not change.
+static void test_windows_resize(void) {
+    static Fixture f; // too big for the stack
+    Window *a, *b, *c;
+
+    if (!start_with(&f, "text\n")) return;
+    editor_resize(&f.ed, 80, 24);
+    a = f.ed.window;
+    press(&f, "C-w > C-w +");
+    CHECK(editor_window_area(&f.ed, a).width == 80 && editor_window_area(&f.ed, a).x == 0);
+    press(&f, "C-w v");
+    b = f.ed.window;
+    CHECK(editor_window_area(&f.ed, b).x == 41);
+    press(&f, "C-w >");
+    CHECK(editor_window_area(&f.ed, b).x == 37 && editor_window_area(&f.ed, a).width == 36);
+    press(&f, "space w <");
+    CHECK(editor_window_area(&f.ed, b).x == 41);
+    press(&f, "1 0 C-w <");
+    CHECK(editor_window_area(&f.ed, b).x == 51);
+    press(&f, "C-w s");
+    c = f.ed.window;
+    CHECK(editor_window_area(&f.ed, c).y == 12 && editor_window_area(&f.ed, c).x == 51);
+    press(&f, "C-w +");
+    CHECK(editor_window_area(&f.ed, c).y == 8);
+    press(&f, "2 C-w -");
+    CHECK(editor_window_area(&f.ed, c).y == 10);
+    press(&f, "C-w >");
+    CHECK(editor_window_area(&f.ed, c).x == 47 && editor_window_area(&f.ed, b).x == 47);
+    press(&f, "C-w =");
+    CHECK(editor_window_area(&f.ed, c).y == 12 && editor_window_area(&f.ed, c).x == 41);
+    fixture_end(&f);
+}
+
 // A file in a new window: named to :vsplit or :hsplit, or under the cursor
 // with C-w F and C-w f. One that cannot be opened takes its window with it.
 static void test_windows_split_file(void) {
@@ -320,10 +362,10 @@ static void test_windows_picker(void) {
     command(&f, "o " FILE_A);
     command(&f, "n");
     first = f.ed.window;
-    press(&f, "space b C-v");
+    press(&f, "space b b C-v");
     CHECK(f.ed.layout.window_count == 2 && f.ed.window != first && text_is(&f, "alpha\n"));
     CHECK(first->buffer->doc.path.len == 0 && editor_window_area(&f.ed, f.ed.window).x == 41);
-    press(&f, "space j C-s");
+    press(&f, "space s j C-s");
     CHECK(f.ed.layout.window_count == 3 && editor_window_area(&f.ed, f.ed.window).y == 12);
     CHECK(f.ed.buffer == first->buffer);
     press(&f, "space ? C-s");
@@ -332,7 +374,7 @@ static void test_windows_picker(void) {
     press(&f, "esc");
     // A choice that leads nowhere any more (its buffer closed behind the
     // picker's back) leaves no new window behind.
-    press(&f, "space b");
+    press(&f, "space b b");
     CHECK(f.ed.mode == MODE_PICKER && picker_selected(&f.ed.picker) != NULL);
     CHECK(editor_close_buffer(&f.ed, editor_buffer_by_id(
                                          &f.ed, (i32)picker_selected(&f.ed.picker)->data)) == CX_OK);
@@ -376,6 +418,7 @@ void test_windows(void) {
     test_windows_mouse();
     test_windows_small();
     test_windows_swap();
+    test_windows_resize();
     test_windows_split_file();
     test_windows_picker();
     test_windows_last_buffer();

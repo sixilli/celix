@@ -83,7 +83,7 @@ isize grapheme_prev_checked(Str s, isize at, bool *out_certain) {
     }
 }
 
-i32 grapheme_width(Str cluster) {
+i32 grapheme_width(Str cluster, bool ambiguous_wide) {
     isize i = 0;
     i32 width = 0;
     i32 count = 0;
@@ -92,6 +92,10 @@ i32 grapheme_width(Str cluster) {
     while (i < cluster.len) {
         Utf8Decoded d = utf8_decode(cluster, i);
         i32 w = (i32)utf8proc_charwidth((utf8proc_int32_t)d.codepoint);
+        if (ambiguous_wide && w == 1 &&
+            utf8proc_charwidth_ambiguous((utf8proc_int32_t)d.codepoint)) {
+            w = 2;
+        }
         if (count == 0) {
             first_is_regional_indicator =
                 utf8proc_get_property((utf8proc_int32_t)d.codepoint)->boundclass ==
@@ -111,7 +115,7 @@ i32 grapheme_width(Str cluster) {
     return width > 2 ? 2 : width;
 }
 
-isize grapheme_str_width(Str s) {
+isize grapheme_str_width(Str s, bool ambiguous_wide) {
     isize i = 0, width = 0;
     while (i < s.len) {
         isize next = grapheme_next(s, i);
@@ -120,18 +124,18 @@ isize grapheme_str_width(Str s) {
             width += 1;
         } else {
             Str cluster = {s.ptr + i, next - i};
-            width += grapheme_width(cluster);
+            width += grapheme_width(cluster, ambiguous_wide);
         }
         i = next;
     }
     return width;
 }
 
-Str grapheme_fit_head(Str s, isize columns) {
+Str grapheme_fit_head(Str s, isize columns, bool ambiguous_wide) {
     isize i = 0, width = 0;
     while (i < s.len) {
         isize next = grapheme_next(s, i);
-        isize w = grapheme_width((Str){s.ptr + i, next - i});
+        isize w = grapheme_width((Str){s.ptr + i, next - i}, ambiguous_wide);
         if (width + w > columns) break;
         width += w;
         i = next;
@@ -139,11 +143,11 @@ Str grapheme_fit_head(Str s, isize columns) {
     return (Str){s.ptr, i};
 }
 
-Str grapheme_fit_tail(Str s, isize columns) {
-    isize i = 0, excess = grapheme_str_width(s) - columns;
+Str grapheme_fit_tail(Str s, isize columns, bool ambiguous_wide) {
+    isize i = 0, excess = grapheme_str_width(s, ambiguous_wide) - columns;
     while (i < s.len && excess > 0) {
         isize next = grapheme_next(s, i);
-        excess -= grapheme_width((Str){s.ptr + i, next - i});
+        excess -= grapheme_width((Str){s.ptr + i, next - i}, ambiguous_wide);
         i = next;
     }
     return (Str){s.ptr + i, s.len - i};

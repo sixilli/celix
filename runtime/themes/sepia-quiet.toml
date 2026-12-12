@@ -1,0 +1,10 @@
+# Sepia, quieter: an example of a theme inheriting a theme file. Everything
+# of "sepia" (and of "paper" under it) stays, its palette included, except
+# that source text is told apart by weight and slant more than by colour.
+inherits = "sepia"
+
+keyword = { fg = "ink", modifiers = ["bold"] }
+"keyword.return" = { fg = "oxblood", modifiers = ["bold"] }
+function = "ink"
+type = { fg = "ink", modifiers = ["italic"] }
+string = "umber"

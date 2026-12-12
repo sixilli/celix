@@ -1,0 +1,315 @@
+// Tests of editor/disk_watch: a buffer's file changed or removed by another
+// program is noticed by a check, not by a save.
+#include "editor/disk_watch.h"
+
+#include "core/path.h"
+
+#include "editor_fixture.h"
+
+#define WATCHED "celix_dw.txt"
+
+static void forget_message(Fixture *f) {
+    f->ed.message[0] = 0;
+}
+
+static void test_unmodified_is_reloaded(void) {
+    static Fixture f;
+    if (!fixture_start(&f)) return;
+    test_remove_file(&f.check, S(WATCHED));
+    CHECK(test_write_file(&f.check, S(WATCHED), S("one\ntwo\n")));
+    command(&f, "o " WATCHED);
+    f.ed.disk_watch_on = true;
+    forget_message(&f);
+
+    CHECK(!disk_watch_check_all(&f.ed) && f.ed.message[0] == 0);
+    CHECK(test_write_file(&f.check, S(WATCHED), S("one\ntwo\nthree\n")));
+    CHECK(disk_watch_check_all(&f.ed));
+    CHECK(!f.ed.message_is_error && message_text(&f, "Reloaded " WATCHED ": changed on disk"));
+    CHECK(text_is(&f, "one\ntwo\nthree\n") && !document_is_modified(f.ed.doc));
+    CHECK(document_disk_state(f.ed.doc) == DOCUMENT_DISK_SAME);
+
+    forget_message(&f);
+    CHECK(!disk_watch_check_all(&f.ed) && f.ed.message[0] == 0);
+    press(&f, "u");
+    CHECK(text_is(&f, "one\ntwo\n"));
+
+    test_remove_file(&f.check, S(WATCHED));
+    fixture_end(&f);
+}
+
+static void test_modified_is_left_alone(void) {
+    static Fixture f;
+    Grid g;
+    ViewCursor cursor;
+    if (!fixture_start(&f)) return;
+    test_remove_file(&f.check, S(WATCHED));
+    CHECK(test_write_file(&f.check, S(WATCHED), S("one\n")));
+    command(&f, "o " WATCHED);
+    f.ed.disk_watch_on = true;
+    press(&f, "i X esc");
+    forget_message(&f);
+
+    CHECK(test_write_file(&f.check, S(WATCHED), S("one\nmore\n")));
+    CHECK(disk_watch_check_all(&f.ed));
+    CHECK(asking(&f, WATCHED " changed on disk."));
+    press(&f, "esc");
+    CHECK(text_is(&f, "Xone\n") && document_is_modified(f.ed.doc));
+    CHECK(document_disk_state(f.ed.doc) == DOCUMENT_DISK_CHANGED);
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 6, ".txt [+] [!]"));
+
+    forget_message(&f);
+    CHECK(!disk_watch_check_all(&f.ed) && f.ed.message[0] == 0);
+    CHECK(test_write_file(&f.check, S(WATCHED), S("one\nmore\nstill\n")));
+    CHECK(disk_watch_check_all(&f.ed) && asking(&f, "changed on disk"));
+
+    press(&f, "y");
+    CHECK(text_is(&f, "one\nmore\nstill\n") && document_disk_state(f.ed.doc) == DOCUMENT_DISK_SAME);
+
+    test_remove_file(&f.check, S(WATCHED));
+    fixture_end(&f);
+}
+
+static void test_auto_reload_off(void) {
+    static Fixture f;
+    if (!fixture_start(&f)) return;
+    test_remove_file(&f.check, S(WATCHED));
+    CHECK(test_write_file(&f.check, S(WATCHED), S("one\n")));
+    command(&f, "o " WATCHED);
+    f.ed.disk_watch_on = true;
+    command(&f, "set auto-reload false");
+    CHECK(!f.ed.auto_reload);
+    forget_message(&f);
+
+    CHECK(test_write_file(&f.check, S(WATCHED), S("one\nmore\n")));
+    CHECK(disk_watch_check_all(&f.ed) && asking(&f, "changed on disk"));
+    press(&f, "n");
+    CHECK(text_is(&f, "one\n") && document_disk_state(f.ed.doc) == DOCUMENT_DISK_CHANGED);
+
+    press(&f, "i");
+    CHECK(test_write_file(&f.check, S(WATCHED), S("one\nmore\nstill\n")));
+    CHECK(disk_watch_check_all(&f.ed) && !f.ed.dialog.box.shown);
+    CHECK(message_text(&f, "changed on disk; :reload! to take it"));
+
+    test_remove_file(&f.check, S(WATCHED));
+    fixture_end(&f);
+}
+
+static void test_deleted_file(void) {
+    static Fixture f;
+    Grid g;
+    ViewCursor cursor;
+    if (!fixture_start(&f)) return;
+    test_remove_file(&f.check, S(WATCHED));
+    CHECK(test_write_file(&f.check, S(WATCHED), S("one\n")));
+    command(&f, "o " WATCHED);
+    f.ed.disk_watch_on = true;
+    forget_message(&f);
+
+    CHECK(file_remove(&f.check, S(WATCHED)) == CX_OK);
+    CHECK(disk_watch_check_all(&f.ed));
+    CHECK(message_text(&f, WATCHED " is gone from disk") && text_is(&f, "one\n"));
+    CHECK(document_disk_state(f.ed.doc) == DOCUMENT_DISK_GONE);
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 6, ".txt [gone]"));
+
+    forget_message(&f);
+    CHECK(!disk_watch_check_all(&f.ed) && f.ed.message[0] == 0);
+
+    command(&f, "w");
+    CHECK(!f.ed.message_is_error && test_file_is(&f.check, S(WATCHED), S("one\n")));
+    CHECK(document_disk_state(f.ed.doc) == DOCUMENT_DISK_SAME);
+    forget_message(&f);
+    CHECK(!disk_watch_check_all(&f.ed) && f.ed.message[0] == 0);
+
+    test_remove_file(&f.check, S(WATCHED));
+    fixture_end(&f);
+}
+
+static void test_own_save_and_first_frame(void) {
+    static Fixture f;
+    if (!fixture_start(&f)) return;
+    test_remove_file(&f.check, S(WATCHED));
+    CHECK(test_write_file(&f.check, S(WATCHED), S("one\n")));
+    command(&f, "o " WATCHED);
+
+    CHECK(test_write_file(&f.check, S(WATCHED), S("one\nmore\n")));
+    forget_message(&f);
+    CHECK(!disk_watch_check_all(&f.ed) && f.ed.message[0] == 0 && text_is(&f, "one\n"));
+
+    f.ed.disk_watch_on = true;
+    press(&f, "i X esc");
+    command(&f, "w!");
+    forget_message(&f);
+    CHECK(!disk_watch_check_all(&f.ed) && f.ed.message[0] == 0);
+    CHECK(document_disk_state(f.ed.doc) == DOCUMENT_DISK_SAME);
+
+    test_remove_file(&f.check, S(WATCHED));
+    fixture_end(&f);
+}
+
+static void test_shown_and_poll(void) {
+    static Fixture f;
+    if (!fixture_start(&f)) return;
+    test_remove_file(&f.check, S(WATCHED));
+    CHECK(test_write_file(&f.check, S(WATCHED), S("one\n")));
+    command(&f, "o " WATCHED);
+    command(&f, "new");
+    f.ed.disk_watch_on = true;
+
+    CHECK(test_write_file(&f.check, S(WATCHED), S("one\nmore\n")));
+    CHECK(disk_watch_poll(&f.ed) && !f.ed.focus_events_seen);
+    command(&f, "bp");
+    CHECK(text_is(&f, "one\nmore\n"));
+    command(&f, "bn");
+
+    editor_focus_gained(&f.ed);
+    CHECK(f.ed.focus_events_seen);
+    CHECK(test_write_file(&f.check, S(WATCHED), S("one\n")));
+    CHECK(!disk_watch_poll(&f.ed));
+    forget_message(&f);
+    command(&f, "bp");
+    CHECK(message_text(&f, "Reloaded") && text_is(&f, "one\n"));
+
+    test_remove_file(&f.check, S(WATCHED));
+    fixture_end(&f);
+}
+
+// A file that cannot be looked at is reported once, and again only after a
+// check that could.
+static void test_stat_failure_reported_once(void) {
+    static Fixture f;
+    static u8 too_long[40000];
+    Str bad = {too_long, sizeof too_long};
+    if (!fixture_start(&f)) return;
+    memset(too_long, 'a', sizeof too_long);
+    test_remove_file(&f.check, S(WATCHED));
+    CHECK(test_write_file(&f.check, S(WATCHED), S("one\n")));
+    command(&f, "o " WATCHED);
+    f.ed.disk_watch_on = true;
+    forget_message(&f);
+
+    CHECK(document_set_path(f.ed.doc, bad) == CX_OK);
+    f.ed.doc->disk_known = true;
+    CHECK(disk_watch_check_all(&f.ed) && f.ed.message_is_error && message_text(&f, "Cannot look at"));
+    forget_message(&f);
+    CHECK(!disk_watch_check_all(&f.ed) && f.ed.message[0] == 0);
+    CHECK(!disk_watch_check_all(&f.ed) && f.ed.message[0] == 0);
+
+    CHECK(document_set_path(f.ed.doc, S(WATCHED)) == CX_OK);
+    f.ed.doc->disk_known = true;
+    CHECK(!disk_watch_check_all(&f.ed));
+    CHECK(document_set_path(f.ed.doc, bad) == CX_OK);
+    f.ed.doc->disk_known = true;
+    CHECK(disk_watch_check_all(&f.ed) && message_text(&f, "Cannot look at"));
+
+    CHECK(document_set_path(f.ed.doc, S(WATCHED)) == CX_OK);
+    test_remove_file(&f.check, S(WATCHED));
+    fixture_end(&f);
+}
+
+// The file a watch test opens, and the one it renames over it, in a
+// directory of their own (test_watch_dir); set by start_watching.
+static Str g_watched;
+static Str g_watched_temp;
+// The longest a change may take to be noticed before the test fails.
+#define WAKE_WAIT_MS 5000
+// How long a test waits to be sure that nothing more happens.
+#define QUIET_WAIT_MS 300
+
+static void stop_on_wake(void *user) {
+    Fixture *f = user;
+    f->wakes++;
+    loop_stop(f->loop);
+}
+
+// Runs the loop until the editor asks for a frame or `ms` have passed.
+// Whether it asked.
+static bool run_until_wake(Fixture *f, u64 ms) {
+    TestTimeout timeout;
+    int before = f->wakes;
+    if (!test_timeout_start(&timeout, f->loop, ms)) return false;
+    while (f->wakes == before && !timeout.expired) CHECK(loop_run(f->loop) == CX_OK);
+    test_timeout_cancel(&timeout);
+    return f->wakes > before;
+}
+
+// Opens g_watched holding `text`, then attaches the loop, as the first
+// frame does, which starts the watch on its directory.
+static bool start_watching(Fixture *f, const char *text) {
+    Str dir;
+    Err err = {0};
+    bool ok;
+    if (!fixture_start(f)) return false;
+    ok = test_watch_dir(&f->perm, "celix_dw_dir", &dir) &&
+         path_join(&f->perm, dir, S("watched.txt"), &g_watched) == CX_OK &&
+         path_join(&f->perm, dir, S("watched.txt.tmp"), &g_watched_temp) == CX_OK;
+    CHECK(ok);
+    if (!ok) return false;
+    test_remove_file(&f->check, g_watched_temp);
+    CHECK(test_write_file(&f->check, g_watched, str_from_cstr(text)));
+    CHECK(editor_open(&f->ed, g_watched, &err) == CX_OK);
+    if (!fixture_attach_loop(f, stop_on_wake, f)) return false;
+    CHECK(f->ed.buffer->disk_dir && f->ed.buffer->disk_dir->watch);
+    return true;
+}
+
+static void stop_watching(Fixture *f) {
+    test_remove_file(&f->check, g_watched_temp);
+    test_remove_file(&f->check, g_watched);
+    fixture_end(f);
+}
+
+// Saves as most editors do: a new file renamed over the old one.
+static void save_by_rename(Fixture *f, const char *text) {
+    Err err = {0};
+    CHECK(test_write_file(&f->check, g_watched_temp, str_from_cstr(text)));
+    CHECK(file_replace(&f->check, g_watched_temp, g_watched, &err) == CX_OK);
+}
+
+// The watch hears saves by rename, the second as well as the first; focus
+// coming back looks at a watched file too, without waiting; a burst of
+// writes is one reload.
+static void test_watch_hears_changes(void) {
+    static Fixture f;
+    if (!start_watching(&f, "one\n")) return;
+
+    save_by_rename(&f, "two\n");
+    CHECK(run_until_wake(&f, WAKE_WAIT_MS) && message_text(&f, "Reloaded "));
+    CHECK(text_is(&f, "two\n"));
+    forget_message(&f);
+    save_by_rename(&f, "three\n");
+    editor_focus_gained(&f.ed);
+    CHECK(text_is(&f, "three\n"));
+
+    CHECK(test_write_file(&f.check, g_watched, S("four\n")));
+    CHECK(test_write_file(&f.check, g_watched, S("four\nfive\n")));
+    save_by_rename(&f, "four\nfive\nsix\n");
+    CHECK(run_until_wake(&f, WAKE_WAIT_MS) && text_is(&f, "four\nfive\nsix\n"));
+    CHECK(!run_until_wake(&f, QUIET_WAIT_MS));
+    press(&f, "u");
+    CHECK(text_is(&f, "three\n"));
+
+    stop_watching(&f);
+}
+
+// A buffer closed with a change on its way: the watch goes with it, and
+// nothing arrives for it.
+static void test_closed_buffer_stops_watch(void) {
+    static Fixture f;
+    if (!start_watching(&f, "one\n")) return;
+    save_by_rename(&f, "two\n");
+    command(&f, "bc");
+    CHECK(!run_until_wake(&f, QUIET_WAIT_MS) && file_watch_live_count(f.loop) == 0);
+    stop_watching(&f);
+}
+
+void test_disk_watch(void) {
+    test_watch_hears_changes();
+    test_closed_buffer_stops_watch();
+    test_stat_failure_reported_once();
+    test_unmodified_is_reloaded();
+    test_modified_is_left_alone();
+    test_auto_reload_off();
+    test_deleted_file();
+    test_own_save_and_first_frame();
+    test_shown_and_poll();
+}

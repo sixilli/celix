@@ -66,5 +66,39 @@ void test_number(void) {
     CHECK(refuses(&a, "12a", 1, CX_ERR_INVALID_ARG) && refuses(&a, "-0x1", 1, CX_ERR_INVALID_ARG));
     CHECK(refuses(&a, "", 1, CX_ERR_INVALID_ARG));
 
+    // Parsing a whole string.
+    {
+        u64 u = 1;
+        i64 i = 1;
+        isize n = 1;
+        u8 buf[NUMBER_FORMAT_MAX];
+        CHECK(number_parse_u64(S("ff"), 16, &u) == CX_OK && u == 255);
+        CHECK(number_parse_u64(S("FfFfFfFfFfFfFfFf"), 16, &u) == CX_OK && u == UINT64_MAX);
+        CHECK(number_parse_u64(S("101"), 2, &u) == CX_OK && u == 5);
+        CHECK(number_parse_u64(S("18446744073709551616"), 10, &u) == CX_ERR_OVERFLOW && u == 0);
+        CHECK(number_parse_u64(S("12"), 2, &u) == CX_ERR_INVALID_ARG && u == 0);
+        CHECK(number_parse_u64(S(""), 10, &u) == CX_ERR_INVALID_ARG);
+        CHECK(number_parse_i64(S("-9223372036854775808"), &i) == CX_OK && i == INT64_MIN);
+        CHECK(number_parse_i64(S("9223372036854775807"), &i) == CX_OK && i == INT64_MAX);
+        CHECK(number_parse_i64(S("-0"), &i) == CX_OK && i == 0);
+        CHECK(number_parse_i64(S("9223372036854775808"), &i) == CX_ERR_OVERFLOW && i == 0);
+        CHECK(number_parse_i64(S("-"), &i) == CX_ERR_INVALID_ARG && number_parse_i64(S("+1"), &i) != CX_OK);
+        CHECK(number_parse_count(S("0042"), &n) == CX_OK && n == 42);
+        CHECK(number_parse_count(S("2147483647"), &n) == CX_OK && n == 2147483647);
+        CHECK(number_parse_count(S("2147483648"), &n) == CX_ERR_OVERFLOW && n == 0);
+        CHECK(number_parse_count(S("-1"), &n) == CX_ERR_INVALID_ARG && number_parse_count(S("5m"), &n) != CX_OK);
+
+        n = number_format_u64(0, 10, false, buf);
+        CHECK(n == 1 && buf[0] == '0');
+        n = number_format_u64(0xBEEF, 16, true, buf);
+        CHECK(n == 4 && str_eq((Str){buf, n}, S("BEEF")));
+        n = number_format_u64(UINT64_MAX, 2, false, buf);
+        CHECK(n == 64 && buf[0] == '1' && buf[63] == '1');
+        n = number_format_i64(INT64_MIN, buf);
+        CHECK(str_eq((Str){buf, n}, S("-9223372036854775808")));
+        n = number_format_i64(1234, buf);
+        CHECK(str_eq((Str){buf, n}, S("1234")));
+    }
+
     arena_destroy(&a);
 }

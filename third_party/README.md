@@ -33,10 +33,31 @@ beside it.
 
 | Grammar | Version | Upstream | Licence | Files taken |
 |---|---|---|---|---|
-| c | 0.24.2 (commit `b780e47`) | https://github.com/tree-sitter/tree-sitter-c | MIT (see `grammars/c/LICENSE`) | `src/parser.c`, `src/tree_sitter/`, `queries/highlights.scm`, `LICENSE` |
+| c | 0.24.3 (commit `f3202ac`) | https://github.com/tree-sitter-grammars/tree-sitter-c | MIT (see `grammars/c/LICENSE`) | `src/parser.c`, `src/tree_sitter/`, `LICENSE` |
 
-The query files are the grammar's own, from its repository. None comes
-from Helix.
+The commit is the one nvim-treesitter pins for C, since the highlight
+query is theirs (below) and is written for it.
+
+## Queries
+
+Under `nvim-treesitter/queries/<language>/`, copied by the build into
+`runtime/queries/<language>/` beside the queries written for celix
+(`runtime/queries/` in the source tree, which win where both have a file).
+The same rules apply: unmodified, licence beside them. None comes from
+Helix.
+
+| What | Version | Upstream | Licence | Files taken |
+|---|---|---|---|---|
+| Highlight, injection, indent and locals queries | `main`, commit `a7250f6` (2026-12-08) | https://github.com/nvim-treesitter/nvim-treesitter | Apache 2.0 (see `nvim-treesitter/LICENSE`) | `runtime/queries/<language>/highlights.scm`, `injections.scm` and `indents.scm` (as `queries/<language>/...`) for the eighteen languages of `runtime/languages.toml` (`markdown_inline` has no `indents.scm`), and for `ecma`, `jsx` and `html_tags`, which those of JavaScript, TypeScript, TSX and HTML add to; `locals.scm` of every one of those directories that has one (all but `css`, `markdown`, `markdown_inline`, `jsx` and `html_tags`); `LICENSE` |
+
+Each query is written for one commit of its grammar: the `revision` in
+nvim-treesitter's `lua/nvim-treesitter/parsers.lua`. To update: replace
+the files with those of the new commit, set the `source` and `rev` of each
+language in `runtime/languages.toml` (and the C grammar above) to what
+that `parsers.lua` gives, then install the grammars into a spare runtime
+directory and run the tests with `CELIX_TEST_GRAMMARS=1` (see
+`tests/syntax/test_grammars.c`). `celix --health` names anything a query
+lost in loading.
 
 ## Other things taken
 

@@ -8,7 +8,8 @@
 //
 // Pairs are found by counting characters, with no knowledge of the
 // language: a bracket in a string or a comment counts like any other, and
-// a quote with a backslash before it is still a quote.
+// a quote with a backslash before it is still a quote. (syntax_pair in
+// syntax/syntax.h asks the syntax tree first.)
 #ifndef CELIX_CORE_TEXTOBJECT_H
 #define CELIX_CORE_TEXTOBJECT_H
 
@@ -45,14 +46,17 @@ bool textobject_pair(Rope r, isize from, isize to, u32 open, u32 close, bool aro
 
 // Says whether the character at a position is one that a bracket count
 // should treat apart (one inside a string or a comment).
-typedef bool (*TextObjectSkip)(void *user, isize pos);
+typedef bool (*TextObjectSkip)(const void *user, isize pos);
 
-// The same for whichever of ( ) [ ] { } is innermost. With `skip` (NULL:
-// none), only the brackets that it answers the same for as for the
-// character at `from` are counted: from code, brackets in strings are
-// passed over; from inside a string, those in code are.
-bool textobject_any_pair(Rope r, isize from, isize to, bool around, TextObjectSkip skip,
-                         void *user, isize *out_from, isize *out_to);
+// The same, as the positions of the two delimiters, with only the bytes of
+// [lo, hi) looked at, which bounds the cost on a large text. With `open` 0,
+// whichever pair of ( ) [ ] { } is innermost. With `skip` (NULL: none), only
+// the brackets that it answers the same for as for the character at `from`
+// are counted: from code, brackets in strings are passed over; from inside a
+// string, those in code are. False, with both `from`, if there is no such pair.
+bool textobject_pair_within(Rope r, isize lo, isize hi, isize from, isize to, u32 open, u32 close,
+                            TextObjectSkip skip, const void *user, isize *out_open,
+                            isize *out_close);
 
 // The partner of the bracket at `pos`, one of ( ) [ ] { } < >, found by
 // counting the brackets of its kind on the way. Only the bytes of
@@ -74,6 +78,6 @@ bool textobject_open_before(Rope r, isize pos, isize from, u32 open, u32 close, 
 // code, brackets in strings are passed over; from inside a string, those in
 // code are.
 bool textobject_matching_bracket_skipping(Rope r, isize pos, isize from, isize to,
-                                          TextObjectSkip skip, void *user, isize *out);
+                                          TextObjectSkip skip, const void *user, isize *out);
 
 #endif

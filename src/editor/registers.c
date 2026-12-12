@@ -108,3 +108,49 @@ Str registers_first(const Registers *r, u32 name) {
     isize count;
     return registers_get(r, name, &values, &count) ? values[0] : (Str){0};
 }
+
+bool registers_history_get(const Registers *r, isize index, const Str **out_values,
+                           isize *out_count) {
+    u32 name;
+    *out_values = NULL;
+    *out_count = 0;
+    if (index < 0 || index >= r->history_len) return false;
+    name = REGISTERS_HISTORY_BASE +
+           (u32)((r->history_pushes - 1 - (u64)index) % REGISTERS_HISTORY_MAX);
+    return registers_get(r, name, out_values, out_count);
+}
+
+Status registers_history_push(Registers *r, const Str *values, isize count) {
+    const Str *newest;
+    isize newest_count, i;
+    usize total = values_bytes(values, count);
+    u32 name;
+    bool same;
+
+    if (count == 0 || total > REGISTERS_HISTORY_BYTES) return CX_OK;
+    if (registers_history_get(r, 0, &newest, &newest_count) && newest_count == count) {
+        for (same = true, i = 0; same && i < count; i++) same = str_eq(newest[i], values[i]);
+        if (same) return CX_OK;
+    }
+    name = REGISTERS_HISTORY_BASE + (u32)(r->history_pushes % REGISTERS_HISTORY_MAX);
+    TRY(registers_set(r, name, values, count));
+    r->history_pushes++;
+    if (r->history_len < REGISTERS_HISTORY_MAX) r->history_len++;
+
+    // Over the byte bound, the oldest go, until only the newest is left.
+    for (;;) {
+        usize held = 0;
+        for (i = 0; i < r->history_len; i++) {
+            const Str *entry;
+            isize entry_count;
+            registers_history_get(r, i, &entry, &entry_count);
+            held += values_bytes(entry, entry_count);
+        }
+        if (held <= REGISTERS_HISTORY_BYTES || r->history_len == 1) break;
+        name = REGISTERS_HISTORY_BASE +
+               (u32)((r->history_pushes - (u64)r->history_len) % REGISTERS_HISTORY_MAX);
+        TRY(registers_set(r, name, NULL, 0));
+        r->history_len--;
+    }
+    return CX_OK;
+}

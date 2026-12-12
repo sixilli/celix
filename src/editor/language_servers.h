@@ -1,16 +1,25 @@
 // LanguageServers: the language servers the editor is talking to, and
 // keeping each of them in step with the documents of its language.
 //
-// A server is started for a language and a workspace (editor/workspace.h)
-// the first time a file of that language from that workspace is loaded,
-// once the event loop is running, and if languages.toml names a server for
-// it. Documents are opened in it when it is ready, it is told of every
-// change before the next frame is drawn, and what it says is wrong with
-// them goes into each document's diagnostics. A server none of whose files
-// is left is stopped, and its place is free for another; so is that of one
-// that could not be started, when there is no other place.
+// A server is a command (a program and its arguments) run for a workspace
+// (editor/workspace.h): languages that name the same command share it, as C
+// and C++ share clangd. It is started the first time a file from that
+// workspace of a language that names it is loaded, once the event loop is
+// running. A language may name several (languages.toml); a document is
+// attached to each of them. Documents are opened in each server when it is
+// ready, every server is told of every change before the next frame is
+// drawn, and what each says is wrong with them goes into each document's
+// diagnostics, kept apart by server; what one says of a file that is not open
+// in it is kept apart too, for the picker of every diagnostic, until the file
+// is opened or the server stops. A question goes to the first of a
+// document's servers, in the order its language names them, that can answer
+// it. A server none of whose files is left is stopped, and its place is free
+// for another; so is that of one that could not be started, when there is no
+// other place.
 //
-// Everything is on the main thread. The client (lsp/client.h) speaks the
+// Everything is on the main thread, but for the decoding of a large answer
+// about semantic tokens, which a worker does (platform/job.h) on a snapshot of
+// the text, handing back plain spans. The client (lsp/client.h) speaks the
 // protocol; this module is what the editor does with it.
 #ifndef CELIX_EDITOR_LANGUAGE_SERVERS_H
 #define CELIX_EDITOR_LANGUAGE_SERVERS_H
@@ -19,12 +28,15 @@
 #include "core/array.h"
 #include "lsp/client.h"
 #include "editor/picker.h"
+#include "editor/workspace_diagnostics.h"
 #include "lsp/position.h"
 #include "mem/arena.h"
+#include "mem/pool.h"
 #include "syntax/language.h"
 
 typedef struct Editor Editor;
 typedef struct Buffer Buffer;
+typedef struct TokensDecode TokensDecode; // semantic tokens being decoded on a worker
 
 // More servers than this at once is more projects and languages than one
 // session is for; the next is not started, and that is said.
@@ -36,9 +48,12 @@ typedef struct Buffer Buffer;
 
 typedef struct LanguageServer {
     Editor *ed;
-    Language *language; // NULL while the slot is unused
-    Arena arena;        // `root`; reserved when the slot is first used
-    Str root;           // the workspace it was started for: a full path
+    // The language it was first started for, whose settings and time limit it
+    // is given; NULL while the slot is unused.
+    Language *language;
+    LanguageCommand command; // what is run: views into the languages' arena
+    Arena arena;             // `root`; reserved when the slot is first used
+    Str root;                // the workspace it was started for: a full path
     LspClient client;
     // Grows each time the server is started, so that documents opened in
     // an earlier run of it are seen to need opening again.
@@ -57,23 +72,149 @@ typedef struct LanguageServer {
     u64 started_ms;
     u32 restarts;
     LoopTimer *restart_timer;
+    // What it has said is wrong with files that are not open in it, in this
+    // run; and whether it has been asked for what is wrong across the project
+    // for the picker of every diagnostic, and not yet answered.
+    WorkspaceDiagnostics closed;
+    bool pulling;
 } LanguageServer;
+
+// The longest result id of a pulled report that is kept to be sent back; a
+// server that gives longer ones is asked each time as if for the first.
+#define LANGUAGE_SERVERS_RESULT_ID_MAX 120
+
+// A server a buffer's document is attached to, and what it knows of it.
+typedef struct ServerLink {
+    LanguageServer *server;
+    u32 opened;    // the server's generation it was opened in; 0 if not open
+    i64 version;   // the version the server was last told of
+    bool whole;    // a change could not be sent: the next is sent as the whole text
+    // Pull diagnostics (a server that offers them): whether it has been asked
+    // since the document was opened or it asked to be (`pull_known`), the
+    // document's `changes` then, whether it asked to be asked again and has been
+    // (`pull_retried`, once per change), and the result id of its last answer.
+    bool pull_known;
+    bool pull_retried;
+    u64 pull_changes;
+    isize pull_id_len;
+    u8 pull_id[LANGUAGE_SERVERS_RESULT_ID_MAX];
+} ServerLink;
 
 // What a buffer is to the language servers.
 typedef struct BufferServer {
-    // The language `server` was looked for for; when the document's
-    // language changes, it is looked for again.
+    // The language `links` were looked for for; when the document's
+    // language changes, they are looked for again.
     Language *language;
-    LanguageServer *server; // the server for its language and workspace, if any
-    u32 opened;             // the server's generation it was opened in; 0 if not open
-    i64 version;            // the version the server was last told of
+    // The servers for its language and workspace, in the order the language
+    // names them; one that could not be given a place is left out.
+    ServerLink links[LANGUAGE_SERVERS_NAMED_MAX];
+    isize count;
     // A save has dealt with formatting the document as it stood at revision
     // `settled_revision` (of history drop `settled_drops`), whether it did
     // or not: until the document is saved or changes, it is not asked again.
     bool settled;
     isize settled_revision;
     isize settled_drops;
+    // The document's inlay hints are the server's answer for its lines
+    // [hints_first_line, hints_end_line) as they stood at its change
+    // `hints_changes`: until the document changes, those lines need not be
+    // asked about again.
+    bool hints_held;
+    u64 hints_changes;
+    isize hints_first_line;
+    isize hints_end_line;
+    // Semantic tokens: the server, in its run `tokens_generation`, whose
+    // answer the document's tokens and the answer it keeps are (NULL: none's);
+    // and whether it has been asked since the document last changed, at its
+    // change `tokens_changes`, or the theme did.
+    LanguageServer *tokens_server;
+    u32 tokens_generation;
+    bool tokens_asked;
+    u64 tokens_changes;
+    // The answer being decoded on a worker for the document, which is to
+    // replace its tokens when done; NULL if none is. Whatever drops or
+    // replaces the tokens calls it off.
+    TokensDecode *tokens_decode;
+    // Code lenses, as semantic tokens: the server, in its run
+    // `lens_generation`, whose answer the document's lenses are (NULL: none's);
+    // and whether it has been asked since the document last changed, at its
+    // change `lens_changes`, or it asked to be asked again.
+    LanguageServer *lens_server;
+    u32 lens_generation;
+    bool lens_asked;
+    u64 lens_changes;
 } BufferServer;
+
+// A question about the semantic tokens of a buffer's document, not yet answered.
+typedef struct TokensQuestion {
+    Editor *ed;             // NULL while the slot is free
+    LanguageServer *server; // the one asked
+    i32 buffer;             // the id of the buffer asked about
+    i64 version;            // the version of the text the server had when asked
+    u64 answer_stamp;       // the document's SemanticTokens.answer_stamp then
+} TokensQuestion;
+
+// Questions of this kind that may wait at once, over all documents.
+#define LANGUAGE_SERVERS_TOKENS_MAX 8
+
+// How long the text must be left alone before a server is asked what each
+// name of it is, once opened, changed or shown.
+#define LANGUAGE_SERVERS_TOKENS_DELAY_MS 100
+
+// An answer of this many tokens or more is decoded on a worker; a smaller one
+// at once. Decoding costs about 0.23 us a token (bench/micro.c, "semantic
+// tokens, full answer"), so below this it takes under a millisecond, about
+// what a job's round trip through a worker and the loop costs in latency.
+#define LANGUAGE_SERVERS_TOKENS_JOB_MIN 4096
+
+// A question about the code lenses of a buffer's document, or about the
+// command of one of them (codeLens/resolve), not yet answered.
+typedef struct LensQuestion {
+    Editor *ed;             // NULL while the slot is free
+    LanguageServer *server; // the one asked
+    i32 buffer;             // the id of the buffer asked about
+    i64 version;            // the version of the text the server had when asked
+    u32 lens;               // the id of the lens asked about (CodeLens.id); 0 for all of them
+    bool run;               // the lens is to be run once it has its command
+} LensQuestion;
+
+// Questions of this kind that may wait at once, over all documents: the
+// lenses of each shown, and the commands of those on screen.
+#define LANGUAGE_SERVERS_LENSES_MAX 16
+
+// How long the text must be left alone before a server is asked for the code
+// lenses of a document, once opened, changed or shown.
+#define LANGUAGE_SERVERS_LENS_DELAY_MS 250
+
+// A question about the inlay hints of some lines of a buffer's document.
+typedef struct HintsQuestion {
+    Editor *ed;             // NULL while the question is not there
+    LanguageServer *server; // the one asked
+    i32 buffer;             // the id of the buffer asked about
+    u64 changes;            // its document's `changes` then
+    isize first_line;       // the lines asked about: [first_line, end_line)
+    isize end_line;
+} HintsQuestion;
+
+// How long the text and the view must be left alone before inlay hints are
+// asked for. A question takes in the lines on screen and as many again
+// above and below them.
+#define LANGUAGE_SERVERS_HINTS_DELAY_MS 100
+
+// A question about what is wrong with one buffer's document, not yet answered.
+typedef struct PullQuestion {
+    Editor *ed;             // NULL while the slot is free
+    LanguageServer *server; // the one asked
+    i32 buffer;             // the id of the buffer asked about
+    i64 version;            // the version of the text the server had when asked
+} PullQuestion;
+
+// Questions of this kind that may wait at once, over all servers and documents.
+#define LANGUAGE_SERVERS_PULLS_MAX 16
+
+// How long the text must be left alone before a server is asked what is wrong
+// with it, once opened or changed.
+#define LANGUAGE_SERVERS_PULL_DELAY_MS 100
 
 // A place a server has pointed to, kept for the picker that offers them.
 typedef struct ServerPlace {
@@ -99,6 +240,7 @@ typedef struct ServerQuestion {
     isize revision;       // the revision of its text then
     isize history_drops;  // and the document's `history_drops`, which give it meaning
     isize cursor;         // hover, completion, whether to rename: where the primary cursor was
+    LanguageServer *server; // the one asked
 } ServerQuestion;
 
 // A question about the call the cursor is in, not yet answered. These have a
@@ -120,7 +262,6 @@ typedef struct SignatureQuestion {
 // and only the word that starts at `from` has been typed on (still_typing).
 typedef struct TypingQuestion {
     ServerQuestion question; // `ed` is NULL while the slot is free
-    LanguageServer *server;  // the one asked
     isize from;
     Rope text;    // the text asked about, retained while the slot is taken
     bool invoked; // the person asked, and is told what goes wrong
@@ -165,10 +306,10 @@ typedef struct LanguageServers {
     LanguageServer items[LANGUAGE_SERVERS_MAX];
     bool full_said; // that there is no room for another has been said
     bool memory_said; // that a server could not be set up for lack of memory has been said
-    // The languages whose server was said not to be installed, so that it is
-    // said once and not for every file or project. A language past the room
-    // there is for them is said again.
-    Language *missing_said[LANGUAGE_SERVERS_MAX];
+    // The programs said not to be installed, so that it is said once and not
+    // for every file or project: views into the languages' arena. A program
+    // past the room there is for them is said again.
+    Str missing_said[LANGUAGE_SERVERS_MAX];
     isize missing_said_count;
     bool quitting;    // language_servers_quit has been called: nothing is started or said
     // Only the answer to the question asked last is acted on, whichever
@@ -193,6 +334,11 @@ typedef struct LanguageServers {
     Arena places_arena; // `places`; reserved when first needed
     ServerPlace *places;
     isize place_count;
+    isize place_cap;
+    // The picker of every diagnostic while it is open: the function it was
+    // opened with to choose an item, which tells it from other pickers; NULL
+    // when it is not open. Its items of files not open are `places`.
+    PickerAcceptFn diagnostics_picker;
     // The workspace symbol picker while it is open: the server it asks, the
     // question waiting for an answer (a slot of `questions`), and the query
     // last asked, if any has been.
@@ -203,21 +349,96 @@ typedef struct LanguageServers {
     u8 symbol_query[PICKER_QUERY_MAX];
     TypingQuestion typing[LANGUAGE_SERVERS_TYPING_MAX];
     ServerCompletions completions;
-    // The selections being formatted, a question for each in `questions`, all
-    // with the sequence `format_sequence` (0: none is, or they have been given
-    // up on); `format_waiting` of them not yet answered, and the edits of those
-    // that have been, in `format_arena`, to make together once all are.
+    // The selections being formatted, as `format_ranges` of the document
+    // `format_uri`, asked of `format_server` in groups as slots of
+    // `questions` come free: `format_next` of them have been asked, each
+    // question with the sequence `format_sequence` (0: none is, or they have
+    // been given up on) and the fields of `format_question`; `format_waiting`
+    // of them, asked or not, not yet answered, and the edits of those that
+    // have been, in `format_arena`, to make together once all are.
     u64 format_sequence;
     isize format_waiting;
+    LanguageServer *format_server;
+    ServerQuestion format_question;
+    Str format_uri;
+    LspRange *format_ranges;
+    isize format_count;
+    isize format_next;
+    i32 format_tab_size;
+    bool format_spaces;
     Arena format_arena; // reserved when first needed
     ARRAY_OF(LspEdit) format_edits;
     ServerCodeActions code_actions;
+    // Inlay hints (the `inlay-hints` setting), for the document of the window
+    // being edited: the question waiting for its answer, if any, which a
+    // newer one calls off; and the question to ask when `hints_timer` fires,
+    // which waits for the text and the view to be left alone.
+    HintsQuestion hints;
+    HintsQuestion hints_due;
+    LoopTimer *hints_timer;
+    // Pull diagnostics: the questions waiting, and the timer that asks the
+    // documents that are due once the text is left alone; `pull_stamp` is
+    // what was due when it was last started (0: nothing).
+    PullQuestion pulls[LANGUAGE_SERVERS_PULLS_MAX];
+    LoopTimer *pull_timer;
+    u64 pull_stamp;
+    // Semantic tokens, as pull diagnostics: the questions waiting, and the
+    // timer that asks those that are due once the text is left alone.
+    TokensQuestion tokens[LANGUAGE_SERVERS_TOKENS_MAX];
+    LoopTimer *tokens_timer;
+    u64 tokens_stamp;
+    // The records of answers being decoded on workers, in the editor's `perm`:
+    // a record outlives the buffer it is for, and `decodes_running` counts
+    // those whose job has not ended, which language_servers_destroy waits for.
+    Pool decodes;
+    bool decodes_ready;
+    isize decodes_running;
+    // Code lenses (the `code-lens` setting), as semantic tokens: the questions
+    // waiting, about documents and about the commands of lenses on screen, and
+    // the timer that asks for the lenses of those that are due.
+    LensQuestion lenses[LANGUAGE_SERVERS_LENSES_MAX];
+    LoopTimer *lens_timer;
+    u64 lens_stamp;
+    // Whether the call hierarchy asked last is of incoming calls.
+    bool calls_incoming;
 } LanguageServers;
 
 // Starts what needs starting, opens what needs opening, and tells each
-// server of the changes made since it was last told. Called before every
-// frame; cheap when there is nothing to do.
+// server of the changes made since it was last told. With the `inlay-hints`
+// setting, has the inlay hints of the lines around those the window being
+// edited shows asked for, once the text and the view have been left alone
+// for LANGUAGE_SERVERS_HINTS_DELAY_MS, if the document has changed since its
+// hints were given or those lines were not among the lines they were for;
+// an answer about text that has changed since it was asked is dropped.
+// Each server that offers it (pull diagnostics) is asked what is wrong with each
+// document it has open, on its own, LANGUAGE_SERVERS_PULL_DELAY_MS after the
+// document was opened or last changed, or when the server says to ask again; its
+// answer replaces only what it said before.
+// Without the setting, every document's hints are dropped. The first server
+// of each document a window shows that gives semantic tokens is asked for
+// them LANGUAGE_SERVERS_TOKENS_DELAY_MS after the document was opened, last
+// changed or shown, or the theme changed, or when the server says to ask
+// again: as changes to its last answer, if it can. The answer replaces the
+// document's tokens, each drawn in the theme's style of what its type is
+// called (a "parameter" as "variable.parameter"), ".builtin" after it for one
+// the server marks "defaultLibrary"; an answer about a text that has changed
+// since is kept to be changed by the next, but not drawn. An answer of
+// LANGUAGE_SERVERS_TOKENS_JOB_MIN tokens or more is decoded on a worker, and
+// dropped when done if another has come since or the text the server knew has
+// changed. With the `code-lens` setting, the first server of each document a
+// window shows that gives code lenses is asked for them
+// LANGUAGE_SERVERS_LENS_DELAY_MS after the document was opened, last changed
+// or shown, or when the server says to ask again; the answer replaces the
+// document's lenses, and an answer about a text that has changed since is
+// dropped. The command of a lens on screen in any window that the server
+// left out is asked for (codeLens/resolve), once. Without the setting, every
+// document's lenses are dropped. Called before every frame, after the views
+// are scrolled; cheap when there is nothing to do.
 void language_servers_sync(Editor *ed);
+
+// The theme has changed: every document's semantic tokens are dropped, to be
+// asked for again and drawn in its styles.
+void language_servers_theme_changed(Editor *ed);
 
 // The document of `b` has been saved: its server is told.
 void language_servers_saved(Editor *ed, Buffer *b);
@@ -233,17 +454,26 @@ void language_servers_quit(Editor *ed);
 // Ends every server, at once, and lets go of everything.
 void language_servers_destroy(Editor *ed);
 
-// Stops the server of the document being edited, and starts it again;
-// one that could not be started is tried again. Says how it went in the
-// message line.
-MUST_CHECK Status language_servers_restart(Editor *ed);
-// Stops the server of the document being edited, politely.
-MUST_CHECK Status language_servers_stop(Editor *ed);
-// Shows what the server of the document being edited has logged and written
-// to its error stream, the last 64 KB of it, in a new read-only scratch
-// buffer, which counts as saved, with the cursor at the end. Says in the
-// message line if there is none, or no server.
-MUST_CHECK Status language_servers_log(Editor *ed);
+// The three below act on the servers of the document being edited whose
+// program is called `name` (its file name, "clangd"), or on all of them if
+// `name` is empty, and say in the message line if there is none.
+//
+// Stops each, and starts it again; one that could not be started is tried
+// again, and one that could not be given a place is looked for one. Says how
+// it went in the message line.
+MUST_CHECK Status language_servers_restart(Editor *ed, Str name);
+// Stops each, politely.
+MUST_CHECK Status language_servers_stop(Editor *ed, Str name);
+// Has the first server of the document that lists the command named at the
+// start of `argument` run it (workspace/executeCommand), with the JSON array
+// that follows its name, if any, as its arguments. With no argument, offers
+// the commands the servers list in a picker.
+MUST_CHECK Status language_servers_workspace_command(Editor *ed, Str argument);
+// Shows what each has logged and written to its error stream, the last 64 KB
+// of it, in a new read-only scratch buffer, which counts as saved, with the
+// cursor at the end; with several, each under a line with its name. Says in
+// the message line if none has logged anything.
+MUST_CHECK Status language_servers_log(Editor *ed, Str name);
 
 // Asks the server for the places of `kind` for the thing under the cursor
 // (where it is defined, where it is used), and goes there when it
@@ -255,6 +485,19 @@ MUST_CHECK Status language_servers_log(Editor *ed);
 // another such question has been asked. Says in the message line why not,
 // if it cannot ask.
 MUST_CHECK Status language_servers_goto(Editor *ed, LspLocationKind kind);
+
+// Whether a question about the document being edited would be put to a
+// server now: one of its servers is ready, has the document open, and can
+// find places of `kind` (language_servers_goto), or say where the thing under
+// the cursor is named (language_servers_highlight). Says nothing: for falling
+// back to what the syntax tree knows where no server can answer.
+bool language_servers_can_locate(const Editor *ed, LspLocationKind kind);
+bool language_servers_can_highlight(const Editor *ed);
+
+// Goes to the place the diagnostic under the cursor has related information
+// about, straight there if it is one, or through a picker of them if several.
+// Says in the message line if there are none.
+MUST_CHECK Status language_servers_related(Editor *ed);
 
 // Asks the server to format the document being edited, and applies its
 // edits when it answers, as one undo step; dropped as language_servers_goto's
@@ -315,6 +558,26 @@ MUST_CHECK Status language_servers_document_symbols(Editor *ed);
 // another question has been asked since, or the picker is closed. Choosing a
 // symbol opens its file there.
 MUST_CHECK Status language_servers_workspace_symbols(Editor *ed);
+// For the picker of every diagnostic, being made with `accept` to choose an
+// item (workspace_diagnostics_picker): adds what each server has said is wrong
+// with files that are not open in it, each item "path:line:column severity
+// message", the column as the server counts, with data below 0; and asks each
+// server that is ready and offers it what is wrong across its project (pull
+// diagnostics), calling off what was asked for such a picker before.
+// `*out_asked` is whether any was asked, when the picker is to open even with
+// nothing in it yet. Each answer is kept as a server's own reports on files
+// not open are, and while the picker is open adds the files that were not
+// kept before; an answer that is an error, or that does not come, changes
+// nothing.
+MUST_CHECK Status language_servers_list_closed(Editor *ed, PickerAcceptFn accept,
+                                               bool *out_asked);
+// Of an item added so (data below 0): goes to its place, reading the file if
+// it is not open, and turning the server's place into one in its text only
+// then; and says where it leads, for the preview.
+MUST_CHECK Status language_servers_go_to_closed(Editor *ed, const PickerItem *item);
+MUST_CHECK Status language_servers_closed_place(Editor *ed, const PickerItem *item,
+                                                PickerPlace *out);
+
 // Before a command that saves is run (`line`, the command line, with
 // `all_buffers` if it saves every buffer that has changes and not just the one
 // being edited): if the `format-on-save` setting, or the document's language,
@@ -371,10 +634,33 @@ void language_servers_settle_signature(Editor *ed);
 // the message line why not, if it cannot ask, and if there are no actions.
 MUST_CHECK Status language_servers_code_actions(Editor *ed);
 
-// The name of the server of `b`'s document and how it is doing ("clangd:
-// starting"), for the status line, or when it is ready the work it says it
-// is at ("clangd: indexing 42%"); empty if it has none, or if it is ready and
-// idle, which is the usual case and not worth the room.
+// The `incoming_calls` and `outgoing_calls` commands: asks the server what
+// function or method the cursor is in (the first it names, if several), then
+// what calls it, with `incoming`, or what it calls, and offers the answer in a
+// picker of four columns: the kind, the name, its detail (a signature), and
+// "path:line". An incoming call is an item for each place it is made, which
+// choosing goes to; an outgoing one an item for each function called, which
+// choosing goes to the name of. Dropped as language_servers_goto's answer is,
+// either answer. Says in the message line why not, if it cannot ask, and if
+// there is nothing at the cursor or no call.
+MUST_CHECK Status language_servers_calls(Editor *ed, bool incoming);
+
+// The `code_lens` command: runs the code lens on the line of the primary
+// cursor (workspace/executeCommand, through the server that gave it), its
+// command asked for first if the server left it out; with several there, offers
+// them as language_servers_code_lens_picker does. Says in the message line if
+// there is none, or why it cannot be run.
+MUST_CHECK Status language_servers_code_lens(Editor *ed);
+// The `code_lens_picker` command: offers the code lenses of the document being
+// edited in a picker of two columns, the line and the title; the preview shows
+// the line, and choosing one runs it as language_servers_code_lens does.
+MUST_CHECK Status language_servers_code_lens_picker(Editor *ed);
+
+// For the status line: the name of the first server of `b`'s document that
+// is not ready, and how it is doing ("clangd: starting"), or else of the
+// first that says it is at work, and that work ("clangd: indexing 42%");
+// empty if none of them has anything to say, which is the usual case and not
+// worth the room.
 Str language_servers_status(Editor *ed, const Buffer *b);
 
 #endif

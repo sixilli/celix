@@ -89,37 +89,45 @@ void test_grapheme(void) {
     CHECK(SPLITS(CJK "\xC3", 3, 1));
 
     // Width.
-    CHECK(grapheme_width(S("a")) == 1);
-    CHECK(grapheme_width(S(" ")) == 1);
-    CHECK(grapheme_width(S("\t")) == 0);
-    CHECK(grapheme_width(S("\n")) == 0);
-    CHECK(grapheme_width(S("\r\n")) == 0);
-    CHECK(grapheme_width(S(E_ACUTE_COMBINING)) == 1);
-    CHECK(grapheme_width(S(CJK)) == 2);
-    CHECK(grapheme_width(S(HANGUL_SYLLABLE)) == 2);
-    CHECK(grapheme_width(S(HANGUL_JAMO)) == 2);
-    CHECK(grapheme_width(S(MAN)) == 2);
-    CHECK(grapheme_width(S(FAMILY)) == 2);
-    CHECK(grapheme_width(S(THUMBS_UP_DARK)) == 2);
-    CHECK(grapheme_width(S(FLAG_FR)) == 2);
-    CHECK(grapheme_width(S("\xE2\x9D\xA4")) == 1); // heart, text presentation
-    CHECK(grapheme_width(S(HEART_EMOJI)) == 2);    // heart, emoji presentation
-    CHECK(grapheme_width(S(ZWJ)) == 0);
-    CHECK(grapheme_width(S("\xFF")) == 1); // shown as U+FFFD
-    CHECK(grapheme_width(S("")) == 0);
+    CHECK(grapheme_width(S("a"), false) == 1);
+    CHECK(grapheme_width(S(" "), false) == 1);
+    CHECK(grapheme_width(S("\t"), false) == 0);
+    CHECK(grapheme_width(S("\n"), false) == 0);
+    CHECK(grapheme_width(S("\r\n"), false) == 0);
+    CHECK(grapheme_width(S(E_ACUTE_COMBINING), false) == 1);
+    CHECK(grapheme_width(S(CJK), false) == 2);
+    CHECK(grapheme_width(S(HANGUL_SYLLABLE), false) == 2);
+    CHECK(grapheme_width(S(HANGUL_JAMO), false) == 2);
+    CHECK(grapheme_width(S(MAN), false) == 2);
+    CHECK(grapheme_width(S(FAMILY), false) == 2);
+    CHECK(grapheme_width(S(THUMBS_UP_DARK), false) == 2);
+    CHECK(grapheme_width(S(FLAG_FR), false) == 2);
+    CHECK(grapheme_width(S("\xE2\x9D\xA4"), false) == 1); // heart, text presentation
+    CHECK(grapheme_width(S(HEART_EMOJI), false) == 2);    // heart, emoji presentation
+    CHECK(grapheme_width(S(ZWJ), false) == 0);
+    CHECK(grapheme_width(S("\xFF"), false) == 1); // shown as U+FFFD
+    CHECK(grapheme_width(S(""), false) == 0);
+    // Ambiguous width ("°"): narrow unless the terminal draws them wide.
+    // What is not ambiguous, and what has no width, does not change.
+    CHECK(grapheme_width(S("\xC2\xB0"), false) == 1 &&
+          grapheme_str_width(S("a\xC2\xB0" "b"), false) == 3);
+    CHECK(grapheme_width(S("\xC2\xB0"), true) == 2 &&
+          grapheme_str_width(S("a\xC2\xB0" "b"), true) == 4);
+    CHECK(grapheme_width(S("a"), true) == 1 && grapheme_width(S(CJK), true) == 2);
+    CHECK(grapheme_width(S("\t"), true) == 0 && grapheme_width(S("\xCC\x81"), true) == 0);
 
-    CHECK(grapheme_str_width(S("")) == 0);
-    CHECK(grapheme_str_width(S("hello")) == 5);
-    CHECK(grapheme_str_width(S("a" CJK "b")) == 4);
-    CHECK(grapheme_str_width(S("x" E_ACUTE_COMBINING FAMILY FLAG_FR)) == 6);
-    CHECK(grapheme_str_width(S("a\tb")) == 2);
+    CHECK(grapheme_str_width(S(""), false) == 0);
+    CHECK(grapheme_str_width(S("hello"), false) == 5);
+    CHECK(grapheme_str_width(S("a" CJK "b"), false) == 4);
+    CHECK(grapheme_str_width(S("x" E_ACUTE_COMBINING FAMILY FLAG_FR), false) == 6);
+    CHECK(grapheme_str_width(S("a\tb"), false) == 2);
 
-    CHECK(str_eq(grapheme_fit_head(S("hello"), 3), S("hel")));
-    CHECK(str_eq(grapheme_fit_head(S("hello"), 9), S("hello")));
-    CHECK(str_eq(grapheme_fit_head(S("a" CJK "b"), 2), S("a")));
-    CHECK(grapheme_fit_head(S("hello"), 0).len == 0);
-    CHECK(str_eq(grapheme_fit_tail(S("hello"), 3), S("llo")));
-    CHECK(str_eq(grapheme_fit_tail(S("hello"), 9), S("hello")));
-    CHECK(str_eq(grapheme_fit_tail(S("a" CJK "b"), 2), S("b")));
-    CHECK(grapheme_fit_tail(S("hello"), 0).len == 0);
+    CHECK(str_eq(grapheme_fit_head(S("hello"), 3, false), S("hel")));
+    CHECK(str_eq(grapheme_fit_head(S("hello"), 9, false), S("hello")));
+    CHECK(str_eq(grapheme_fit_head(S("a" CJK "b"), 2, false), S("a")));
+    CHECK(grapheme_fit_head(S("hello"), 0, false).len == 0);
+    CHECK(str_eq(grapheme_fit_tail(S("hello"), 3, false), S("llo")));
+    CHECK(str_eq(grapheme_fit_tail(S("hello"), 9, false), S("hello")));
+    CHECK(str_eq(grapheme_fit_tail(S("a" CJK "b"), 2, false), S("b")));
+    CHECK(grapheme_fit_tail(S("hello"), 0, false).len == 0);
 }

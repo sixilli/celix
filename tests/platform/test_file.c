@@ -1,11 +1,14 @@
 #include "platform/file.h"
 
+#include "core/path.h"
 #include "test.h"
 
 // Test files are made in the current directory (the build directory, when
 // run by ctest) and removed again.
 #define TEST_FILE "celix_test_file.tmp"
 #define TEST_FILE_2 "celix_test_file_2.tmp"
+#define TEST_LINK "celix_test_link.tmp"
+#define TEST_LINK_2 "celix_test_link_2.tmp"
 // A name outside ASCII: paths are UTF-8 on every platform.
 #define TEST_FILE_UNICODE "celix_test_\xC3\xA9\xE6\x97\xA5.tmp"
 
@@ -52,13 +55,34 @@ void test_file(void) {
     CHECK(file_write(&f, S("new")) == CX_OK);
     file_close(&f);
     CHECK(test_read_file(&a, S(TEST_FILE_2), &content) && str_eq(content, S("new")));
+
+    // Appending keeps what is there, and makes the file if it is not.
+    CHECK(file_open(&a, S(TEST_FILE_2), FILE_APPEND, &f, &err) == CX_OK);
+    CHECK(file_write(&f, S(" more")) == CX_OK);
+    file_close(&f);
+    CHECK(test_file_is(&a, S(TEST_FILE_2), S("new more")));
     CHECK(file_remove(&a, S(TEST_FILE_2)) == CX_OK);
+    CHECK(file_open(&a, S(TEST_FILE_2), FILE_APPEND, &f, &err) == CX_OK);
+    file_close(&f);
+    CHECK(test_file_is(&a, S(TEST_FILE_2), S("")));
+    CHECK(file_remove(&a, S(TEST_FILE_2)) == CX_OK);
+
+    // Directories made with those they go in; one there already is no matter,
+    // a file in the way is.
+    CHECK(test_remove_all(&a, S("celix_test_dirs")));
+    CHECK(dir_create_all(&a, S("celix_test_dirs/a/b")) == CX_OK &&
+          dir_exists(&a, S("celix_test_dirs/a/b")));
+    CHECK(dir_create_all(&a, S("celix_test_dirs/a/b")) == CX_OK);
+    CHECK(test_write_file(&a, S("celix_test_dirs/file"), S("")));
+    CHECK(dir_create_all(&a, S("celix_test_dirs/file/c")) == CX_ERR_EXISTS);
+    CHECK(test_remove_all(&a, S("celix_test_dirs")));
 
     // What says whether a file has changed.
     {
-        FileStat stat = {1, 1, true};
+        FileStat stat = {1, 1, true, true};
         CHECK(file_stat(&a, S(TEST_FILE), &stat) == CX_OK && stat.size == 7 && stat.mtime_ns > 0);
-        CHECK(stat.writable);
+        CHECK(stat.writable && !stat.is_dir);
+        CHECK(file_stat(&a, S("."), &stat) == CX_OK && stat.is_dir);
         CHECK(file_stat(&a, S(TEST_FILE_2), &stat) == CX_ERR_NOT_FOUND);
         CHECK(stat.size == 0 && stat.mtime_ns == 0 && !stat.writable);
     }
@@ -102,6 +126,24 @@ void test_file(void) {
     CHECK(file_exists(&a, S(TEST_FILE_2)) && !file_exists(&a, S(TEST_FILE)));
     CHECK(file_replace(&a, S(TEST_FILE), S(TEST_FILE_2), &err) == CX_ERR_NOT_FOUND);
 
+    // Rename never goes over another file, moves a directory with what is in
+    // it, and may change only the letter case of a name.
+    CHECK(test_remove_all(&a, S("celix_test_rename")));
+    CHECK(test_write_file(&a, S(TEST_FILE), S("other")));
+    CHECK(file_rename(&a, S(TEST_FILE_2), S(TEST_FILE), &err) == CX_ERR_EXISTS);
+    CHECK(test_file_is(&a, S(TEST_FILE), S("other")) && test_file_is(&a, S(TEST_FILE_2), S("new")));
+    CHECK(file_remove(&a, S(TEST_FILE)) == CX_OK);
+    CHECK(dir_create_all(&a, S("celix_test_rename/sub")) == CX_OK);
+    CHECK(file_rename(&a, S(TEST_FILE_2), S("celix_test_rename/sub/Moved.tmp"), &err) == CX_OK);
+    CHECK(file_rename(&a, S("celix_test_rename/sub/Moved.tmp"), S("celix_test_rename/sub/moved.tmp"),
+                      &err) == CX_OK);
+    CHECK(file_rename(&a, S("celix_test_rename/sub"), S("celix_test_rename/dir"), &err) == CX_OK);
+    CHECK(test_file_is(&a, S("celix_test_rename/dir/moved.tmp"), S("new")));
+    CHECK(file_rename(&a, S("celix_test_rename/dir/moved.tmp"), S(TEST_FILE_2), &err) == CX_OK);
+    CHECK(file_rename(&a, S("celix_test_rename/sub"), S("celix_test_rename/x"), &err) ==
+          CX_ERR_NOT_FOUND);
+    CHECK(test_remove_all(&a, S("celix_test_rename")));
+
     // Two names for one file. (TEST_FILE_2 exists here; TEST_FILE does not.)
     CHECK(file_same(&a, S(TEST_FILE_2), S(TEST_FILE_2)));
     CHECK(file_same(&a, S(TEST_FILE_2), S("./" TEST_FILE_2)));
@@ -112,12 +154,66 @@ void test_file(void) {
     CHECK(!file_same(&a, S(TEST_FILE_2), S(TEST_FILE)));
     CHECK(file_remove(&a, S(TEST_FILE)) == CX_OK);
 
+    // A hard link is a second name for one file; a copy is not.
+    {
+        FileId id, id_link, id_other;
+        CHECK(file_id(&a, S(TEST_FILE), &id) == CX_ERR_NOT_FOUND);
+        CHECK(file_link(&a, S(TEST_FILE_2), S(TEST_FILE)) == CX_OK);
+        CHECK(file_link(&a, S(TEST_FILE_2), S(TEST_FILE)) == CX_ERR_EXISTS);
+        CHECK(file_same(&a, S(TEST_FILE_2), S(TEST_FILE)));
+        CHECK(file_id(&a, S(TEST_FILE_2), &id) == CX_OK);
+        CHECK(file_id(&a, S(TEST_FILE), &id_link) == CX_OK);
+        CHECK(id.volume == id_link.volume && id.index == id_link.index);
+        CHECK(file_remove(&a, S(TEST_FILE)) == CX_OK);
+        CHECK(test_write_file(&a, S(TEST_FILE), S("new")));
+        CHECK(file_id(&a, S(TEST_FILE), &id_other) == CX_OK);
+        CHECK(id.index != id_other.index || id.volume != id_other.volume);
+        CHECK(file_remove(&a, S(TEST_FILE)) == CX_OK);
+    }
+
+    // A symbolic link, and a link to it, lead to the file, whose state is
+    // what they report. Not tested where this user may not make links.
+    {
+        Str to;
+        FileStat stat;
+        Status made;
+        test_remove_file(&a, S(TEST_LINK));
+        test_remove_file(&a, S(TEST_LINK_2));
+        CHECK(test_write_file(&a, S(TEST_FILE), S("target")));
+        CHECK(file_follow_links(&a, S(TEST_FILE), &to) == CX_OK && str_eq(to, S(TEST_FILE)));
+        CHECK(file_follow_links(&a, S(TEST_LINK), &to) == CX_ERR_NOT_FOUND && to.len == 0);
+        made = file_symlink(&a, S(TEST_FILE), S(TEST_LINK));
+        if (made == CX_ERR_ACCESS) {
+            fprintf(stderr, "  (this user may not make symbolic links: following them is not "
+                            "tested)\n");
+        } else {
+            CHECK(made == CX_OK);
+            CHECK(file_symlink(&a, S(TEST_LINK), S(TEST_LINK_2)) == CX_OK);
+            CHECK(file_symlink(&a, S(TEST_FILE), S(TEST_LINK)) == CX_ERR_EXISTS);
+            CHECK(file_follow_links(&a, S(TEST_LINK_2), &to) == CX_OK &&
+                  str_eq(path_base(to), S(TEST_FILE)) && file_same(&a, to, S(TEST_FILE)));
+            CHECK(file_stat(&a, S(TEST_LINK_2), &stat) == CX_OK && stat.size == 6);
+            CHECK(file_remove(&a, S(TEST_LINK_2)) == CX_OK);
+            CHECK(file_remove(&a, S(TEST_LINK)) == CX_OK);
+        }
+        CHECK(file_remove(&a, S(TEST_FILE)) == CX_OK);
+    }
+
     // Names outside ASCII.
     CHECK(test_write_file(&a, S(TEST_FILE_UNICODE), S("unicode name")));
     CHECK(file_exists(&a, S(TEST_FILE_UNICODE)));
     CHECK(test_read_file(&a, S(TEST_FILE_UNICODE), &content) && str_eq(content, S("unicode name")));
     CHECK(file_remove(&a, S(TEST_FILE_UNICODE)) == CX_OK);
     CHECK(!file_exists(&a, S(TEST_FILE_UNICODE)));
+
+    // A whole file written in one step replaces what was there and leaves no
+    // file of its own behind; a directory that is not there is an error.
+    CHECK(test_write_file(&a, S(TEST_FILE), S("old content")));
+    CHECK(file_write_replacing(&a, S(TEST_FILE), S("new"), &err) == CX_OK);
+    CHECK(test_read_file(&a, S(TEST_FILE), &content) && str_eq(content, S("new")));
+    CHECK(!file_exists(&a, S(TEST_FILE ".celix-tmp")));
+    CHECK(file_write_replacing(&a, S("celix_no_such_dir/x"), S("new"), &err) == CX_ERR_NOT_FOUND);
+    CHECK(file_remove(&a, S(TEST_FILE)) == CX_OK);
 
     // The file functions give back the scratch memory they use.
     {

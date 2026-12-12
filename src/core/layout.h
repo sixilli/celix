@@ -1,7 +1,8 @@
 // Layout: how a rectangle of the screen is shared among windows. A tree
 // whose leaves are windows and whose other nodes put their children side by
 // side (a row, with a separator column between each two) or one above the
-// other (a column), in equal shares; and the rectangles that come of it.
+// other (a column), each child taking a share of the room by its weight
+// against its siblings'; and the rectangles that come of it.
 //
 // Nodes are numbered, and a window keeps its number for as long as it is in
 // the tree, so callers can keep what belongs to a window by that number.
@@ -22,11 +23,18 @@ typedef enum LayoutKind {
     LAYOUT_COLUMN  // children one above the other, top to bottom
 } LayoutKind;
 
+// The weight of a node that has not been resized: siblings that all have it
+// share their room equally.
+#define LAYOUT_WEIGHT_EVEN 1
+
 typedef struct LayoutNode {
     LayoutKind kind;
     i32 parent; // -1 for the root
     i32 first;  // the first child of a row or a column; -1 for a window
     i32 next;   // the next child of the same parent; -1 for the last
+    // Its share of its parent's room against its siblings' (1 or more), which
+    // stays with its place in the tree; 0 for a free node.
+    i32 weight;
 } LayoutNode;
 
 // A child never has the kind of its parent: a split in the direction of the
@@ -50,9 +58,10 @@ typedef enum LayoutDirection { LAYOUT_LEFT, LAYOUT_DOWN, LAYOUT_UP, LAYOUT_RIGHT
 i32 layout_init(Layout *l);
 
 // Puts a new window beside `window`: to its right if `side_by_side`, else
-// below it. It shares the room of the row or column it joins equally with
-// the others there. CX_ERR_OVERFLOW if there are LAYOUT_WINDOWS_MAX windows
-// already; then `*out_window` is -1 and nothing changes.
+// below it. Joining a row or column, it has the weight of `window`; a new
+// row or column takes the place, and weight, of `window`, whose room the two
+// then share equally. CX_ERR_OVERFLOW if there are LAYOUT_WINDOWS_MAX
+// windows already; then `*out_window` is -1 and nothing changes.
 MUST_CHECK Status layout_split(Layout *l, i32 window, bool side_by_side, i32 *out_window);
 
 // The window to go to when `window`, not the only one, closes: the one
@@ -73,10 +82,27 @@ void layout_swap(Layout *l, i32 a, i32 b);
 i32 layout_next(const Layout *l, i32 window);
 
 // Fills `rects`, by node, with the place of each node in the tree when the
-// whole has `area`. Free nodes are left as they were. True if every window
-// has at least a column and `min_height` rows.
+// whole has `area`. Each child of a row or column has the room in proportion
+// to its weight, rounded down, and what rounding leaves over goes a cell each
+// to the first children. Free nodes are left as they were. True if every
+// window has at least a column and `min_height` rows.
 bool layout_place(const Layout *l, LayoutRect area, i32 min_height,
                   LayoutRect rects[LAYOUT_NODES_MAX]);
+
+// Makes `window` `by` columns wider (`across`) or rows taller, or narrower or
+// shorter for a negative `by`, as `rects` (from layout_place with
+// `min_height`) has the screen: the change is to the nearest node from
+// `window` up whose parent is a row (`across`) or a column. Room is taken
+// from its siblings after it first, nearest first, then from those before,
+// none going below a column and `min_height` rows for each window in it; room
+// given up goes to the sibling after it, or before it for the last. The
+// weights of those siblings become their sizes in cells. Goes as far as there
+// is room; false if nothing changed (no such row or column, or no room).
+bool layout_resize(Layout *l, const LayoutRect rects[LAYOUT_NODES_MAX], i32 window, bool across,
+                   i32 by, i32 min_height);
+
+// Gives every node LAYOUT_WEIGHT_EVEN: siblings share their room equally.
+void layout_even(Layout *l);
 
 // The window that `rects` (from layout_place) put next to `window` across
 // its edge on the `direction` side, separator and all; of several, the one

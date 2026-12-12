@@ -44,6 +44,9 @@ static inline bool color_is_rgb(Color c) {
     return (c & 0xFF000000U) == COLOR_KIND_RGB;
 }
 
+// The attributes of a style. ATTR_UNDERLINE is a plain line; the four after
+// ATTR_MODIFIERS are the other shapes an underline can take. A style may hold
+// several underlines (one laid over another): the terminal is sent one.
 enum {
     ATTR_BOLD = 1 << 0,
     ATTR_DIM = 1 << 1,
@@ -51,17 +54,24 @@ enum {
     ATTR_UNDERLINE = 1 << 3,
     ATTR_REVERSE = 1 << 4,
     ATTR_STRIKE = 1 << 5,
-    ATTR_ALL = (1 << 6) - 1
+    ATTR_MODIFIERS = (1 << 6) - 1, // those a theme names as modifiers
+    ATTR_UNDERCURL = 1 << 6,
+    ATTR_UNDERDOTTED = 1 << 7,
+    ATTR_UNDERDASHED = 1 << 8,
+    ATTR_UNDERDOUBLE = 1 << 9,
+    ATTR_UNDERLINES = ATTR_UNDERLINE | ATTR_UNDERCURL | ATTR_UNDERDOTTED | ATTR_UNDERDASHED |
+                      ATTR_UNDERDOUBLE
 };
 
 typedef struct Style {
     Color fg;
     Color bg;
-    u32 attrs; // ATTR_* bits
+    u32 attrs;       // ATTR_* bits
+    Color underline; // the colour of an underline; the default is the foreground's
 } Style;
 
 static inline bool style_eq(Style a, Style b) {
-    return a.fg == b.fg && a.bg == b.bg && a.attrs == b.attrs;
+    return a.fg == b.fg && a.bg == b.bg && a.attrs == b.attrs && a.underline == b.underline;
 }
 
 // `over` laid on `under`: its colours where they are not the default, and
@@ -69,6 +79,7 @@ static inline bool style_eq(Style a, Style b) {
 static inline Style style_over(Style under, Style over) {
     if (over.fg != COLOR_DEFAULT) under.fg = over.fg;
     if (over.bg != COLOR_DEFAULT) under.bg = over.bg;
+    if (over.underline != COLOR_DEFAULT) under.underline = over.underline;
     under.attrs |= over.attrs;
     return under;
 }
@@ -76,9 +87,9 @@ static inline Style style_over(Style under, Style over) {
 // --- Cells -------------------------------------------------------------------
 
 // Clusters up to this many bytes are stored in the cell itself. That covers
-// everything but the longest joined emoji, which go to the grid's overflow
+// everything but joined emoji and the like, which go to the grid's overflow
 // buffer.
-#define CELL_INLINE_BYTES 18
+#define CELL_INLINE_BYTES 14
 
 typedef struct Cell {
     Style style;
@@ -99,14 +110,16 @@ typedef struct Grid {
     i32 width;
     i32 height;
     StrBuf overflow;
+    bool ambiguous_wide; // how wide what is drawn counts ambiguous characters (core/grapheme.h)
 } Grid;
 
-// A grid of blank cells. Its memory, including anything drawn into it
-// later, comes from `a`.
+// A grid of blank cells, with ambiguous characters narrow. Its memory,
+// including anything drawn into it later, comes from `a`.
 MUST_CHECK Status grid_init(Grid *g, Arena *a, i32 width, i32 height);
 
-// Makes every cell a space in `style`.
-void grid_clear(Grid *g, Style style);
+// Makes every cell a space in `style`, for a new frame, whose text counts
+// East Asian ambiguous characters two columns wide if `ambiguous_wide`.
+void grid_clear(Grid *g, Style style, bool ambiguous_wide);
 
 static inline Cell *grid_cell(Grid *g, i32 x, i32 y) {
     return &g->cells[(isize)y * g->width + x];
@@ -155,6 +168,26 @@ typedef enum GridRule {
     GRID_RULE_MIDDLE,
     GRID_RULE_BOTTOM
 } GridRule;
+
+// The characters lines are drawn with: frames, window separators, the
+// picker's divider and indent guides. The box-drawing characters are of
+// ambiguous width, so on a grid that counts those wide they are ASCII, which
+// is one cell wide in every terminal.
+typedef enum GridLine {
+    GRID_LINE_HORIZONTAL,
+    GRID_LINE_VERTICAL,
+    // The ends of a rule, in the order of GridRule: the top, a join, the bottom.
+    GRID_LINE_LEFT_TOP,
+    GRID_LINE_LEFT_MIDDLE,
+    GRID_LINE_LEFT_BOTTOM,
+    GRID_LINE_RIGHT_TOP,
+    GRID_LINE_RIGHT_MIDDLE,
+    GRID_LINE_RIGHT_BOTTOM,
+    GRID_LINE_COUNT
+} GridLine;
+
+// The character for `which` that `g` draws lines with.
+Str grid_line(const Grid *g, GridLine which);
 
 // A horizontal line `width` cells long from (x, y), with `label` set into
 // it near the left and `tail` near the right where there is room for them

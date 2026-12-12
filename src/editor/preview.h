@@ -25,6 +25,7 @@
 #include "core/grid.h"
 #include "editor/document.h"
 #include "mem/arena.h"
+#include "platform/file.h"
 #include "platform/job.h"
 
 typedef struct Editor Editor;
@@ -49,6 +50,11 @@ typedef struct PreviewFile {
     Arena arena;
     ArenaMark bytes_from;
     Str path; // in `arena`; empty for a slot not in use
+    // What identifies the file under any name, taken when the slot is
+    // given its path, so that a lookup asks the system about the wanted
+    // path only. `has_id` is false when the file was not there to ask.
+    FileId id;
+    bool has_id;
     // What the worker leaves.
     Str bytes;
     char note[PREVIEW_NOTE_MAX]; // empty when there is text to show

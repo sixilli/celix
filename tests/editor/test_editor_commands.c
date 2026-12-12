@@ -113,6 +113,17 @@ static void test_find_character(void) {
     CHECK(sel_is(&f, "18-6"));
     press(&f, "g l T w");
     CHECK(sel_is(&f, "18-7"));
+    // Till pressed again from next to its target, or repeated, goes on to the next one.
+    press(&f, "g g t o");
+    CHECK(sel_is(&f, "0-4"));
+    press(&f, "t o");
+    CHECK(sel_is(&f, "3-7"));
+    press(&f, "A-.");
+    CHECK(sel_is(&f, "6-17"));
+    press(&f, "g l T o");
+    CHECK(sel_is(&f, "18-8"));
+    press(&f, "T o");
+    CHECK(sel_is(&f, "9-5"));
 
     // A count picks a later occurrence, and survives the wait for the key.
     press(&f, "g g 2 f o");
@@ -265,6 +276,15 @@ static void test_selection_shapes(void) {
     if (!start_with(&f, "long line\nx\n\nlong line\n")) return;
     press(&f, "g l C");
     CHECK(sel_is(&f, "8-9 21-22*"));
+    fixture_end(&f);
+
+    // A count adds that many copies, each on the next line that can hold one.
+    if (!start_with(&f, "ab\ncd\n\nef\ngh\n")) return;
+    press(&f, "l 2 C");
+    CHECK(sel_is(&f, "1-2 4-5 8-9*"));
+    cursor_at(&f, 11);
+    press(&f, "2 A-C");
+    CHECK(sel_is(&f, "4-5* 8-9 11-12"));
     fixture_end(&f);
 
     // A selection of whole lines ends at the next line start; the copy goes one line down.
@@ -667,6 +687,15 @@ static void test_auto_pairs(void) {
     fixture_end(&f);
 
     if (!start_with(&f, "")) return;
+    CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
+    document_set_language(f.ed.doc, languages_by_name(&f.ed.languages, S("rust")));
+    press(&f, "i");
+    type(&f, "f(<'a");
+    CHECK(text_is(&f, "f(<'a)"));
+    press(&f, "esc");
+    fixture_end(&f);
+
+    if (!start_with(&f, "")) return;
     CHECK(load_config(&f, "[editor]\nauto-pairs = false\n") && f.ed.config.total == 0);
     press(&f, "i");
     type(&f, "(");
@@ -712,6 +741,22 @@ static void test_history_keys(void) {
     CHECK(text_is(&f, ""));
     command(&f, "earlier 0");
     CHECK(f.ed.message_is_error);
+    fixture_end(&f);
+}
+
+// The sub-word keys select a part of a name: the same selections the word
+// keys make, by camelCase and snake_case parts.
+static void test_subword_keys(void) {
+    static Fixture f; // too big for the stack
+    if (!start_with(&f, "fooBar_baz\n")) return;
+    press(&f, "] w");
+    CHECK(sel_is(&f, "0-3"));
+    press(&f, "] w");
+    CHECK(sel_is(&f, "3-7"));
+    press(&f, "] W");
+    CHECK(sel_is(&f, "7-10"));
+    press(&f, "[ w");
+    CHECK(sel_is(&f, "10-7"));
     fixture_end(&f);
 }
 
@@ -825,14 +870,14 @@ static void test_comments(void) {
     CHECK(text_is(&f, "line\n  a\n\n    b\n"));
     // A mixed block: every line that is not blank is commented, at the
     // smallest indentation.
-    press(&f, "C-c % space c");
+    press(&f, "C-c % space c c");
     CHECK(text_is(&f, "// // line\n//   a\n\n//     b\n"));
-    press(&f, "space A-c");
+    press(&f, "space c l");
     CHECK(text_is(&f, "// line\n  a\n\n    b\n"));
     // A block comment wraps what is selected, without the line break.
-    press(&f, "g g x space C");
+    press(&f, "g g x space c b");
     CHECK(text_is(&f, "/* // line */\n  a\n\n    b\n"));
-    press(&f, "space C");
+    press(&f, "space c b");
     CHECK(text_is(&f, "// line\n  a\n\n    b\n"));
     // With no line comment, C-c makes a block one; with no token at all, it
     // says so and changes nothing.
@@ -840,7 +885,7 @@ static void test_comments(void) {
     press(&f, "g g x C-c");
     CHECK(text_is(&f, "/* // line */\n  a\n\n    b\n"));
     document_set_language(f.ed.doc, languages_by_name(&f.ed.languages, S("json")));
-    press(&f, "space C");
+    press(&f, "space c b");
     CHECK(f.ed.message_is_error && message_text(&f, "json has no block comment token"));
     CHECK(text_is(&f, "/* // line */\n  a\n\n    b\n"));
     fixture_end(&f);
@@ -849,7 +894,7 @@ static void test_comments(void) {
 // Keys that belong to features not built yet say so, rather than doing
 // nothing or, worse, something else.
 static void test_keys_to_come(void) {
-    static const char *const KEYS[] = {"space g", "g m", "] x", "[ e", "] g", "[ G"};
+    static const char *const KEYS[] = {"space G"};
     static Fixture f; // too big for the stack
     usize i;
     if (!start_with(&f, "text\n")) return;
@@ -955,6 +1000,17 @@ static void test_numbers(void) {
     press(&f, "g g C-a"); // no number under the cursor
     CHECK(text_is(&f, "x = -1, y = 0x10\n") && sel_is(&f, "0-1"));
     fixture_end(&f);
+
+    // A date or time is not read as the numbers in it: the field under the
+    // cursor changes, with a carry.
+    if (!start_with(&f, "due 2026-12-31 at 23:59\n")) return;
+    press(&f, "1 2 l C-a");
+    CHECK(text_is(&f, "due 2027-01-01 at 23:59\n") && sel_is(&f, "4-14"));
+    press(&f, "2 C-a");
+    CHECK(text_is(&f, "due 2027-01-03 at 23:59\n") && sel_is(&f, "4-14"));
+    press(&f, "g l C-a");
+    CHECK(text_is(&f, "due 2027-01-03 at 00:00\n") && sel_is(&f, "18-23"));
+    fixture_end(&f);
 }
 
 static void test_last_modification(void) {
@@ -999,6 +1055,44 @@ static void test_view_keys(void) {
     CHECK(draw(&f, &g, &cursor) && f.ed.view->left_column == 28);
     press(&f, "g h z m"); // the start of the line cannot be passed
     CHECK(draw(&f, &g, &cursor) && f.ed.view->left_column == 0);
+    fixture_end(&f);
+}
+
+// `Z` keeps the view keys up: each runs without the `z` before it, the
+// which-key box stays, and a key that is not one of them leaves the mode
+// and then does what it does anywhere else.
+static void test_sticky_view_mode(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    int i;
+    if (!fixture_start(&f)) return;
+    press(&f, "i");
+    for (i = 0; i < 20; i++) type(&f, "line\n");
+    press(&f, "esc g g");
+    f.ed.scrolloff = 0;
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 0);
+
+    press(&f, "Z");
+    CHECK(f.ed.key_state != 0 && f.ed.which_key.shown && f.ed.mode == MODE_NORMAL);
+    press(&f, "j j");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 2);
+    CHECK(f.ed.key_state != 0 && f.ed.which_key.shown && f.ed.sticky_state == f.ed.key_state);
+    press(&f, "k");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 1 && f.ed.key_state != 0);
+    press(&f, "esc");
+    CHECK(f.ed.key_state == 0 && f.ed.sticky_state == 0 && !f.ed.which_key.shown);
+    press(&f, "j");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 1); // plain j moves the cursor, not the view
+
+    press(&f, "g g");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 0);
+    press(&f, "Z j");
+    CHECK(draw(&f, &g, &cursor) && f.ed.view->top_line == 1 && sel_is(&f, "5-6"));
+    press(&f, "l");
+    CHECK(f.ed.key_state == 0 && f.ed.sticky_state == 0 && sel_is(&f, "6-7"));
+    press(&f, "2 j");
+    CHECK(sel_is(&f, "16-17"));
     fixture_end(&f);
 }
 
@@ -1179,6 +1273,16 @@ static void test_goto_word(void) {
     CHECK(sel_is(&f, "20-24"));
     fixture_end(&f);
 
+    // A word that starts in the last column of the text has no label, so no
+    // keys choose it, with soft wrap or without.
+    if (!start_with(&f, "kkkkkkkkkkkkkkkkkkkkkkkk..xyz\n")) return;
+    press(&f, "g w a b");
+    CHECK(sel_is(&f, "0-1") && f.ed.next_key == NULL);
+    command(&f, "set soft-wrap true");
+    press(&f, "g w a b");
+    CHECK(sel_is(&f, "26-29"));
+    fixture_end(&f);
+
     // Nothing to label: no word on screen is two cells wide.
     if (!start_with(&f, "a b c\n  \n")) return;
     press(&f, "g w");
@@ -1202,6 +1306,7 @@ void test_editor_commands(void) {
     test_new_line_indentation();
     test_indent_unit();
     test_comments();
+    test_subword_keys();
     test_auto_pairs();
     test_history_keys();
     test_one_character_words();
@@ -1212,5 +1317,6 @@ void test_editor_commands(void) {
     test_numbers();
     test_last_modification();
     test_view_keys();
+    test_sticky_view_mode();
     test_goto_word();
 }

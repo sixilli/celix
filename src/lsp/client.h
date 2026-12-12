@@ -37,11 +37,13 @@
 #include "lsp/edit.h"
 #include "lsp/frame.h"
 #include "lsp/position.h"
+#include "lsp/tokens.h"
 #include "mem/arena.h"
 #include "platform/loop.h"
 #include "platform/process.h"
 
 typedef struct LspClient LspClient;
+typedef struct Log Log;
 
 typedef enum LspState {
     LSP_STOPPED,  // not running
@@ -58,6 +60,22 @@ typedef enum LspSeverity {
     LSP_HINT = 4
 } LspSeverity;
 
+// A place in a file.
+typedef struct LspLocation {
+    Str uri;
+    LspRange range;
+} LspLocation;
+
+// The most places a diagnostic's related information keeps: a server's list
+// past this many is cut.
+#define LSP_RELATED_MAX 8
+
+// Another place a diagnostic is about, and what is there to see.
+typedef struct LspRelated {
+    LspLocation location;
+    Str message;
+} LspRelated;
+
 // Something a server has to say about a stretch of a document.
 typedef struct LspDiagnostic {
     LspRange range;
@@ -71,16 +89,22 @@ typedef struct LspDiagnostic {
     // What the server sent with it to have back unchanged when it is asked
     // about the diagnostic (code actions), as JSON; empty if nothing.
     Str data;
+    // Its related information, as read: none if it had none or what it had
+    // could not be read.
+    const LspRelated *related;
+    isize related_count;
 } LspDiagnostic;
 
 // A report that says nothing of the version of the document it is about.
 #define LSP_VERSION_UNKNOWN (-1)
 
-// A place in a file.
-typedef struct LspLocation {
+// What a server says is wrong with one document, in its answer about the
+// whole project.
+typedef struct LspDocumentDiagnostics {
     Str uri;
-    LspRange range;
-} LspLocation;
+    const LspDiagnostic *items;
+    isize count;
+} LspDocumentDiagnostics;
 
 // Edits a server asks for to one document, in the text of `version` of it
 // (LSP_VERSION_UNKNOWN if it does not say, as for a file that is not open).
@@ -123,6 +147,21 @@ typedef struct LspEvents {
     // request is refused.
     Status (*apply_edit)(void *user, LspClient *c, Status st, const LspWorkspaceEdit *edit,
                          Str error, Err *err);
+    // Where the client writes what it passes over without telling anyone:
+    // what the server sent that celix does not take, and messages dropped.
+    Log *log;
+    // The server says that what it said is wrong may have changed for
+    // reasons other than changes to the documents
+    // (workspace/diagnostic/refresh): every document is to be asked about
+    // again. The request is answered whether or not this is set.
+    void (*diagnostics_refresh)(void *user, LspClient *c);
+    // The server says what it said each name of a document is may have
+    // changed for reasons other than changes to the documents
+    // (workspace/semanticTokens/refresh): every document is to be asked
+    // about again. The request is answered whether or not this is set.
+    void (*tokens_refresh)(void *user, LspClient *c);
+    // The same of its code lenses (workspace/codeLens/refresh).
+    void (*lenses_refresh)(void *user, LspClient *c);
 } LspEvents;
 
 // The questions whose answer is a list of places.
@@ -210,6 +249,26 @@ typedef void (*LspSignatureFn)(void *user, Status st, const LspSignature *signat
 // CX_OK.
 typedef void (*LspRangesFn)(void *user, Status st, const LspRange *items, isize count, Str error);
 
+// The protocol's InlayHintKinds; 0 where a hint has none.
+#define LSP_INLAY_HINT_TYPE 1
+#define LSP_INLAY_HINT_PARAMETER 2
+
+// Text a server would have drawn among a document's text, at `position`.
+typedef struct LspInlayHint {
+    LspPosition position;
+    Str label; // its label's parts joined, if it is given in parts
+    i32 kind;  // LSP_INLAY_HINT_*, or 0
+    bool padding_left;
+    bool padding_right;
+} LspInlayHint;
+
+// The answer to a question about inlay hints. `st` is as for
+// LspLocationsFn, with the hints, of which there may be none, in the order
+// the server gives them, when it is CX_OK. A hint that cannot be read is
+// left out.
+typedef void (*LspInlayHintsFn)(void *user, Status st, const LspInlayHint *items, isize count,
+                                Str error);
+
 // One thing a server offers to complete the word at a place with.
 typedef struct LspCompletionItem {
     Str label;  // what is shown
@@ -263,6 +322,89 @@ typedef void (*LspCodeActionsFn)(void *user, Status st, const LspCodeAction *ite
 // The answer to a request that has no answer but whether it was done: `st`
 // as for LspLocationsFn.
 typedef void (*LspDoneFn)(void *user, Status st, Str error);
+// The answer to a question about what is wrong across the project: `st` as
+// for LspLocationsFn; with CX_OK, a report for each document the server
+// gives one for, of which there may be none. A report that says only that
+// nothing has changed since an earlier answer is left out.
+typedef void (*LspWorkspaceDiagnosticsFn)(void *user, Status st,
+                                          const LspDocumentDiagnostics *documents, isize count,
+                                          Str error);
+// The answer to a question about what is wrong with one document. `st` is as
+// for LspLocationsFn, and CX_ERR_RETRY if the server could not answer now and
+// asked for the question to be asked again. With CX_OK: `unchanged`, the
+// server says nothing has changed since the result `previous` it was given
+// (`items` are then none); otherwise the whole list `items`, which may be
+// empty. `result_id` is what to give as `previous` next time, empty if the
+// server offers none. `related` are whole reports on other documents the
+// answer carries (those it says are unchanged are left out).
+typedef void (*LspDiagnosticReportFn)(void *user, Status st, bool unchanged, Str result_id,
+                                      const LspDiagnostic *items, isize count,
+                                      const LspDocumentDiagnostics *related, isize related_count,
+                                      Str error);
+
+// A server's answer about what each name of a document is (semantic tokens):
+// with `delta`, changes (`edits`) to the numbers of its answer named in the
+// question; otherwise all the numbers, `data`. `result_id` is what to name
+// this answer by when asking next time, empty if the server offers none.
+typedef struct LspTokensAnswer {
+    Str result_id;
+    bool delta;
+    const u32 *data;
+    isize count;
+    const LspTokenEdit *edits;
+    isize edit_count;
+} LspTokensAnswer;
+
+// The answer to a question about semantic tokens. `st` is as for
+// LspLocationsFn, and CX_ERR_INVALID_ARG if the answer cannot be read (a
+// number that is not one of 32 bits, no numbers and no changes); with CX_OK,
+// `answer` is the answer.
+typedef void (*LspTokensFn)(void *user, Status st, const LspTokensAnswer *answer, Str error);
+
+// A command a server attaches to a stretch of a document (a CodeLens): "3
+// references", "Run test". A server may leave out the command, to be asked
+// for when the lens is to be shown (lsp_code_lens_resolve).
+typedef struct LspCodeLens {
+    LspRange range;
+    Str title;        // its command's title; empty if it has no command
+    bool has_command; // it carries a command to run (lsp_execute_command)
+    Str json;         // the lens as the server sent it, for the functions that take it
+} LspCodeLens;
+
+// The answer to a question about code lenses. `st` is as for LspLocationsFn;
+// with CX_OK, the lenses, of which there may be none, in the order given (one
+// with no range that can be read, or with a command without a title, is left
+// out). To codeLens/resolve, the one lens, and CX_ERR_INVALID_ARG if it cannot
+// be read or still has no command.
+typedef void (*LspCodeLensFn)(void *user, Status st, const LspCodeLens *items, isize count,
+                              Str error);
+
+// A function or method as a server's call hierarchy knows it (a
+// CallHierarchyItem).
+typedef struct LspCallItem {
+    Str name;
+    i32 kind;           // the protocol's SymbolKind (lsp_symbol_kind_name)
+    Str detail;         // more about it (its signature); often empty
+    Str uri;            // its document
+    LspRange range;     // all of it
+    LspRange selection; // its name
+    Str json;           // the item as the server sent it, for lsp_calls
+} LspCallItem;
+
+// A call between two of them: the one that calls (incoming) or is called
+// (outgoing), and where the calls are, in the document of the one that
+// calls: `item`'s for incoming calls, that of the item asked about for
+// outgoing ones.
+typedef struct LspCall {
+    LspCallItem item;
+    const LspRange *ranges;
+    isize range_count;
+} LspCall;
+
+// The answer to a question about calls. `st` is as for LspLocationsFn, with
+// the calls, of which there may be none, when it is CX_OK; an item that cannot
+// be read (no name or no document) is left out.
+typedef void (*LspCallsFn)(void *user, Status st, const LspCall *items, isize count, Str error);
 
 // One change to a document: the text in `range` (in the document as it
 // was just before this change) becomes `text`.
@@ -285,6 +427,12 @@ typedef struct LspPending {
         LspRangesFn ranges;
         LspCodeActionsFn code_actions;
         LspDoneFn done;
+        LspInlayHintsFn inlay_hints;
+        LspWorkspaceDiagnosticsFn workspace_diagnostics;
+        LspDiagnosticReportFn diagnostic_report;
+        LspTokensFn tokens;
+        LspCallsFn calls;
+        LspCodeLensFn code_lenses;
     };
     void *user;
     LspHoverFn hover;
@@ -311,6 +459,8 @@ typedef struct LspProgress {
 #define LSP_TRIGGERS_MAX 16
 // The most bytes of one of those kept, with its NUL; a longer one is left out.
 #define LSP_TRIGGER_BYTES 8
+// How many bytes of command names (executeCommandProvider) are kept.
+#define LSP_COMMANDS_BYTES 4096
 // How much of what the server logs and writes to its error stream is kept.
 #define LSP_LOG_BYTES KB(64)
 // How long a server is given to answer, unless told otherwise.
@@ -348,6 +498,29 @@ struct LspClient {
     bool save_text; // and with its text
     bool can_code_action;         // it offers code actions
     bool can_resolve_code_action; // and says more of one when asked
+    bool can_inlay_hint;          // it gives inlay hints
+    // It says what is wrong across the project when asked (pull diagnostics).
+    bool can_workspace_diagnostics;
+    // It says what is wrong with one document when asked (pull diagnostics).
+    bool can_pull_diagnostics;
+    // The names of the commands it runs for workspace/executeCommand, each
+    // ended by a NUL, `commands_len` bytes in all (a name that does not fit
+    // is left out).
+    char commands[LSP_COMMANDS_BYTES];
+    isize commands_len;
+    // It says what each name of a whole document is (semantic tokens), and
+    // also as changes to its last answer (`can_tokens_delta`). What its
+    // numbers for a token's type and for the bits of its modifiers stand for
+    // (its legend), in `arena`: no more than 32 modifiers are kept.
+    bool can_tokens;
+    bool can_tokens_delta;
+    const Str *token_types;
+    isize token_type_count;
+    const Str *token_modifiers;
+    isize token_modifier_count;
+    bool can_call_hierarchy; // it says what calls what
+    bool can_code_lens;         // it attaches commands to stretches of documents (code lenses)
+    bool can_resolve_code_lens; // and gives a lens's command only when asked
 
     Loop *loop;
     Process *process;
@@ -375,6 +548,10 @@ struct LspClient {
     // The work it reports on, which ends when it does or the server stops.
     LspProgress progress[LSP_PROGRESS_MAX];
     u64 progress_stamp;
+    // While the progress event is told of work that has just ended: that
+    // work, `active`, with the message it ended with, if any. Otherwise not
+    // `active`.
+    LspProgress progress_ended;
     // The last LSP_LOG_BYTES of what it logged (window/logMessage, a line
     // each) and wrote to its error stream, in the order they came; kept in
     // `arena`, so until the client is started again or destroyed.
@@ -455,6 +632,12 @@ MUST_CHECK Status lsp_format(LspClient *c, Str uri, const LspRange *range, i32 t
 MUST_CHECK Status lsp_document_highlight(LspClient *c, Str uri, LspPosition position,
                                          LspRangesFn fn, void *user);
 
+// What inlay hints are there in the stretch `range` of the document? `fn` is
+// called as for lsp_locations; CX_ERR_UNSUPPORTED if the server said it
+// cannot answer this (`can_inlay_hint`).
+MUST_CHECK Status lsp_inlay_hints(LspClient *c, Str uri, LspRange range, LspInlayHintsFn fn,
+                                  void *user);
+
 // What call is `position` in, and which of its parameters is being written?
 // `fn` is called as for lsp_locations; CX_ERR_UNSUPPORTED if the server said
 // it cannot answer this. `timeout_ms` as for lsp_format.
@@ -488,6 +671,49 @@ MUST_CHECK Status lsp_document_symbols(LspClient *c, Str uri, LspSymbolsFn fn, v
 // place the server leaves to be found has its range at the document's start.
 // CX_ERR_UNSUPPORTED if the server said it cannot answer this.
 MUST_CHECK Status lsp_workspace_symbols(LspClient *c, Str query, LspSymbolsFn fn, void *user);
+
+// What is wrong across the project, in files open or not (workspace/diagnostic)?
+// Nothing is said of earlier answers, so every report is whole. `fn` is called
+// as for lsp_locations; CX_ERR_UNSUPPORTED if the server said it cannot answer
+// this (`can_workspace_diagnostics`).
+MUST_CHECK Status lsp_workspace_diagnostics(LspClient *c, LspWorkspaceDiagnosticsFn fn,
+                                            void *user);
+
+// What is wrong with this one document (textDocument/diagnostic)? `previous`
+// is the `result_id` of the last answer about it, or empty. `fn` is called as
+// for lsp_locations; CX_ERR_UNSUPPORTED if the server said it cannot answer
+// this (`can_pull_diagnostics`).
+MUST_CHECK Status lsp_diagnostic(LspClient *c, Str uri, Str previous, LspDiagnosticReportFn fn,
+                                 void *user);
+
+// What is each name and word of the document (semantic tokens, all of it)?
+// `previous` is the `result_id` of the last answer about it that has been
+// kept, or empty: given one, a server that can (`can_tokens_delta`) may answer
+// with changes to that answer. `fn` is called as for lsp_locations;
+// CX_ERR_UNSUPPORTED if the server said it cannot answer this (`can_tokens`).
+MUST_CHECK Status lsp_semantic_tokens(LspClient *c, Str uri, Str previous, LspTokensFn fn,
+                                      void *user);
+
+// What function or method is at `position`, as call hierarchy knows it
+// (textDocument/prepareCallHierarchy)? `fn` is called as for lsp_locations
+// with the items, which have no ranges; CX_ERR_UNSUPPORTED if the server said
+// it cannot answer this (`can_call_hierarchy`).
+MUST_CHECK Status lsp_prepare_calls(LspClient *c, Str uri, LspPosition position, LspCallsFn fn,
+                                    void *user);
+// What calls the item `item` (LspCallItem.json), with `incoming`, or what does
+// it call? `fn` is called as for lsp_locations; CX_ERR_UNSUPPORTED as for
+// lsp_prepare_calls, and CX_ERR_INVALID_ARG if `item` cannot be read.
+MUST_CHECK Status lsp_calls(LspClient *c, Str item, bool incoming, LspCallsFn fn, void *user);
+
+// What code lenses has the document (textDocument/codeLens)? `fn` is called as
+// for lsp_locations; CX_ERR_UNSUPPORTED if the server said it gives none
+// (`can_code_lens`).
+MUST_CHECK Status lsp_code_lenses(LspClient *c, Str uri, LspCodeLensFn fn, void *user);
+// What is the command of `lens` (LspCodeLens.json)? `fn` is called as for
+// lsp_locations, with that one lens; CX_ERR_UNSUPPORTED if the server said it
+// cannot say more of a lens (`can_resolve_code_lens`), CX_ERR_INVALID_ARG
+// if `lens` cannot be read. A lens's command is run with lsp_execute_command.
+MUST_CHECK Status lsp_code_lens_resolve(LspClient *c, Str lens, LspCodeLensFn fn, void *user);
 
 // Gives up on the question that was asked with `user`, if it is waiting:
 // the server is told it need not answer, and `fn` is not called. Does
@@ -531,6 +757,12 @@ MUST_CHECK Status lsp_code_action_edit(Arena *a, Str action, LspWorkspaceEdit *o
 // usually asks for edits (LspEvents.apply_edit) before it answers. `fn` is
 // called as for lsp_locations; CX_ERR_INVALID_ARG if the command cannot be read.
 MUST_CHECK Status lsp_execute_command(LspClient *c, Str action, LspDoneFn fn, void *user);
+// Asks the server to run its command `name` with `arguments`, the text of a
+// JSON array (empty for none). CX_ERR_UNSUPPORTED if the server does not list
+// the command (LspClient.commands); CX_ERR_INVALID_ARG if `arguments` is not
+// a JSON array. `fn` is called as for lsp_locations.
+MUST_CHECK Status lsp_workspace_command(LspClient *c, Str name, Str arguments, LspDoneFn fn,
+                                        void *user);
 
 // Questions sent and not yet answered, for tests and leak checks.
 isize lsp_client_pending(const LspClient *c);

@@ -60,14 +60,18 @@ void test_str(void) {
     CHECK(str_hex_digit('0') == 0 && str_hex_digit('a') == 10 && str_hex_digit('F') == 15);
     CHECK(str_hex_digit('g') == -1 && str_hex_digit('/') == -1 && str_hex_digit(0xE9) == -1);
     {
-        isize n = -1;
-        CHECK(str_parse_count(S("0"), &n) == CX_OK && n == 0);
-        CHECK(str_parse_count(S("0042"), &n) == CX_OK && n == 42);
-        CHECK(str_parse_count(S("2147483647"), &n) == CX_OK && n == 2147483647);
-        CHECK(str_parse_count(S("2147483648"), &n) == CX_ERR_OVERFLOW && n == 0);
-        CHECK(str_parse_count(S(""), &n) == CX_ERR_INVALID_ARG && n == 0);
-        CHECK(str_parse_count(S("-1"), &n) == CX_ERR_INVALID_ARG);
-        CHECK(str_parse_count(S("5m"), &n) == CX_ERR_INVALID_ARG);
+        StrSplit it = str_split(S("a,,bc,"), S(","));
+        Str piece;
+        CHECK(str_split_next(&it, &piece) && str_eq(piece, S("a")));
+        CHECK(str_split_next(&it, &piece) && piece.len == 0);
+        CHECK(str_split_next(&it, &piece) && str_eq(piece, S("bc")));
+        CHECK(str_split_next(&it, &piece) && piece.len == 0);
+        CHECK(!str_split_next(&it, &piece) && piece.len == 0);
+        it = str_split(S(""), S("::"));
+        CHECK(str_split_next(&it, &piece) && piece.len == 0 && !str_split_next(&it, &piece));
+        it = str_split(S("x::y:z"), S("::"));
+        CHECK(str_split_next(&it, &piece) && str_eq(piece, S("x")));
+        CHECK(str_split_next(&it, &piece) && str_eq(piece, S("y:z")) && !str_split_next(&it, &piece));
     }
     {
         Str list = S("  ab c  d ");

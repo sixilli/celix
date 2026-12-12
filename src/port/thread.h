@@ -30,4 +30,14 @@ MUST_CHECK Status thread_start(Thread *t, ThreadFn fn, void *arg);
 // Waits for the thread to finish. Every started thread must be joined.
 void thread_join(Thread *t);
 
+// Which thread is running: for code that may be reached from any thread (a
+// failed assertion) and must act only on the one that owns what it touches.
+typedef struct ThreadId {
+    u64 value;
+} ThreadId;
+
+ThreadId thread_self(void);
+// True if the calling thread is `id`.
+bool thread_is_self(ThreadId id);
+
 #endif

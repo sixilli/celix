@@ -19,7 +19,8 @@ typedef struct Snippet {
     Str text;
     // In the order they are visited: by number from 1 up, the places of one
     // number in the order they are in the text, then those of 0. A number
-    // written more than once (a mirror) has a place for each.
+    // written more than once (a mirror) has a place for each; a bare one
+    // after a placeholder of its number has that placeholder's text.
     SnippetStop *stops;
     isize count; // at least 1, since there is always a last stop
 } Snippet;

@@ -32,6 +32,14 @@ if [ "$name" = tsan ]; then
     run="setarch $(uname -m) -R"
 fi
 
+# inotify does not report every change on a Windows drive mounted in WSL,
+# where the build directory usually is: the tests of file watching work in
+# a directory on the Linux file system instead (tests/test.h,
+# test_watch_dir), removed at the end.
+CELIX_TEST_WATCH_DIR="$(mktemp -d)" || exit 1
+export CELIX_TEST_WATCH_DIR
+trap 'rm -rf "$CELIX_TEST_WATCH_DIR"' EXIT
+
 cd "$root" || exit 1
 cmake -S . -B "$dir" -G Ninja -DCMAKE_BUILD_TYPE=Debug "$@" 2>&1 | grep -E 'Error|incomplete'
 cmake --build "$dir" -- -k 0 2>&1 |

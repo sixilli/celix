@@ -39,3 +39,30 @@
 [(line_comment) (block_comment)] @comment.inside
 
 [(line_comment) (block_comment)]+ @comment.around
+
+; An entry: an element of an array initialiser, an enum constant, a
+; parameter, an argument. Around takes the comma after it.
+(array_initializer
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(element_value_array_initializer
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(enum_body
+  ((enum_constant) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(formal_parameters
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(argument_list
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))

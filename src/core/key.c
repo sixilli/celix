@@ -1,5 +1,6 @@
 #include "core/key.h"
 
+#include "core/number.h"
 #include "core/str.h"
 #include "core/utf8.h"
 
@@ -29,6 +30,9 @@ static const KeyName KEY_NAMES[] = {
     {S_INIT("begin"), KEY_BEGIN},
 };
 
+// Begins the word that stands for a run of KEY_MOD_PASTE keys.
+static const Str PASTE_PREFIX = S_INIT("paste:");
+
 typedef struct KeyMod {
     u8 letter;
     u32 bit;
@@ -50,17 +54,27 @@ Key key_normalize(Key k) {
     return k;
 }
 
+bool key_legacy_alias(Key k, Key *other) {
+    u32 code = 0;
+    *other = (Key){0, 0};
+    if (!key_is_char(k)) return false;
+    if (k.mods & KEY_MOD_CTRL) {
+        code = k.code == 'i' ? KEY_TAB : k.code == 'm' ? KEY_ENTER : k.code == '[' ? KEY_ESC : 0;
+        if (code != 0) {
+            *other = key_new(code, k.mods & ~(u32)KEY_MOD_CTRL);
+            return true;
+        }
+    }
+    return (k.mods & KEY_MOD_SHIFT) != 0;
+}
+
 // "f1" to "f24".
 static bool parse_function_key(Str s, u32 *out_code) {
-    u32 n = 0;
-    isize i;
+    isize n;
     if (s.len < 2 || s.len > 3 || s.ptr[0] != 'f') return false;
-    for (i = 1; i < s.len; i++) {
-        if (s.ptr[i] < '0' || s.ptr[i] > '9') return false;
-        n = n * 10 + (u32)(s.ptr[i] - '0');
-    }
+    if (number_parse_count((Str){s.ptr + 1, s.len - 1}, &n) != CX_OK) return false;
     if (s.ptr[1] == '0' || n < 1 || n > KEY_F_COUNT) return false;
-    *out_code = KEY_F1 + (n - 1);
+    *out_code = KEY_F1 + (u32)(n - 1);
     return true;
 }
 
@@ -137,6 +151,36 @@ Status key_parse_sequence(Str text, isize at, Key *out, isize cap, isize *out_co
     for (;;) {
         Str word = str_next_word(text, &at);
         if (word.len == 0) return CX_OK;
+        if (word.len > PASTE_PREFIX.len && str_starts_with(word, PASTE_PREFIX)) {
+            isize p = PASTE_PREFIX.len;
+            bool first = true;
+            while (p < word.len) {
+                Utf8Decoded d = utf8_decode(word, p);
+                u32 code = d.codepoint;
+                bool ok = d.valid;
+                p += d.len;
+                if (ok && code == '%') {
+                    int high = p + 1 < word.len ? str_hex_digit(word.ptr[p]) : -1;
+                    int low = high >= 0 ? str_hex_digit(word.ptr[p + 1]) : -1;
+                    code = low >= 0 ? (u32)(high * 16 + low) : 0x80;
+                    ok = code < 0x80; // an escape stands for one ASCII character
+                    p += 2;
+                }
+                if (!ok) {
+                    *out_bad = word;
+                    *out_count = 0;
+                    return CX_ERR_INVALID_ARG;
+                }
+                if (*out_count == cap) {
+                    *out_bad = word;
+                    return CX_ERR_OVERFLOW;
+                }
+                out[(*out_count)++] = key_new(code, first ? KEY_MOD_PASTE | KEY_MOD_PASTE_START
+                                                           : KEY_MOD_PASTE);
+                first = false;
+            }
+            continue;
+        }
         if (*out_count == cap) {
             *out_bad = word;
             return CX_ERR_OVERFLOW;
@@ -151,10 +195,30 @@ Status key_parse_sequence(Str text, isize at, Key *out, isize cap, isize *out_co
 }
 
 Status key_format_sequence(const Key *keys, isize count, StrBuf *out) {
-    isize i;
-    for (i = 0; i < count; i++) {
+    isize i = 0;
+    bool first;
+    while (i < count) {
         if (i > 0) TRY(strbuf_append_byte(out, ' '));
-        TRY(key_format(keys[i], out));
+        if (!(keys[i].mods & KEY_MOD_PASTE)) {
+            TRY(key_format(keys[i++], out));
+            continue;
+        }
+        TRY(strbuf_append(out, PASTE_PREFIX));
+        first = true;
+        for (; i < count && (keys[i].mods & KEY_MOD_PASTE) &&
+               (first || !(keys[i].mods & KEY_MOD_PASTE_START));
+             i++) {
+            first = false;
+            u32 code = keys[i].code;
+            if (code <= ' ' || code == 0x7F || code == '%') {
+                TRY(strbuf_appendf(out, "%%%02X", (unsigned)code));
+            } else {
+                u8 encoded[UTF8_MAX_BYTES];
+                isize encoded_len;
+                TRY(utf8_encode(code, encoded, &encoded_len));
+                TRY(strbuf_append(out, (Str){encoded, encoded_len}));
+            }
+        }
     }
     return CX_OK;
 }

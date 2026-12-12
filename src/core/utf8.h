@@ -41,4 +41,12 @@ bool utf8_is_valid(Str s);
 // Number of code points, counting each ill-formed sequence as one.
 isize utf8_count(Str s);
 
+// The byte order mark, U+FEFF, as UTF-8: three bytes some programs put at the
+// start of a file.
+#define UTF8_BOM "\xEF\xBB\xBF"
+#define UTF8_BOM_LEN 3
+
+// True if `s` starts with the byte order mark.
+bool utf8_starts_with_bom(Str s);
+
 #endif

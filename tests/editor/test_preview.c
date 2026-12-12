@@ -146,6 +146,33 @@ static void test_preview_spellings(void) {
     fixture_end(&f);
 }
 
+// A file that is not UTF-8 is shown as its text, decoded as opening it
+// would.
+static void test_preview_encodings(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor;
+
+    if (!fixture_start(&f)) return;
+    editor_resize(&f.ed, 100, 16);
+    CHECK(test_make_tree(&f.check, ENTRIES, ARRAY_COUNT(ENTRIES)));
+    CHECK(test_write_file(&f.check, S(TREE "/utf16.txt"), S("\xFF\xFE" "c\0" "a\0" "f\0\xE9\0\n\0")));
+    CHECK(test_write_file(&f.check, S(TREE "/latin.txt"), S("caf\xE9\n")));
+    CHECK(picker_begin(&f.ed.picker, "Paths", accept_nothing) == CX_OK);
+    f.ed.picker.place = place_of_path;
+    CHECK(picker_add(&f.ed.picker, S(TREE "/utf16.txt"), 0) == CX_OK);
+    CHECK(picker_add(&f.ed.picker, S(TREE "/latin.txt"), 0) == CX_OK);
+    CHECK(editor_open_picker(&f.ed, NULL) == CX_OK);
+    CHECK(draw(&f, &g, &cursor) && row_with(&g, "1 caf\xC3\xA9") > 0);
+    press(&f, "down");
+    CHECK(draw(&f, &g, &cursor) && row_with(&g, "1 caf\xC3\xA9") > 0);
+    press(&f, "esc");
+    test_remove_file(&f.check, S(TREE "/utf16.txt"));
+    test_remove_file(&f.check, S(TREE "/latin.txt"));
+    CHECK(test_remove_tree(&f.check, ENTRIES, ARRAY_COUNT(ENTRIES)));
+    fixture_end(&f);
+}
+
 // An open buffer is shown from its document, unsaved changes and all, in
 // the pickers of buffers and of files.
 static void test_preview_buffers(void) {
@@ -161,7 +188,7 @@ static void test_preview_buffers(void) {
     type(&f, "unsaved ");
     press(&f, "esc");
     command(&f, "n");
-    press(&f, "space b");
+    press(&f, "space b b");
     CHECK(draw(&f, &g, &cursor) && row_with(&g, "1 unsaved just one line") > 0);
     press(&f, "esc");
     CHECK(file_picker_open(&f.ed, S(TREE), false) == CX_OK);
@@ -217,6 +244,7 @@ static void test_preview_background(void) {
 void test_preview(void) {
     test_preview_files();
     test_preview_spellings();
+    test_preview_encodings();
     test_preview_buffers();
     test_preview_background();
 }

@@ -11,10 +11,15 @@
 // A Regex wraps heap objects that belong to PCRE2, which is why, unlike
 // most of core/, it has a destroy function. It is otherwise pure: the same
 // pattern and text always give the same answer.
+//
+// The text is a Str (regex_find) or a stretch of a rope (RegexScan, which
+// searches the rope without copying it out whole and finds exactly what
+// regex_find finds on the same bytes).
 #ifndef CELIX_CORE_REGEX_H
 #define CELIX_CORE_REGEX_H
 
 #include "base/base.h"
+#include "core/rope.h"
 #include "core/strbuf.h"
 
 typedef enum RegexFlag {
@@ -29,6 +34,17 @@ typedef struct Regex {
     void *code;    // the compiled pattern
     void *match;   // where a search leaves its result; reused between searches
     void *context; // the limit on how long one search may run
+    // The bytes before where a match is tried that the pattern may look at
+    // (look-behind, "\b", "^"): enough for its longest look-behind and one
+    // character more, at four bytes a character.
+    isize behind;
+    // False if the pattern can tell where a search began ("\G") or can stop
+    // it moving on to later starting points ("(*COMMIT)" and the other
+    // verbs): a RegexScan then cannot start a search again part of the way,
+    // and copies all the rest of the text into its window at once.
+    bool restartable;
+    // Whether the machine code for partial matching (RegexScan) was asked for.
+    bool partial_compiled;
 } Regex;
 
 // Compiles `pattern`. A faulty pattern is CX_ERR_INVALID_ARG, with the
@@ -48,7 +64,65 @@ void regex_destroy(Regex *re);
 MUST_CHECK Status regex_find(Regex *re, Str text, isize from, bool *out_found, isize *out_from,
                              isize *out_to);
 
+// --- Searching a rope --------------------------------------------------------
+//
+// PCRE2 reads contiguous memory, so a RegexScan copies the rope into a
+// window of its own and searches that, asking PCRE2 for a "hard" partial
+// match: one that stops and says so as soon as deciding would need a byte
+// past the window's end. Only then does the window move on or grow. A search
+// that finds nothing in a window moves on to the next, keeping the bytes
+// before it that the pattern may look back at; one that runs into the end
+// starts again from where that attempt began, in a window that reaches
+// further (twice as far, if the attempt alone fills the window). A window
+// never ends inside a character or just after a line break (where PCRE2 says
+// "^" does not match at the end of the text rather than that it cannot tell).
+// Memory is a window, not the document, unless one attempt reads further or
+// the pattern is not `restartable`.
+//
+// Successive searches reuse the window: walking every match of a document
+// copies each byte about once. The same allowance of work per byte as
+// regex_find applies to each window.
+
+// The size a window starts at.
+#define REGEX_SCAN_WINDOW ((isize)KB(64))
+
+typedef struct RegexScan {
+    Regex *re;
+    Arena *arena; // where the window is
+    Rope text;    // retained by the caller for as long as the scan is used
+    isize first_window;
+    u8 *window;
+    isize cap;
+    // The window holds text[begin, end), searched as part of text[lo, hi).
+    bool held;
+    isize lo, hi, begin, end;
+} RegexScan;
+
+// Starts a scan of `text` for `re`, with windows from `window` bytes (callers
+// pass REGEX_SCAN_WINDOW; tests something tiny). Allocates nothing yet.
+void regex_scan_init(RegexScan *s, Regex *re, Arena *a, Rope text, isize window);
+
+// What regex_find gives for the bytes [lo, hi) of the text copied out as one
+// Str, searched from `from`, with positions in the rope: `^`, `$`, `\A`, `\z`
+// and look-behind see only [lo, hi). Requires lo <= from <= hi <= text.len.
+// CX_ERR_BUSY as regex_find; CX_ERR_OOM if a window cannot be had.
+MUST_CHECK Status regex_scan_find(RegexScan *s, isize lo, isize hi, isize from, bool *out_found,
+                                  isize *out_from, isize *out_to);
+
 // Appends `literal` to `out` as a pattern that matches exactly that text.
 MUST_CHECK Status regex_escape(StrBuf *out, Str literal);
+
+// True if no character of `pattern` means anything but itself, so that it
+// matches its own text only (in either case, if compiled so): a match of
+// it with more such text after it is then a match of it too.
+bool regex_is_literal(Str pattern);
+
+// Appends to `out` the pattern that finds what the Lua pattern `pattern`
+// finds: Lua's classes ("%a", "%d", "[%w_]"), its shortest repeat ("-"),
+// and "^" and "$" as the start and end of the whole text, never of a line.
+// Letters and digits are Unicode's here, where Lua's are ASCII's.
+// CX_ERR_UNSUPPORTED for "%b" and "%f", which have no like; CX_ERR_INVALID_ARG
+// for a pattern Lua would not take (it ends in "%", or in an open "[").
+MUST_CHECK Status regex_from_lua_pattern(StrBuf *out, Str pattern);
 
 #endif

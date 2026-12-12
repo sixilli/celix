@@ -9,6 +9,7 @@ typedef struct ScopeName {
 // what the same thing is called in queries written to other conventions.
 static const ScopeName NAMES[] = {
     {S_INIT("attribute"), SCOPE_ATTRIBUTE},
+    {S_INIT("tag.attribute"), SCOPE_ATTRIBUTE},
     {S_INIT("comment"), SCOPE_COMMENT},
     {S_INIT("constant"), SCOPE_CONSTANT},
     {S_INIT("constant.builtin"), SCOPE_CONSTANT_BUILTIN},
@@ -42,9 +43,12 @@ static const ScopeName NAMES[] = {
     {S_INIT("variable.other.member"), SCOPE_PROPERTY},
     {S_INIT("punctuation"), SCOPE_PUNCTUATION},
     {S_INIT("delimiter"), SCOPE_PUNCTUATION},
+    {S_INIT("tag.delimiter"), SCOPE_PUNCTUATION},
     {S_INIT("string"), SCOPE_STRING},
     {S_INIT("character"), SCOPE_STRING},
     {S_INIT("string.special"), SCOPE_STRING_SPECIAL},
+    {S_INIT("string.regexp"), SCOPE_STRING_SPECIAL},
+    {S_INIT("character.special"), SCOPE_STRING_SPECIAL},
     {S_INIT("tag"), SCOPE_TAG},
     {S_INIT("type"), SCOPE_TYPE},
     {S_INIT("type.builtin"), SCOPE_TYPE_BUILTIN},

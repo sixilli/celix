@@ -13,11 +13,13 @@
 #include "core/str.h"
 #include "core/strbuf.h"
 #include "platform/file.h"
+#include "platform/job.h"
 #include "platform/os.h"
 
 #include "test.h"
 
 #define DOC_FILE "celix_test_document.tmp"
+#define DOC_LINK "celix_test_document_link.tmp"
 // A directory of its own, so that a test can see everything saving leaves.
 #define DOC_DIR "celix_test_document_dir"
 #define DOC_NAME "x"
@@ -295,6 +297,63 @@ static void test_document_reload(Arena *scratch, RopePool *pool) {
 
     document_destroy(&d);
     arena_rewind(mark);
+}
+
+typedef struct Rewriter {
+    Arena arena; // the worker's own
+    u8 *text;    // read by the worker only
+    isize capacity;
+} Rewriter;
+
+// Writes the file again and again, each time at another length, until told
+// to stop.
+static void rewrite_work(Job *job, void *user) {
+    Rewriter *w = user;
+    isize n = 0;
+    while (!job_is_cancelled(job)) {
+        ArenaMark mark = arena_mark(&w->arena);
+        n = (n + 1) % 64;
+        if (!test_write_file(&w->arena, S(DOC_FILE), (Str){w->text, w->capacity / 64 * (n + 1)})) {
+            n = 0;
+        }
+        arena_rewind(mark);
+    }
+}
+
+// A file that changes while it is read is not taken: CX_ERR_BUSY.
+static void test_document_reload_busy(Arena *scratch, RopePool *pool) {
+    static u8 block[MB(1)];
+    Rewriter w = {.text = block, .capacity = sizeof block};
+    Arena loop_arena;
+    Loop *loop = NULL;
+    Job *job = NULL;
+    Document d;
+    Err err = {0};
+    Status st = CX_OK;
+    int attempt;
+
+    memset(block, 'x', sizeof block);
+    CHECK(test_write_file(scratch, S(DOC_FILE), S("one\n")));
+    CHECK(document_init(&d, pool, DOCUMENT_HISTORY_SIZE, 0) == CX_OK);
+    CHECK(document_load(&d, scratch, S(DOC_FILE), 0, &err) == CX_OK);
+    CHECK(arena_init(&w.arena, MB(1)) == CX_OK);
+    CHECK(arena_init(&loop_arena, MB(4)) == CX_OK);
+    CHECK(loop_create(&loop_arena, &loop, &err) == CX_OK);
+    if (loop && job_start(loop, rewrite_work, NULL, &w, &job, &err) == CX_OK) {
+        for (attempt = 0; attempt < 5000 && st != CX_ERR_BUSY; attempt++) {
+            st = document_reload(&d, scratch, attempt, &err);
+        }
+        job_cancel(job);
+        CHECK(loop_run(loop) == CX_OK);
+        CHECK(st == CX_ERR_BUSY && strstr(err.msg, "being written") != NULL);
+    } else {
+        CHECK(false);
+    }
+    if (loop) loop_destroy(loop);
+    arena_destroy(&loop_arena);
+    arena_destroy(&w.arena);
+    document_destroy(&d);
+    test_remove_file(scratch, S(DOC_FILE));
 }
 
 // Saving leaves alone what is not the document's: other files beside it,
@@ -608,6 +667,122 @@ static void test_document_uri(Arena *scratch, RopePool *pool) {
     document_destroy(&d);
 }
 
+// Saving a file reached through a symbolic link writes the file it leads
+// to, and the link stays a link; a second save does not take the first for
+// another program's. Not tested where this user may not make links.
+static void test_document_save_through_link(Arena *scratch, RopePool *pool) {
+    ArenaMark mark = arena_mark(scratch);
+    Document d;
+    Err err = {0};
+    Str to;
+    Status made;
+    test_remove_file(scratch, S(DOC_LINK));
+    CHECK(test_write_file(scratch, S(DOC_FILE), S("old\n")));
+    made = file_symlink(scratch, S(DOC_FILE), S(DOC_LINK));
+    if (made == CX_ERR_ACCESS) {
+        fprintf(stderr, "  (this user may not make symbolic links: saving through one is not "
+                        "tested)\n");
+    } else {
+        CHECK(made == CX_OK);
+        CHECK(document_init(&d, pool, DOCUMENT_HISTORY_SIZE, 0) == CX_OK);
+        CHECK(document_load(&d, scratch, S(DOC_LINK), 0, &err) == CX_OK);
+        CHECK(edit(&d, scratch, 0, 3, S("new")) == CX_OK);
+        CHECK(document_save(&d, scratch, 1, false, &err) == CX_OK);
+        CHECK(test_file_is(scratch, S(DOC_FILE), S("new\n")));
+        CHECK(file_follow_links(scratch, S(DOC_LINK), &to) == CX_OK && !str_eq(to, S(DOC_LINK)));
+        CHECK(edit(&d, scratch, 0, 0, S("x")) == CX_OK);
+        CHECK(document_save(&d, scratch, 2, false, &err) == CX_OK);
+        CHECK(test_file_is(scratch, S(DOC_FILE), S("xnew\n")));
+        document_destroy(&d);
+        CHECK(file_remove(scratch, S(DOC_LINK)) == CX_OK);
+    }
+    CHECK(file_remove(scratch, S(DOC_FILE)) == CX_OK);
+    arena_rewind(mark);
+}
+
+// Typing within an undo step changes the text's own leaf and allocates
+// nothing, but never a version someone else holds: neither a snapshot taken
+// between keys nor the text the step started from, which undo goes back to.
+static void test_document_typing_in_place(Arena *scratch, RopePool *pool) {
+    Document d;
+    Rope snapshot;
+    const RopeNode *root;
+    Str start, typed;
+    isize live;
+    bool moved = false;
+    u8 *buf = arena_push(scratch, 5000, 1);
+    isize i;
+
+    CHECK(buf != NULL);
+    if (!buf) return;
+    for (i = 0; i < 5000; i++) buf[i] = (u8)(i % 50 == 49 ? '\n' : 'a' + i % 26);
+    start = (Str){buf, 5000};
+    CHECK(document_init(&d, pool, DOCUMENT_HISTORY_SIZE, 0) == CX_OK);
+    CHECK(edit(&d, scratch, 0, 0, start) == CX_OK);
+    CHECK(document_commit(&d, 1) == CX_OK);
+
+    CHECK(edit(&d, scratch, 100, 100, S("x")) == CX_OK);
+    root = d.text.root;
+    live = rope_pool_live_nodes(pool);
+    CHECK(edit(&d, scratch, 101, 101, S("yz")) == CX_OK);
+    CHECK(edit(&d, scratch, 102, 103, S("")) == CX_OK);
+    CHECK(d.text.root == root && rope_pool_live_nodes(pool) == live);
+
+    snapshot = rope_retain(d.text);
+    CHECK(rope_to_str(scratch, snapshot, &typed) == CX_OK);
+    CHECK(edit(&d, scratch, 102, 102, S("!")) == CX_OK && d.text.root != snapshot.root);
+    CHECK(edit(&d, scratch, 4000, 4000, S("?")) == CX_OK); // a leaf the step's start holds
+    CHECK(test_rope_is(scratch, snapshot, typed));
+    CHECK(typed.len == 5002 && d.text.len == 5004 && rope_validate(d.text));
+    rope_release(&snapshot);
+
+    CHECK(document_history_move(&d, scratch, 2, HISTORY_UNDO, 1, &moved) == CX_OK && moved);
+    CHECK(text_is(scratch, &d, start));
+    document_destroy(&d);
+}
+
+// Keys typed in the undo step a large paste began, at its end and in its
+// middle, copy nothing of the paste, neither into what the step keeps nor
+// into what a language server is still to be told; undo and redo, and the
+// changes kept for the server, come out right.
+static void test_document_typing_after_paste(Arena *scratch, RopePool *pool) {
+    enum { BIG = MB(1) };
+    Document d;
+    Rope told = rope_empty(pool);
+    Str typed;
+    bool moved = false;
+    usize step_used, untold_used;
+    u8 *buf = arena_push(scratch, BIG, 1);
+
+    CHECK(buf != NULL);
+    if (!buf) return;
+    memset(buf, 'p', BIG);
+    CHECK(document_init(&d, pool, DOCUMENT_HISTORY_SIZE, 0) == CX_OK);
+    CHECK(document_track_changes(&d) == CX_OK);
+    CHECK(edit(&d, scratch, 0, 0, (Str){buf, BIG}) == CX_OK);
+    step_used = d.pending_step_arena.used;
+    untold_used = d.untold_text_arena.used;
+    CHECK(edit(&d, scratch, BIG, BIG, S("e")) == CX_OK);
+    CHECK(edit(&d, scratch, BIG / 2, BIG / 2, S("m")) == CX_OK);
+    CHECK(edit(&d, scratch, BIG / 2 + 1, BIG / 2 + 1, S("n")) == CX_OK);
+    CHECK(step_used >= BIG && d.pending_step_arena.used == step_used);
+    CHECK(untold_used >= BIG && d.untold_text_arena.used == untold_used);
+    CHECK(d.pending_arena[d.pending_slot].used < KB(4));
+    CHECK(d.untold_arena[d.untold_slot].used < KB(4));
+    CHECK(rope_to_str(scratch, d.text, &typed) == CX_OK);
+    CHECK(typed.len == BIG + 3 && typed.ptr[BIG / 2] == 'm' && typed.ptr[BIG / 2 + 1] == 'n' &&
+          typed.ptr[BIG + 2] == 'e');
+    CHECK(changeset_apply(&d.untold, d.untold_base, &told) == CX_OK);
+    CHECK(test_rope_is(scratch, told, typed));
+    rope_release(&told);
+
+    CHECK(document_history_move(&d, scratch, 1, HISTORY_UNDO, 1, &moved) == CX_OK && moved);
+    CHECK(text_is(scratch, &d, S("")));
+    CHECK(document_history_move(&d, scratch, 2, HISTORY_REDO, 1, &moved) == CX_OK && moved);
+    CHECK(text_is(scratch, &d, typed));
+    document_destroy(&d);
+}
+
 void test_document(void) {
     Arena scratch, nodes;
     RopePool pool;
@@ -617,10 +792,14 @@ void test_document(void) {
     rope_pool_init(&pool, &nodes);
 
     test_document_editing(&scratch, &pool);
+    test_document_typing_in_place(&scratch, &pool);
+    test_document_typing_after_paste(&scratch, &pool);
     test_document_parked_selections(&scratch, &pool);
     test_document_files(&scratch, &pool);
     test_document_reload(&scratch, &pool);
+    test_document_reload_busy(&scratch, &pool);
     test_document_safe_save(&scratch, &pool);
+    test_document_save_through_link(&scratch, &pool);
     test_document_full_history(&scratch, &pool);
     test_document_uri(&scratch, &pool);
 

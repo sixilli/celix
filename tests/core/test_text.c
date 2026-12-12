@@ -13,6 +13,8 @@
 #define ZWJ "\xE2\x80\x8D"
 #define FAMILY MAN ZWJ MAN ZWJ MAN                           // 18 bytes, one cluster
 
+static const TextColumns TAB4 = {4, false};
+
 // Walking a rope by grapheme, forwards and backwards, must visit exactly
 // the boundaries that segmenting the same text as one flat string gives.
 static bool graphemes_match_flat(Arena *scratch, Rope r) {
@@ -24,8 +26,8 @@ static bool graphemes_match_flat(Arena *scratch, Rope r) {
         isize next = grapheme_next(flat, at);
         if (text_next_grapheme(r, at) != next) ok = false;
         if (text_prev_grapheme(r, next) != at) ok = false;
-        if (ok && text_cluster_columns(r, at, next, 0, 8) !=
-                      num_max(grapheme_width((Str){flat.ptr + at, next - at}), 1)) {
+        if (ok && text_cluster_columns(r, at, next, 0, (TextColumns){8, false}) !=
+                      num_max(grapheme_width((Str){flat.ptr + at, next - at}, false), 1)) {
             ok = false;
         }
         at = next;
@@ -120,38 +122,44 @@ static void test_text_lines_and_columns(Arena *scratch, RopePool *pool) {
     // Columns: a tab stops at multiples of the tab width, wide characters
     // take two, combining marks none.
     CHECK(rope_from_str(pool, S("a\tb" CJK "c" E_ACUTE "d\n\tx"), &r) == CX_OK);
-    CHECK(text_column_at(r, 0, 4) == 0);
-    CHECK(text_column_at(r, 1, 4) == 1);
-    CHECK(text_column_at(r, 2, 4) == 4);   // after the tab
-    CHECK(text_column_at(r, 3, 4) == 5);   // after 'b'
-    CHECK(text_column_at(r, 6, 4) == 7);   // after the wide character
-    CHECK(text_column_at(r, 7, 4) == 8);   // after 'c'
-    CHECK(text_column_at(r, 10, 4) == 9);  // after e + combining mark
-    CHECK(text_column_at(r, 2, 8) == 8);
-    CHECK(text_column_at(r, 13, 4) == 4);  // second line, after its tab
-    CHECK(text_column_at(r, 14, 4) == 5);
+    CHECK(text_column_at(r, 0, TAB4) == 0);
+    CHECK(text_column_at(r, 1, TAB4) == 1);
+    CHECK(text_column_at(r, 2, TAB4) == 4);   // after the tab
+    CHECK(text_column_at(r, 3, TAB4) == 5);   // after 'b'
+    CHECK(text_column_at(r, 6, TAB4) == 7);   // after the wide character
+    CHECK(text_column_at(r, 7, TAB4) == 8);   // after 'c'
+    CHECK(text_column_at(r, 10, TAB4) == 9);  // after e + combining mark
+    CHECK(text_column_at(r, 2, (TextColumns){8, false}) == 8);
+    CHECK(text_column_at(r, 13, TAB4) == 4);  // second line, after its tab
+    CHECK(text_column_at(r, 14, TAB4) == 5);
 
-    CHECK(text_at_column(r, 0, 0, 4) == 0);
-    CHECK(text_at_column(r, 0, 1, 4) == 1);
-    CHECK(text_at_column(r, 0, 2, 4) == 1);   // inside the tab: stay before it
-    CHECK(text_at_column(r, 0, 4, 4) == 2);
-    CHECK(text_at_column(r, 0, 5, 4) == 3);
-    CHECK(text_at_column(r, 0, 6, 4) == 3);   // inside the wide character
-    CHECK(text_at_column(r, 0, 7, 4) == 6);
-    CHECK(text_at_column(r, 0, 100, 4) == 11); // past the end: end of line
-    CHECK(text_at_column(r, 12, 4, 4) == 13);
-    CHECK(text_at_column(r, 12, 99, 4) == 14);
+    CHECK(text_at_column(r, 0, 0, TAB4) == 0);
+    CHECK(text_at_column(r, 0, 1, TAB4) == 1);
+    CHECK(text_at_column(r, 0, 2, TAB4) == 1);   // inside the tab: stay before it
+    CHECK(text_at_column(r, 0, 4, TAB4) == 2);
+    CHECK(text_at_column(r, 0, 5, TAB4) == 3);
+    CHECK(text_at_column(r, 0, 6, TAB4) == 3);   // inside the wide character
+    CHECK(text_at_column(r, 0, 7, TAB4) == 6);
+    CHECK(text_at_column(r, 0, 100, TAB4) == 11); // past the end: end of line
+    CHECK(text_at_column(r, 12, 4, TAB4) == 13);
+    CHECK(text_at_column(r, 12, 99, TAB4) == 14);
     rope_release(&r);
 
     // A character with no width of its own takes a column, for its stand-in.
     CHECK(rope_from_str(pool, S("a\x01" "b"), &r) == CX_OK);
-    CHECK(text_column_at(r, 2, 4) == 2 && text_at_column(r, 0, 1, 4) == 1);
+    CHECK(text_column_at(r, 2, TAB4) == 2 && text_at_column(r, 0, 1, TAB4) == 1);
+    rope_release(&r);
+
+    // An ambiguous character ("°") takes two columns where they are wide.
+    CHECK(rope_from_str(pool, S("a\xC2\xB0" "b"), &r) == CX_OK);
+    CHECK(text_column_at(r, 3, TAB4) == 2);
+    CHECK(text_column_at(r, 3, (TextColumns){4, true}) == 3);
     rope_release(&r);
 
     // An empty text.
     r = rope_empty(pool);
     CHECK(text_line_start(r, 0) == 0 && text_line_end(r, 0) == 0);
-    CHECK(text_column_at(r, 0, 4) == 0 && text_at_column(r, 0, 5, 4) == 0);
+    CHECK(text_column_at(r, 0, TAB4) == 0 && text_at_column(r, 0, 5, TAB4) == 0);
 }
 
 static bool detects(RopePool *pool, const char *text, bool want_found, i32 want) {
@@ -199,6 +207,18 @@ static void test_text_is_binary(Arena *scratch, RopePool *pool) {
     rope_release(&r);
     CHECK(rope_insert(many, TEXT_BINARY_SAMPLE, (Str){(const u8 *)"\0", 1}, &r) == CX_OK);
     CHECK(!text_is_binary(r));
+    rope_release(&r);
+    rope_release(&many);
+}
+
+// UTF-8: characters of three bytes over many leaves are valid; one bad byte
+// far into the text is not.
+static void test_text_is_utf8(Arena *scratch, RopePool *pool) {
+    Rope r, many;
+    CHECK(repeated(scratch, pool, S("\xE2\x82\xAC"), 300000, &many) == CX_OK);
+    CHECK(text_is_utf8(many));
+    CHECK(rope_insert(many, 3 * 90000, S("\xFF"), &r) == CX_OK);
+    CHECK(!text_is_utf8(r));
     rope_release(&r);
     rope_release(&many);
 }
@@ -282,6 +302,38 @@ static void test_text_codepoints(RopePool *pool) {
     rope_release(&r);
 }
 
+// True if the changes of text_tidy_changes make `want` of `text`, and are the
+// identity exactly when they leave it as it is.
+static bool tidied_is(Arena *scratch, RopePool *pool, const char *text, bool trim, bool final_nl,
+                      Str eol, const char *want) {
+    ArenaMark mark = arena_mark(scratch);
+    Rope r, tidied = {0};
+    ChangeSet cs;
+    bool ok = rope_from_str(pool, str_from_cstr(text), &r) == CX_OK;
+    if (ok) ok = text_tidy_changes(scratch, r, trim, final_nl, eol, &cs) == CX_OK;
+    if (ok) ok = changeset_apply(&cs, r, &tidied) == CX_OK;
+    ok = ok && test_rope_is(scratch, tidied, str_from_cstr(want)) &&
+         changeset_is_identity(&cs) == (strcmp(text, want) == 0);
+    rope_release(&tidied);
+    rope_release(&r);
+    arena_rewind(mark);
+    return ok;
+}
+
+static void test_text_tidy(Arena *scratch, RopePool *pool) {
+    CHECK(tidied_is(scratch, pool, "a  \n\tb\t \nc", true, false, S("\n"), "a\n\tb\nc"));
+    CHECK(tidied_is(scratch, pool, "a  \r\n \r\nb \t", true, false, S("\r\n"), "a\r\n\r\nb"));
+    CHECK(tidied_is(scratch, pool, "a\nb", false, true, S("\n"), "a\nb\n"));
+    CHECK(tidied_is(scratch, pool, "a\nb", false, true, S("\r\n"), "a\nb\r\n"));
+    CHECK(tidied_is(scratch, pool, "a \nb  ", true, true, S("\n"), "a\nb\n"));
+    // Blanks that are the whole last line leave the break before them as the end.
+    CHECK(tidied_is(scratch, pool, "a\n  ", true, true, S("\n"), "a\n"));
+    CHECK(tidied_is(scratch, pool, "a  \nb\n", false, false, S("\n"), "a  \nb\n"));
+    CHECK(tidied_is(scratch, pool, "a\nb\n", true, true, S("\n"), "a\nb\n"));
+    CHECK(tidied_is(scratch, pool, "", true, true, S("\n"), ""));
+    CHECK(tidied_is(scratch, pool, "  ", true, true, S("\n"), ""));
+}
+
 void test_text(void) {
     Arena scratch, nodes;
     RopePool pool;
@@ -295,7 +347,9 @@ void test_text(void) {
     test_text_lines_and_columns(&scratch, &pool);
     test_text_detect_indent(&scratch, &pool);
     test_text_is_binary(&scratch, &pool);
+    test_text_is_utf8(&scratch, &pool);
     test_text_line_endings(&scratch, &pool);
+    test_text_tidy(&scratch, &pool);
 
     CHECK(rope_pool_live_nodes(&pool) == 0);
     rope_pool_destroy(&pool);

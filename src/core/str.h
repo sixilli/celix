@@ -35,10 +35,6 @@ bool str_eq_ascii_case(Str x, Str y);
 u8 str_ascii_lower(u8 c);
 // The value 0-15 of the hexadecimal digit `c` (either case), or -1 if it is not one.
 int str_hex_digit(u8 c);
-// The non-negative decimal number `s` is made of, and nothing else (no sign,
-// no space). CX_ERR_INVALID_ARG if `s` is empty or has another byte;
-// CX_ERR_OVERFLOW if the number exceeds INT32_MAX.
-MUST_CHECK Status str_parse_count(Str s, isize *out);
 // The next word of `s` at or after byte `*at`, where words are runs of bytes
 // other than a space, tab or line break; `*at` moves past it. At the end of the text the result
 // is empty and `*at` is `s.len`. The result views `s`.
@@ -48,6 +44,22 @@ Str str_next_word(Str s, isize *at);
 bool str_has_word(Str list, Str word);
 // str_has_word, with the case of ASCII letters not counting (str_eq_ascii_case).
 bool str_has_word_ascii_case(Str list, Str word);
+
+// The pieces of a string between separators, walked one at a time with no
+// allocation; each piece views the string. Start with str_split, then call
+// str_split_next until it is false.
+typedef struct StrSplit {
+    Str rest;
+    Str sep;
+    bool done;
+} StrSplit;
+
+// An iterator over the pieces of `s` between the non-empty string `sep`. n
+// separators give n + 1 pieces, empty ones included: "a,,b" is "a", "" and
+// "b", and the empty string is one empty piece.
+StrSplit str_split(Str s, Str sep);
+// The next piece into `*out`; false, with `*out` empty, once all were given.
+bool str_split_next(StrSplit *it, Str *out);
 
 MUST_CHECK Status str_copy(Arena *a, Str s, Str *out);
 // NUL-terminated copy, for OS and library boundaries that require one.

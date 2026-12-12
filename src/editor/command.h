@@ -42,6 +42,17 @@ typedef struct DefaultBinding {
 isize default_binding_count(void);
 const DefaultBinding *default_binding_at(isize index);
 
+// The name of a group of keys, shown in the hints in place of a count of
+// what follows ("space w" is "Window").
+typedef struct DefaultGroup {
+    u32 modes;        // as DefaultBinding
+    const char *keys; // in key notation; the keys must lead to more keys
+    const char *name;
+} DefaultGroup;
+
+isize default_group_count(void);
+const DefaultGroup *default_group_at(isize index);
+
 // --- Typed commands ----------------------------------------------------------------
 
 typedef Status (*TypedCommandFn)(Editor *ed, Str argument);
@@ -65,6 +76,30 @@ bool typed_command_takes_path(isize index);
 // by an argument. An empty line does nothing. An unknown name is reported
 // in the message line and returns CX_ERR_NOT_FOUND.
 MUST_CHECK Status typed_command_run(Editor *ed, Str line);
+
+// What `:write`, `:buffer-close`, `:buffer-close-others` and `:config-open`
+// do with no argument, as registered commands (typed.c).
+MUST_CHECK Status command_save_buffer(Editor *ed);
+// Writes buffer `b` as `:write` does the one being edited, without the
+// dialog and the message: the file must have a name, not be still read in the
+// background (CX_ERR_BUSY), not have changed on disk (CX_ERR_CHANGED) nor be
+// read-only unless `force`; the text is tidied for saving first. `err`, which
+// may be NULL, says what failed.
+MUST_CHECK Status command_write_buffer(Editor *ed, Buffer *b, bool force, Err *err);
+MUST_CHECK Status command_close_buffer(Editor *ed);
+MUST_CHECK Status command_close_other_buffers(Editor *ed);
+MUST_CHECK Status command_open_config(Editor *ed);
+// Yanks the messages of the diagnostics under the primary cursor, one value
+// each, into the register `register_name` (one character), or the
+// clipboard's if it is empty. CX_ERR_NOT_FOUND, with a message, if there are
+// none.
+MUST_CHECK Status command_yank_diagnostics(Editor *ed, Str register_name);
+// Asks, in the dialog, whether to close `b`, which has unsaved changes, all
+// the same (CX_ERR_BUSY once asked).
+MUST_CHECK Status command_ask_close_buffer(Editor *ed, const Buffer *b);
+// Lists the buffers again in the buffer picker if that is the picker open,
+// keeping what was typed and the place in the list (command.c).
+MUST_CHECK Status command_relist_buffer_picker(Editor *ed);
 
 // --- For the editor ----------------------------------------------------------------
 
@@ -94,10 +129,9 @@ MUST_CHECK Status command_reflow_selections(Editor *ed, isize width);
 // Undoing it brings back the old line breaks but not the old ending.
 MUST_CHECK Status command_set_line_ending(Editor *ed, TextLineEnding ending);
 
-// The name of the group of commands that follow `keys`, a key sequence of the
-// default bindings in key notation that leads to more keys ("space w" is
-// "Window"); empty for keys that have none.
-Str command_key_group(Str keys);
+// The character a key stands for, where a command takes "any character" as
+// its argument; 0 if the key is not a character.
+u32 command_key_char(Key key);
 
 // True while a command waits for a register's name (`"`, or `C-r` in insert
 // mode), which is when the registers are listed.
@@ -110,6 +144,31 @@ bool command_awaits_jump_label(const Editor *ed);
 // Inserts pasted text at every cursor, as it is. Not a command, because it
 // takes the text as an argument.
 MUST_CHECK Status command_insert_text(Editor *ed, Str text);
+
+// Pastes entry `index` of the yank history (0 is the newest) after every
+// selection, as `p` does, and arms `paste_cycle` to go on from it. A message
+// if there is no such entry.
+MUST_CHECK Status command_paste_history(Editor *ed, isize index);
+
+// The registers a typed command can name for yanking and pasting.
+typedef enum CommandRegister {
+    COMMAND_REGISTER_DEFAULT,
+    COMMAND_REGISTER_CLIPBOARD,
+    COMMAND_REGISTER_PRIMARY // the primary selection; where there is none, a plain register
+} CommandRegister;
+
+typedef enum CommandRegisterOp {
+    COMMAND_OP_YANK_MAIN,   // the primary selection
+    COMMAND_OP_YANK_JOIN,   // every selection, as one value
+    COMMAND_OP_PASTE_AFTER,
+    COMMAND_OP_PASTE_BEFORE,
+    COMMAND_OP_PASTE_REPLACE
+} CommandRegisterOp;
+
+// Does `op` with the register `which`, as the keys do. `separator` goes
+// between the selections of a join; empty means the document's line break.
+MUST_CHECK Status command_register_op(Editor *ed, CommandRegister which, CommandRegisterOp op,
+                                      Str separator);
 
 // Types one character at every cursor: what insert mode does with any key
 // that is a character and is not bound to something else. With the

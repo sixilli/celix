@@ -55,7 +55,7 @@ Status jump_picker_open(Editor *ed) {
         StrBuf line;
 
         text = b->doc.text;
-        pos = range_from(selection_primary(&jump->selection));
+        pos = range_from(jump_range(jump, jump->primary));
         if (pos > text.len) pos = text.len;
         row = rope_byte_to_line(text, pos);
         end = text_line_end(text, pos);

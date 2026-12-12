@@ -35,6 +35,16 @@ static void close_probe(Fixture *f) {
     fixture_end(f);
 }
 
+// True if the selection is the one range that covers where `part` first is
+// in `source`, forward.
+static bool selects_in_text(Fixture *f, const char *source, const char *part) {
+    const char *at = strstr(source, part);
+    isize from = at ? at - source : -1;
+    char want[64];
+    snprintf(want, sizeof want, "%d-%d", (int)from, (int)(from + (isize)strlen(part)));
+    return sel_is(f, want);
+}
+
 static void test_tree_expand_shrink(void) {
     static Fixture f; // too big for the stack
     CHECK(open_source(&f, PROBE, SOURCE));
@@ -57,20 +67,31 @@ static void test_tree_expand_shrink(void) {
     CHECK(sel_is(&f, "0-55")); // the file
     press(&f, "A-o");
     CHECK(sel_is(&f, "0-55") && f.ed.message[0] == 0); // nothing above: it stays
-    // And back in: each time to the first thing inside.
+    // And back in, through the selections it grew from, to where it began.
     press(&f, "A-i");
     CHECK(sel_is(&f, "0-47")); // the function
+    press(&f, "A-i A-i A-i");
+    CHECK(sel_is(&f, "35-44"));
     press(&f, "A-i");
-    CHECK(sel_is(&f, "0-3")); // int
+    CHECK(sel_is(&f, "39-44"));
     press(&f, "A-i");
-    CHECK(sel_is(&f, "0-3")); // nothing inside a word
+    CHECK(sel_is(&f, "39-40"));
+    press(&f, "A-i");
+    CHECK(sel_is(&f, "39-40")); // nothing to go back to, and nothing inside a name
     // A count takes several steps; the arrow keys do the same.
     cursor_at(&f, 39);
     press(&f, "3 A-o");
     CHECK(sel_is(&f, "28-45"));
     cursor_at(&f, 39);
     press(&f, "A-up A-up A-down");
+    CHECK(sel_is(&f, "39-44"));
+    // Once the selection has changed any other way, even to what it was, in
+    // is the first node inside.
+    press(&f, "A-up A-; A-; A-down");
     CHECK(sel_is(&f, "35-36")); // into the sum: its first part, the "a"
+    cursor_at(&f, 39);
+    press(&f, "A-o A-o 2 A-i"); // a count goes back that many
+    CHECK(sel_is(&f, "39-40"));
 
     // A selection that is not a node grows to the node it lies in.
     cursor_at(&f, 37);
@@ -207,9 +228,7 @@ static bool selects_in(Fixture *f, const char *context, const char *part) {
 
 // True if the selection is the one range that covers `part`, forward.
 static bool selects(Fixture *f, const char *part) {
-    char want[64];
-    snprintf(want, sizeof want, "%d-%d", (int)where(part), (int)(where(part) + (isize)strlen(part)));
-    return sel_is(f, want);
+    return selects_in_text(f, OBJECT_SOURCE, part);
 }
 
 // From where `at` is in the source, the keys select `want`.
@@ -364,6 +383,63 @@ static void test_text_objects_go(void) {
     fixture_end(&f);
 }
 
+// Entries: the elements of lists, selected and gone between, in C; and the
+// markup keys, which C has nothing for.
+static void test_text_objects_entries(void) {
+    static const char ENTRIES[] = "int t[] = {10, 20, 30};\n"
+                                  "struct P p = {.x = 1, .y = 2};\n"
+                                  "int f(int a, int b) { return g(a, b); }\n";
+    static Fixture f; // too big for the stack
+    Status st;
+    isize twenty = (isize)(strstr(ENTRIES, "20") - ENTRIES);
+    isize thirty = (isize)(strstr(ENTRIES, "30") - ENTRIES);
+    isize dot_x = (isize)(strstr(ENTRIES, ".x") - ENTRIES);
+    char want[64];
+    CHECK(open_source(&f, OBJECTS, ENTRIES));
+    if (!f.ready) return;
+
+    cursor_at(&f, twenty);
+    press(&f, "m i e");
+    snprintf(want, sizeof want, "%d-%d", (int)twenty, (int)twenty + 2);
+    CHECK(sel_is(&f, want));
+    cursor_at(&f, twenty);
+    press(&f, "m a e");
+    snprintf(want, sizeof want, "%d-%d", (int)twenty, (int)twenty + 3);
+    CHECK(sel_is(&f, want));
+    cursor_at(&f, thirty);
+    press(&f, "m a e"); // the last has no comma to take
+    snprintf(want, sizeof want, "%d-%d", (int)thirty, (int)thirty + 2);
+    CHECK(sel_is(&f, want));
+
+    cursor_at(&f, twenty - 5);
+    press(&f, "] e");
+    snprintf(want, sizeof want, "%d-%d", (int)twenty - 4, (int)twenty - 4 + 3);
+    CHECK(sel_is(&f, want));
+    press(&f, "2 ] e");
+    snprintf(want, sizeof want, "%d-%d", (int)thirty, (int)thirty + 2);
+    CHECK(sel_is(&f, want));
+    press(&f, "] e");
+    snprintf(want, sizeof want, "%d-%d", (int)dot_x, (int)dot_x + 7);
+    CHECK(sel_is(&f, want));
+    press(&f, "[ e");
+    CHECK(f.ed.doc->selection.items[0].head == thirty);
+
+    // A designated entry of a struct literal is one entry, designator and all.
+    cursor_at(&f, dot_x + 8);
+    press(&f, "m i e");
+    snprintf(want, sizeof want, "%d-%d", (int)dot_x + 8, (int)dot_x + 8 + 6);
+    CHECK(sel_is(&f, want));
+
+    // C has no markup: the key goes nowhere.
+    cursor_at(&f, 0);
+    press(&f, "] x");
+    CHECK(sel_is(&f, "0-1") && f.ed.message[0] == 0);
+
+    st = file_remove(&f.check, S(OBJECTS));
+    CHECK(st == CX_OK);
+    fixture_end(&f);
+}
+
 static void test_text_objects_without(void) {
     static Fixture f; // too big for the stack
     // No tree: each says so and changes nothing.
@@ -398,12 +474,114 @@ static void test_brackets_from_tree(void) {
     close_probe(&f);
 }
 
+// With a tree, the pair text objects and the surround keys take their pairs
+// from it too: brackets and quotes in strings and comments are not partners of
+// those outside, and "<" as an operator has none.
+static void test_pairs_from_tree(void) {
+    static const char CALL[] =
+        "int g(int a) { return f(a, \")\", /* ] */ a < 2, a > 1, \"x\\\"y\", \"(z)\"); }\n";
+    static Fixture f; // too big for the stack
+    const char *args = "a, \")\", /* ] */ a < 2, a > 1, \"x\\\"y\", \"(z)\"";
+    isize two = (isize)(strstr(CALL, "2,") - CALL);
+    CHECK(open_source(&f, PROBE, CALL));
+    if (!f.ready) return;
+    CHECK(editor_syntax_ready(&f.ed));
+
+    cursor_at(&f, two);
+    press(&f, "m i (");
+    CHECK(selects_in_text(&f, CALL, args));
+    cursor_at(&f, two);
+    press(&f, "m a m");
+    CHECK(f.ed.doc->selection.items[0].anchor == (isize)(strstr(CALL, "f(") - CALL) + 1);
+    // An operator is no bracket.
+    cursor_at(&f, two - 2);
+    press(&f, "m m");
+    CHECK(selects_in_text(&f, CALL, "<"));
+    // A quote after a backslash is in the string.
+    cursor_at(&f, (isize)(strstr(CALL, "y\"") - CALL));
+    press(&f, "m i \"");
+    CHECK(selects_in_text(&f, CALL, "x\\\"y"));
+    // Inside a string, its own brackets.
+    cursor_at(&f, (isize)(strstr(CALL, "z)") - CALL));
+    press(&f, "m i (");
+    CHECK(selects_in_text(&f, CALL, "z"));
+    // And taken off the same way.
+    cursor_at(&f, two);
+    press(&f, "m d m");
+    CHECK(text_is(&f,
+                  "int g(int a) { return fa, \")\", /* ] */ a < 2, a > 1, \"x\\\"y\", \"(z)\"; }\n"));
+    close_probe(&f);
+}
+
+// True if the text popup is up and holds `part`.
+static bool popup_has(Fixture *f, const char *part) {
+    Str flat = {0};
+    arena_reset(&f->check);
+    return f->ed.popup.shown && rope_to_str(&f->check, f->ed.popup.text, &flat) == CX_OK &&
+           str_find(flat, str_from_cstr(part)) >= 0;
+}
+
+// The typed commands that show what the tree and the highlight query say.
+static void test_tree_introspection(void) {
+    static Fixture f; // too big for the stack
+    CHECK(open_source(&f, PROBE, SOURCE));
+    if (!f.ready) return;
+    CHECK(editor_syntax_ready(&f.ed));
+
+    cursor_at(&f, 0);
+    command(&f, "tree-sitter-highlight-name");
+    CHECK(!f.ed.message_is_error && message_text(&f, "type"));
+    command(&f, "tree-sitter-scopes");
+    CHECK(popup_has(&f, "type"));
+    press(&f, "esc");
+
+    cursor_at(&f, 39);
+    press(&f, "A-o A-o");
+    CHECK(sel_is(&f, "35-44"));
+    command(&f, "tree-sitter-subtree");
+    CHECK(popup_has(&f, "(binary_expression") && popup_has(&f, "left: (identifier)"));
+    press(&f, "esc");
+    close_probe(&f);
+}
+
+// With no language server, going to a definition and selecting the
+// references of a name are worked out from the tree and the language's
+// locals query.
+static void test_locals_without_server(void) {
+    static Fixture f;
+    CHECK(open_source(&f, PROBE, SOURCE));
+    if (!f.ready) return;
+
+    // From the "a" of "return a + b * 2" to the parameter, and back.
+    cursor_at(&f, 35);
+    press(&f, "g d");
+    CHECK(sel_is(&f, "12-13") && f.ed.message[0] == 0);
+    press(&f, "C-o");
+    CHECK(sel_is(&f, "35-36"));
+    // The parameter and its use, the use primary.
+    press(&f, "space c h");
+    CHECK(sel_is(&f, "12-13 35-36*"));
+    // Not on a name: nothing known, and the editor says why no server can
+    // tell either.
+    cursor_at(&f, 28);
+    press(&f, "g d");
+    CHECK(sel_is(&f, "28-29") && f.ed.message[0] != 0);
+    f.ed.message[0] = 0;
+    press(&f, "space c h");
+    CHECK(sel_is(&f, "28-29") && f.ed.message[0] != 0);
+    close_probe(&f);
+}
+
 void test_tree_select(void) {
+    test_locals_without_server();
+    test_tree_introspection();
     test_brackets_from_tree();
+    test_pairs_from_tree();
     test_tree_expand_shrink();
     test_tree_siblings();
     test_tree_without();
     test_text_objects_select();
     test_text_objects_go();
+    test_text_objects_entries();
     test_text_objects_without();
 }

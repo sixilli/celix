@@ -307,6 +307,49 @@ static ParseResult parse_csi(InputParser *p, const u8 *buf, isize len, bool flus
 }
 
 // ---------------------------------------------------------------------------
+// String sequences: ESC ] ... (OSC) and ESC P ... (DCS)
+// ---------------------------------------------------------------------------
+
+// `buf` starts with ESC ] or ESC P. With nothing more it is Alt and that
+// character, once nothing else is coming, as for ESC [ (parse_escape). The
+// string ends
+// with ST (ESC \), or BEL for an OSC; it holds no other control byte. One
+// that has any, or an ESC that does not start ST, was broken off: what came
+// before is dropped and the byte is read afresh. One that fills `pending`
+// without ending is dropped too, and what follows is read as it comes.
+static ParseResult parse_string(const InputParser *p, const u8 *buf, isize len, bool flush,
+                                isize *consumed, InputEvent *out) {
+    isize limit = (isize)sizeof p->pending;
+    isize i, body = 2, number = 0;
+
+    for (i = 2; i < len && i < limit; i++) {
+        u8 b = buf[i];
+        bool st = b == ESC && i + 1 < len && buf[i + 1] == '\\';
+        if (!st && !(b == 0x07 && buf[1] == ']')) {
+            if (b == ESC && i + 1 == len && !flush) return PARSE_NEED_MORE;
+            if (b >= 0x20) continue;
+            *consumed = i;
+            return emit_unknown(out, buf, i);
+        }
+        *consumed = i + (st ? 2 : 1);
+        if (buf[1] == ']') {
+            while (body < i && buf[body] >= '0' && buf[body] <= '9' && number < 100000) {
+                number = number * 10 + (buf[body++] - '0');
+            }
+            if (body < i && buf[body] == ';') body++;
+        }
+        out->kind = INPUT_REPLY;
+        out->reply_final = buf[1];
+        out->reply_param[0] = (i32)number;
+        out->text = (Str){buf + body, i - body};
+        return PARSE_EVENT;
+    }
+    if (i < limit) return PARSE_NEED_MORE;
+    *consumed = limit;
+    return emit_unknown(out, buf, limit);
+}
+
+// ---------------------------------------------------------------------------
 // Escape sequences
 // ---------------------------------------------------------------------------
 
@@ -324,6 +367,10 @@ static ParseResult parse_escape(InputParser *p, const u8 *buf, isize len, bool f
     }
     switch (buf[1]) {
     case '[': return parse_csi(p, buf, len, flush, consumed, out);
+    case ']':
+    case 'P':
+        if (len > 2 || !flush) return parse_string(p, buf, len, flush, consumed, out);
+        break;
     case 'O':
         if (len < 3) {
             if (!flush) return PARSE_NEED_MORE;
@@ -496,6 +543,14 @@ bool input_parser_next(InputParser *p, Str *input, InputEvent *out) {
         input->len = 0;
         return false;
     }
+}
+
+bool input_parser_has_pending(const InputParser *p) {
+    const u8 *held = p->pending;
+    i32 n = p->pending_len;
+    if (n == 0 || p->in_paste) return false;
+    if (n > 2 && held[0] == ESC && (held[1] == ']' || held[1] == 'P')) return held[n - 1] == ESC;
+    return true;
 }
 
 bool input_parser_flush(InputParser *p, InputEvent *out) {

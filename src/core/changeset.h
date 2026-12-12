@@ -11,7 +11,9 @@
 //   - used to map positions and selections from the old text to the new.
 //
 // A change set, including the text of its inserts, lives in the arena it
-// was built in.
+// was built in; but for one made by changeset_compose, whose inserts may
+// lie in the arena given it for text, and share that text with the change
+// set it was made from.
 #ifndef CELIX_CORE_CHANGESET_H
 #define CELIX_CORE_CHANGESET_H
 
@@ -30,7 +32,7 @@ typedef enum ChangeKind {
 typedef struct ChangeOp {
     ChangeKind kind;
     isize len; // bytes retained, deleted or inserted
-    u8 *text;  // CHANGE_INSERT only; owned by the change set's arena
+    u8 *text;  // CHANGE_INSERT only; see the top of this file for where it lives
 } ChangeOp;
 
 typedef struct ChangeSet {
@@ -82,6 +84,12 @@ bool changeset_is_identity(const ChangeSet *cs);
 // only deleted. False, with both 0, if it changes nothing.
 bool changeset_last_change(const ChangeSet *cs, isize *out_from, isize *out_to);
 
+// True if `cs` changes one place, given by `*out` (its text is the change
+// set's), as typing and deleting at one cursor do. False, with `*out`
+// empty, if it changes none or several, or if that place's insert is in
+// more than one step.
+bool changeset_single_edit(const ChangeSet *cs, TextEdit *out);
+
 // Where the first of the places `cs` changes lies: the bytes before it are
 // the same in the old text and the new. `cs->len_before` if it changes
 // nothing.
@@ -97,10 +105,17 @@ MUST_CHECK Status changeset_apply(const ChangeSet *cs, Rope text, Rope *out);
 // (needed to recover what it deletes).
 MUST_CHECK Status changeset_invert(Arena *a, const ChangeSet *cs, Rope original, ChangeSet *out);
 
-// A single change set equivalent to `first` followed by `second`.
+// A single change set equivalent to `first` followed by `second`, its steps
+// in `a`. Inserted text is not copied twice: what of `first`'s lies in
+// `text` is shared by `*out`, not copied, and `text` must outlive `*out`;
+// other inserted text is copied, into `text` where a piece is long (a
+// kilobyte or more), so that it is shared from then on, and into `a`
+// otherwise. So composing an edit onto an undo step whose inserted text is
+// kept in `text` costs the steps of both, the edit's own text and the short
+// pieces, however much text the step has inserted. `text` may be `a`.
 // CX_ERR_INVALID_ARG if `second` does not apply to the result of `first`.
-MUST_CHECK Status changeset_compose(Arena *a, const ChangeSet *first, const ChangeSet *second,
-                                    ChangeSet *out);
+MUST_CHECK Status changeset_compose(Arena *a, Arena *text, const ChangeSet *first,
+                                    const ChangeSet *second, ChangeSet *out);
 
 // Which side of an insertion a position sticks to when text is inserted
 // exactly at it.
@@ -119,6 +134,35 @@ typedef enum Assoc {
 // that was both deleted and inserted, the intermediate position stood. Text
 // that survives both edits always maps identically.
 isize changeset_map_pos(const ChangeSet *cs, isize pos, Assoc assoc);
+
+// A walk of a change set that maps many positions at the cost of one walk:
+// start it as `(ChangeMapper){cs}` and pass changeset_mapper_map the positions
+// in non-decreasing order (for equal positions, ASSOC_BEFORE before
+// ASSOC_AFTER). Each maps as changeset_map_pos maps it.
+typedef struct ChangeMapper {
+    const ChangeSet *cs;
+    isize op;      // current step
+    isize old_pos; // where that step starts in the old text
+    isize new_pos; // and in the new text
+} ChangeMapper;
+
+isize changeset_mapper_map(ChangeMapper *m, isize pos, Assoc assoc);
+
+// A walk of a change set that says, of many positions of the old text `text`
+// at the cost of one walk, whether each is on a line a change touches: from
+// the start of the line where the change begins to the end of the line where
+// its deletion ends, both included. Start it with changeset_lines and pass
+// changeset_lines_touch the positions in non-decreasing order.
+typedef struct ChangeLines {
+    const ChangeSet *cs;
+    Rope text;
+    isize op; // the next step
+    isize at; // where it starts in the old text
+    isize from, to; // the lines the last change reached past `at`: -1 before there is one
+} ChangeLines;
+
+ChangeLines changeset_lines(const ChangeSet *cs, Rope text);
+bool changeset_lines_touch(ChangeLines *w, isize pos);
 
 // Maps every range of `sel` and renormalises. A cursor (empty range) moves
 // behind text inserted at it, as when typing. A non-empty range does not

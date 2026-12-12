@@ -112,11 +112,65 @@ void test_key(void) {
         CHECK(str_eq(bad, S("d")));
     }
 
+    // Pasted text is one word, with what would split or confuse it escaped,
+    // and reads back as the same keys.
+    {
+        Key seq[16];
+        Key back[16];
+        StrBuf buf;
+        isize count, i;
+        Str bad;
+        seq[0] = key_new('x', 0);
+        seq[1] = key_new('a', KEY_MOD_PASTE | KEY_MOD_PASTE_START);
+        seq[2] = key_new(' ', KEY_MOD_PASTE);
+        seq[3] = key_new('b', KEY_MOD_PASTE);
+        seq[4] = key_new('\n', KEY_MOD_PASTE);
+        seq[5] = key_new('%', KEY_MOD_PASTE);
+        seq[6] = key_new(0xE9, KEY_MOD_PASTE);
+        seq[7] = key_new('y', 0);
+        strbuf_init(&buf, &a);
+        CHECK(key_format_sequence(seq, 8, &buf) == CX_OK);
+        CHECK(str_eq(strbuf_str(&buf), S("x paste:a%20b%0A%25\xC3\xA9 y")));
+        CHECK(key_parse_sequence(strbuf_str(&buf), 0, back, 16, &count, &bad) == CX_OK && count == 8);
+        for (i = 0; i < 8; i++) CHECK(key_eq(back[i], seq[i]));
+        // Two pastes in a row stay two.
+        seq[0] = key_new('a', KEY_MOD_PASTE | KEY_MOD_PASTE_START);
+        seq[1] = key_new('b', KEY_MOD_PASTE);
+        seq[2] = key_new('c', KEY_MOD_PASTE | KEY_MOD_PASTE_START);
+        strbuf_clear(&buf);
+        CHECK(key_format_sequence(seq, 3, &buf) == CX_OK);
+        CHECK(str_eq(strbuf_str(&buf), S("paste:ab paste:c")));
+        CHECK(key_parse_sequence(strbuf_str(&buf), 0, back, 16, &count, &bad) == CX_OK && count == 3);
+        for (i = 0; i < 3; i++) CHECK(key_eq(back[i], seq[i]));
+        CHECK(key_parse_sequence(S("paste:ab"), 0, back, 1, &count, &bad) == CX_ERR_OVERFLOW);
+        CHECK(key_parse_sequence(S("paste:a%2"), 0, back, 16, &count, &bad) == CX_ERR_INVALID_ARG);
+        CHECK(count == 0 && str_eq(bad, S("paste:a%2")));
+        CHECK(key_parse_sequence(S("paste:%zz"), 0, back, 16, &count, &bad) == CX_ERR_INVALID_ARG);
+        CHECK(key_parse_sequence(S("paste:%FF"), 0, back, 16, &count, &bad) == CX_ERR_INVALID_ARG);
+        CHECK(key_parse_sequence(S("paste:\xFF"), 0, back, 16, &count, &bad) == CX_ERR_INVALID_ARG);
+        CHECK(key_parse_sequence(S("paste:"), 0, back, 16, &count, &bad) == CX_ERR_INVALID_ARG);
+    }
+
     // Normalising on its own.
     CHECK(key_eq(key_normalize(key_new('q', KEY_MOD_SHIFT)), key_new('Q', 0)));
     CHECK(key_eq(key_normalize(key_new(KEY_UP, KEY_MOD_SHIFT)), key_new(KEY_UP, KEY_MOD_SHIFT)));
     CHECK(key_eq(key_normalize(key_new('1', KEY_MOD_SHIFT)), key_new('1', KEY_MOD_SHIFT)));
     CHECK(key_is_char(key_new('a', 0)) && !key_is_char(key_new(KEY_F1, 0)));
+
+    // Keys a terminal without the kitty protocol sends as others.
+    {
+        Key other;
+        CHECK(key_legacy_alias(key_new('i', KEY_MOD_CTRL), &other) &&
+              key_eq(other, key_new(KEY_TAB, 0)));
+        CHECK(key_legacy_alias(key_new('m', KEY_MOD_CTRL | KEY_MOD_ALT), &other) &&
+              key_eq(other, key_new(KEY_ENTER, KEY_MOD_ALT)));
+        CHECK(key_legacy_alias(key_new('[', KEY_MOD_CTRL), &other) &&
+              key_eq(other, key_new(KEY_ESC, 0)));
+        CHECK(key_legacy_alias(key_new(';', KEY_MOD_SHIFT), &other) && other.code == 0);
+        CHECK(!key_legacy_alias(key_new('a', KEY_MOD_CTRL), &other) && other.code == 0);
+        CHECK(!key_legacy_alias(key_new('i', 0), &other));
+        CHECK(!key_legacy_alias(key_new(KEY_TAB, KEY_MOD_SHIFT), &other));
+    }
 
     arena_destroy(&a);
 }

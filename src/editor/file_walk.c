@@ -1,6 +1,7 @@
 #include "editor/file_walk.h"
 
 #include "core/array.h"
+#include "core/gitconfig.h"
 #include "core/ignore.h"
 #include "core/path.h"
 #include "core/sort.h"
@@ -87,9 +88,11 @@ static Status add_ignore_file(Walker *w, Str rel, Str name) {
 
 // Adds the rules that apply to the root from outside it, as git and
 // ripgrep see them inside a repository: the user's global excludes file
-// (only at its default place, `$XDG_CONFIG_HOME/git/ignore` or
-// `~/.config/git/ignore`; a `core.excludesFile` setting is not read, as
-// that means parsing git's configuration), `.git/info/exclude` (when
+// (the `core.excludesFile` of the user's configuration, `git/config` under
+// `$XDG_CONFIG_HOME` or `~/.config` and `~/.gitconfig`, or of the
+// repository's `.git/config`, the last one given counting, a relative one
+// taken from the top of the repository; else
+// `git/ignore` under the same place), `.git/info/exclude` (when
 // `.git` is a directory, which it is not in a linked worktree), and the
 // `.gitignore` and `.ignore` files of the directories from the top of the
 // repository down to the root's parent. Sets `prefix`. Does nothing where
@@ -98,7 +101,9 @@ static Status add_ignore_file(Walker *w, Str rel, Str name) {
 static Status add_outer_rules(Walker *w) {
     static const Str names[] = {S_INIT(".gitignore"), S_INIT(".ignore")};
     Str dir = w->root, top = {0}, rel, path, base;
+    Str home = {0}, config_home = {0}, excludes = {0};
     Str parts[2];
+    bool excludes_set = false;
     u8 *prefix;
     isize i, j;
 
@@ -124,11 +129,41 @@ static Status add_outer_rules(Walker *w) {
     for (i = 0; i < rel.len; i++) prefix[i] = path_is_sep(rel.ptr[i]) ? '/' : rel.ptr[i];
     w->prefix = (Str){prefix, rel.len};
 
-    if (os_env_get(w->scratch, S("XDG_CONFIG_HOME"), &path) == CX_OK) {
-        TRY(path_join(w->scratch, path, S("git/ignore"), &path));
-        TRY(add_rules_from(w, path, (Str){0}));
-    } else if (os_home_dir(w->scratch, &path) == CX_OK) {
-        TRY(path_join(w->scratch, path, S(".config/git/ignore"), &path));
+    if (os_home_dir(w->scratch, &home) != CX_OK) home = (Str){0};
+    if (os_env_get(w->scratch, S("XDG_CONFIG_HOME"), &config_home) != CX_OK ||
+        config_home.len == 0) {
+        config_home = (Str){0};
+        if (home.len > 0) TRY(path_join(w->scratch, home, S(".config"), &config_home));
+    }
+    {
+        // The configuration files, the one with most say last: the user's
+        // two places, then the repository's own.
+        Str files[3] = {{0}, {0}, {0}};
+        isize n;
+        if (config_home.len > 0) TRY(path_join(w->scratch, config_home, S("git/config"), &files[0]));
+        if (home.len > 0) TRY(path_join(w->scratch, home, S(".gitconfig"), &files[1]));
+        TRY(path_join(w->scratch, top, S(".git/config"), &files[2]));
+        for (n = 0; n < 3; n++) {
+            Str text = {0}, value = {0};
+            bool found = false;
+            if (files[n].len == 0 ||
+                file_read_all(w->scratch, files[n], (isize)IGNORE_FILE_MAX_BYTES, &text, NULL) !=
+                    CX_OK) {
+                continue;
+            }
+            TRY(gitconfig_excludes_file(w->scratch, text, &value, &found));
+            if (found) {
+                excludes = value;
+                excludes_set = true;
+            }
+        }
+    }
+    if (excludes_set) {
+        TRY(path_expand_home(w->scratch, excludes, home, &excludes));
+        if (!path_is_absolute(excludes)) TRY(path_join(w->scratch, top, excludes, &excludes));
+        TRY(add_rules_from(w, excludes, (Str){0}));
+    } else if (config_home.len > 0) {
+        TRY(path_join(w->scratch, config_home, S("git/ignore"), &path));
         TRY(add_rules_from(w, path, (Str){0}));
     }
     TRY(path_join(w->scratch, top, S(".git/info/exclude"), &path));
@@ -246,13 +281,17 @@ Status file_walker_next(FileWalker *w, Arena *a, isize max_batch, FileWalk *out,
             arena_rewind(mark);
             if (is_dir) continue;
         }
-        if (w->total == w->max_files) {
+        if (w->max_files > 0 && w->total == w->max_files) {
             w->truncated = true;
             break;
         }
         st = ARRAY_PUSH(w->scratch, &w->found, &child);
         if (st != CX_OK) break;
         w->total++;
+    }
+    if (st == CX_ERR_OOM) {
+        w->truncated = true;
+        st = CX_OK;
     }
     if (st == CX_OK && w->found.len > 0) {
         out->paths = ARENA_ARRAY(a, Str, w->found.len);
@@ -285,4 +324,49 @@ Status file_walk(Arena *a, Arena *scratch, Str root, isize max_files, bool show_
     if (st == CX_OK) st = file_walker_next(w, a, 0, out, &done, err);
     arena_rewind(mark);
     return st;
+}
+
+Status file_walk_dir(Arena *a, Arena *scratch, Str root, Str rel, bool show_hidden, DirList *out,
+                     Err *err) {
+    ArenaMark mark = arena_mark(scratch);
+    Walker w = {0};
+    Str path = {0};
+    isize i, kept = 0;
+    Status st;
+
+    ASSERT(a != scratch);
+    *out = (DirList){0};
+    w.scratch = scratch;
+    w.root = root;
+    st = add_outer_rules(&w);
+    // The ignore files of the root and of each directory down to `rel`.
+    for (i = 0; st == CX_OK && i <= rel.len; i++) {
+        Str step = {rel.ptr, i};
+        if (i > 0 && i < rel.len && rel.ptr[i] != '/') continue;
+        st = add_ignore_file(&w, step, S(".gitignore"));
+        if (st == CX_OK) st = add_ignore_file(&w, step, S(".ignore"));
+    }
+    if (st == CX_OK) st = full_path(&w, rel, &path);
+    if (st == CX_OK) st = dir_read(a, path, out, err);
+    for (i = 0; st == CX_OK && i < out->len; i++) {
+        DirEntry e = out->items[i];
+        Str child = e.name, from_top = {0};
+        if (e.name.len == 0) continue;
+        if (e.name.ptr[0] == '.' && (!show_hidden || str_eq(e.name, S(".git")))) continue;
+        if (rel.len > 0) {
+            Str parts[2] = {rel, e.name};
+            st = str_join(scratch, parts, 2, S("/"), &child);
+        }
+        if (st == CX_OK) st = top_path(&w, child, &from_top);
+        if (st == CX_OK && !ignore_matches(&w.ignore, from_top, e.is_dir)) out->items[kept++] = e;
+    }
+    arena_rewind(mark);
+    if (st != CX_OK) {
+        *out = (DirList){0};
+        return err && err->msg[0] == 0 ? ERR(err, st, "cannot list '%.*s': %s", (int)rel.len,
+                                             (const char *)rel.ptr, status_name(st))
+                                       : st;
+    }
+    out->len = kept;
+    return CX_OK;
 }

@@ -1,7 +1,7 @@
 #include "editor/jumps.h"
 
-// Selections that have dropped off the list stay in the arena as waste.
-// Past this much in use, the live ones are repacked.
+// Spans that have dropped off the list stay in the arena as waste. Past this
+// much in use, the live ones are repacked.
 #define JUMPS_REPACK_AT MB(1)
 
 Status jumps_init(Jumps *j) {
@@ -9,37 +9,63 @@ Status jumps_init(Jumps *j) {
     return arena_init(&j->arena, GB(1));
 }
 
+// The list's jumps are parked in their documents only between operations:
+// each one that changes the list takes them all out first, because moving a
+// jump moves the spans a document points at, and puts them back after.
+static void unpark_all(Jumps *j) {
+    isize i;
+    for (i = 0; i < j->len; i++) document_forget_spans(j->items[i].doc, &j->items[i].spans);
+}
+
+static void park_all(Jumps *j) {
+    isize i;
+    for (i = 0; i < j->len; i++) document_park_spans(j->items[i].doc, &j->items[i].spans);
+}
+
 void jumps_destroy(Jumps *j) {
+    unpark_all(j);
     arena_destroy(&j->arena);
     memset(j, 0, sizeof *j);
 }
 
 static bool same_place(const Jump *jump, i32 buffer_id, const Selection *selection) {
     isize i;
-    if (jump->buffer_id != buffer_id || jump->selection.len != selection->len ||
-        jump->selection.primary != selection->primary) {
+    if (jump->buffer_id != buffer_id || jump_range_count(jump) != selection->len ||
+        jump->primary != selection->primary) {
         return false;
     }
     for (i = 0; i < selection->len; i++) {
-        if (!range_eq(jump->selection.items[i], selection->items[i])) return false;
+        if (!range_eq(jump_range(jump, i), selection->items[i])) return false;
     }
     return true;
 }
 
-// Copies the live selections out to `scratch`, empties the arena and copies
-// them back. If memory runs out the list is emptied: jumps are a
-// convenience, and a list pointing at freed memory is not.
+// Copies the live spans out to `scratch`, empties the arena and copies them
+// back. If memory runs out the list is emptied: jumps are a convenience, and
+// a list pointing at freed memory is not. The jumps are not parked.
 static void repack(Jumps *j, Arena *scratch) {
     ArenaMark mark = arena_mark(scratch);
-    Selection saved[JUMPS_MAX];
+    DocumentSpan *saved[JUMPS_MAX];
     Status st = CX_OK;
     isize i;
     for (i = 0; i < j->len && st == CX_OK; i++) {
-        st = selection_copy(scratch, &j->items[i].selection, &saved[i]);
+        isize count = j->items[i].spans.count;
+        saved[i] = ARENA_ARRAY(scratch, DocumentSpan, count);
+        if (saved[i]) {
+            memcpy(saved[i], j->items[i].spans.items, (usize)count * sizeof(DocumentSpan));
+        } else {
+            st = CX_ERR_OOM;
+        }
     }
     arena_reset(&j->arena);
     for (i = 0; i < j->len && st == CX_OK; i++) {
-        st = selection_copy(&j->arena, &saved[i], &j->items[i].selection);
+        isize count = j->items[i].spans.count;
+        j->items[i].spans.items = ARENA_ARRAY(&j->arena, DocumentSpan, count);
+        if (j->items[i].spans.items) {
+            memcpy(j->items[i].spans.items, saved[i], (usize)count * sizeof(DocumentSpan));
+        } else {
+            st = CX_ERR_OOM;
+        }
     }
     if (st != CX_OK) {
         arena_reset(&j->arena);
@@ -49,38 +75,50 @@ static void repack(Jumps *j, Arena *scratch) {
     arena_rewind(mark);
 }
 
-Status jumps_record(Jumps *j, Arena *scratch, i32 buffer_id, const Selection *selection) {
-    Jump *slot;
+Status jumps_record(Jumps *j, Arena *scratch, Document *doc, i32 buffer_id,
+                    const Selection *selection) {
+    Status st = CX_OK;
     isize i;
 
+    unpark_all(j);
     // What lay ahead is discarded: something new is happening from here.
     j->len = j->current;
-    if (j->current > 0 && same_place(&j->items[j->current - 1], buffer_id, selection)) {
-        return CX_OK;
+    if (!(j->current > 0 && same_place(&j->items[j->current - 1], buffer_id, selection))) {
+        DocumentSpan *spans;
+        if (j->len == JUMPS_MAX) {
+            for (i = 0; i + 1 < j->len; i++) j->items[i] = j->items[i + 1];
+            j->len--;
+        }
+        if (j->arena.used > JUMPS_REPACK_AT) repack(j, scratch);
+        ASSERT(j->len >= 0 && j->len < JUMPS_MAX);
+        spans = ARENA_ARRAY(&j->arena, DocumentSpan, 2 * selection->len);
+        if (!spans) {
+            st = CX_ERR_OOM;
+        } else {
+            for (i = 0; i < selection->len; i++) {
+                isize anchor = selection->items[i].anchor, head = selection->items[i].head;
+                spans[2 * i] = (DocumentSpan){anchor, anchor, true};
+                spans[2 * i + 1] = (DocumentSpan){head, head, true};
+            }
+            j->items[j->len] =
+                (Jump){buffer_id, doc, {spans, 2 * selection->len, NULL}, selection->primary};
+            j->len++;
+            j->current = j->len;
+        }
     }
-    if (j->len == JUMPS_MAX) {
-        for (i = 0; i + 1 < j->len; i++) j->items[i] = j->items[i + 1];
-        j->len--;
-    }
-    if (j->arena.used > JUMPS_REPACK_AT) repack(j, scratch);
-    ASSERT(j->len >= 0 && j->len < JUMPS_MAX);
-    slot = &j->items[j->len];
-    slot->buffer_id = buffer_id;
-    TRY(selection_copy(&j->arena, selection, &slot->selection));
-    j->len++;
-    j->current = j->len;
-    return CX_OK;
+    park_all(j);
+    return st;
 }
 
-Status jumps_backward(Jumps *j, Arena *scratch, i32 here_buffer, const Selection *here,
-                      isize count, Jump *out, bool *out_moved) {
+Status jumps_backward(Jumps *j, Arena *scratch, Document *here_doc, i32 here_buffer,
+                      const Selection *here, isize count, Jump *out, bool *out_moved) {
     *out_moved = false;
     *out = (Jump){0};
     if (j->current == j->len) {
         // From the head: make "here" the newest jump (it may be already)
         // and stand on it.
         if (j->len == 0) return CX_OK; // nowhere to go back to
-        TRY(jumps_record(j, scratch, here_buffer, here));
+        TRY(jumps_record(j, scratch, here_doc, here_buffer, here));
         if (j->len < 2) return CX_OK; // "here" is all there is
         j->current = j->len - 1;
     }
@@ -101,6 +139,7 @@ bool jumps_forward(Jumps *j, isize count, Jump *out) {
 
 void jumps_forget_buffer(Jumps *j, i32 buffer_id) {
     isize i, kept = 0, current = j->current;
+    unpark_all(j);
     for (i = 0; i < j->len; i++) {
         if (j->items[i].buffer_id == buffer_id) {
             if (i < j->current) current--;
@@ -110,4 +149,5 @@ void jumps_forget_buffer(Jumps *j, i32 buffer_id) {
     }
     j->len = kept;
     j->current = current < kept ? current : kept;
+    park_all(j);
 }

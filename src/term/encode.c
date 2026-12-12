@@ -79,27 +79,53 @@ Color term_color_downgrade(Color c, ColorLevel level) {
 // Style
 // ---------------------------------------------------------------------------
 
-// Appends the SGR parameters selecting `c` as foreground or background.
-static Status append_color(StrBuf *out, Color c, bool background) {
-    if (color_is_default(c)) return strbuf_append(out, background ? S(";49") : S(";39"));
+// Which colour of a style an SGR parameter sets: the number its codes are
+// counted from (30 to 39 for the foreground, 40 to 49 for the background).
+// The underline's are 58 and 59.
+enum { SGR_FG = 30, SGR_BG = 40, SGR_UNDERLINE = 50 };
+
+// Appends the SGR parameters selecting `c` as the colour `base` stands for.
+// The underline's colour is written in the form with colons, which a
+// terminal that does not know it skips as one parameter.
+static Status append_color(StrBuf *out, Color c, unsigned base) {
+    if (color_is_default(c)) return strbuf_appendf(out, ";%u", base + 9);
+    if (base == SGR_UNDERLINE && color_is_indexed(c)) {
+        return strbuf_appendf(out, ";58:5:%u", c & 0xFF);
+    }
+    if (base == SGR_UNDERLINE) {
+        return strbuf_appendf(out, ";58:2::%u:%u:%u", (c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
+    }
     if (color_is_indexed(c)) {
         unsigned index = c & 0xFF;
-        if (index < 8) return strbuf_appendf(out, ";%u", (background ? 40U : 30U) + index);
-        if (index < 16) return strbuf_appendf(out, ";%u", (background ? 100U : 90U) + index - 8);
-        return strbuf_appendf(out, ";%u;5;%u", background ? 48U : 38U, index);
+        if (index < 8) return strbuf_appendf(out, ";%u", base + index);
+        if (index < 16) return strbuf_appendf(out, ";%u", base + 60 + index - 8);
+        return strbuf_appendf(out, ";%u;5;%u", base + 8, index);
     }
-    return strbuf_appendf(out, ";%u;2;%u;%u;%u", background ? 48U : 38U, (c >> 16) & 0xFF,
-                          (c >> 8) & 0xFF, c & 0xFF);
+    return strbuf_appendf(out, ";%u;2;%u;%u;%u", base + 8, (c >> 16) & 0xFF, (c >> 8) & 0xFF,
+                          c & 0xFF);
 }
 
 // What the terminal is to be showing for `style`: colours the palette of
 // `caps` can draw, and a background that the palette cannot tell from the
 // base background replaced by reverse video, unless that is already asked
-// for.
+// for. Of several underlines one is kept, the first of curl, double, dashed,
+// dotted and line; a terminal without styled underlines gets a plain line
+// in the text's colour. An underline's colour goes only with an underline.
 static Style effective_style(Style style, const TermCaps *caps) {
+    static const u32 UNDERLINE_ORDER[] = {ATTR_UNDERCURL, ATTR_UNDERDOUBLE, ATTR_UNDERDASHED,
+                                          ATTR_UNDERDOTTED, ATTR_UNDERLINE};
     const ColorLevel level = caps->colors;
+    const u32 underlines = style.attrs & ATTR_UNDERLINES;
     Style out = {term_color_downgrade(style.fg, level), term_color_downgrade(style.bg, level),
-                 style.attrs};
+                 style.attrs & ~(u32)ATTR_UNDERLINES, COLOR_DEFAULT};
+    usize i;
+    if (underlines != 0 && !caps->styled_underline) {
+        out.attrs |= ATTR_UNDERLINE;
+    } else if (underlines != 0) {
+        for (i = 0; !(underlines & UNDERLINE_ORDER[i]); i++) continue;
+        out.attrs |= UNDERLINE_ORDER[i];
+        out.underline = term_color_downgrade(style.underline, level);
+    }
     if (level <= COLOR_LEVEL_16 && style.bg != caps->base_background &&
         !color_is_default(style.bg) && out.bg == term_color_downgrade(caps->base_background, level)) {
         out.attrs |= ATTR_REVERSE;
@@ -116,8 +142,10 @@ static Status append_style_change(StrBuf *out, Style from, Style to) {
         u32 attr;
         const char *code;
     } ATTRS[] = {
-        {ATTR_BOLD, ";1"},      {ATTR_DIM, ";2"},     {ATTR_ITALIC, ";3"},
-        {ATTR_UNDERLINE, ";4"}, {ATTR_REVERSE, ";7"}, {ATTR_STRIKE, ";9"},
+        {ATTR_BOLD, ";1"},          {ATTR_DIM, ";2"},           {ATTR_ITALIC, ";3"},
+        {ATTR_UNDERLINE, ";4"},     {ATTR_REVERSE, ";7"},       {ATTR_STRIKE, ";9"},
+        {ATTR_UNDERDOUBLE, ";4:2"}, {ATTR_UNDERCURL, ";4:3"},   {ATTR_UNDERDOTTED, ";4:4"},
+        {ATTR_UNDERDASHED, ";4:5"},
     };
     const bool reset = (from.attrs & ~to.attrs) != 0;
     const u32 attrs = reset ? to.attrs : to.attrs & ~from.attrs;
@@ -130,8 +158,11 @@ static Status append_style_change(StrBuf *out, Style from, Style to) {
     for (i = 0; i < ARRAY_COUNT(ATTRS); i++) {
         if (attrs & ATTRS[i].attr) TRY(strbuf_append(out, str_from_cstr(ATTRS[i].code)));
     }
-    if (reset ? !color_is_default(to.fg) : to.fg != from.fg) TRY(append_color(out, to.fg, false));
-    if (reset ? !color_is_default(to.bg) : to.bg != from.bg) TRY(append_color(out, to.bg, true));
+    if (reset ? !color_is_default(to.fg) : to.fg != from.fg) TRY(append_color(out, to.fg, SGR_FG));
+    if (reset ? !color_is_default(to.bg) : to.bg != from.bg) TRY(append_color(out, to.bg, SGR_BG));
+    if (reset ? !color_is_default(to.underline) : to.underline != from.underline) {
+        TRY(append_color(out, to.underline, SGR_UNDERLINE));
+    }
     if (!reset) {
         memmove(out->ptr + first, out->ptr + first + 1, (usize)(out->len - first - 1));
         out->len--;
@@ -163,7 +194,7 @@ static Status switch_style(StrBuf *out, Style *raw, Style *shown, Style want, co
 
 Status term_encode_frame(const Grid *prev, const Grid *next, const TermCaps *caps, StrBuf *out) {
     enum { MAX_REWRITTEN_GAP = 3, MIN_ERASED_CELLS = 4 };
-    const Style plain = {COLOR_DEFAULT, COLOR_DEFAULT, 0};
+    const Style plain = {COLOR_DEFAULT, COLOR_DEFAULT, 0, COLOR_DEFAULT};
     bool diff = prev && prev->width == next->width && prev->height == next->height;
     isize start_len = out->len;
     // Where the terminal's cursor is, and the style it is writing in: the
@@ -194,7 +225,7 @@ Status term_encode_frame(const Grid *prev, const Grid *next, const TermCaps *cap
             }
             tail_style = effective_style(tail_style, caps);
             if (next->width - tail_from < MIN_ERASED_CELLS ||
-                (tail_style.attrs & (ATTR_REVERSE | ATTR_UNDERLINE | ATTR_STRIKE))) {
+                (tail_style.attrs & (ATTR_REVERSE | ATTR_UNDERLINES | ATTR_STRIKE))) {
                 tail_from = next->width;
             }
         }
@@ -328,6 +359,10 @@ Status term_encode_query(StrBuf *out) {
     // DECRQM for synchronised output (mode 2026), the kitty keyboard flags,
     // and primary device attributes.
     return strbuf_append(out, S(CSI "?2026$p" CSI "?u" CSI "c"));
+}
+
+Status term_encode_query_background(StrBuf *out) {
+    return strbuf_append(out, S("\x1B]11;?\x1B\\"));
 }
 
 Status term_encode_leave(const TermCaps *caps, const TermModes *modes, StrBuf *out) {

@@ -79,8 +79,8 @@ static void walk_work(Job *job, void *user) {
     FileListing *l = user;
     l->working = job;
     l->status = l->walker ? CX_OK
-                          : file_walker_begin(&l->scratch, l->root, FILE_PICKER_MAX_FILES,
-                                              l->show_hidden, walk_stopped, l, &l->walker, NULL);
+                          : file_walker_begin(&l->scratch, l->root, 0, l->show_hidden,
+                                              walk_stopped, l, &l->walker, NULL);
     if (l->status == CX_OK) {
         l->status = file_walker_next(l->walker, &l->arena, FILE_PICKER_BATCH, &l->batch,
                                      &l->finished, NULL);
@@ -101,9 +101,19 @@ static void walk_done(void *user, bool cancelled) {
         return;
     }
     if (st == CX_OK) st = add_batch(ed, &l->batch);
+    if (st == CX_ERR_OOM) {
+        // The picker is full: it lists what it holds, and the walk is let go.
+        l->batch.truncated = true;
+        l->finished = true;
+        st = CX_OK;
+    }
     l->found += l->batch.count;
     if (st == CX_OK && l->finished) {
         st = picker_set_note(&ed->picker, l->batch.truncated ? S("(there are more)") : S(""));
+        if (st == CX_ERR_OOM) {
+            ed->picker.note = (Str){0};
+            st = CX_OK;
+        }
     } else if (st == CX_OK) {
         arena_reset(&l->arena);
         l->batch = (FileWalk){0};
@@ -141,8 +151,8 @@ static Status start_walk(Editor *ed, Str root) {
         editor_message(ed, true, "Still busy with the last file list; try again");
         return CX_OK;
     }
-    if (!l->arena.base) st = arena_init(&l->arena, GB(1));
-    if (st == CX_OK && !l->scratch.base) st = arena_init(&l->scratch, GB(1));
+    if (!l->arena.base) st = arena_init(&l->arena, FILE_PICKER_WALK_BYTES);
+    if (st == CX_OK && !l->scratch.base) st = arena_init(&l->scratch, FILE_PICKER_WALK_BYTES);
     if (st != CX_OK) return st;
     arena_reset(&l->arena);
     arena_reset(&l->scratch);

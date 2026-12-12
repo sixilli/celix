@@ -90,4 +90,8 @@ void test_utf8(void) {
 
     CHECK(utf8_is_continuation(0x80) && utf8_is_continuation(0xBF));
     CHECK(!utf8_is_continuation(0x7F) && !utf8_is_continuation(0xC2));
+
+    CHECK(utf8_starts_with_bom(S("\xEF\xBB\xBFtext")) && utf8_starts_with_bom(S("\xEF\xBB\xBF")));
+    CHECK(!utf8_starts_with_bom(S("\xEF\xBB")) && !utf8_starts_with_bom(S("\xFF\xFE")) &&
+          !utf8_starts_with_bom(S("x\xEF\xBB\xBF")));
 }

@@ -29,3 +29,35 @@
 (comment) @comment.inside
 
 (comment)+ @comment.around
+
+; An entry: an element of a list, tuple or set, a pair of a dictionary, a
+; parameter, an argument. Around takes the comma after it.
+(list
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(tuple
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(set
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(dictionary
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(parameters
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(argument_list
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))

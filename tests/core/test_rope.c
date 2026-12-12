@@ -201,6 +201,169 @@ static void test_rope_persistence(Arena *scratch, RopePool *pool) {
     CHECK(rope_pool_live_nodes(pool) == 0);
 }
 
+// Slices of random ranges hold their bytes and share the nodes inside them;
+// joining two slices back together gives the text they came from.
+static void test_rope_slice_concat(Arena *scratch, RopePool *pool) {
+    Str text = make_text(scratch, 1600000, 31);
+    Rope r, left = {0}, right = {0}, whole = {0}, middle;
+    u64 seed = 4242;
+    isize live;
+    int i, bad = 0;
+
+    CHECK(rope_from_str(pool, text, &r) == CX_OK);
+    for (i = 0; i < 300 && !bad; i++) {
+        isize from = (isize)(test_rand(&seed) % (u64)(text.len + 1));
+        isize to = from + (isize)(test_rand(&seed) % (u64)(i % 3 ? 5000 : text.len - from + 1));
+        if (to > text.len) to = text.len;
+        if (rope_slice(r, 0, from, &left) != CX_OK) bad = 1;
+        if (!bad && rope_slice(r, from, to, &right) != CX_OK) bad = 2;
+        if (!bad && rope_concat(left, right, &whole) != CX_OK) bad = 3;
+        if (!bad && (!rope_validate(left) || !rope_validate(right) || !rope_validate(whole))) {
+            bad = 4;
+        }
+        if (!bad && (!rope_equals(scratch, right, (Str){text.ptr + from, to - from}) ||
+                     !rope_equals(scratch, whole, (Str){text.ptr, to}))) {
+            bad = 5;
+        }
+        if (!bad && i % 50 == 0 && !lines_agree(whole, (Str){text.ptr, to})) bad = 6;
+        rope_release(&left);
+        rope_release(&right);
+        rope_release(&whole);
+    }
+    CHECK(!bad);
+
+    // Over 1600 leaves lie inside; only the ends and the seams are new.
+    live = rope_pool_live_nodes(pool);
+    CHECK(rope_slice(r, 1000, text.len - 1000, &middle) == CX_OK);
+    CHECK(rope_pool_live_nodes(pool) - live < 40);
+    rope_release(&middle);
+
+    CHECK(rope_slice(r, 5, 4, &middle) == CX_ERR_INVALID_ARG && middle.root == NULL);
+    CHECK(rope_slice(r, 0, text.len + 1, &middle) == CX_ERR_INVALID_ARG);
+    rope_release(&r);
+    CHECK(rope_pool_live_nodes(pool) == 0);
+}
+
+// Stretches of ropes appended in order, as a change set's are (the builder
+// resuming its last descent), give the text the same bytes appended as
+// strings give. The stretches go forward through a rope made of one text
+// twice (every node shared within it), small and large, sometimes with
+// typed text between, sometimes from another rope.
+static void test_rope_builder_stretches(Arena *scratch, RopePool *pool) {
+    Str text = make_text(scratch, 400000, 17), other_text = make_text(scratch, 30000, 18);
+    Rope half, doubled, other;
+    u64 seed = 777;
+    int round, bad = 0;
+
+    CHECK(rope_from_str(pool, text, &half) == CX_OK);
+    CHECK(rope_concat(half, half, &doubled) == CX_OK);
+    CHECK(rope_from_str(pool, other_text, &other) == CX_OK);
+    for (round = 0; round < 40 && !bad; round++) {
+        ArenaMark mark = arena_mark(scratch);
+        RopeBuilder fast, slow;
+        Rope got = {0}, want = {0};
+        isize at = (isize)(test_rand(&seed) % 3000);
+        rope_builder_init(&fast, pool);
+        rope_builder_init(&slow, pool);
+        while (at < doubled.len && !bad) {
+            u64 x = test_rand(&seed);
+            isize len = round % 4 == 0 ? (isize)(x % 9000) : (isize)(x % 40);
+            isize to = at + len < doubled.len ? at + len : doubled.len;
+            Str piece;
+            if (rope_copy_str(scratch, doubled, at, to, &piece) != CX_OK ||
+                rope_builder_append_rope(&fast, doubled, at, to) != CX_OK ||
+                rope_builder_append(&slow, piece) != CX_OK) {
+                bad = 1;
+            }
+            if (!bad && x % 7 == 0 && rope_builder_append(&fast, S("y")) != CX_OK) bad = 2;
+            if (!bad && x % 7 == 0 && rope_builder_append(&slow, S("y")) != CX_OK) bad = 3;
+            if (!bad && x % 97 == 0) {
+                isize from = (isize)(x % (u64)(other.len - 100));
+                if (rope_builder_append_rope(&fast, other, from, from + 100) != CX_OK ||
+                    rope_builder_append(&slow, (Str){other_text.ptr + from, 100}) != CX_OK) {
+                    bad = 4;
+                }
+            }
+            at = to + (isize)(test_rand(&seed) % 5);
+        }
+        if (rope_builder_finish(&fast, &got) != CX_OK) bad = 5;
+        if (rope_builder_finish(&slow, &want) != CX_OK) bad = 5;
+        if (!bad && (!rope_validate(got) || got.len != want.len)) bad = 6;
+        if (!bad) {
+            Str expected;
+            if (rope_to_str(scratch, want, &expected) != CX_OK) bad = 7;
+            if (!bad && !rope_equals(scratch, got, expected)) bad = 7;
+        }
+        rope_release(&got);
+        rope_release(&want);
+        arena_rewind(mark);
+    }
+    CHECK(!bad);
+    rope_release(&half);
+    rope_release(&doubled);
+    rope_release(&other);
+    CHECK(rope_pool_live_nodes(pool) == 0);
+}
+
+// A leaf is changed in place only when nothing but the rope reaches it, and
+// a version someone holds never changes.
+static void test_rope_in_place(Arena *scratch, RopePool *pool) {
+    Str text = make_text(scratch, 50000, 3);
+    u8 *model = arena_push(scratch, 60000, 1);
+    Rope r, snapshot, next;
+    isize live;
+
+    CHECK(model != NULL);
+    if (!model) return;
+    memcpy(model, text.ptr, (usize)text.len);
+    CHECK(rope_from_str(pool, text, &r) == CX_OK);
+
+    snapshot = rope_retain(r);
+    CHECK(!rope_can_replace_in_place(r, 100, 105, 3));
+    rope_release(&snapshot);
+    CHECK(rope_can_replace_in_place(r, 100, 105, 3));
+    CHECK(!rope_can_replace_in_place(r, 100, 105, 2000)); // more than a leaf holds
+    CHECK(!rope_can_replace_in_place(r, 100, 5000, 0));   // more than one leaf
+
+    live = rope_pool_live_nodes(pool);
+    rope_replace_in_place(&r, 100, 105, S("a\nb"));
+    memmove(model + 103, model + 105, (usize)(text.len - 105));
+    memcpy(model + 100, "a\nb", 3);
+    CHECK(rope_pool_live_nodes(pool) == live);
+    CHECK(rope_validate(r) && rope_equals(scratch, r, (Str){model, text.len - 2}));
+    CHECK(lines_agree(r, (Str){model, text.len - 2}));
+
+    // After a copying edit the new leaf is the rope's own, and the rest is
+    // still shared with the version kept.
+    snapshot = rope_retain(r);
+    CHECK(rope_insert(r, 20000, S("xy"), &next) == CX_OK);
+    CHECK(rope_can_replace_in_place(next, 20001, 20001, 1));
+    CHECK(!rope_can_replace_in_place(next, 40000, 40000, 1));
+    rope_replace_in_place(&next, 20001, 20001, S("z"));
+    CHECK(rope_validate(next) && rope_byte_at(next, 20001) == 'z' && next.len == r.len + 3);
+    CHECK(rope_equals(scratch, snapshot, (Str){model, text.len - 2}));
+
+    rope_release(&next);
+    rope_release(&snapshot);
+
+    // Text that is a view of the leaf being changed is read before it moves.
+    {
+        RopeIter it;
+        Str chunk = {0};
+        isize chunk_start = 0;
+        u8 was[2];
+        rope_iter_init(&it, r, 100);
+        CHECK(rope_iter_next(&it, &chunk, &chunk_start) && chunk.len >= 4);
+        CHECK(rope_can_replace_in_place(r, 100, 100, 2));
+        memcpy(was, chunk.ptr + 2, 2);
+        rope_replace_in_place(&r, 100, 100, (Str){chunk.ptr + 2, 2});
+        CHECK(rope_validate(r) && rope_byte_at(r, 100) == was[0] && rope_byte_at(r, 101) == was[1] &&
+              rope_byte_at(r, 104) == was[0] && rope_byte_at(r, 105) == was[1]);
+    }
+    rope_release(&r);
+    CHECK(rope_pool_live_nodes(pool) == 0);
+}
+
 static void test_rope_edges(Arena *scratch, RopePool *pool) {
     Rope empty = rope_empty(pool), a, b, c;
     RopeIter it;
@@ -220,8 +383,8 @@ static void test_rope_edges(Arena *scratch, RopePool *pool) {
     CHECK(rope_line_count(a) == 2);
     CHECK(rope_line_to_byte(a, 1) == 6 && rope_byte_to_line(a, 6) == 1);
     CHECK(rope_byte_to_line(a, 5) == 0);
-    CHECK(rope_slice(scratch, a, 3, 8, &chunk) == CX_OK && str_eq(chunk, S("lo\nwo")));
-    CHECK(rope_slice(scratch, a, 4, 4, &chunk) == CX_OK && chunk.len == 0);
+    CHECK(rope_copy_str(scratch, a, 3, 8, &chunk) == CX_OK && str_eq(chunk, S("lo\nwo")));
+    CHECK(rope_copy_str(scratch, a, 4, 4, &chunk) == CX_OK && chunk.len == 0);
     CHECK(rope_delete(a, 0, a.len, &b) == CX_OK);
     CHECK(b.len == 0 && b.root == NULL && rope_validate(b));
 
@@ -399,7 +562,7 @@ static void test_rope_threads(Arena *scratch, RopePool *pool) {
     Str text = make_text(scratch, 400000, 21);
     RopeReader readers[ROPE_READERS];
     Rope r, next;
-    int i, started = 0, ok = 1;
+    int i, started = 0, ok = 1, in_place = 0;
 
     CHECK(rope_from_str(pool, text, &r) == CX_OK);
     for (i = 0; i < ROPE_READERS; i++) {
@@ -418,10 +581,18 @@ static void test_rope_threads(Arena *scratch, RopePool *pool) {
         }
     }
     CHECK(started == ROPE_READERS);
+    // Edits in place where nothing else reaches the leaf, which, as readers
+    // let go, includes nodes they were reading.
     for (i = 0; i < 3000 && ok; i++) {
         isize at = (isize)i * 131 % r.len;
-        Status st = (i % 2) ? rope_delete(r, at, at + (r.len - at > 5 ? 5 : 0), &next)
-                          : rope_insert(r, at, S("xyz"), &next);
+        isize end = at + (r.len - at > 5 ? 5 : 0);
+        Status st;
+        if (i % 4 == 3 && rope_can_replace_in_place(r, at, at, 3)) {
+            rope_replace_in_place(&r, at, at, S("uvw"));
+            in_place++;
+            continue;
+        }
+        st = (i % 2) ? rope_delete(r, at, end, &next) : rope_insert(r, at, S("xyz"), &next);
         if (st != CX_OK) ok = 0;
         if (ok) {
             rope_release(&r);
@@ -429,6 +600,7 @@ static void test_rope_threads(Arena *scratch, RopePool *pool) {
         }
     }
     CHECK(ok);
+    CHECK(in_place > 0);
     for (i = 0; i < started; i++) thread_join(&readers[i].thread);
     for (i = 0; i < started; i++) CHECK(readers[i].ok);
     CHECK(rope_validate(r));
@@ -447,8 +619,11 @@ void test_rope(void) {
     test_rope_edges(&scratch, &pool);
     test_rope_build(&scratch, &pool);
     test_rope_builder_pieces(&scratch, &pool);
+    test_rope_builder_stretches(&scratch, &pool);
     test_rope_random_edits(&scratch, &pool);
     test_rope_persistence(&scratch, &pool);
+    test_rope_slice_concat(&scratch, &pool);
+    test_rope_in_place(&scratch, &pool);
     test_rope_utf8_boundaries(&scratch, &pool);
     test_rope_oom(&scratch);
     test_rope_threads(&scratch, &pool);

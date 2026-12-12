@@ -2,6 +2,7 @@
 
 #include <uv.h>
 
+#include "platform/file_watch.h"
 #include "platform/loop_internal.h"
 #include "platform/process.h"
 #include "platform/uv_status.h"
@@ -44,6 +45,7 @@ Status loop_create(Arena *perm, Loop **out, Err *err) {
     pool_init(&l->timers, perm, sizeof(LoopTimer), _Alignof(LoopTimer));
     job_pool_init(l, perm);
     process_pool_init(l, perm);
+    file_watch_pool_init(l, perm);
     mutex_init(&l->job_lock);
     *out = l;
     return CX_OK;
@@ -55,6 +57,8 @@ static void close_walk_cb(uv_handle_t *handle, void *arg) {
     if (handle->type == UV_TIMER) {
         // Through the normal path, so that its memory goes back to the pool.
         loop_timer_cancel((LoopTimer *)handle);
+    } else if (handle->type == UV_FS_EVENT) {
+        file_watch_stop((FileWatch *)handle);
     } else if (handle->type == UV_PROCESS) {
         // Its pipes are its own to close: see process.c.
         process_abandon((Process *)handle);

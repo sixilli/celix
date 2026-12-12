@@ -40,3 +40,54 @@
 (comment) @comment.inside
 
 (comment)+ @comment.around
+
+; An entry: an element of an array, a property of an object (a pair, a
+; shorthand, a spread, a method), a name imported, a parameter, an argument.
+; Around takes the comma after it.
+(array
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(array_pattern
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(object
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(object_pattern
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(named_imports
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(formal_parameters
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(arguments
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+; A markup element: a JSX element with its tags (around), or what is between
+; them (inside). The JSX nodes belong to the JavaScript and TSX grammars, not
+; to the TypeScript grammar, which inherits this file: the patterns it lacks
+; the nodes for are left out of its query without a note.
+(jsx_element
+  (jsx_opening_element)
+  .
+  ((_)+ @markup.inside)?
+  .
+  (jsx_closing_element)) @markup.around
+
+(jsx_self_closing_element) @markup.around

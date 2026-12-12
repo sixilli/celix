@@ -87,6 +87,11 @@ Status file_open(Arena *scratch, Str path, FileMode mode, File *out, Err *err) {
         // from writing, renaming or deleting it.
         h = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                         NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    } else if (mode == FILE_APPEND) {
+        // With the right to append and not to write, every write goes at
+        // the end, as O_APPEND does.
+        h = CreateFileW(wide, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     } else {
         // FILE_CREATE is not named here: <windows.h> defines a macro of
         // that name (an NtCreateFile disposition), and it would be that.
@@ -187,6 +192,23 @@ Status file_replace(Arena *scratch, Str from, Str to, Err *err) {
     return CX_OK;
 }
 
+Status file_rename(Arena *scratch, Str from, Str to, Err *err) {
+    ArenaMark mark = arena_mark(scratch);
+    wchar_t *wide_from = NULL, *wide_to = NULL;
+    DWORD error = ERROR_SUCCESS;
+    Status st = win32_wide_path(scratch, from, &wide_from);
+    if (st == CX_OK) st = win32_wide_path(scratch, to, &wide_to);
+    if (st == CX_OK && !MoveFileExW(wide_from, wide_to, MOVEFILE_WRITE_THROUGH)) {
+        error = GetLastError();
+    }
+    arena_rewind(mark);
+    if (st != CX_OK) {
+        return ERR(err, st, "cannot rename '%.*s': a path is not usable", (int)from.len,
+                   (const char *)from.ptr);
+    }
+    return error != ERROR_SUCCESS ? fail(err, error, "rename", from) : CX_OK;
+}
+
 // Windows has no permission bits. What a file carries of the kind, besides
 // its access-control list, are the attributes read-only, hidden, system and
 // not-content-indexed, and those are what is copied. The access-control list
@@ -234,11 +256,29 @@ Status file_stat(Arena *scratch, Str path, FileStat *out) {
     if (st == CX_OK && !GetFileAttributesExW(wide, GetFileExInfoStandard, &data)) {
         error = GetLastError();
     }
+    if (error == ERROR_SUCCESS && (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        // Those were the link's own: the file it leads to is asked through a
+        // handle, as POSIX stat() does.
+        BY_HANDLE_FILE_INFORMATION info = {0};
+        HANDLE h = CreateFileW(wide, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (h == INVALID_HANDLE_VALUE) {
+            error = GetLastError();
+        } else {
+            if (!GetFileInformationByHandle(h, &info)) error = GetLastError();
+            CloseHandle(h);
+            data.dwFileAttributes = info.dwFileAttributes;
+            data.ftLastWriteTime = info.ftLastWriteTime;
+            data.nFileSizeHigh = info.nFileSizeHigh;
+            data.nFileSizeLow = info.nFileSizeLow;
+        }
+    }
     arena_rewind(mark);
     if (st != CX_OK) return st;
     if (error != ERROR_SUCCESS) return win32_status(error);
     out->size = (i64)(((u64)data.nFileSizeHigh << 32) | data.nFileSizeLow);
     out->writable = !(data.dwFileAttributes & FILE_ATTRIBUTE_READONLY);
+    out->is_dir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     out->mtime_ns = ((i64)(((u64)data.ftLastWriteTime.dwHighDateTime << 32) |
                            data.ftLastWriteTime.dwLowDateTime) -
                      filetime_1970) *
@@ -288,31 +328,110 @@ bool file_exists(Arena *scratch, Str path) {
     return exists_as(scratch, path, false);
 }
 
-// What Windows identifies a file by: the volume it is on and its number
-// there. False if the file cannot be opened to ask.
-static bool file_identity(Arena *scratch, Str path, BY_HANDLE_FILE_INFORMATION *out) {
+Status file_id(Arena *scratch, Str path, FileId *out) {
+    ArenaMark mark = arena_mark(scratch);
     wchar_t *wide;
-    HANDLE h;
-    bool ok;
-    if (win32_wide_path(scratch, path, &wide) != CX_OK) return false;
-    // No access is asked for: only the file's details are wanted, and
-    // this way a file that another program has open can still be asked.
-    h = CreateFileW(wide, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                    OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    ok = GetFileInformationByHandle(h, out) != 0;
-    CloseHandle(h);
-    return ok;
+    BY_HANDLE_FILE_INFORMATION info = {0};
+    DWORD error = ERROR_SUCCESS;
+    Status st = win32_wide_path(scratch, path, &wide);
+    *out = (FileId){0};
+    if (st == CX_OK) {
+        // No access is asked for: only the file's details are wanted, and
+        // this way a file that another program has open can still be asked.
+        HANDLE h = CreateFileW(wide, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (h == INVALID_HANDLE_VALUE) {
+            error = GetLastError();
+        } else {
+            if (!GetFileInformationByHandle(h, &info)) error = GetLastError();
+            CloseHandle(h);
+        }
+    }
+    arena_rewind(mark);
+    if (st != CX_OK) return st;
+    if (error != ERROR_SUCCESS) return win32_status(error);
+    out->volume = info.dwVolumeSerialNumber;
+    out->index = ((u64)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+    return CX_OK;
 }
 
-bool file_same(Arena *scratch, Str a, Str b) {
+Status file_link(Arena *scratch, Str existing, Str link_path) {
     ArenaMark mark = arena_mark(scratch);
-    BY_HANDLE_FILE_INFORMATION ia, ib;
-    bool same = file_identity(scratch, a, &ia) && file_identity(scratch, b, &ib) &&
-                ia.dwVolumeSerialNumber == ib.dwVolumeSerialNumber &&
-                ia.nFileIndexHigh == ib.nFileIndexHigh && ia.nFileIndexLow == ib.nFileIndexLow;
+    wchar_t *wide_existing, *wide_link = NULL;
+    DWORD error = ERROR_SUCCESS;
+    Status st = win32_wide_path(scratch, existing, &wide_existing);
+    if (st == CX_OK) st = win32_wide_path(scratch, link_path, &wide_link);
+    if (st == CX_OK && !CreateHardLinkW(wide_link, wide_existing, NULL)) error = GetLastError();
     arena_rewind(mark);
-    return same;
+    return st != CX_OK ? st : win32_status(error);
+}
+
+// Older headers lack the flag that lets a user without the privilege make a
+// link where developer mode is on (Windows 10 1703 and later).
+#ifndef SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
+#define SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE 0x2
+#endif
+
+Status file_symlink(Arena *scratch, Str target, Str link_path) {
+    ArenaMark mark = arena_mark(scratch);
+    wchar_t *wide_target, *wide_link = NULL;
+    DWORD error = ERROR_SUCCESS;
+    Status st = win32_wide_path(scratch, target, &wide_target);
+    if (st == CX_OK) st = win32_wide_path(scratch, link_path, &wide_link);
+    if (st == CX_OK && !CreateSymbolicLinkW(wide_link, wide_target,
+                                            SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)) {
+        error = GetLastError();
+    }
+    arena_rewind(mark);
+    return st != CX_OK ? st : win32_status(error);
+}
+
+// Windows names the file a link leads to only once it can be opened, so a
+// link that leads nowhere is CX_ERR_NOT_FOUND here, where POSIX gives the
+// path it would lead to.
+Status file_follow_links(Arena *a, Str path, Str *out) {
+    wchar_t *wide, *final;
+    DWORD attr, len, error = ERROR_SUCCESS;
+    HANDLE h;
+    Str result = {0};
+    *out = (Str){0};
+    TRY(win32_wide_path(a, path, &wide));
+    attr = GetFileAttributesW(wide);
+    if (attr == INVALID_FILE_ATTRIBUTES) return win32_status(GetLastError());
+    if (!(attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        *out = path;
+        return CX_OK;
+    }
+    h = CreateFileW(wide, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                    OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return win32_status(GetLastError());
+    len = GetFinalPathNameByHandleW(h, NULL, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    final = len > 0 ? ARENA_ARRAY(a, wchar_t, len) : NULL;
+    if (len == 0) {
+        error = GetLastError();
+    } else if (!final) {
+        error = ERROR_NOT_ENOUGH_MEMORY;
+    } else {
+        DWORD cap = len;
+        len = GetFinalPathNameByHandleW(h, final, cap, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        if (len == 0) error = GetLastError();
+        if (len >= cap) error = ERROR_FILE_NOT_FOUND; // renamed meanwhile: gone from where it was
+    }
+    CloseHandle(h);
+    if (error != ERROR_SUCCESS) return win32_status(error);
+    // The name comes as "\\?\C:\..." or "\\?\UNC\server\...", which other
+    // calls here would not take; it is made "C:\..." or "\\server\...".
+    if (len >= 8 && wcsncmp(final, L"\\\\?\\UNC\\", 8) == 0) {
+        final += 6;
+        len -= 6;
+        final[0] = L'\\';
+    } else if (len >= 4 && wcsncmp(final, L"\\\\?\\", 4) == 0) {
+        final += 4;
+        len -= 4;
+    }
+    TRY(win32_utf8(a, final, (isize)len, &result));
+    *out = result;
+    return CX_OK;
 }
 
 Status dir_read(Arena *a, Str path, DirList *out, Err *err) {
@@ -325,7 +444,10 @@ Status dir_read(Arena *a, Str path, DirList *out, Err *err) {
     *out = (DirList){0};
     st = path.len > 0 ? str_concat(a, path, S("/*"), &pattern) : CX_ERR_INVALID_ARG;
     if (st == CX_OK) st = win32_wide_path(a, pattern, &wide);
-    if (st != CX_OK) return fail(err, ERROR_INVALID_NAME, "list", path);
+    if (st != CX_OK) {
+        return ERR(err, st, "cannot list '%.*s': %s", (int)path.len, (const char *)path.ptr,
+                   status_name(st));
+    }
     // Only the names and attributes are wanted, and many at a time.
     h = FindFirstFileExW(wide, FindExInfoBasic, &data, FindExSearchNameMatch, NULL,
                          FIND_FIRST_EX_LARGE_FETCH);

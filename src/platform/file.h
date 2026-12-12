@@ -23,7 +23,10 @@ typedef struct File {
 typedef enum FileMode {
     FILE_READ,      // must exist
     FILE_CREATE,    // created if missing, emptied if not; for writing
-    FILE_CREATE_NEW // created, and must not exist already; for writing
+    FILE_CREATE_NEW, // created, and must not exist already; for writing
+    // Created if missing, kept if not; every write goes at its end, even
+    // with another program appending to it too. Others may read it meanwhile.
+    FILE_APPEND
 } FileMode;
 
 // CX_ERR_NOT_FOUND, CX_ERR_ACCESS, CX_ERR_BUSY (in use by another program),
@@ -54,6 +57,13 @@ MUST_CHECK Status file_flush(File *f);
 // is left as it was found.
 MUST_CHECK Status file_read_all(Arena *a, Str path, isize max_bytes, Str *out, Err *err);
 
+// Writes `bytes` as the whole of the file at `path` in one step: they go to
+// a file of their own beside it, which is flushed and then made to be `path`
+// (file_replace), so a reader sees the old content or the new, never part of
+// either. The directory must exist. On failure nothing is left behind and
+// `path` is as it was.
+MUST_CHECK Status file_write_replacing(Arena *scratch, Str path, Str bytes, Err *err);
+
 // Makes `to` be the file currently at `from`, replacing any existing `to`
 // in one step: a reader sees either the old file or the new one, never part
 // of each. Both must be on the same volume. On success the change is on the
@@ -62,6 +72,15 @@ MUST_CHECK Status file_read_all(Arena *a, Str path, isize max_bytes, Str *out, E
 // move, and put back if the move fails); POSIX never minds the file, only
 // the directory.
 MUST_CHECK Status file_replace(Arena *scratch, Str from, Str to, Err *err);
+
+// Gives the file or directory at `from` the name `to`, on the same volume,
+// and never over something else: CX_ERR_EXISTS, with nothing changed, if
+// anything but `from` itself is at `to` (a change of letter case alone is a
+// rename where the file system does not tell case apart). Windows looks and
+// moves in one step; POSIX has no portable way to, so there `to` is looked at
+// first and then rename(2) moves, and something made at `to` between the two
+// is replaced. CX_ERR_NOT_FOUND if nothing is at `from`.
+MUST_CHECK Status file_rename(Arena *scratch, Str from, Str to, Err *err);
 
 // Gives the open file `to` the permissions of the file at `from`, and its
 // owner and group where the system allows: for a new file that is about to
@@ -72,7 +91,8 @@ MUST_CHECK Status file_copy_permissions(Arena *scratch, Str from, File *to, Err 
 
 // What tells whether a file has changed: its size, and when it was last
 // written, in nanoseconds since 1970 (UTC). The time is only as fine as the
-// file system keeps it: a nanosecond on most, two seconds on FAT.
+// file system keeps it: a nanosecond on most, two seconds on FAT. Of a
+// symbolic link, these are of the file it leads to.
 typedef struct FileStat {
     i64 size;
     i64 mtime_ns;
@@ -80,6 +100,7 @@ typedef struct FileStat {
     // directory it is in): on POSIX what access() says, on Windows that
     // the read-only attribute is not set.
     bool writable;
+    bool is_dir; // a directory (or a link to one), whose size means nothing
 } FileStat;
 
 // CX_ERR_NOT_FOUND if there is no such file.
@@ -91,6 +112,34 @@ MUST_CHECK Status file_remove(Arena *scratch, Str path);
 bool file_exists(Arena *scratch, Str path);
 // True if `path` names a directory (or a link to one).
 bool dir_exists(Arena *scratch, Str path);
+
+// What the file system identifies a file by, however it is named: the volume
+// it is on and its number there. Two files are the same file when both parts
+// are equal. Meaningful only while the file exists: a number may be reused
+// after it is deleted.
+typedef struct FileId {
+    u64 volume;
+    u64 index;
+} FileId;
+
+// CX_ERR_NOT_FOUND if there is no such file; `out` is then zero.
+MUST_CHECK Status file_id(Arena *scratch, Str path, FileId *out);
+
+// Makes `link_path` a second name for the existing file `existing`, on the
+// same volume. CX_ERR_NOT_FOUND if `existing` is missing, CX_ERR_EXISTS if
+// `link_path` is.
+MUST_CHECK Status file_link(Arena *scratch, Str existing, Str link_path);
+
+// Makes `link_path` a symbolic link to `target`, which is stored as given: a
+// relative one is taken from the link's directory. CX_ERR_EXISTS if
+// something is at `link_path`; CX_ERR_ACCESS where this user may not make
+// links (Windows without the privilege or developer mode).
+MUST_CHECK Status file_symlink(Arena *scratch, Str target, Str link_path);
+
+// The path of the file `path` leads to through symbolic links, one after
+// another: `path` itself when it is not a link. The result, and working
+// memory, are left in `a`. CX_ERR_NOT_FOUND if nothing is at `path`.
+MUST_CHECK Status file_follow_links(Arena *a, Str path, Str *out);
 
 // True if `a` and `b` name the same existing file, however each is written:
 // relative or absolute, through a link, or in different letter case where
@@ -121,6 +170,10 @@ MUST_CHECK Status dir_read(Arena *a, Str path, DirList *out, Err *err);
 // Creates the directory at `path`; the one it goes in must exist.
 // CX_ERR_EXISTS if something is already there.
 MUST_CHECK Status dir_create(Arena *scratch, Str path);
+// Creates the directory at `path` and those it goes in that are missing.
+// CX_OK if it is there already; CX_ERR_EXISTS if something that is not a
+// directory is in the way.
+MUST_CHECK Status dir_create_all(Arena *scratch, Str path);
 // Removes the directory at `path`, which must be empty (CX_ERR_IO if not).
 MUST_CHECK Status dir_remove(Arena *scratch, Str path);
 

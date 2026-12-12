@@ -2,17 +2,25 @@
 
 #include "base/base.h"
 #include "core/args.h"
+#include "core/color.h"
 #include "core/input.h"
 #include "core/path.h"
 #include "core/str.h"
+#include "editor/disk_watch.h"
 #include "editor/editor.h"
+#include "editor/config.h"
 #include "editor/health.h"
+#include "editor/key_reference.h"
 #include "editor/language_servers.h"
+#include "editor/recovery.h"
 #include "mem/arena.h"
+#include "platform/crash.h"
 #include "platform/file.h"
 #include "platform/loop.h"
 #include "platform/os.h"
+#include "platform/shutdown.h"
 #include "platform/tty.h"
+#include "platform/watchdog.h"
 #include "prof/prof.h"
 #include "term/screen.h"
 
@@ -22,6 +30,17 @@
 
 // The most text that is taken from standard input.
 #define STDIN_TEXT_MAX MB(256)
+// How often the files no watch covers are looked at while the terminal has
+// not reported focus (it may not support it, which cannot be told in
+// advance), and all of them while a file was seen being written. Once a
+// focus report has come, the timer does nothing but wait for a file to
+// settle.
+#define DISK_POLL_MS 2000
+// How long the main loop may go without turning before the watchdog says
+// so in the log.
+#define WATCHDOG_STALL_MS 5000
+// How long after the loop starts the work put off from start-up is done.
+#define DEFERRED_WORK_MS 100
 
 // The whole program hangs off this one struct.
 typedef struct App {
@@ -38,7 +57,22 @@ typedef struct App {
     TtyInput *input;
     InputParser parser;
     LoopTimer *escape_timer;
+    LoopTimer *disk_timer; // looks at unwatched files while the terminal does not report focus
+    LoopTimer *deferred_timer; // the work put off until start-up is over
     u64 last_input_ms;
+    // Ending well, from the first frame on: a request to end from outside,
+    // a failed assertion (the recovery files, beside each file or in
+    // `recovery_dir` for a buffer with none), a loop that stops turning.
+    ShutdownWatch *shutdown;
+    Recovery recovery;
+    Str recovery_dir;
+    Watchdog *watchdog;
+
+    // The files named on the command line: the next to open, and those that
+    // could not be, the first of them with its reason.
+    int next_file;
+    int open_failures;
+    Err first_open_failure;
 
     Screen screen;
     ColorLevel detected_colors; // what the environment says; `true-color` overrides it
@@ -61,8 +95,14 @@ static void print_help(void) {
          "\n"
          "  -h, --help          show this help\n"
          "  -V, --version       show the version\n"
-         "  -c, --config FILE   use FILE as the configuration instead of the usual one\n"
+         "  -c, --config FILE   use FILE as the configuration instead of the usual one;\n"
+         "                      themes are still read from the usual configuration\n"
+         "                      directory's themes/ and the runtime directories'\n"
+         "      --log FILE      log to FILE instead of celix.log in the log directory\n"
+         "  -v, --verbose       log more: -v what is done, -vv details for debugging\n"
          "      --health        report on optional tools and on the configuration file\n"
+         "      --settings      print the settings reference, in Markdown\n"
+         "      --keys          print the default keys reference, in Markdown\n"
          "      --startup-time  print a startup timing trace to stderr on exit\n"
          "\n"
          "  --grammar fetch [language...]    get the source of grammars (needs git)\n"
@@ -72,9 +112,10 @@ static void print_help(void) {
          "                      With no language named: every one in languages.toml.");
 }
 
-// The configuration half of --health: where the file is, and everything
-// that is wrong with it.
-static void print_config_report(const ConfigReport *report) {
+// The configuration half of --health: where the file is, the theme it
+// chose, and everything that is wrong with them; a problem in a theme file
+// with the file's path.
+static void print_config_report(const ConfigReport *report, Str theme) {
     isize i;
     printf("configuration\n");
     if (report->path.len == 0) {
@@ -82,16 +123,22 @@ static void print_config_report(const ConfigReport *report) {
         return;
     }
     printf("  file     %.*s\n", (int)report->path.len, (const char *)report->path.ptr);
+    if (report->workspace.len > 0) {
+        printf("  workspace %.*s\n", (int)report->workspace.len,
+               (const char *)report->workspace.ptr);
+    }
     if (!report->found) {
         printf("  not present; using the defaults\n");
         return;
     }
+    printf("  theme    %.*s\n", (int)theme.len, (const char *)theme.ptr);
     if (report->total == 0) {
         printf("  ok\n");
         return;
     }
     for (i = 0; i < report->len; i++) {
         const ConfigProblem *p = &report->items[i];
+        if (p->file.len > 0) printf("  %.*s\n  ", (int)p->file.len, (const char *)p->file.ptr);
         if (p->line > 0) {
             printf("  line %-4d %.*s\n", (int)p->line, (int)p->text.len, (const char *)p->text.ptr);
         } else {
@@ -177,6 +224,11 @@ static void print_syntax_report(App *app) {
             printf("  compiler MISSING  grammars cannot be built until a C compiler is installed\n"
                    "           (docs/INSTALL.md says how; git is needed too, see above)\n");
         }
+        if (grammar_install_find_cxx_compiler(&app->scratch, &compiler)) {
+            printf("  c++      %.*s\n", (int)compiler.len, (const char *)compiler.ptr);
+        } else {
+            printf("  c++      none  only a few grammars have a part in C++ (docs/INSTALL.md)\n");
+        }
     }
 }
 
@@ -189,27 +241,52 @@ static void print_server_report(App *app) {
     printf("language servers\n");
     for (i = 0; i < languages->count; i++) {
         Language *language = &languages->items[i];
-        ArenaMark mark = arena_mark(&app->scratch);
-        Str path, command;
-        Status st;
-        if (language->server_count == 0) continue;
-        named++;
-        st = str_join(&app->scratch, language->server, language->server_count, S(" "), &command);
-        if (st != CX_OK) printf("  %-12s command line: out of memory\n", language->name);
-        if (os_find_command(&app->scratch, language->server[0], &path) == CX_OK) {
-            printf("  %-12s %-36.*s %.*s\n", language->name, (int)command.len,
-                   (const char *)command.ptr, (int)path.len, (const char *)path.ptr);
-            found++;
-        } else {
-            printf("  %-12s %-36.*s not installed\n", language->name, (int)command.len,
-                   (const char *)command.ptr);
+        isize k;
+        for (k = 0; k < language->server_count; k++) {
+            const LanguageCommand *server = &language->servers[k];
+            ArenaMark mark = arena_mark(&app->scratch);
+            Str path, command;
+            Status st;
+            named++;
+            st = str_join(&app->scratch, server->args, server->count, S(" "), &command);
+            if (st != CX_OK) printf("  %-12s command line: out of memory\n", language->name);
+            if (os_find_command(&app->scratch, server->args[0], &path) == CX_OK) {
+                printf("  %-12s %-36.*s %.*s\n", language->name, (int)command.len,
+                       (const char *)command.ptr, (int)path.len, (const char *)path.ptr);
+                found++;
+            } else {
+                printf("  %-12s %-36.*s not installed\n", language->name, (int)command.len,
+                       (const char *)command.ptr);
+            }
+            arena_rewind(mark);
         }
-        arena_rewind(mark);
     }
     if (named == 0) {
         printf("  none is named in languages.toml\n");
     } else if (found < named) {
         printf("  (a server is used once it is installed and on PATH: docs/INSTALL.md)\n");
+    }
+}
+
+// The memory of --health: the most each of the main arenas held at once in
+// this run, which loaded the configuration and every grammar, against what
+// it reserves; for tuning the reservations.
+static void print_memory_report(const App *app) {
+    const Editor *ed = &app->editor;
+    const struct {
+        const char *name;
+        const Arena *arena;
+    } arenas[] = {
+        {"session", &app->perm},       {"scratch", &app->scratch},
+        {"text", &ed->rope_arena},     {"config", &ed->config_arena},
+        {"prompt", &ed->prompt_arena}, {"languages", &ed->languages.arena},
+    };
+    usize i;
+    printf("memory (the most each arena held in this check)\n");
+    for (i = 0; i < ARRAY_COUNT(arenas); i++) {
+        printf("  %-10s %10.1f KiB of %6llu MiB reserved\n", arenas[i].name,
+               (double)arenas[i].arena->peak / 1024.0,
+               (unsigned long long)(arenas[i].arena->reserved >> 20));
     }
 }
 
@@ -224,6 +301,9 @@ static Status draw(App *app) {
     ViewCursor cursor = {0, 0, false};
     Status st = CX_OK;
     PROF_ZONE("draw");
+    // The loop is made after the first frames: from then on what the log
+    // keeps goes to its file, before the frame that may say it could not.
+    if (app->loop) editor_log_flush(&app->editor);
     // What the editor asked of the terminal itself (a yank, by OSC 52)
     // goes out before the frame.
     if (app->editor.terminal_out.len > 0) {
@@ -279,17 +359,37 @@ static Status fit_to_terminal(App *app) {
 // ---------------------------------------------------------------------------
 
 // Acts on one event. Returns whether it went to the editor, and so may have
-// changed what is to be shown. The terminal's answers to the queries sent
-// after the first frame go to the screen: they change how frames are sent,
-// not what is in them.
+// changed what is to be shown. The terminal's answers to the queries go to
+// the screen: they change how frames are sent, not what is in them. Two
+// reach the editor as well: a light or dark background chooses the theme
+// (editor_set_terminal_light), and the device attributes, which come last,
+// show that the terminal has no kitty keyboard protocol if no report of its
+// flags came before them: the user's bindings of keys it cannot tell apart
+// are then reported (config_report_legacy_keys). A reply after which the
+// editor has said something (a message) counts as a change too.
 static bool handle_event(App *app, const InputEvent *e) {
     switch (e->kind) {
     case INPUT_KEY: editor_handle_key(&app->editor, e->key); return true;
     case INPUT_PASTE: editor_paste_piece(&app->editor, e->text, e->paste_end); return true;
-    case INPUT_MOUSE: editor_handle_mouse(&app->editor, e); return true;
-    case INPUT_REPLY: fail(app, screen_take_reply(&app->screen, e)); return false;
+    case INPUT_MOUSE: return editor_handle_mouse(&app->editor, e);
+    case INPUT_REPLY: {
+        const TermCaps *caps = &app->screen.caps;
+        isize said = app->editor.messages_said;
+        bool changed = false;
+        fail(app, screen_take_reply(&app->screen, e));
+        if (e->reply_final == ']' && color_is_rgb(caps->reported_background)) {
+            changed = editor_set_terminal_light(&app->editor,
+                                                color_is_light(caps->reported_background));
+        }
+        if (e->reply_final == 'c' && !caps->kitty_keyboard && !app->editor.legacy_keys) {
+            fail(app, config_report_legacy_keys(&app->editor));
+        }
+        return changed || app->editor.messages_said != said;
+    }
     case INPUT_FOCUS_IN:
-    case INPUT_FOCUS_OUT:
+        editor_focus_gained(&app->editor);
+        return true;
+    case INPUT_FOCUS_OUT: return auto_save_focus_lost(&app->editor);
     case INPUT_UNKNOWN: return false; // not acted on yet
     }
     return false;
@@ -329,6 +429,12 @@ static void after_input(App *app, bool changed) {
         app->editor.suspend = false;
         fail(app, suspend_session(app));
         if (app->failure != CX_OK) return;
+    }
+    if (app->editor.redraw) {
+        app->editor.redraw = false;
+        fail(app, fit_to_terminal(app));
+        if (app->failure != CX_OK) return;
+        changed = true;
     }
     if (changed) fail(app, draw(app));
 }
@@ -389,11 +495,53 @@ static void on_input(void *user, Str bytes) {
     PROF_ZONE_END();
 }
 
+static void on_disk_timer(void *user) {
+    App *app = user;
+    app->editor.now_ms = (i64)loop_now_ms(app->loop);
+    if (disk_watch_poll(&app->editor)) after_input(app, true);
+}
+
+// What start-up put off, so that the first frames did not wait for it: the
+// probe of external tools, which global search would otherwise make on its
+// first use. Nothing is lost if it fails; the search probes again.
+static void on_deferred_work(void *user) {
+    App *app = user;
+    Status st;
+    loop_timer_cancel(app->deferred_timer);
+    app->deferred_timer = NULL;
+    st = editor_probe_health(&app->editor);
+    if (st != CX_OK) log_write(&app->editor.log, LOG_WARN, "tools not probed: %s", status_name(st));
+}
+
 static void on_resize(void *user) {
     App *app = user;
     Status st = fit_to_terminal(app);
     if (st == CX_OK) st = draw(app);
     fail(app, st);
+}
+
+// Something outside asked the editor to end (platform/shutdown.h): there is
+// no one to ask about unsaved changes, so they go to recovery files, and the
+// session ends as :quit! would, with the exit status a shell gives a program
+// the signal ended.
+static void on_shutdown(void *user, i32 signal, const char *name) {
+    App *app = user;
+    isize written = 0;
+    // A failure is in the log already, and nothing more can be done for it.
+    Status st = recovery_write_all(&app->editor, app->recovery_dir, &written);
+    (void)st;
+    log_write(&app->editor.log, LOG_WARN, "ended by %s; %lld recovery files written", name,
+              (long long)written);
+    app->editor.exit_code = 128 + signal;
+    app->editor.quit = true;
+    loop_stop(app->loop);
+}
+
+// The terminal's input ended without a signal saying so (the other end of a
+// pseudo-terminal closed, standard input was shut): the session ends as a
+// hangup would end it.
+static void on_input_end(void *user) {
+    on_shutdown(user, 1, "the end of terminal input");
 }
 
 // ---------------------------------------------------------------------------
@@ -409,10 +557,77 @@ static TermCaps detect_caps(App *app) {
     return term_caps_from_environment(colorterm, term, wt.len > 0);
 }
 
+// Opens the files named on the command line, from `next_file` on. One that
+// does not open does not stop the others; the message line says why the
+// first did not, and how many more did not. With a split asked for, each file
+// but the first (and that too, after piped text) opens in a new window, or
+// where the last one opened when there is no room for another; a window whose
+// file does not open closes again. Without one, only the first buffer is
+// shown: before the first frame (`first_frame`) the files stop opening once
+// it is there, and the rest are opened after the frame. Each is shown as it
+// opens; the first is the one to start on.
+static Status open_files(App *app, bool have_piped_text, bool first_frame) {
+    Window *first = app->editor.window;
+    bool shown = have_piped_text, opened_any = false;
+    int failures_before = app->open_failures;
+    Status st;
+
+    for (; app->next_file < app->opt.file_count; app->next_file++) {
+        int i = app->next_file;
+        Str name = str_from_cstr(app->opt.files[i]);
+        Str file = name;
+        i32 line = i == 0 ? app->opt.line : 0, column = 0;
+        Err failure = {0};
+        Window *made = NULL;
+        if (first_frame && shown && app->opt.split == ARGS_SPLIT_NONE) break;
+        opened_any = true;
+        if (app->opt.split != ARGS_SPLIT_NONE && (i > 0 || have_piped_text)) {
+            Window *before = app->editor.window;
+            TRY(editor_split(&app->editor, app->opt.split == ARGS_SPLIT_VERTICAL));
+            if (app->editor.window != before) made = app->editor.window;
+        }
+        {
+            Str stripped;
+            i32 at_line, at_column;
+            FileStat found;
+            if (args_split_position(name, &stripped, &at_line, &at_column) &&
+                file_stat(&app->scratch, name, &found) != CX_OK) {
+                file = stripped;
+                line = at_line;
+                column = at_column;
+            }
+        }
+        st = line > 0 ? editor_open_at(&app->editor, file, line, column, &failure)
+                      : editor_open(&app->editor, file, &failure);
+        if (st == CX_OK) {
+            shown = true;
+            continue;
+        }
+        if (made) TRY(editor_close_window(&app->editor, made));
+        if (failure.msg[0] == 0) {
+            st = ERR(&failure, st, "cannot open '%s': %s", app->opt.files[i], status_name(st));
+        }
+        if (app->open_failures++ == 0) app->first_open_failure = failure;
+    }
+    if (app->open_failures == 1 && failures_before == 0) {
+        editor_message(&app->editor, true, "%s", app->first_open_failure.msg);
+    } else if (app->open_failures > failures_before) {
+        editor_message(&app->editor, true, "%s (and %d more could not be opened)",
+                       app->first_open_failure.msg, app->open_failures - 1);
+    }
+    if (!opened_any) return CX_OK;
+    if (app->editor.layout.window_count > 1) {
+        TRY(editor_focus_window(&app->editor, first));
+    } else if (app->editor.buffer_count > 1) {
+        TRY(editor_show_buffer(&app->editor, app->editor.buffers[0]));
+    }
+    return CX_OK;
+}
+
 // Everything up to the first frame. Nothing here may use the event loop:
 // it is still being set up on another thread (see README, Performance).
 static Status start_editor(App *app, Err *err) {
-    const TermModes modes = {false, false, true}; // mouse is decided by the configuration
+    const TermModes modes = {false, true, true}; // mouse is decided by the configuration
     Arena piped = {0};
     Str piped_text = {0};
     bool have_piped_text = false;
@@ -452,9 +667,22 @@ static Status start_editor(App *app, Err *err) {
     app->screen_ready = true;
     TRY(editor_init(&app->editor, &app->perm, &app->scratch, err));
     app->editor_ready = true;
+    app->editor.log.level = app->opt.verbose >= 2   ? LOG_DEBUG
+                            : app->opt.verbose == 1 ? LOG_INFO
+                                                    : LOG_WARN;
+    // Made full now, so that a :cd later does not move it. Where the working
+    // directory cannot be read, it stays as given, which comes to the same.
+    if (app->opt.log.len > 0 &&
+        os_full_path(&app->perm, app->opt.log, &app->editor.log_path) != CX_OK) {
+        app->editor.log_path = app->opt.log;
+    }
+    log_write(&app->editor.log, LOG_INFO, "celix %s started", CELIX_VERSION);
     app->editor.use_system_clipboard = true;
     app->editor.terminal_clipboard = have_terminal;
     app->editor.use_language_servers = true;
+    if (recent_files_keep(&app->editor) != CX_OK) {
+        log_write(&app->editor.log, LOG_WARN, "the recent files are not kept: no data directory");
+    }
     prof_mark("editor ready");
     TRY(editor_load_config(&app->editor, app->opt.config, err));
     prof_mark("configuration loaded");
@@ -469,57 +697,7 @@ static Status start_editor(App *app, Err *err) {
     // the terminal's size, not the default.
     st = fit_to_terminal(app);
     if (st != CX_OK) return ERR(err, st, "cannot set up the screen");
-    {
-        // One that does not open does not stop the others; the first
-        // failure is what the first frame shows. With a split asked for,
-        // each file but the first (and that too, after piped text) opens in
-        // a new window, or where the last one opened when there is no room
-        // for another; a window whose file does not open closes again.
-        Window *first = app->editor.window;
-        Err first_failure = {0};
-        int failures = 0, i;
-        for (i = 0; i < app->opt.file_count; i++) {
-            Str name = str_from_cstr(app->opt.files[i]);
-            Str file = name;
-            i32 line = i == 0 ? app->opt.line : 0, column = 0;
-            Err failure = {0};
-            Window *made = NULL;
-            if (app->opt.split != ARGS_SPLIT_NONE && (i > 0 || have_piped_text)) {
-                Window *before = app->editor.window;
-                TRY(editor_split(&app->editor, app->opt.split == ARGS_SPLIT_VERTICAL));
-                if (app->editor.window != before) made = app->editor.window;
-            }
-            if (!file_exists(&app->scratch, name) && !dir_exists(&app->scratch, name)) {
-                Str stripped;
-                i32 at_line, at_column;
-                if (args_split_position(name, &stripped, &at_line, &at_column)) {
-                    file = stripped;
-                    line = at_line;
-                    column = at_column;
-                }
-            }
-            st = line > 0 ? editor_open_at(&app->editor, file, line, column, &failure)
-                          : editor_open(&app->editor, file, &failure);
-            if (st == CX_OK) continue;
-            if (made) TRY(editor_close_window(&app->editor, made));
-            if (failure.msg[0] == 0) {
-                st = ERR(&failure, st, "cannot open '%s': %s", app->opt.files[i], status_name(st));
-            }
-            if (failures++ == 0) first_failure = failure;
-        }
-        if (failures == 1) {
-            editor_message(&app->editor, true, "%s", first_failure.msg);
-        } else if (failures > 1) {
-            editor_message(&app->editor, true, "%s (and %d more could not be opened)",
-                           first_failure.msg, failures - 1);
-        }
-        // Each was shown as it opened; the first is the one to start on.
-        if (app->editor.layout.window_count > 1) {
-            TRY(editor_focus_window(&app->editor, first));
-        } else if (app->editor.buffer_count > 1) {
-            TRY(editor_show_buffer(&app->editor, app->editor.buffers[0]));
-        }
-    }
+    TRY(open_files(app, have_piped_text, true));
     prof_mark("file loaded");
 
     st = screen_enter(&app->screen);
@@ -533,8 +711,10 @@ static Status start_editor(App *app, Err *err) {
 static Status run_editor(App *app, Err *err) {
     Status st;
     // Colour comes with the second frame: it takes a grammar loaded and
-    // the text parsed, which the first frame does not wait for.
+    // the text parsed, which the first frame does not wait for. So do the
+    // files named on the command line that the first frame did not show.
     st = editor_find_runtime(&app->editor);
+    if (st == CX_OK) st = open_files(app, false, false);
     if (st == CX_OK) st = draw(app);
     if (st != CX_OK) return ERR(err, st, "cannot draw");
     prof_mark("frame with syntax");
@@ -543,26 +723,61 @@ static Status run_editor(App *app, Err *err) {
     prof_mark("loop warm-up finished");
     TRY(loop_create(&app->perm, &app->loop, err));
     editor_attach_loop(&app->editor, app->loop, on_editor_wake, app);
+    TRY(vcs_refresh_branch(&app->editor));
     input_parser_init(&app->parser);
-    TRY(tty_input_start(app->loop, &app->perm, on_input, on_resize, app, &app->input, err));
+    TRY(tty_input_start(app->loop, &app->perm, on_input, on_resize, on_input_end, app, &app->input,
+                        err));
     prof_mark("reading input");
+    TRY(loop_timer_start(app->loop, DISK_POLL_MS, DISK_POLL_MS, on_disk_timer, app,
+                         &app->disk_timer, err));
+    TRY(loop_timer_start(app->loop, DEFERRED_WORK_MS, 0, on_deferred_work, app,
+                         &app->deferred_timer, err));
     // With the frames up and input being read, ask what the terminal can
     // do. Its answers come in as input, whenever they come.
     st = screen_query(&app->screen);
     if (st != CX_OK) return ERR(err, st, "cannot ask the terminal what it can do");
+
+    // Ending well. Each is a safeguard the session can do without: one that
+    // cannot be set up is logged, and the session goes on.
+    {
+        Err problem = {0};
+        Str log_path = {0};
+        if (editor_log_path(&app->editor, &log_path) == CX_OK) {
+            app->recovery_dir = path_dir(log_path);
+            st = crash_set_log(&app->perm, log_path);
+            if (st != CX_OK) {
+                log_write(&app->editor.log, LOG_WARN, "a crash will not be logged: %s",
+                          status_name(st));
+            }
+        }
+        recovery_arm(&app->recovery, &app->editor, app->recovery_dir);
+        if (shutdown_watch_start(app->loop, &app->perm, on_shutdown, app, &app->shutdown,
+                                 &problem) != CX_OK) {
+            log_write(&app->editor.log, LOG_WARN, "%s", problem.msg);
+        }
+        if (log_path.len > 0 && watchdog_start(app->loop, &app->perm, log_path, WATCHDOG_STALL_MS,
+                                               &app->watchdog, &problem) != CX_OK) {
+            log_write(&app->editor.log, LOG_WARN, "%s", problem.msg);
+        }
+    }
 
     TRY(loop_run(app->loop));
     if (app->failure != CX_OK) return ERR(err, app->failure, "the session ended on an error");
     return CX_OK;
 }
 
-// Puts the terminal back, whatever state the session reached.
+// Puts the terminal back, whatever state the session reached, and writes
+// what the log has kept since the last frame.
 static void stop_editor(App *app) {
+    if (app->watchdog) watchdog_stop(app->watchdog);
+    if (app->shutdown) shutdown_watch_stop(app->shutdown);
+    recovery_disarm(&app->recovery);
     if (app->input) tty_input_stop(app->input);
     if (app->loop) {
         language_servers_quit(&app->editor);
         loop_destroy(app->loop);
     }
+    if (app->editor_ready) editor_log_flush(&app->editor);
     if (app->screen_ready) screen_leave(&app->screen);
     tty_raw_leave(&app->tty);
 }
@@ -599,7 +814,8 @@ static void grammar_run_done(void *user, Language *language, Status st, const ch
 static void grammar_run_next(GrammarRun *run) {
     while (run->next < run->count) {
         Language *language = run->todo[run->next++];
-        Status st = grammar_install_start(&run->install, run->app->loop, language, run->runtime,
+        Status st = grammar_install_start(&run->install, run->app->loop,
+                                          &run->app->editor.languages, language, run->runtime,
                                           (Str){0}, run->what, grammar_run_done, run);
         if (st == CX_OK) return; // its end, already come or still to, starts the one after
         printf("  %s: %s\n", language->name, status_name(st));
@@ -611,6 +827,7 @@ static Status run_grammar_command(App *app, Err *err) {
     static GrammarRun run; // zero-initialised, and off the stack
     Languages *languages = &app->editor.languages;
     Str verb = app->opt.grammar, parent, sources;
+    DirList fetched = {0};
     isize i;
     Status st;
 
@@ -653,18 +870,28 @@ static Status run_grammar_command(App *app, Err *err) {
         if (!language) return ERR(err, CX_ERR_NOT_FOUND, "celix knows no language called '%s'", name);
         run.todo[run.count++] = language;
     }
+    if (app->opt.file_count == 0 && !(run.what & GRAMMAR_FETCH) &&
+        dir_read(&app->scratch, sources, &fetched, NULL) != CX_OK) {
+        fetched = (DirList){0};
+    }
     for (i = 0; app->opt.file_count == 0 && i < languages->count; i++) {
         Language *language = &languages->items[i];
-        Str source_dir;
-        if (run.what & GRAMMAR_FETCH) {
-            if (!language->source[0]) continue;
+        Str name = str_from_cstr(language->name);
+        bool wanted;
+        isize e;
+        if (language->path[0] && !language->source[0]) {
+            wanted = (run.what & GRAMMAR_BUILD) != 0;
+        } else if (run.what & GRAMMAR_FETCH) {
+            wanted = language->source[0] != 0;
         } else {
-            TRY(path_join(&app->scratch, sources,
-                          str_from_cstr(language->name),
-                          &source_dir));
-            if (!dir_exists(&app->scratch, source_dir)) continue;
+            wanted = false;
+            for (e = 0; e < fetched.len && !wanted; e++) {
+                Str entry = fetched.items[e].name;
+                wanted = str_eq(entry, name) ||
+                         (str_starts_with(entry, name) && entry.ptr[name.len] == '@');
+            }
         }
-        run.todo[run.count++] = language;
+        if (wanted) run.todo[run.count++] = language;
     }
     if (run.count == 0) {
         printf("nothing to %.*s%s\n", (int)verb.len, (const char *)verb.ptr,
@@ -690,6 +917,21 @@ static Status app_run(App *app, Err *err) {
     Status st;
 
     if (app->opt.grammar.len > 0) return run_grammar_command(app, err);
+    if (app->opt.settings || app->opt.keys) {
+        // The references describe what celix starts with, so no configuration is read.
+        StrBuf text;
+        TRY(editor_init(&app->editor, &app->perm, &app->scratch, err));
+        strbuf_init(&text, &app->perm);
+        st = app->opt.settings ? config_settings_reference(&app->editor, &app->scratch, &text)
+                               : CX_OK;
+        if (st == CX_OK && app->opt.keys) st = key_reference(&app->editor, &app->scratch, &text);
+        if (st != CX_OK) return ERR(err, st, "cannot write the reference");
+        if (fwrite(text.ptr, 1, (usize)text.len, stdout) != (usize)text.len || fflush(stdout) != 0) {
+            return ERR(err, CX_ERR_IO, "cannot write to standard output");
+        }
+        editor_destroy(&app->editor);
+        return CX_OK;
+    }
     if (app->opt.health) {
         st = health_probe(&app->health, &app->perm, &app->scratch);
         if (st != CX_OK) return ERR(err, st, "health probe failed");
@@ -699,9 +941,12 @@ static Status app_run(App *app, Err *err) {
         // would, into an editor that never starts.
         TRY(editor_init(&app->editor, &app->perm, &app->scratch, err));
         TRY(editor_load_config(&app->editor, app->opt.config, err));
-        print_config_report(&app->editor.config);
+        st = config_report_legacy_keys(&app->editor);
+        if (st != CX_OK) return ERR(err, st, "cannot check the key bindings");
+        print_config_report(&app->editor.config, app->editor.theme_name);
         print_syntax_report(app);
         print_server_report(app);
+        print_memory_report(app);
         // Unlike a session, this one is torn down: it is not in a hurry,
         // and the grammars it loaded are not memory the system reclaims
         // unseen by a leak checker.
@@ -760,5 +1005,5 @@ int main(int argc, char **argv) {
     if (app.opt.startup_time) prof_startup_report(stderr);
     // Memory is deliberately not released: the OS reclaims the address
     // space faster than we can, and exit time is part of startup time.
-    return st == CX_OK ? 0 : 1;
+    return st == CX_OK ? app.editor.exit_code : 1;
 }

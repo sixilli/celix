@@ -8,12 +8,13 @@
 
 typedef ARRAY_OF(Range) RangeList;
 
-// Compiles `pattern` as the editor always does. A faulty pattern is not a
-// failure of the command: `*out_ok` is false and, if `report`, the message
-// line says what is wrong with it.
+// Compiles `pattern` as the `search-smart-case` setting says: with it, one
+// without capital letters matches any case; without, case always counts. A
+// faulty pattern is not a failure of the command: `*out_ok` is false and, if
+// `report`, the message line says what is wrong with it.
 static Status compile(Editor *ed, Str pattern, bool report, Regex *out, bool *out_ok) {
     Err err = {0};
-    Status st = regex_compile(pattern, REGEX_SMART_CASE, out, &err);
+    Status st = regex_compile(pattern, ed->search_smart_case ? REGEX_SMART_CASE : 0, out, &err);
     *out_ok = st == CX_OK;
     if (st != CX_ERR_INVALID_ARG) return st;
     if (report) editor_message(ed, true, "Invalid pattern: %s", err.msg);
@@ -27,8 +28,14 @@ static Status settle_search(Editor *ed, Status st, bool report) {
     return CX_OK;
 }
 
-static void say_no_match(Editor *ed, Str pattern) {
-    editor_message(ed, true, "No match for '%.*s'", (int)pattern.len, (const char *)pattern.ptr);
+// With `at_end` the search was one that stops at the end of the text.
+static void say_no_match(Editor *ed, Str pattern, bool at_end) {
+    if (at_end) {
+        editor_message(ed, true, "No more matches");
+    } else {
+        editor_message(ed, true, "No match for '%.*s'", (int)pattern.len,
+                       (const char *)pattern.ptr);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -36,21 +43,23 @@ static void say_no_match(Editor *ed, Str pattern) {
 // ---------------------------------------------------------------------------
 
 // The match to move to from `start`: forward, the first that begins at or
-// after it; backward, the last that ends at or before it. Failing that, the
-// search goes round the end of the text and `*out_wrapped` is set.
-static Status find_from(Regex *re, Str flat, isize start, bool forward, bool *out_found,
-                        Range *out, bool *out_wrapped) {
+// after it; backward, the last that ends at or before it. Failing that, if
+// `wrap`, the search goes round the end of the text and `*out_wrapped` is set.
+// Forward, no match begins between `start` and `first`, going round the end
+// if `first` is before `start`; callers that know of none pass `start`.
+static Status find_from(RegexScan *scan, isize start, isize first, bool forward, bool wrap,
+                        bool *out_found, Range *out, bool *out_wrapped) {
     bool found = false, before = false, after = false;
-    isize from = 0, to = 0, at = 0;
+    isize from = 0, to = 0, at = 0, len = scan->text.len;
     Range last_before = {0}, last_after = {0};
 
     *out_found = false;
     *out_wrapped = false;
     *out = range_point(0);
     if (forward) {
-        TRY(regex_find(re, flat, start, &found, &from, &to));
-        if (!found && start > 0) {
-            TRY(regex_find(re, flat, 0, &found, &from, &to));
+        if (first >= start) TRY(regex_scan_find(scan, 0, len, first, &found, &from, &to));
+        if (!found && wrap && (first < start || start > 0)) {
+            TRY(regex_scan_find(scan, 0, len, first < start ? first : 0, &found, &from, &to));
             *out_wrapped = found;
         }
         *out_found = found;
@@ -61,7 +70,7 @@ static Status find_from(Regex *re, Str flat, isize start, bool forward, bool *ou
     // matches from the top: as far as `start`, or to the very end if there
     // is nothing before `start` and the search has to go round.
     for (;;) {
-        TRY(regex_find(re, flat, at, &found, &from, &to));
+        TRY(regex_scan_find(scan, 0, len, at, &found, &from, &to));
         if (!found) break;
         if (to <= start) {
             last_before = range_new(from, to);
@@ -74,17 +83,18 @@ static Status find_from(Regex *re, Str flat, isize start, bool forward, bool *ou
         }
         at = to;
     }
-    *out_found = before || after;
-    *out_wrapped = !before && after;
+    *out_found = before || (after && wrap);
+    *out_wrapped = !before && after && wrap;
     *out = before ? last_before : last_after;
     return CX_OK;
 }
 
 // Moves the selection one match on. With `extend` the match joins the
 // selection as its new primary range; otherwise it replaces the primary.
-// With `record`, where it moved from becomes a jump.
-static Status step(Editor *ed, Regex *re, Str flat, bool forward, bool extend, bool record,
-                   bool *out_found, bool *out_wrapped) {
+// With `record`, where it moved from becomes a jump. `first`, forward only,
+// is find_from's, or -1 if nothing is known.
+static Status step(Editor *ed, RegexScan *scan, bool forward, bool extend, bool record,
+                   isize first, bool *out_found, bool *out_wrapped) {
     const Selection *sel = &ed->doc->selection;
     Range primary = selection_primary(sel);
     isize start = forward ? range_to(primary) : range_from(primary);
@@ -92,7 +102,9 @@ static Status step(Editor *ed, Regex *re, Str flat, bool forward, bool extend, b
     Range *ranges;
     isize count = sel->len, at = sel->primary;
 
-    TRY(find_from(re, flat, start, forward, out_found, &match, out_wrapped));
+    ASSERT(forward || first < 0);
+    TRY(find_from(scan, start, first < 0 ? start : first, forward, ed->search_wrap_around,
+                  out_found, &match, out_wrapped));
     if (!*out_found) return CX_OK;
     if (record) TRY(editor_record_jump(ed));
     ranges = ARENA_ARRAY(ed->scratch, Range, sel->len + 1);
@@ -119,10 +131,11 @@ Status search_remember(Editor *ed, Str pattern) {
 }
 
 Status search_next(Editor *ed, bool forward, bool extend, isize count) {
-    Str pattern = last_pattern(ed), flat;
+    Str pattern = last_pattern(ed);
     Regex re = {0};
+    RegexScan scan;
     bool ok = false, found = true, wrapped = false, any_wrapped = false;
-    Status st;
+    Status st = CX_OK;
     isize i;
 
     if (pattern.len == 0) {
@@ -132,15 +145,13 @@ Status search_next(Editor *ed, bool forward, bool extend, isize count) {
     ed->search_hidden = false;
     TRY(compile(ed, pattern, true, &re, &ok));
     if (!ok) return CX_OK;
-    // PCRE2 matches against contiguous text only, so every use of a pattern starts with this
-    // copy; see the README (Search) for what that costs and what could replace it.
-    st = rope_to_str(ed->scratch, ed->doc->text, &flat);
+    regex_scan_init(&scan, &re, ed->scratch, ed->doc->text, REGEX_SCAN_WINDOW);
     for (i = 0; st == CX_OK && found && i < count; i++) {
-        st = step(ed, &re, flat, forward, extend, true, &found, &wrapped);
+        st = step(ed, &scan, forward, extend, true, -1, &found, &wrapped);
         any_wrapped = any_wrapped || wrapped;
     }
     regex_destroy(&re);
-    if (st == CX_OK && !found) say_no_match(ed, pattern);
+    if (st == CX_OK && !found) say_no_match(ed, pattern, !ed->search_wrap_around);
     if (st == CX_OK && found && any_wrapped) editor_message(ed, false, "Wrapped around the document");
     return settle_search(ed, st, true);
 }
@@ -172,7 +183,7 @@ Status search_use_selection(Editor *ed, bool whole_words) {
         isize from = range_from(sel->items[i]), to = range_to(sel->items[i]);
         Str chosen;
         if (from == to) continue;
-        TRY(rope_slice(ed->scratch, text, from, to, &chosen));
+        TRY(rope_copy_str(ed->scratch, text, from, to, &chosen));
         if (pattern.len > 0) TRY(strbuf_append_byte(&pattern, '|'));
         if (whole_words && is_word_boundary(text, from)) TRY(strbuf_append(&pattern, S("\\b")));
         TRY(regex_escape(&pattern, chosen));
@@ -226,31 +237,28 @@ void search_shown_destroy(Editor *ed) {
 
 // Applies `kind` to one range, appending what becomes of it to `out`. The
 // pattern sees the range's text on its own: `^` and `$` match at its ends.
-static Status reshape_range(Editor *ed, Regex *re, Str flat, PromptKind kind, Range r,
+static Status reshape_range(Editor *ed, RegexScan *scan, PromptKind kind, Range r,
                             RangeList *out) {
-    isize base = range_from(r), at = 0, piece = 0, from = 0, to = 0;
-    // An empty document may have no bytes to point at.
-    Str part = {flat.ptr ? flat.ptr + base : flat.ptr, range_len(r)};
+    isize lo = range_from(r), hi = range_to(r), at = lo, piece = lo, from = 0, to = 0;
     bool found = false;
 
     if (kind == PROMPT_KEEP || kind == PROMPT_REMOVE) {
-        TRY(regex_find(re, part, 0, &found, &from, &to));
+        TRY(regex_scan_find(scan, lo, hi, lo, &found, &from, &to));
         if (found == (kind == PROMPT_KEEP)) TRY(ARRAY_PUSH(ed->scratch, out, &r));
         return CX_OK;
     }
     for (;;) {
         Range next;
-        TRY(regex_find(re, part, at, &found, &from, &to));
+        TRY(regex_scan_find(scan, lo, hi, at, &found, &from, &to));
         if (!found) break;
         // Selecting takes the match; splitting takes what lies before it.
-        next = kind == PROMPT_SELECT ? range_new(base + from, base + to)
-                                     : range_new(base + piece, base + from);
+        next = kind == PROMPT_SELECT ? range_new(from, to) : range_new(piece, from);
         if (!range_is_empty(next)) TRY(ARRAY_PUSH(ed->scratch, out, &next));
         piece = to;
         at = to;
     }
-    if (kind == PROMPT_SPLIT && piece < part.len) {
-        Range rest = range_new(base + piece, base + part.len);
+    if (kind == PROMPT_SPLIT && piece < hi) {
+        Range rest = range_new(piece, hi);
         TRY(ARRAY_PUSH(ed->scratch, out, &rest));
     }
     return CX_OK;
@@ -258,7 +266,7 @@ static Status reshape_range(Editor *ed, Regex *re, Str flat, PromptKind kind, Ra
 
 // Applies `kind` to the whole selection. `*out_changed` is false, and the
 // selection untouched, if nothing would be left.
-static Status reshape(Editor *ed, Regex *re, Str flat, PromptKind kind, bool *out_changed) {
+static Status reshape(Editor *ed, RegexScan *scan, PromptKind kind, bool *out_changed) {
     const Selection *sel = &ed->doc->selection;
     RangeList ranges = {0};
     isize i, primary = 0;
@@ -266,7 +274,7 @@ static Status reshape(Editor *ed, Regex *re, Str flat, PromptKind kind, bool *ou
     *out_changed = false;
     for (i = 0; i < sel->len; i++) {
         isize before = ranges.len;
-        TRY(reshape_range(ed, re, flat, kind, sel->items[i], &ranges));
+        TRY(reshape_range(ed, scan, kind, sel->items[i], &ranges));
         // The primary stays with what came of the old primary, if anything.
         if (i == sel->primary && ranges.len > before) primary = before;
     }
@@ -291,19 +299,24 @@ Status search_prompt_cancel(Editor *ed) {
 
 Status search_prompt_begin(Editor *ed) {
     arena_reset(&ed->prompt_arena);
+    ed->search_typed.len = 0;
     ed->prompt_view = *ed->view;
     return selection_copy(&ed->prompt_arena, &ed->doc->selection, &ed->prompt_selection);
 }
 
 // Starts again from where the line was opened and applies `pattern`.
 // `final` is the difference between accepting and previewing: only then is
-// anything reported or remembered.
+// anything reported or remembered. A forward search for a literal pattern
+// that extends the one searched for before, in the same text, starts where
+// that one's match began (`ed->search_typed`): typing a long pattern over a
+// large text does not search all of it again on each key.
 static Status apply(Editor *ed, Str pattern, bool final) {
     PromptKind kind = ed->prompt_kind;
+    SearchTyped *typed = &ed->search_typed;
     Regex re = {0};
-    Str flat;
-    bool ok = false, found = false, wrapped = false;
-    Status st;
+    RegexScan scan;
+    bool ok = false, found = false, wrapped = false, literal, extends;
+    Status st = CX_OK;
 
     TRY(search_prompt_cancel(ed));
     // Accepting an empty search repeats the last one.
@@ -316,18 +329,35 @@ static Status apply(Editor *ed, Str pattern, bool final) {
     TRY(compile(ed, pattern, final, &re, &ok));
     if (!ok) return CX_OK;
 
-    st = rope_to_str(ed->scratch, ed->doc->text, &flat);
-    if (st == CX_OK && kind_is_search(kind)) {
-        st = step(ed, &re, flat, kind == PROMPT_SEARCH, ed->prompt_return == MODE_SELECT, final,
-                  &found, &wrapped);
+    literal =
+        kind == PROMPT_SEARCH && pattern.len <= EDITOR_PROMPT_MAX && regex_is_literal(pattern);
+    extends = literal && typed->len > 0 && typed->doc == ed->doc &&
+              typed->changes == ed->doc->changes && pattern.len >= typed->len &&
+              memcmp(pattern.ptr, typed->pattern, (usize)typed->len) == 0;
+    regex_scan_init(&scan, &re, ed->scratch, ed->doc->text, REGEX_SCAN_WINDOW);
+    if (extends && typed->found_at < 0) {
+        found = false;
+    } else if (kind_is_search(kind)) {
+        st = step(ed, &scan, kind == PROMPT_SEARCH, ed->prompt_return == MODE_SELECT, final,
+                  extends ? typed->found_at : -1, &found, &wrapped);
         if (st == CX_OK && final && found && wrapped) {
             editor_message(ed, false, "Wrapped around the document");
         }
-    } else if (st == CX_OK) {
-        st = reshape(ed, &re, flat, kind, &found);
+    } else {
+        st = reshape(ed, &scan, kind, &found);
     }
     regex_destroy(&re);
-    if (st == CX_OK && final && !found) say_no_match(ed, pattern);
+    typed->len = 0;
+    if (st == CX_OK && literal) {
+        typed->doc = ed->doc;
+        typed->changes = ed->doc->changes;
+        typed->found_at = found ? range_from(selection_primary(&ed->doc->selection)) : -1;
+        typed->len = pattern.len;
+        memcpy(typed->pattern, pattern.ptr, (usize)pattern.len);
+    }
+    if (st == CX_OK && final && !found) {
+        say_no_match(ed, pattern, kind_is_search(kind) && !ed->search_wrap_around);
+    }
     st = settle_search(ed, st, final);
     // An abandoned search may have stopped part of the way through.
     if (st == CX_OK && !found) st = search_prompt_cancel(ed);

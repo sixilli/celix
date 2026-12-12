@@ -119,9 +119,59 @@ static void test_layout_swap(void) {
     CHECK(used == 5 && l.window_count == 3);
 }
 
+// Growing and shrinking a window across and down: from the siblings after it
+// first, never past a window's least, kept in proportion when the screen
+// changes size, carried by a split and by a close, and evened out again.
+static void test_layout_resize(void) {
+    static Layout l;
+    static LayoutRect rects[LAYOUT_NODES_MAX];
+    LayoutRect area = {0, 0, 81, 24};
+    i32 a = layout_init(&l), b = 0, c = 0, d = 0;
+
+    // a | b | c
+    CHECK(layout_split(&l, a, true, &b) == CX_OK && layout_split(&l, b, true, &c) == CX_OK);
+    CHECK(layout_place(&l, area, 2, rects));
+    CHECK(rect_is(rects[a], 0, 0, 27, 24) && rect_is(rects[b], 28, 0, 26, 24));
+    CHECK(layout_resize(&l, rects, b, true, 10, 2) && layout_place(&l, area, 2, rects));
+    CHECK(rect_is(rects[a], 0, 0, 27, 24) && rect_is(rects[b], 28, 0, 36, 24) &&
+          rect_is(rects[c], 65, 0, 16, 24));
+    // Past what c can give, a gives the rest; no further than a column each.
+    CHECK(layout_resize(&l, rects, b, true, 100, 2) && layout_place(&l, area, 2, rects));
+    CHECK(rect_is(rects[a], 0, 0, 1, 24) && rect_is(rects[b], 2, 0, 77, 24) &&
+          rect_is(rects[c], 80, 0, 1, 24));
+    CHECK(!layout_resize(&l, rects, b, true, 1, 2));
+    // Shrinking gives the room to the one after, or before for the last.
+    CHECK(layout_resize(&l, rects, b, true, -7, 2) && layout_place(&l, area, 2, rects));
+    CHECK(rect_is(rects[b], 2, 0, 70, 24) && rect_is(rects[c], 73, 0, 8, 24));
+    CHECK(layout_resize(&l, rects, c, true, -3, 2) && layout_place(&l, area, 2, rects));
+    CHECK(rect_is(rects[b], 2, 0, 73, 24) && rect_is(rects[c], 76, 0, 5, 24));
+    // No column to grow down in.
+    CHECK(!layout_resize(&l, rects, b, false, 1, 2));
+    // In proportion on a screen twice as wide.
+    CHECK(layout_place(&l, (LayoutRect){0, 0, 160, 24}, 2, rects));
+    CHECK(rects[a].width == 2 && rects[b].width == 146 && rects[c].width == 10);
+
+    // Down, in a column inside the row: c / d. Across, the column grows.
+    CHECK(layout_place(&l, area, 2, rects));
+    CHECK(layout_split(&l, c, false, &d) == CX_OK && layout_place(&l, area, 2, rects));
+    CHECK(rect_is(rects[c], 76, 0, 5, 12) && rect_is(rects[d], 76, 12, 5, 12));
+    CHECK(layout_resize(&l, rects, d, false, 6, 2) && layout_place(&l, area, 2, rects));
+    CHECK(rect_is(rects[c], 76, 0, 5, 6) && rect_is(rects[d], 76, 6, 5, 18));
+    CHECK(layout_resize(&l, rects, d, true, 5, 2) && layout_place(&l, area, 2, rects));
+    CHECK(rect_is(rects[d], 71, 6, 10, 18) && rects[b].width == 68);
+
+    // Closing c leaves d the column's share; evened out, all are equal again.
+    layout_close(&l, c);
+    CHECK(layout_place(&l, area, 2, rects) && rect_is(rects[d], 71, 0, 10, 24));
+    layout_even(&l);
+    CHECK(layout_place(&l, area, 2, rects));
+    CHECK(rect_is(rects[a], 0, 0, 27, 24) && rect_is(rects[d], 55, 0, 26, 24));
+}
+
 void test_layout(void) {
     test_layout_split();
     test_layout_close();
     test_layout_neighbours();
     test_layout_swap();
+    test_layout_resize();
 }

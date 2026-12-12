@@ -17,7 +17,7 @@
 extern char **environ;
 
 // A helper program and how to call it.
-#define TOOL_MAX_ARGS 3
+#define TOOL_MAX_ARGS 5
 typedef struct Tool {
     const char *exe;
     const char *needs_env; // only usable when this variable is set; NULL if always
@@ -25,41 +25,69 @@ typedef struct Tool {
     // For a "set" tool that does nothing when given no text: the arguments
     // that empty the clipboard instead. All NULL if `args` serves.
     const char *clear_args[TOOL_MAX_ARGS + 1];
+    // How long the tool may take, in milliseconds; 0 for CLIPBOARD_TIMEOUT_MS.
+    u32 timeout_ms;
 } Tool;
 
 // In order of preference. The text goes to a "set" tool on its standard
 // input and comes from a "get" tool on its standard output.
 #ifdef __APPLE__
-static const Tool SET_SYSTEM[] = {{"pbcopy", NULL, {NULL}, {NULL}}};
-static const Tool GET_SYSTEM[] = {{"pbpaste", NULL, {NULL}, {NULL}}};
+static const Tool SET_SYSTEM[] = {{"pbcopy", NULL, {NULL}, {NULL}, 0}};
+static const Tool GET_SYSTEM[] = {{"pbpaste", NULL, {NULL}, {NULL}, 0}};
 // macOS has no primary selection. An array cannot be empty, so each of
 // these holds one entry that can never be chosen.
-static const Tool SET_PRIMARY[] = {{NULL, NULL, {NULL}, {NULL}}};
-static const Tool GET_PRIMARY[] = {{NULL, NULL, {NULL}, {NULL}}};
+static const Tool SET_PRIMARY[] = {{NULL, NULL, {NULL}, {NULL}, 0}};
+static const Tool GET_PRIMARY[] = {{NULL, NULL, {NULL}, {NULL}, 0}};
 #define INSTALL_HINT "pbcopy and pbpaste are missing"
 #else
+// Under WSL (WSL_DISTRO_NAME is set) the Windows clipboard is reached last,
+// through the Windows programs that WSL runs from the PATH: win32yank.exe if
+// it is installed, else PowerShell, which starts slowly and so is given
+// longer. PowerShell is told to speak UTF-8 without a byte order mark, which
+// clip.exe cannot be. Without a display, or without the tools above, these
+// are what a copy and a paste use.
+#define WSL_ENV "WSL_DISTRO_NAME"
+#define WSL_POWERSHELL_MS 8000
 static const Tool SET_SYSTEM[] = {
-    {"wl-copy", "WAYLAND_DISPLAY", {"--type", "text/plain", NULL}, {"--clear", NULL}},
-    {"xclip", "DISPLAY", {"-selection", "clipboard", "-in", NULL}, {NULL}},
-    {"xsel", "DISPLAY", {"--clipboard", "--input", NULL}, {"--clipboard", "--clear", NULL}},
+    {"wl-copy", "WAYLAND_DISPLAY", {"--type", "text/plain", NULL}, {"--clear", NULL}, 0},
+    {"xclip", "DISPLAY", {"-selection", "clipboard", "-in", NULL}, {NULL}, 0},
+    {"xsel", "DISPLAY", {"--clipboard", "--input", NULL}, {"--clipboard", "--clear", NULL}, 0},
+    {"win32yank.exe", WSL_ENV, {"-i", NULL}, {NULL}, 0},
+    {"powershell.exe",
+     WSL_ENV,
+     {"-NoProfile", "-NonInteractive", "-Command",
+      "[Console]::InputEncoding = New-Object Text.UTF8Encoding $false; "
+      "Set-Clipboard -Value ([Console]::In.ReadToEnd())",
+      NULL},
+     {"-NoProfile", "-NonInteractive", "-Command", "Set-Clipboard -Value $null", NULL},
+     WSL_POWERSHELL_MS},
 };
 static const Tool GET_SYSTEM[] = {
-    {"wl-paste", "WAYLAND_DISPLAY", {"--no-newline", NULL}, {NULL}},
-    {"xclip", "DISPLAY", {"-selection", "clipboard", "-out", NULL}, {NULL}},
-    {"xsel", "DISPLAY", {"--clipboard", "--output", NULL}, {NULL}},
+    {"wl-paste", "WAYLAND_DISPLAY", {"--no-newline", NULL}, {NULL}, 0},
+    {"xclip", "DISPLAY", {"-selection", "clipboard", "-out", NULL}, {NULL}, 0},
+    {"xsel", "DISPLAY", {"--clipboard", "--output", NULL}, {NULL}, 0},
+    {"win32yank.exe", WSL_ENV, {"-o", "--lf", NULL}, {NULL}, 0},
+    {"powershell.exe",
+     WSL_ENV,
+     {"-NoProfile", "-NonInteractive", "-Command",
+      "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; "
+      "[Console]::Out.Write((Get-Clipboard -Raw))",
+      NULL},
+     {NULL},
+     WSL_POWERSHELL_MS},
 };
 static const Tool SET_PRIMARY[] = {
     {"wl-copy", "WAYLAND_DISPLAY", {"--primary", "--type", "text/plain", NULL},
-     {"--primary", "--clear", NULL}},
-    {"xclip", "DISPLAY", {"-selection", "primary", "-in", NULL}, {NULL}},
-    {"xsel", "DISPLAY", {"--primary", "--input", NULL}, {"--primary", "--clear", NULL}},
+     {"--primary", "--clear", NULL}, 0},
+    {"xclip", "DISPLAY", {"-selection", "primary", "-in", NULL}, {NULL}, 0},
+    {"xsel", "DISPLAY", {"--primary", "--input", NULL}, {"--primary", "--clear", NULL}, 0},
 };
 static const Tool GET_PRIMARY[] = {
-    {"wl-paste", "WAYLAND_DISPLAY", {"--primary", "--no-newline", NULL}, {NULL}},
-    {"xclip", "DISPLAY", {"-selection", "primary", "-out", NULL}, {NULL}},
-    {"xsel", "DISPLAY", {"--primary", "--output", NULL}, {NULL}},
+    {"wl-paste", "WAYLAND_DISPLAY", {"--primary", "--no-newline", NULL}, {NULL}, 0},
+    {"xclip", "DISPLAY", {"-selection", "primary", "-out", NULL}, {NULL}, 0},
+    {"xsel", "DISPLAY", {"--primary", "--output", NULL}, {NULL}, 0},
 };
-#define INSTALL_HINT "install wl-clipboard (Wayland), or xclip or xsel (X11)"
+#define INSTALL_HINT "install wl-clipboard (Wayland), or xclip or xsel (X11), or win32yank.exe (WSL)"
 #endif
 
 // The first tool of `tools` that can be used here, and where it is.
@@ -178,7 +206,8 @@ static void reap(pid_t pid, u64 deadline_ns, int *out_code) {
 // with posix_spawn, which is safe while other threads run, and waited for
 // here: a paste needs the text at once.
 static Status run(Arena *a, const Tool *tool, Str path, Str input, Str *out, int *out_code) {
-    u64 deadline_ns = clock_now_ns() + (u64)CLIPBOARD_TIMEOUT_MS * 1000000U;
+    u64 deadline_ns = clock_now_ns() + (u64)(tool->timeout_ms ? tool->timeout_ms : CLIPBOARD_TIMEOUT_MS) *
+                                           1000000U;
     int to_child[2] = {-1, -1}, from_child[2] = {-1, -1};
     // With nothing to give it, a tool that has a separate way of emptying
     // the clipboard is called that way.

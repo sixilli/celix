@@ -70,19 +70,19 @@ void test_line_edit(void) {
     // shown kept while the cursor stays in it, and all of it once it fits.
     line_edit_clear(&e);
     CHECK(line_edit_insert(&e, S("abcdefghij")) == CX_OK);
-    CHECK(line_edit_fit(&e, 4) == 3 && e.scroll == 7);
+    CHECK(line_edit_fit(&e, 4, false) == 3 && e.scroll == 7);
     line_edit_move(&e, LINE_EDIT_CLUSTER_BACK);
-    CHECK(line_edit_fit(&e, 4) == 2 && e.scroll == 7);
+    CHECK(line_edit_fit(&e, 4, false) == 2 && e.scroll == 7);
     line_edit_move(&e, LINE_EDIT_START);
-    CHECK(line_edit_fit(&e, 4) == 0 && e.scroll == 0);
+    CHECK(line_edit_fit(&e, 4, false) == 0 && e.scroll == 0);
     line_edit_move(&e, LINE_EDIT_CLUSTER_FORWARD);
-    CHECK(line_edit_fit(&e, 4) == 1 && e.scroll == 0);
+    CHECK(line_edit_fit(&e, 4, false) == 1 && e.scroll == 0);
     line_edit_move(&e, LINE_EDIT_END);
-    line_edit_fit(&e, 4);
+    line_edit_fit(&e, 4, false);
     line_edit_delete(&e, LINE_EDIT_WORD_BACK);
-    CHECK(line_edit_fit(&e, 4) == 0 && e.scroll == 0);
+    CHECK(line_edit_fit(&e, 4, false) == 0 && e.scroll == 0);
     // A wide character is never cut: the cursor after it needs three
     // columns.
     CHECK(line_edit_insert(&e, S("a\xE6\x97\xA5")) == CX_OK);
-    CHECK(line_edit_fit(&e, 3) == 2 && e.scroll == 1);
+    CHECK(line_edit_fit(&e, 3, false) == 2 && e.scroll == 1);
 }

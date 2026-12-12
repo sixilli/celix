@@ -27,6 +27,12 @@ void test_scope(void) {
     CHECK(scope_from_name(S("method")) == SCOPE_FUNCTION);
     CHECK(scope_from_name(S("method.call")) == SCOPE_FUNCTION);
     CHECK(scope_from_name(S("parameter")) == SCOPE_VARIABLE_PARAMETER);
+    CHECK(scope_from_name(S("variable.member")) == SCOPE_PROPERTY);
+    CHECK(scope_from_name(S("keyword.conditional.ternary")) == SCOPE_KEYWORD);
+    CHECK(scope_from_name(S("string.regexp")) == SCOPE_STRING_SPECIAL);
+    CHECK(scope_from_name(S("character.special")) == SCOPE_STRING_SPECIAL);
+    CHECK(scope_from_name(S("tag.attribute")) == SCOPE_ATTRIBUTE);
+    CHECK(scope_from_name(S("tag.delimiter")) == SCOPE_PUNCTUATION);
     // Nothing known in it at all.
     CHECK(scope_from_name(S("embedded")) == SCOPE_NONE);
     CHECK(scope_from_name(S("none.keyword")) == SCOPE_NONE);

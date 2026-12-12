@@ -127,6 +127,56 @@ static void test_search_preview(void) {
     fixture_end(&f);
 }
 
+// A literal pattern typed a key at a time finds what it would find typed at
+// once, though each key's search starts where the shorter pattern's match
+// began: forward, round the end, after nothing was found, and after the
+// text changed under the line.
+static void test_search_typed_on(void) {
+    static Fixture f; // too big for the stack
+    //                     0         1
+    //                     0123456789012345678 9
+    if (!start_with(&f, "foo fob foa\nfob foo\n")) return;
+    press(&f, "/");
+    type(&f, "f");
+    CHECK(sel_is(&f, "4-5"));
+    type(&f, "oa");
+    CHECK(sel_is(&f, "8-11"));
+    press(&f, "backspace");
+    type(&f, "o");
+    CHECK(sel_is(&f, "16-19"));
+    press(&f, "esc");
+
+    // From inside the last "foo" every match is round the end.
+    cursor_at(&f, 17);
+    press(&f, "/");
+    type(&f, "fo");
+    CHECK(sel_is(&f, "0-2"));
+    type(&f, "b");
+    CHECK(sel_is(&f, "4-7"));
+    type(&f, "x");
+    CHECK(sel_is(&f, "17-18"));
+    type(&f, "y");
+    CHECK(sel_is(&f, "17-18"));
+    press(&f, "esc");
+
+    // Text that comes in between keys is searched.
+    cursor_at(&f, 0);
+    press(&f, "/");
+    type(&f, "fob");
+    CHECK(sel_is(&f, "4-7"));
+    {
+        Transaction t = {{0}, {0}};
+        TextEdit e = {2, 2, S("fobz")};
+        CHECK(changeset_from_edits(f.ed.scratch, f.ed.doc->text.len, &e, 1, &t.changes) == CX_OK);
+        CHECK(document_apply(f.ed.doc, &t) == CX_OK);
+    }
+    type(&f, "z");
+    CHECK(sel_is(&f, "2-6"));
+    press(&f, "enter");
+    CHECK(f.ed.mode == MODE_NORMAL && sel_is(&f, "2-6"));
+    fixture_end(&f);
+}
+
 static void test_search_extend(void) {
     static Fixture f; // too big for the stack
     if (!start_with(&f, SAMPLE)) return;
@@ -251,7 +301,7 @@ static void test_keep_and_remove(void) {
     press(&f, "enter");
     CHECK(sel_is(&f, "0-3* 4-7 8-13"));
 
-    press(&f, "K");
+    press(&f, "A-k");
     CHECK(f.ed.prompt_kind == PROMPT_KEEP);
     type(&f, "t");
     CHECK(sel_is(&f, "4-7* 8-13")); // shown while typing
@@ -270,7 +320,7 @@ static void test_keep_and_remove(void) {
     type(&f, "two");
     press(&f, "enter");
     CHECK(sel_is(&f, "4-7") && message_text(&f, "No match"));
-    press(&f, "K");
+    press(&f, "A-k");
     type(&f, "zzz");
     press(&f, "enter");
     CHECK(sel_is(&f, "4-7"));
@@ -317,9 +367,63 @@ static void test_search_limits(void) {
     fixture_end(&f);
 }
 
+// `search-smart-case` and `search-wrap-around`, which `/ ? n N *` and the
+// selection prompts that search share.
+static void test_search_settings(void) {
+    static Fixture f; // too big for the stack
+    if (!start_with(&f, SAMPLE)) return;
+
+    // On by default: "bar" finds "Bar" too, and goes round the end.
+    press(&f, "g g /");
+    type(&f, "bar");
+    press(&f, "enter n");
+    CHECK(sel_is(&f, "12-15"));
+    press(&f, "n");
+    CHECK(sel_is(&f, "4-7") && message_text(&f, "Wrapped"));
+
+    // Without smart case, case always counts, in the highlight too.
+    command(&f, "set search-smart-case false");
+    press(&f, "n");
+    CHECK(sel_is(&f, "4-7") && message_text(&f, "Wrapped")); // the only "bar"
+    press(&f, "g g s");
+    type(&f, "BAR");
+    press(&f, "enter");
+    CHECK(f.ed.message_is_error && message_text(&f, "No match"));
+    press(&f, "% s");
+    type(&f, "bar");
+    press(&f, "enter");
+    CHECK(f.ed.doc->selection.len == 1 && sel_is(&f, "4-7"));
+    command(&f, "toggle search-smart-case");
+    CHECK(f.ed.search_smart_case);
+    press(&f, "% s");
+    type(&f, "bar");
+    press(&f, "enter");
+    CHECK(f.ed.doc->selection.len == 2);
+
+    // Without wrap-around, the last match is the end of the search.
+    command(&f, "set search-wrap-around false");
+    press(&f, "g g /");
+    type(&f, "foo");
+    press(&f, "enter n");
+    CHECK(sel_is(&f, "16-19"));
+    press(&f, "n");
+    CHECK(sel_is(&f, "16-19") && f.ed.message_is_error && message_text(&f, "No more matches"));
+    press(&f, "N N");
+    CHECK(sel_is(&f, "0-3") && f.ed.message[0] == 0);
+    press(&f, "N");
+    CHECK(sel_is(&f, "0-3") && message_text(&f, "No more matches"));
+    press(&f, "? enter");
+    CHECK(sel_is(&f, "0-3") && message_text(&f, "No more matches"));
+    press(&f, "/ enter");
+    CHECK(sel_is(&f, "8-11") && f.ed.message[0] == 0);
+    fixture_end(&f);
+}
+
 void test_search(void) {
+    test_search_settings();
     test_search_next_and_prev();
     test_search_preview();
+    test_search_typed_on();
     test_search_extend();
     test_search_selection();
     test_select_and_split();

@@ -17,10 +17,16 @@
 #include "editor/command.h"
 #include "editor/config.h"
 #include "editor/cursor.h"
+#include "editor/disk_watch.h"
+#include "editor/file_style.h"
 #include "editor/info_box.h"
+#include "editor/recovery.h"
 #include "editor/search.h"
+#include "editor/workspace.h"
 #include "platform/file.h"
 #include "platform/os.h"
+#include "port/clock.h"
+#include "port/std_dir.h"
 
 const char *mode_name(Mode mode) {
     switch (mode) {
@@ -36,7 +42,9 @@ const char *mode_name(Mode mode) {
 
 #define ELLIPSIS "\xE2\x80\xA6"
 
-static void say(Editor *ed, MessageLevel level, const char *fmt, va_list ap) {
+// Keeps a message in `messages`, as editor_message says, and returns it; NULL
+// for one that comes to nothing.
+static const EditorMessage *keep(Editor *ed, MessageLevel level, const char *fmt, va_list ap) {
     EditorMessage *kept = &ed->messages[ed->messages_said % EDITOR_MESSAGES_KEPT];
     int wanted = vsnprintf(kept->text, sizeof kept->text, fmt, ap);
     usize len, i;
@@ -51,10 +59,15 @@ static void say(Editor *ed, MessageLevel level, const char *fmt, va_list ap) {
     for (i = 0; kept->text[i]; i++) {
         if ((u8)kept->text[i] < ' ' || kept->text[i] == 0x7F) kept->text[i] = ' ';
     }
-    if (i == 0) return;
+    if (i == 0) return NULL;
     kept->level = level;
     ed->messages_said++;
-    if (ed->message[0] && level < ed->message_level) return;
+    return kept;
+}
+
+static void say(Editor *ed, MessageLevel level, const char *fmt, va_list ap) {
+    const EditorMessage *kept = keep(ed, level, fmt, ap);
+    if (!kept || (ed->message[0] && level < ed->message_level)) return;
     memcpy(ed->message, kept->text, sizeof ed->message);
     ed->message_level = level;
     ed->message_is_error = level == MESSAGE_ERROR;
@@ -72,6 +85,57 @@ void editor_message(Editor *ed, bool is_error, const char *fmt, ...) {
     va_start(ap, fmt);
     say(ed, is_error ? MESSAGE_ERROR : MESSAGE_INFO, fmt, ap);
     va_end(ap);
+}
+
+static void on_notification_due(void *user);
+
+// Sets the timer for the notification that goes first, in place of the one
+// set before. Without a timer (none can be had) they stay until put out by
+// newer ones, of which there are at most EDITOR_NOTIFICATIONS_MAX.
+static void arm_notifications(Editor *ed) {
+    u64 now = loop_now_ms(ed->loop), first = 0;
+    i32 i;
+    Status ignored;
+    if (ed->notification_timer) loop_timer_cancel(ed->notification_timer);
+    ed->notification_timer = NULL;
+    for (i = 0; i < ed->notification_count; i++) {
+        u64 until = ed->notifications[i].until_ms;
+        if (first == 0 || until < first) first = until;
+    }
+    if (first == 0) return;
+    ignored = loop_timer_start(ed->loop, first > now ? first - now : 0, 0, on_notification_due, ed,
+                               &ed->notification_timer, NULL);
+    (void)ignored;
+}
+
+static void on_notification_due(void *user) {
+    Editor *ed = user;
+    u64 now = loop_now_ms(ed->loop);
+    i32 i, kept = 0;
+    for (i = 0; i < ed->notification_count; i++) {
+        if (ed->notifications[i].until_ms > now) ed->notifications[kept++] = ed->notifications[i];
+    }
+    ed->notification_count = kept;
+    arm_notifications(ed);
+    editor_wake(ed);
+}
+
+void editor_notify(Editor *ed, MessageLevel level, const char *fmt, ...) {
+    const EditorMessage *kept;
+    va_list ap;
+    va_start(ap, fmt);
+    kept = keep(ed, level, fmt, ap);
+    va_end(ap);
+    if (!kept) return;
+    if (ed->notification_count < EDITOR_NOTIFICATIONS_MAX) ed->notification_count++;
+    memmove(&ed->notifications[1], &ed->notifications[0],
+            (usize)(ed->notification_count - 1) * sizeof ed->notifications[0]);
+    ed->notifications[0] = (EditorNotification){*kept, 0};
+    if (ed->loop) {
+        ed->notifications[0].until_ms = loop_now_ms(ed->loop) + (u64)ed->notification_timeout_ms;
+        arm_notifications(ed);
+    }
+    editor_wake(ed);
 }
 
 Status editor_refresh_cwd(Editor *ed) {
@@ -113,23 +177,56 @@ static Status bind_defaults(Editor *ed, Err *err) {
             if (st != CX_OK) return ERR(err, st, "default keymap: cannot bind '%s'", b->keys);
         }
     }
+    for (i = 0; i < default_group_count(); i++) {
+        const DefaultGroup *g = default_group_at(i);
+        for (mode = 0; mode < KEYMAP_COUNT; mode++) {
+            Status st;
+            if (!(g->modes & (1U << mode))) continue;
+            st = keymap_set_name_text(&ed->keymaps[mode], &ed->config_arena, str_from_cstr(g->keys),
+                                      str_from_cstr(g->name));
+            if (st != CX_OK) return ERR(err, st, "default keymap: cannot name '%s'", g->keys);
+        }
+    }
     return CX_OK;
 }
 
 #define DEFAULT_TAB_WIDTH 4
 #define DEFAULT_SCROLLOFF 5
+#define DEFAULT_HISTORY_SIZE_MB 1024
 #define DEFAULT_ESCAPE_DELAY_MS 25
 #define DEFAULT_LANGUAGE_SERVER_TIMEOUT_S 20
+#define DEFAULT_NOTIFICATION_TIMEOUT_MS 5000
 #define CONFIG_FILE_MAX_BYTES MB(4)
-// How long a frame spends matching a picker's list before it is drawn
-// with the list as it was and the matching carried on afterwards.
-#define PICKER_SLICE_NS 4000000U
 // How long a frame will wait for the text to be parsed. With an event
 // loop, a parse that needs longer goes on in the background, so the wait
 // is kept short; without one (tests, mostly) it is this or nothing, and
 // the document is left as plain text if it is not enough.
 #define PARSE_BUDGET_MS 50
 #define PARSE_BUDGET_ALONE_MS 500
+
+// What a highlight query's capture is drawn in, in the theme `theme`: the
+// languages' LanguageScopeFn.
+static u8 theme_scope_of(const void *theme, Str capture) {
+    return theme_scope_for(theme, capture);
+}
+
+void editor_theme_changed(Editor *ed) {
+    languages_set_scopes(&ed->languages, theme_scope_of, &ed->theme);
+    language_servers_theme_changed(ed);
+}
+
+bool editor_set_terminal_light(Editor *ed, bool light) {
+    ThemeBase base = light ? THEME_PAPER : THEME_ONE_DARK;
+    ed->terminal_light = light;
+    if (ed->theme_chosen || str_eq(ed->theme_name, str_from_cstr(theme_base_name(base)))) {
+        return false;
+    }
+    ed->theme = theme_base(base);
+    theme_finish(&ed->theme);
+    ed->theme_name = str_from_cstr(theme_base_name(base));
+    editor_theme_changed(ed);
+    return true;
+}
 
 // Everything configurable back to how the program ships.
 static Status reset_config(Editor *ed, Err *err) {
@@ -144,30 +241,69 @@ static Status reset_config(Editor *ed, Err *err) {
     ed->actions.items = NULL;
     ed->actions.len = 0;
     ed->actions.cap = 0;
+    ed->user_bindings.items = NULL;
+    ed->user_bindings.len = 0;
+    ed->user_bindings.cap = 0;
     ed->tab_width = DEFAULT_TAB_WIDTH;
+    ed->ambiguous_wide = false;
     ed->indent = 0;
     ed->auto_pairs = true;
     ed->true_color = false;
     ed->mouse = true;
     ed->escape_delay_ms = DEFAULT_ESCAPE_DELAY_MS;
     ed->scrolloff = DEFAULT_SCROLLOFF;
+    ed->history_size_mb = DEFAULT_HISTORY_SIZE_MB;
     ed->language_server_timeout_s = DEFAULT_LANGUAGE_SERVER_TIMEOUT_S;
+    ed->notification_timeout_ms = DEFAULT_NOTIFICATION_TIMEOUT_MS;
+    ed->panel.width = PANEL_WIDTH_DEFAULT;
     ed->line_numbers = VIEW_NUMBERS_ABSOLUTE;
     ed->bufferline = EDITOR_BUFFERLINE_MULTIPLE;
     ed->cursor_shapes[MODE_NORMAL] = CURSOR_BLOCK;
     ed->cursor_shapes[MODE_INSERT] = CURSOR_BAR;
     ed->cursor_shapes[MODE_SELECT] = CURSOR_BLOCK;
     ed->cursorline = false;
+    ed->cursorcolumn = false;
     ed->search_highlight = true;
+    ed->search_smart_case = true;
+    ed->search_wrap_around = true;
     ed->ruler_count = 0;
+    ed->gutters = (ViewGutters){
+        {VIEW_GUTTER_DIAGNOSTICS, VIEW_GUTTER_DIFF, VIEW_GUTTER_LINE_NUMBERS, VIEW_GUTTER_SPACER},
+        4};
+    ed->status_left = (EditorStatusList){
+        {EDITOR_STATUS_MODE, EDITOR_STATUS_RECORDING, EDITOR_STATUS_FILE_NAME,
+         EDITOR_STATUS_MODIFIED, EDITOR_STATUS_DISK_STATE, EDITOR_STATUS_BUFFER_INDEX,
+         EDITOR_STATUS_PARSING, EDITOR_STATUS_LANGUAGE_SERVER},
+        8};
+    ed->status_center = (EditorStatusList){.count = 0};
+    ed->status_right = (EditorStatusList){
+        {EDITOR_STATUS_VERSION_CONTROL, EDITOR_STATUS_PENDING_KEYS, EDITOR_STATUS_REGISTER,
+         EDITOR_STATUS_DIAGNOSTICS, EDITOR_STATUS_SELECTIONS, EDITOR_STATUS_FILE_TYPE,
+         EDITOR_STATUS_ENCODING, EDITOR_STATUS_LINE_ENDING, EDITOR_STATUS_BOM,
+         EDITOR_STATUS_POSITION},
+        10};
     ed->whitespace = VIEW_WHITESPACE_NONE;
     ed->indent_guides = false;
+    ed->rainbow_brackets = false;
     ed->soft_wrap = false;
+    ed->inlay_hints = false;
+    ed->code_lens = true;
+    ed->inline_diagnostics = 0;
     ed->format_on_save = false;
+    ed->auto_reload = true;
+    ed->insert_final_newline = false;
+    ed->trim_trailing_whitespace = false;
+    ed->editorconfig = true;
+    ed->workspace_config = false;
     ed->jump_label_alphabet = S(JUMP_LABEL_ALPHABET_DEFAULT);
     ed->file_picker.show_hidden = false;
     ed->preview.enabled = true;
+    ed->vcs_diffs.gutter = true;
     ed->theme = theme_default();
+    ed->theme_name = str_from_cstr(theme_base_name(THEME_ONE_DARK));
+    ed->theme_chosen = false;
+    if (ed->terminal_light) editor_set_terminal_light(ed, true);
+    editor_theme_changed(ed);
     which_key_stop(ed);
     ed->which_key = (WhichKey){true, 0, false, NULL, false};
     // A key sequence half typed against the old keymaps means nothing now.
@@ -195,13 +331,13 @@ static Status ensure_default_config(Editor *ed, Err *err) {
 static void report_config(Editor *ed) {
     const ConfigReport *r = &ed->config;
     if (r->total == 0) return;
-    if (r->items && r->len > 0 && r->items[0].line > 0) {
-        editor_message(ed, true, "config line %d: %.*s%s", (int)r->items[0].line,
-                       (int)r->items[0].text.len, (const char *)r->items[0].text.ptr,
-                       r->total > 1 ? " (and more: celix --health)" : "");
-    } else if (r->items && r->len > 0) {
-        editor_message(ed, true, "config: %.*s%s", (int)r->items[0].text.len,
-                       (const char *)r->items[0].text.ptr,
+    if (r->items && r->len > 0) {
+        const ConfigProblem *p = &r->items[0];
+        Str file = p->file.len > 0 ? path_base(p->file) : S("config");
+        char line[32] = "";
+        if (p->line > 0) snprintf(line, sizeof line, " line %d", (int)p->line);
+        editor_message(ed, true, "%.*s%s: %.*s%s", (int)file.len, (const char *)file.ptr, line,
+                       (int)p->text.len, (const char *)p->text.ptr,
                        r->total > 1 ? " (and more: celix --health)" : "");
     } else {
         editor_message(ed, true, "config: %d problems (celix --health lists them)", (int)r->total);
@@ -220,6 +356,24 @@ Status editor_load_config_text(Editor *ed, Str name, Str toml, Err *err) {
     if (st != CX_OK) return ERR(err, st, "cannot apply the configuration");
     report_config(ed);
     return CX_OK;
+}
+
+// Applies `.celix/config.toml` in the workspace root over what the user's
+// file set, when there is one. No such file is the ordinary case; one that
+// cannot be read is said in the message line, as the user's would be. Uses
+// the scratch arena.
+static Status load_workspace_config(Editor *ed) {
+    Err err = {0};
+    Str path, text;
+    Status st;
+    TRY(workspace_config_path(ed->scratch, ed->scratch, ed->cwd, &path));
+    st = file_read_all(ed->scratch, path, (isize)CONFIG_FILE_MAX_BYTES, &text, &err);
+    if (st == CX_ERR_NOT_FOUND) return CX_OK;
+    if (st != CX_OK) {
+        editor_message(ed, true, "%s", err.msg);
+        return CX_OK;
+    }
+    return config_apply_workspace(ed, path, text);
 }
 
 Status editor_load_config(Editor *ed, Str path, Err *err) {
@@ -261,6 +415,7 @@ Status editor_load_config(Editor *ed, Str path, Err *err) {
     ed->config.found = true;
     ed->config_is_default = false;
     st = config_apply(ed, text);
+    if (st == CX_OK && ed->workspace_config) st = load_workspace_config(ed);
     arena_rewind(mark);
     if (st != CX_OK) return ERR(err, st, "cannot apply the configuration");
     report_config(ed);
@@ -293,7 +448,15 @@ static void tape_destroy(KeyTape *t) {
 Status editor_replay_keys(Editor *ed, const Key *keys, isize len, isize count) {
     isize at, before, total, i;
     if (len <= 0 || count <= 0) return CX_OK;
-    if (!ed->replaying) tape_clear(&ed->replay);
+    if (!ed->replaying) {
+        tape_clear(&ed->replay);
+        ed->replay_depth = 0;
+    } else if (ed->replay_depth == EDITOR_REPLAY_DEPTH_MAX) {
+        editor_message(ed, true, "Macros replay each other more than %d deep: stopped",
+                       EDITOR_REPLAY_DEPTH_MAX);
+        ed->replay.len = ed->replay_at + 1;
+        return CX_OK;
+    }
     before = ed->replay.len;
     if (count > (REPLAY_KEYS_MAX - before) / len) {
         editor_message(ed, true, "Too many keys to replay");
@@ -307,6 +470,8 @@ Status editor_replay_keys(Editor *ed, const Key *keys, isize len, isize count) {
     memmove(ed->replay.items + at + total, ed->replay.items + at,
             (usize)(before - at) * sizeof(Key));
     for (i = 0; i < total; i++) ed->replay.items[at + i] = keys[i % len];
+    for (i = 0; i < ed->replay_depth; i++) ed->replay_ends[i] += total;
+    ed->replay_ends[ed->replay_depth++] = at + total;
     return CX_OK;
 }
 
@@ -320,12 +485,13 @@ static Status buffer_create(Editor *ed, Buffer **out) {
     if (ed->buffer_count == EDITOR_BUFFERS_MAX) return CX_ERR_OVERFLOW;
     b = pool_alloc_zero(&ed->buffer_pool);
     if (!b) return CX_ERR_OOM;
-    st = document_init(&b->doc, &ed->ropes, DOCUMENT_HISTORY_SIZE, ed->now_ms);
+    st = document_init(&b->doc, &ed->ropes, MB(ed->history_size_mb), ed->now_ms);
     if (st != CX_OK) {
         pool_free(&ed->buffer_pool, b);
         return st;
     }
     b->id = ++ed->next_buffer_id;
+    b->doc.inline_diagnostics = ed->inline_diagnostics;
     ed->buffers[ed->buffer_count++] = b;
     *out = b;
     return CX_OK;
@@ -338,6 +504,7 @@ static void buffer_destroy(Editor *ed, Buffer *b) {
     ASSERT(at >= 0);
     for (i = at; i + 1 < ed->buffer_count; i++) ed->buffers[i] = ed->buffers[i + 1];
     ed->buffer_count--;
+    marks_forget_buffer(&ed->marks, b->id);
     for (i = 0; i < LAYOUT_NODES_MAX; i++) {
         Window *w = ed->windows[i];
         if (!w) continue;
@@ -356,9 +523,11 @@ Status editor_init(Editor *ed, Arena *perm, Arena *scratch, Err *err) {
     ed->perm = perm;
     ed->scratch = scratch;
     ed->theme = theme_default();
+    ed->theme_name = str_from_cstr(theme_base_name(THEME_ONE_DARK));
     ed->tab_width = DEFAULT_TAB_WIDTH;
     ed->mouse = true;
     ed->scrolloff = DEFAULT_SCROLLOFF;
+    ed->history_size_mb = DEFAULT_HISTORY_SIZE_MB;
     ed->language_server_timeout_s = DEFAULT_LANGUAGE_SERVER_TIMEOUT_S;
     ed->line_numbers = VIEW_NUMBERS_ABSOLUTE;
     ed->jump_label_alphabet = S(JUMP_LABEL_ALPHABET_DEFAULT);
@@ -367,6 +536,7 @@ Status editor_init(Editor *ed, Arena *perm, Arena *scratch, Err *err) {
     ed->shell.timeout_ms = SHELL_TIMEOUT_MS;
     line_edit_init(&ed->prompt, ed->prompt_buf, EDITOR_PROMPT_MAX);
     languages_init(&ed->languages);
+    editor_theme_changed(ed);
 
     st = arena_init(&ed->rope_arena, GB(16));
     if (st == CX_OK) st = registers_init(&ed->registers);
@@ -393,6 +563,11 @@ Status editor_init(Editor *ed, Arena *perm, Arena *scratch, Err *err) {
         }
         line_history_init(&ed->prompt_history[i], bytes, EDITOR_HISTORY_BYTES);
     }
+    if (st == CX_OK) {
+        u8 *bytes = ARENA_ARRAY(perm, u8, EDITOR_LOG_BYTES);
+        if (bytes) log_init(&ed->log, bytes, (isize)EDITOR_LOG_BYTES, LOG_WARN, clock_unix_ms);
+        st = bytes ? CX_OK : CX_ERR_OOM;
+    }
     if (st != CX_OK) {
         editor_destroy(ed);
         return ERR(err, st, "cannot reserve memory for text");
@@ -413,38 +588,52 @@ Status editor_init(Editor *ed, Arena *perm, Arena *scratch, Err *err) {
     return st;
 }
 
-static void stop_picker_timer(Editor *ed) {
-    if (ed->picker_timer) loop_timer_cancel(ed->picker_timer);
-    ed->picker_timer = NULL;
-}
-
 void editor_destroy(Editor *ed) {
     isize i;
+    if (ed->notification_timer) loop_timer_cancel(ed->notification_timer);
+    ed->notification_timer = NULL;
+    auto_save_stop(ed);
+    {
+        Err err = {0};
+        if (recent_files_save(ed, &err) != CX_OK) {
+            log_write(&ed->log, LOG_WARN, "the list of recent files was not kept: %s", err.msg);
+        }
+    }
     // First, so that closing the buffers below tells no server anything.
     language_servers_destroy(ed);
     which_key_stop(ed);
     grammar_install_destroy(&ed->grammar_install);
     global_search_stop(ed);
+    vcs_destroy(ed);
     shell_destroy(ed);
     file_picker_stop(ed);
     preview_forget(ed);
-    stop_picker_timer(ed);
+    picker_stop(&ed->picker);
+    vcs_diffs_stop(&ed->vcs_diffs);
+    disk_watch_destroy(ed);
     while (ed->buffer_count > 0) buffer_destroy(ed, ed->buffers[ed->buffer_count - 1]);
     ed->buffer = NULL;
     ed->doc = NULL;
     ed->view = NULL;
-    // Parses the documents had going in the background have been told to
-    // stop; they are waited for, since what they are using is about to go.
-    while (ed->loop && (ed->languages.parses_running > 0 || file_picker_running(ed) > 0 ||
-                        preview_running(ed) > 0)) {
+    // Parses, diffs and reads the documents had going in the background have
+    // been told to stop; they are waited for, since what they are using is
+    // about to go, and so are the languages being loaded, whose ending asks
+    // for no frame now.
+    ed->wake = NULL;
+    while (ed->loop && (ed->languages.parses_running > 0 || ed->languages.loads_running > 0 ||
+                        file_picker_running(ed) > 0 ||
+                        preview_running(ed) > 0 || ed->vcs_diffs.jobs_running > 0 ||
+                        ed->file_loads.running > 0 || picker_running(&ed->picker))) {
         loop_turn(ed->loop);
     }
     file_picker_destroy(ed);
     popup_hide(ed);
     popup_hide_signature(ed);
+    popup_hide_dialog(ed);
     menu_destroy(&ed->menu);
     snippet_session_destroy(&ed->snippet);
     preview_destroy(ed);
+    explorer_destroy(&ed->explorer);
     languages_destroy(&ed->languages); // after the documents: their trees are made by grammars
     if (ed->ropes.nodes.pool.arena) rope_pool_destroy(&ed->ropes);
     arena_destroy(&ed->rope_arena);
@@ -473,6 +662,7 @@ void editor_destroy(Editor *ed) {
     ed->terminal_out = (StrBuf){0};
     ed->prompt_selection = (Selection){0};
     ed->ropes = (RopePool){0};
+    file_close(&ed->log_file);
 }
 
 // Closes the command line before another buffer or window is edited, unless
@@ -514,12 +704,15 @@ Status editor_show_buffer(Editor *ed, Buffer *b) {
     }
     w->buffer = b;
     w->view = b->view;
+    w->view.gutters = &ed->gutters;
     ed->buffer = b;
     ed->doc = &b->doc;
     ed->view = &ed->window->view;
     // Whatever was half done belonged to the other buffer.
     ed->next_key = NULL;
     ed->goals_live = false;
+    disk_watch_check_buffer(ed, b);
+    disk_watch_sync(ed);
     return CX_OK;
 }
 
@@ -602,14 +795,29 @@ static Status show_new_buffer(Editor *ed, Buffer *b, Buffer *replaced, Buffer *l
     return CX_OK;
 }
 
+// Puts `path` first in the recent files. Running out of memory there only
+// loses the entry, and is logged.
+static void note_recent_file(Editor *ed, Str path) {
+    if (recent_files_note(ed, path) != CX_OK) {
+        log_write(&ed->log, LOG_WARN, "%.*s is not in the recent files: out of memory",
+                  (int)path.len, (const char *)path.ptr);
+    }
+}
+
 Status editor_open(Editor *ed, Str path, Err *err) {
     Buffer *b = editor_buffer_for_path(ed, path);
     Buffer *replaced = ed->buffer && buffer_is_untouched(ed, ed->buffer) ? ed->buffer : NULL;
     Buffer *last_before = ed->window->last_buffer;
-    Status st;
+    FileStat disk = {0};
+    Status found, st;
 
-    if (b) return editor_show_buffer(ed, b);
-    if (dir_exists(ed->scratch, path)) {
+    if (b) {
+        TRY(editor_show_buffer(ed, b));
+        note_recent_file(ed, path);
+        return CX_OK;
+    }
+    found = file_stat(ed->scratch, path, &disk);
+    if (found == CX_OK && disk.is_dir) {
         return ERR(err, CX_ERR_IS_DIR, "'%.*s' is a directory", (int)path.len,
                    (const char *)path.ptr);
     }
@@ -619,7 +827,11 @@ Status editor_open(Editor *ed, Str path, Err *err) {
                    (int)path.len, (const char *)path.ptr, EDITOR_BUFFERS_MAX);
     }
     if (st != CX_OK) return ERR(err, st, "cannot open another buffer: %s", status_name(st));
-    st = document_load(&b->doc, ed->scratch, path, ed->now_ms, err);
+    if (found == CX_OK && disk.size >= FILE_LOAD_BACKGROUND_BYTES) {
+        st = file_load_start(ed, &b->doc, path, &disk, err);
+    } else {
+        st = document_load(&b->doc, ed->scratch, path, ed->now_ms, err);
+    }
     if (st == CX_ERR_NOT_FOUND) {
         // A new file: nothing to load, and the name is already remembered.
         Str parent = path_dir(path);
@@ -640,22 +852,48 @@ Status editor_open(Editor *ed, Str path, Err *err) {
         buffer_destroy(ed, b);
         return st;
     }
-    return show_new_buffer(ed, b, replaced, last_before);
+    if (ed->editorconfig) {
+        Err note = {0};
+        if (file_style_apply(&b->doc, ed->scratch, &note) != CX_OK) {
+            editor_message_at(ed, MESSAGE_WARNING, "%s", note.msg);
+        }
+    }
+    {
+        // A session that ended without saving left its changes beside the
+        // file (editor/recovery.h). Out of memory here only loses the notice.
+        ArenaMark mark = arena_mark(ed->scratch);
+        Str recovery = {0};
+        if (recovery_path(ed->scratch, path, &recovery) == CX_OK &&
+            file_exists(ed->scratch, recovery)) {
+            editor_message_at(ed, MESSAGE_WARNING,
+                              "Unsaved changes from an earlier session are in %.*s",
+                              (int)recovery.len, (const char *)recovery.ptr);
+        }
+        arena_rewind(mark);
+    }
+    TRY(show_new_buffer(ed, b, replaced, last_before));
+    if (found == CX_OK) note_recent_file(ed, path);
+    return CX_OK;
+}
+
+Status editor_place_cursor(Editor *ed, Document *d, isize line, isize column) {
+    Rope text = d->text;
+    isize at = rope_line_to_byte(text, num_clamp(line - 1, 0, text.newlines));
+    Range moved;
+    Selection next;
+    if (column > 1) at = text_at_column(text, at, column - 1, editor_columns(ed));
+    moved = cursor_move(text, selection_primary(&d->selection), at, false);
+    TRY(selection_from_ranges(ed->scratch, &moved, 1, 0, &next));
+    return document_set_selection(d, &next);
 }
 
 Status editor_open_at(Editor *ed, Str path, isize line, isize column, Err *err) {
-    Rope text;
-    isize at;
-    Range moved;
     Status st;
 
     TRY(editor_open(ed, path, err));
-    text = ed->doc->text;
-    at = rope_line_to_byte(text, num_clamp(line - 1, 0, text.newlines));
-    if (column > 1) at = text_at_column(text, at, column - 1, editor_tab_width(ed));
-    moved = cursor_move(text, selection_primary(&ed->doc->selection), at, false);
-    st = editor_select(ed, &moved, 1, 0);
+    st = editor_place_cursor(ed, ed->doc, line, column);
     if (st != CX_OK) return ERR(err, st, "cannot move to line %d of the file", (int)line);
+    if (ed->doc->load) file_load_goto(ed->doc->load, ed->doc, line, column);
     return CX_OK;
 }
 
@@ -729,8 +967,7 @@ Str editor_buffer_name(const Buffer *b) {
 
 bool editor_place_windows(const Editor *ed, LayoutRect rects[LAYOUT_NODES_MAX]) {
     bool status = ed->height > 2;
-    LayoutRect area = {0, editor_view_top(ed), ed->width,
-                       editor_view_height(ed) + (status ? 1 : 0)};
+    LayoutRect area = panel_place(ed, NULL);
     isize i;
     if (status && layout_place(&ed->layout, area, WINDOW_MIN_HEIGHT, rects)) return true;
     for (i = 0; i < LAYOUT_NODES_MAX; i++) rects[i] = (LayoutRect){0, 0, 0, 0};
@@ -744,6 +981,13 @@ LayoutRect editor_window_area(const Editor *ed, const Window *w) {
     r = rects[w->node];
     if (ed->height > 2 && r.height > 0) r.height--;
     return r;
+}
+
+void editor_resize_window(Editor *ed, bool across, i32 by) {
+    LayoutRect rects[LAYOUT_NODES_MAX];
+    if (editor_place_windows(ed, rects)) {
+        layout_resize(&ed->layout, rects, ed->window->node, across, by, WINDOW_MIN_HEIGHT);
+    }
 }
 
 Status editor_split(Editor *ed, bool side_by_side) {
@@ -832,6 +1076,8 @@ Status editor_focus_window(Editor *ed, Window *w) {
     // Whatever was half done belonged to the other window.
     ed->next_key = NULL;
     ed->goals_live = false;
+    disk_watch_check_buffer(ed, w->buffer);
+    disk_watch_sync(ed);
     return CX_OK;
 }
 
@@ -866,12 +1112,27 @@ Window *editor_window_by_id(Editor *ed, i32 id) {
     return NULL;
 }
 
+// Work in the background has finished (a parse, the matching of the
+// picker's list): the frame can show it now.
+static void on_background_done(void *user) {
+    editor_wake(user);
+}
+
+// Brings the picker's matches up to date with what has been typed. With an
+// event loop, a long list is matched on a worker, between whose results
+// keys are still read, so that typing is never held up by matching; the
+// frame shows the last complete list meanwhile.
+static Status match_picker(Editor *ed) {
+    return ed->loop ? picker_filter_soon(&ed->picker, ed->loop, on_background_done, ed)
+                    : picker_filter(&ed->picker);
+}
+
 Status editor_open_picker(Editor *ed, const char *empty_message) {
     if (ed->picker.count == 0 && empty_message) {
         editor_message(ed, true, "%s", empty_message);
         return CX_OK;
     }
-    TRY(picker_filter(&ed->picker));
+    TRY(match_picker(ed));
     if (ed->mode != MODE_PICKER) ed->picker_return = ed->mode;
     ed->mode = MODE_PICKER;
     ed->key_state = 0;
@@ -882,16 +1143,18 @@ Status editor_open_picker(Editor *ed, const char *empty_message) {
 void editor_close_picker(Editor *ed) {
     if (ed->mode != MODE_PICKER) return;
     global_search_stop(ed); // if that is what was filling it
+    vcs_stop(ed);           // likewise
     file_picker_stop(ed);   // likewise
     preview_forget(ed);
-    stop_picker_timer(ed);
+    picker_stop(&ed->picker);
     ed->mode = ed->picker_return;
     ed->key_state = 0;
     ed->pending_count = 0;
 }
 
 Status editor_record_jump(Editor *ed) {
-    return jumps_record(&ed->window->jumps, ed->scratch, ed->buffer->id, &ed->doc->selection);
+    return jumps_record(&ed->window->jumps, ed->scratch, ed->doc, ed->buffer->id,
+                        &ed->doc->selection);
 }
 
 Status editor_jump(Editor *ed, bool forward, isize count) {
@@ -904,8 +1167,8 @@ Status editor_jump(Editor *ed, bool forward, isize count) {
     if (forward) {
         moved = jumps_forward(&ed->window->jumps, count, &jump);
     } else {
-        TRY(jumps_backward(&ed->window->jumps, ed->scratch, ed->buffer->id, &ed->doc->selection,
-                           count, &jump, &moved));
+        TRY(jumps_backward(&ed->window->jumps, ed->scratch, ed->doc, ed->buffer->id,
+                           &ed->doc->selection, count, &jump, &moved));
     }
     if (!moved) {
         editor_message(ed, false, forward ? "No newer jump" : "No older jump");
@@ -916,14 +1179,14 @@ Status editor_jump(Editor *ed, bool forward, isize count) {
     TRY(editor_show_buffer(ed, target));
     // The text may have changed since: keep each end of the selection
     // inside it, and at the start of the character it now falls in.
-    ranges = ARENA_ARRAY(ed->scratch, Range, jump.selection.len);
+    ranges = ARENA_ARRAY(ed->scratch, Range, jump_range_count(&jump));
     if (!ranges) return CX_ERR_OOM;
-    for (i = 0; i < jump.selection.len; i++) {
-        Range r = jump.selection.items[i];
+    for (i = 0; i < jump_range_count(&jump); i++) {
+        Range r = jump_range(&jump, i);
         ranges[i] = range_new(text_cluster_start(ed->doc->text, r.anchor),
                               text_cluster_start(ed->doc->text, r.head));
     }
-    return editor_select(ed, ranges, jump.selection.len, jump.selection.primary);
+    return editor_select(ed, ranges, jump_range_count(&jump), jump.primary);
 }
 
 isize editor_modified_count(const Editor *ed) {
@@ -932,6 +1195,31 @@ isize editor_modified_count(const Editor *ed) {
         if (document_is_modified(&ed->buffers[i]->doc)) count++;
     }
     return count;
+}
+
+// Gives each buffer whose text has been changed since this last ran, other
+// than by reading its file in, the next tick of the edit clock.
+static void note_edits(Editor *ed) {
+    isize i;
+    for (i = 0; i < ed->buffer_count; i++) {
+        Buffer *b = ed->buffers[i];
+        if (b->doc.changes == b->changes_seen) continue;
+        b->changes_seen = b->doc.changes;
+        if (b->doc.changes > b->doc.loaded_changes) b->edited_at = ++ed->edit_clock;
+    }
+}
+
+Buffer *editor_last_modified_buffer(Editor *ed) {
+    Buffer *best = NULL;
+    isize i;
+    note_edits(ed);
+    for (i = 0; i < ed->buffer_count; i++) {
+        Buffer *b = ed->buffers[i];
+        if (b != ed->buffer && b->edited_at > 0 && (!best || b->edited_at > best->edited_at)) {
+            best = b;
+        }
+    }
+    return best;
 }
 
 void editor_resize(Editor *ed, i32 width, i32 height) {
@@ -951,10 +1239,11 @@ i32 editor_view_height(const Editor *ed) {
     return (ed->height > 2 ? ed->height - 2 : ed->height) - editor_view_top(ed);
 }
 
-// The unit of indentation of `d`: what its file was found to use, else its
-// language's, else the `indent` setting.
+// The unit of indentation of `d`: what its .editorconfig said, else what its
+// file was found to use, else its language's, else the `indent` setting.
 static i32 document_indent(const Editor *ed, const Document *d) {
     const Language *language = d->syntax.language;
+    if (d->style_indent_known) return d->style_indent;
     if (d->indent_known) return d->indent;
     return language && language->indent.unit_known ? language->indent.unit : ed->indent;
 }
@@ -966,11 +1255,21 @@ i32 editor_indent(const Editor *ed) {
 // editor_tab_width for `d`, shown in any window.
 static i32 document_tab_width(const Editor *ed, const Document *d) {
     const Language *language = d->syntax.language;
+    if (d->style_tab_width > 0) return d->style_tab_width;
     return language && language->indent.tab_width > 0 ? language->indent.tab_width : ed->tab_width;
 }
 
 i32 editor_tab_width(const Editor *ed) {
     return document_tab_width(ed, ed->doc);
+}
+
+// editor_columns for `d`, shown in any window.
+static TextColumns document_columns(const Editor *ed, const Document *d) {
+    return (TextColumns){document_tab_width(ed, d), ed->ambiguous_wide};
+}
+
+TextColumns editor_columns(const Editor *ed) {
+    return document_columns(ed, ed->doc);
 }
 
 // editor_indent_width for `d`, shown in any window.
@@ -981,6 +1280,26 @@ static i32 document_indent_width(const Editor *ed, const Document *d) {
 
 i32 editor_indent_width(const Editor *ed) {
     return document_indent_width(ed, ed->doc);
+}
+
+// Whether a save does what a document's .editorconfig, else its language,
+// else the editor's setting says.
+static bool save_switch(LanguageSwitch style, LanguageSwitch language, bool setting) {
+    LanguageSwitch decided = style != LANGUAGE_SWITCH_UNSET ? style : language;
+    return decided == LANGUAGE_SWITCH_UNSET ? setting : decided == LANGUAGE_SWITCH_ON;
+}
+
+Status editor_tidy_for_save(Editor *ed, Buffer *b) {
+    Document *d = &b->doc;
+    const Language *language =
+        d->language_chosen ? d->language_chosen : document_detect_language(d, &ed->languages);
+    LanguageSwitch language_final = language ? language->insert_final_newline : LANGUAGE_SWITCH_UNSET;
+    LanguageSwitch language_trim =
+        language ? language->trim_trailing_whitespace : LANGUAGE_SWITCH_UNSET;
+    bool final_newline =
+        save_switch(d->style_final_newline, language_final, ed->insert_final_newline);
+    bool trim = save_switch(d->style_trim_whitespace, language_trim, ed->trim_trailing_whitespace);
+    return document_tidy(d, ed->scratch, ed->now_ms, trim, final_newline);
 }
 
 i32 editor_buffer_indent(const Editor *ed, const Buffer *b) {
@@ -1014,9 +1333,10 @@ CursorShape editor_cursor_shape(const Editor *ed) {
 
 // Housekeeping after anything that may have changed the document or mode,
 // whether it succeeded or failed part of the way through. Reports a failure
-// in the message line unless one is already there; failing that, that the
-// undo history had to drop its older steps since the user was last told,
-// which waits for a free message line.
+// in the message line unless one is already there or a question is up (the
+// command stopped to ask it); failing that, that the undo history had to
+// drop its older steps since the user was last told, which waits for a free
+// message line.
 static void settle(Editor *ed, Status st, const char *what) {
     if (mode_has_block_cursor(ed)) {
         // Outside insert mode every range covers a character, and each
@@ -1025,7 +1345,11 @@ static void settle(Editor *ed, Status st, const char *what) {
         if (tidy == CX_OK) tidy = document_commit(ed->doc, ed->now_ms);
         if (st == CX_OK) st = tidy;
     }
-    if (st != CX_OK && ed->message[0] == 0) {
+    if (st == CX_ERR_BUSY && ed->doc->partial && ed->message[0] == 0) {
+        editor_message(ed, true, "%s: %s", what,
+                       ed->doc->load ? "the file is still being read, and cannot be changed yet"
+                                     : "only part of the file could be read; :reload it first");
+    } else if (st != CX_OK && ed->message[0] == 0 && !ed->dialog.box.shown) {
         editor_message(ed, true, "%s: %s", what, status_name(st));
     }
     if (ed->doc->history_drops != ed->buffer->history_drops_told && ed->message[0] == 0) {
@@ -1135,94 +1459,143 @@ static void prompt_changed(Editor *ed) {
     settle(ed, search_prompt_preview(ed), "search");
 }
 
-static void handle_key(Editor *ed, Key key) {
+static void handle_key(Editor *ed, Key key);
+
+// The key entries of the layers (LAYERS). Each is offered a key that no
+// layer above it took, and returns whether it took it. A layer with a keymap
+// of its own takes it only while the mode's keymap is not in the middle of a
+// sequence; of a sequence begun in the layer's keymap that comes to nothing,
+// only the last key goes on to the layers below.
+
+// Steps keymap `id` (KEYMAP_POPUP and the like) from `*state`, the layer's
+// place in it, and runs the command the key completes: true unless the key
+// is not bound there.
+static bool layer_keymap_take(Editor *ed, i32 id, i32 *state, Key key) {
+    i32 command = KEYMAP_NO_COMMAND;
+    KeymapStep step = keymap_step(&ed->keymaps[id], state, key, &command);
+    if (step == KEYMAP_MATCHED) run_command(ed, command);
+    return step != KEYMAP_UNBOUND;
+}
+
+// A question being asked takes every key.
+static bool dialog_key(Editor *ed, Key key) {
+    if (!ed->dialog.box.shown) return false;
+    layer_keymap_take(ed, KEYMAP_DIALOG, &ed->dialog.box.key_state, key);
+    return true;
+}
+
+// A command waiting for a key as its argument takes the next one.
+static bool argument_key(Editor *ed, Key key) {
+    NextKeyFn fn = ed->next_key;
+    if (!fn) return false;
+    ed->next_key = NULL;
+    ed->vertical_move = false;
+    settle(ed, fn(ed, key), "command");
+    ed->goals_live = false;
+    forget_arguments(ed);
+    return true;
+}
+
+// The text popup takes the keys of its own keymap in normal and select mode;
+// any other key puts it away and goes on. One left up when the mode changed
+// with no key (a picker opened by an answer) is put away. The signature is
+// left for whoever put it up to settle (language_servers_settle_signature).
+static bool popup_key(Editor *ed, Key key) {
+    if (!ed->popup.shown || ed->key_state != 0) return false;
+    if ((ed->mode == MODE_NORMAL || ed->mode == MODE_SELECT) &&
+        layer_keymap_take(ed, KEYMAP_POPUP, &ed->popup.key_state, key)) {
+        return true;
+    }
+    popup_hide(ed);
+    return false;
+}
+
+// The file explorer, while it has the focus, takes the keys of its keymap;
+// any other gives the focus back to the window and goes on.
+static bool explorer_key(Editor *ed, Key key) {
+    if (!explorer_focused(ed) || ed->key_state != 0) return false;
+    if (layer_keymap_take(ed, KEYMAP_EXPLORER, &ed->explorer.key_state, key)) return true;
+    ed->panel.focused = false;
+    return false;
+}
+
+// While shell commands run, the keys of their keymap stop them.
+static bool shell_key(Editor *ed, Key key) {
+    return shell_running(ed) && ed->key_state == 0 &&
+           (ed->mode == MODE_NORMAL || ed->mode == MODE_SELECT) &&
+           layer_keymap_take(ed, KEYMAP_SHELL, &ed->shell.key_state, key);
+}
+
+// A menu takes the keys of its own keymap in the mode it was shown in. A
+// menu for a word follows what any other key did (editor_handle_key), while
+// a plain list is put away first.
+static bool menu_key(Editor *ed, Key key) {
+    if (!ed->menu.shown || ed->key_state != 0 || ed->mode != (Mode)ed->menu.mode) return false;
+    if (layer_keymap_take(ed, KEYMAP_MENU, &ed->menu.key_state, key)) return true;
+    if (ed->menu.listed) menu_hide(ed);
+    return false;
+}
+
+// A snippet being filled in takes the keys of its keymap in insert mode,
+// below the menu, which keeps its keys while it is up
+// (snippet_session_follow).
+static bool snippet_key(Editor *ed, Key key) {
+    return ed->snippet.active && ed->key_state == 0 && ed->mode == MODE_INSERT &&
+           layer_keymap_take(ed, KEYMAP_SNIPPET, &ed->snippet.key_state, key);
+}
+
+// The keys of the mode, which the text takes at the bottom of the layers:
+// counts, key sequences and sticky prefixes, and, where text is typed (insert
+// mode, the command line, the picker's query), characters. Takes every key.
+static bool mode_key(Editor *ed, Key key) {
     i32 command = KEYMAP_NO_COMMAND;
     KeymapStep step;
     bool plain_char;
 
-    arena_reset(ed->scratch);
-    ed->message[0] = 0;
-    key = key_normalize(key);
-
-    // A command is waiting for this key as its argument.
-    if (ed->next_key) {
-        NextKeyFn fn = ed->next_key;
-        ed->next_key = NULL;
-        ed->vertical_move = false;
-        settle(ed, fn(ed, key), "command");
-        ed->goals_live = false;
-        forget_arguments(ed);
-        return;
-    }
-
-    // The text popup takes the keys of its own keymap; any other puts it away
-    // and goes on as usual. Of a sequence begun there that comes to nothing,
-    // only the last key goes on. One left up when the mode changed with no
-    // key (a picker opened by an answer) is put away. The signature is left
-    // for whoever put it up to settle (language_servers_settle_signature).
-    if (ed->popup.shown && ed->key_state == 0) {
-        step = ed->mode == MODE_NORMAL || ed->mode == MODE_SELECT
-                   ? keymap_step(&ed->keymaps[KEYMAP_POPUP], &ed->popup.key_state, key, &command)
-                   : KEYMAP_UNBOUND;
-        if (step == KEYMAP_PENDING) return;
-        if (step == KEYMAP_MATCHED) {
-            run_command(ed, command);
-            return;
-        }
-        popup_hide(ed);
-    }
-
-    // While shell commands run, the keys of their keymap stop them; any
-    // other goes on as usual.
-    if (shell_running(ed) && ed->key_state == 0 &&
-        (ed->mode == MODE_NORMAL || ed->mode == MODE_SELECT)) {
-        step = keymap_step(&ed->keymaps[KEYMAP_SHELL], &ed->shell.key_state, key, &command);
-        if (step == KEYMAP_PENDING) return;
-        if (step == KEYMAP_MATCHED) {
-            run_command(ed, command);
-            return;
-        }
-    }
-
-    // A menu takes the keys of its own keymap; any other goes on as usual,
-    // and a menu for a word follows what it did (editor_handle_key), while a
-    // plain list is put away first.
-    if (ed->menu.shown && ed->key_state == 0 && ed->mode == (Mode)ed->menu.mode) {
-        step = keymap_step(&ed->keymaps[KEYMAP_MENU], &ed->menu.key_state, key, &command);
-        if (step == KEYMAP_PENDING) return;
-        if (step == KEYMAP_MATCHED) {
-            run_command(ed, command);
-            return;
-        }
-        if (ed->menu.listed) menu_hide(ed);
-    }
-
-    // So does a snippet being filled in, after the menu, which keeps its
-    // keys while it is up (snippet_session_follow).
-    if (ed->snippet.active && ed->key_state == 0 && ed->mode == MODE_INSERT) {
-        step = keymap_step(&ed->keymaps[KEYMAP_SNIPPET], &ed->snippet.key_state, key, &command);
-        if (step == KEYMAP_PENDING) return;
-        if (step == KEYMAP_MATCHED) {
-            run_command(ed, command);
-            return;
-        }
-    }
+    // A sticky prefix is always where the keymap is; if something else moved
+    // the keymap (a prompt opened, a mode set), it is no longer there.
+    if (ed->key_state != ed->sticky_state) ed->sticky_state = 0;
 
     // A number before a command, in the modes that take one and not in the
     // middle of a key sequence. A leading zero is not a count.
     if ((ed->mode == MODE_NORMAL || ed->mode == MODE_SELECT) && ed->key_state == 0 &&
         key.mods == 0 && key.code >= '0' && key.code <= '9' && (key.code != '0' || ed->count > 0)) {
         if (ed->count < 100000000) ed->count = ed->count * 10 + (isize)(key.code - '0');
-        return;
+        return true;
     }
 
     if (ed->pending_count < KEYMAP_MAX_SEQUENCE) ed->pending_keys[ed->pending_count++] = key;
     step = keymap_step(&ed->keymaps[ed->mode], &ed->key_state, key, &command);
-    if (step == KEYMAP_PENDING) return;
+    if (step == KEYMAP_PENDING) {
+        if (ed->sticky_arm) {
+            ed->sticky_arm = false;
+            ed->sticky_state = ed->key_state;
+            ed->sticky_count = ed->pending_count;
+            memcpy(ed->sticky_keys, ed->pending_keys, (usize)ed->pending_count * sizeof(Key));
+        }
+        return true;
+    }
+    ed->sticky_arm = false;
 
     if (step == KEYMAP_MATCHED) {
+        Mode mode_before = ed->mode;
         run_command(ed, command);
-        return;
+        if (ed->mode != mode_before || ed->next_key) ed->sticky_state = 0;
+        if (ed->sticky_state != 0) {
+            ed->key_state = ed->sticky_state;
+            ed->pending_count = ed->sticky_count;
+            memcpy(ed->pending_keys, ed->sticky_keys, (usize)ed->sticky_count * sizeof(Key));
+        }
+        return true;
+    }
+
+    // A key that is not bound under a sticky prefix leaves it, and is then
+    // pressed as if the prefix had not been there.
+    if (ed->sticky_state != 0) {
+        ed->sticky_state = 0;
+        ed->pending_count = 0;
+        handle_key(ed, key);
+        return true;
     }
 
     // Not bound. Where text is being typed, a plain character, pressed on
@@ -1243,16 +1616,65 @@ static void handle_key(Editor *ed, Key key) {
     }
     ed->pending_count = 0;
     ed->count = 0;
+    return true;
 }
 
-// Presses the keys that a command asked to have replayed.
+// Out of memory, or text that cannot be kept, for keeping keys: the key
+// itself was handled, but what was being kept is incomplete and must not be
+// replayed.
+static void stop_keeping_keys(Editor *ed, Status st) {
+    ed->macro_recording = false;
+    tape_clear(&ed->insert);
+    ed->insert_open = false;
+    editor_message(ed, true, "Stopped recording keys: %s", status_name(st));
+}
+
+// Reserves the room a paste is gathered in, the first time it is needed.
+static Status paste_buffer_open(Editor *ed) {
+    if (ed->paste_arena.base) return CX_OK;
+    // Room for the longest paste however the buffer happens to grow.
+    TRY(arena_init(&ed->paste_arena, 2 * EDITOR_PASTE_MAX));
+    strbuf_init(&ed->paste, &ed->paste_arena);
+    return CX_OK;
+}
+
+static void apply_paste(Editor *ed, Str text);
+
+// Presses the keys that a command asked to have replayed. A run of pasted
+// characters among them is inserted as one paste.
 static void run_replay(Editor *ed) {
     if (ed->replay.len == 0 || ed->replaying) return;
     ed->replaying = true;
     // The list may grow, and move, as it is walked: a replayed key may ask
     // for a replay of its own.
     for (ed->replay_at = 0; ed->replay_at < ed->replay.len && !ed->quit; ed->replay_at++) {
-        handle_key(ed, ed->replay.items[ed->replay_at]);
+        if (ed->replay.items[ed->replay_at].mods & KEY_MOD_PASTE) {
+            isize end = ed->replay_at, i;
+            Status st = paste_buffer_open(ed);
+            do {
+                end++;
+            } while (end < ed->replay.len && (ed->replay.items[end].mods & KEY_MOD_PASTE) &&
+                     !(ed->replay.items[end].mods & KEY_MOD_PASTE_START));
+            strbuf_clear(&ed->paste);
+            for (i = ed->replay_at; st == CX_OK && i < end; i++) {
+                u8 encoded[UTF8_MAX_BYTES];
+                isize encoded_len;
+                st = utf8_encode(ed->replay.items[i].code, encoded, &encoded_len);
+                if (st == CX_OK) st = strbuf_append(&ed->paste, (Str){encoded, encoded_len});
+            }
+            ed->replay_at = end - 1;
+            if (st == CX_OK) {
+                apply_paste(ed, strbuf_str(&ed->paste));
+            } else {
+                editor_message(ed, true, "Paste not inserted: %s", status_name(st));
+            }
+            strbuf_clear(&ed->paste);
+        } else {
+            handle_key(ed, ed->replay.items[ed->replay_at]);
+        }
+        while (ed->replay_depth > 0 && ed->replay_ends[ed->replay_depth - 1] <= ed->replay_at + 1) {
+            ed->replay_depth--;
+        }
     }
     ed->replaying = false;
     tape_clear(&ed->replay);
@@ -1292,23 +1714,19 @@ void editor_handle_key(Editor *ed, Key key) {
         if (st == CX_OK) st = tape_push(&ed->insert, key);
         if (ed->mode != MODE_INSERT) ed->insert_open = false;
     }
-    if (st != CX_OK) {
-        // Out of memory for keeping keys: the key itself was handled, but
-        // what was being kept is incomplete and must not be replayed.
-        ed->macro_recording = false;
-        tape_clear(&ed->insert);
-        ed->insert_open = false;
-        editor_message(ed, true, "Stopped recording keys: %s", status_name(st));
-    }
+    if (st != CX_OK) stop_keeping_keys(ed, st);
     // Not for the key that opened the line: there is nothing typed yet.
     if (mode_before == MODE_PROMPT) prompt_changed(ed);
     run_replay(ed);
     popup_settle(ed);
     language_servers_settle_signature(ed);
+    note_edits(ed);
     which_key_after_key(ed);
+    disk_watch_sync(ed);
 }
 
-void editor_handle_paste(Editor *ed, Str text) {
+// Inserts `text`, which may be a view of `ed->paste` but not of scratch.
+static void apply_paste(Editor *ed, Str text) {
     bool input = ed->mode == MODE_PROMPT || ed->mode == MODE_PICKER;
     Status st;
     arena_reset(ed->scratch);
@@ -1338,13 +1756,27 @@ void editor_handle_paste(Editor *ed, Str text) {
     ed->goals_live = false;
 }
 
+void editor_handle_paste(Editor *ed, Str text) {
+    bool in_insert = ed->mode == MODE_INSERT && ed->insert_open;
+    isize at = 0;
+    Status st = CX_OK;
+    if (ed->dialog.box.shown) return;
+    while ((ed->macro_recording || in_insert) && at < text.len && st == CX_OK) {
+        Utf8Decoded d = utf8_decode(text, at);
+        Key key = key_new(d.codepoint,
+                          at == 0 ? KEY_MOD_PASTE | KEY_MOD_PASTE_START : KEY_MOD_PASTE);
+        at += d.len;
+        if (!d.valid) st = CX_ERR_INVALID_ARG;
+        if (st == CX_OK && ed->macro_recording) st = tape_push(&ed->macro, key);
+        if (st == CX_OK && in_insert) st = tape_push(&ed->insert, key);
+    }
+    apply_paste(ed, text);
+    if (st != CX_OK) stop_keeping_keys(ed, st);
+}
+
 void editor_paste_piece(Editor *ed, Str piece, bool last) {
     Status st = ed->paste_status;
-    if (st == CX_OK && !ed->paste_arena.base) {
-        // Room for the longest paste however the buffer happens to grow.
-        st = arena_init(&ed->paste_arena, 2 * EDITOR_PASTE_MAX);
-        strbuf_init(&ed->paste, &ed->paste_arena);
-    }
+    if (st == CX_OK) st = paste_buffer_open(ed);
     if (st == CX_OK && piece.len > (isize)EDITOR_PASTE_MAX - ed->paste.len) st = CX_ERR_OVERFLOW;
     if (st == CX_OK) st = strbuf_append(&ed->paste, piece);
     ed->paste_status = st;
@@ -1368,110 +1800,245 @@ static const Selection *window_selection(const Window *w) {
     return w->parked ? &w->selection.selection : &w->buffer->doc.selection;
 }
 
-// " NOR  path [+]            12:5  g " and the like, for window `w`, in row
-// `y` from column `x`, `width` wide. The mode, and what is being typed for a
-// command, are shown for the window being edited only.
-static Status render_status(Editor *ed, Grid *g, const Window *w, i32 x, i32 y, i32 width) {
+// The columns the file name keeps before the branch name may take the room.
+#define STATUS_PATH_ROOM 20
+
+// The blank columns before each segment (EditorStatusSegment) of the status
+// line: on the left, before the first of them too.
+static const i32 STATUS_GAPS[] = {0, 0, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2};
+_Static_assert(sizeof STATUS_GAPS / sizeof STATUS_GAPS[0] == EDITOR_STATUS_POSITION + 1,
+               "a gap for every segment");
+
+// A segment of the status line as it is drawn: its text, in scratch memory,
+// the columns that text takes, its style, and its gap (STATUS_GAPS).
+typedef struct StatusPiece {
+    Str text;
+    i32 width;
+    Style style;
+    i32 gap;
+} StatusPiece;
+
+// The columns `count` pieces take side by side, each after its gap but the
+// first unless `gap_first`.
+static i32 status_width(const StatusPiece *pieces, i32 count, bool gap_first) {
+    i32 total = 0, i;
+    for (i = 0; i < count; i++) {
+        total += (i > 0 || gap_first ? pieces[i].gap : 0) + pieces[i].width;
+    }
+    return total;
+}
+
+// Draws `count` pieces side by side in row `y` from column `*io_x`, each
+// after its gap but the first unless `gap_first`, and nothing at or past
+// column `end`. `*io_x` is left after the last column drawn.
+static Status status_put(Grid *g, i32 y, i32 end, const StatusPiece *pieces, i32 count,
+                         bool gap_first, i32 *io_x) {
+    i32 i, shown;
+    for (i = 0; i < count && *io_x < end; i++) {
+        if (i > 0 || gap_first) *io_x += pieces[i].gap;
+        if (*io_x >= end) break;
+        TRY(grid_put_text_within(g, *io_x, y, end - *io_x, pieces[i].text, pieces[i].style,
+                                 &shown));
+        *io_x += shown;
+    }
+    return CX_OK;
+}
+
+// Appends what `segment` says of window `w` to `out`: nothing, if it has
+// nothing to say. The mode, and what is being typed for a command, are said
+// for the window being edited only.
+static Status status_segment(Editor *ed, const Window *w, EditorStatusSegment segment,
+                             StrBuf *out) {
+    // How many things the language server says are wrong, by kind.
+    static const char LETTER[DIAGNOSTIC_SEVERITY_COUNT] = {'E', 'W', 'I', 'H'};
     const Document *doc = &w->buffer->doc;
     bool focused = w == ed->window;
     Rope text = doc->text;
     Range primary = selection_primary(window_selection(w));
-    isize cursor =
-        !focused || mode_has_block_cursor(ed) ? cursor_pos(text, primary) : primary.head;
-    StrBuf left, right, path;
-    Str file;
-    i32 used = 0, right_width, right_x, room, marks, shown = 0, i;
-
-    strbuf_init(&left, ed->scratch);
-    if (focused) TRY(strbuf_appendf(&left, " %s ", mode_name(ed->mode)));
-    if (focused && ed->macro_recording) {
-        u8 name[UTF8_MAX_BYTES];
-        isize name_len;
-        TRY(utf8_encode(ed->macro_register, name, &name_len));
-        TRY(strbuf_appendf(&left, "REC %.*s ", (int)name_len, (const char *)name));
-    }
-    grid_fill(g, x, y, width, 1, ed->theme.status);
-    TRY(grid_put_text_within(g, x, y, width, strbuf_str(&left),
-                             ed->mode == MODE_INSERT   ? ed->theme.status_insert
-                             : ed->mode == MODE_SELECT ? ed->theme.status_select
-                                                       : ed->theme.status_mode,
-                             &used));
-
-    // Right-aligned: any count and pending keys, selections, language,
-    // line:column of the total.
-    strbuf_init(&right, ed->scratch);
-    if (focused && ed->count > 0) TRY(strbuf_appendf(&right, "%d", (int)ed->count));
-    for (i = 0; focused && i < ed->pending_count; i++) {
-        if (right.len > 0) TRY(strbuf_append_byte(&right, ' '));
-        TRY(key_format(ed->pending_keys[i], &right));
-    }
-    if (right.len > 0) TRY(strbuf_append(&right, S("  ")));
-    if (focused && ed->register_name) {
-        u8 name[UTF8_MAX_BYTES];
-        isize name_len;
-        TRY(utf8_encode(ed->register_name, name, &name_len));
-        TRY(strbuf_appendf(&right, "reg=%.*s  ", (int)name_len, (const char *)name));
-    }
-    {
-        // How many things the language server says are wrong, by kind.
-        static const char LETTER[DIAGNOSTIC_SEVERITY_COUNT] = {'E', 'W', 'I', 'H'};
-        const isize *counts = doc->diagnostics.by_severity;
-        bool any = false;
+    isize cursor;
+    u8 name[UTF8_MAX_BYTES];
+    isize name_len;
+    i32 i;
+    switch (segment) {
+    case EDITOR_STATUS_MODE:
+        if (focused) TRY(strbuf_appendf(out, " %s ", mode_name(ed->mode)));
+        break;
+    case EDITOR_STATUS_RECORDING:
+        if (focused && ed->macro_recording) {
+            TRY(utf8_encode(ed->macro_register, name, &name_len));
+            TRY(strbuf_appendf(out, "REC %.*s ", (int)name_len, (const char *)name));
+        }
+        break;
+    case EDITOR_STATUS_FILE_NAME:
+        TRY(strbuf_append(out, editor_display_path(ed, editor_buffer_name(w->buffer))));
+        break;
+    case EDITOR_STATUS_MODIFIED:
+        if (document_is_modified(doc)) TRY(strbuf_append(out, S("[+]")));
+        break;
+    case EDITOR_STATUS_DISK_STATE:
+        if (document_disk_state(doc) == DOCUMENT_DISK_CHANGED) TRY(strbuf_append(out, S("[!]")));
+        if (document_disk_state(doc) == DOCUMENT_DISK_GONE) TRY(strbuf_append(out, S("[gone]")));
+        break;
+    case EDITOR_STATUS_BUFFER_INDEX:
+        if (ed->buffer_count > 1) {
+            TRY(strbuf_appendf(out, "%d/%d", (int)editor_buffer_index(ed, w->buffer) + 1,
+                               (int)ed->buffer_count));
+        }
+        break;
+    case EDITOR_STATUS_PARSING:
+        // A large file is plain until it has been parsed, and short until it
+        // has been read: say that the rest is coming, not broken.
+        if (doc->load) {
+            TRY(strbuf_appendf(out, "loading %d%%", (int)file_load_percent(doc->load)));
+        } else if (doc->partial) {
+            TRY(strbuf_append(out, S("[partial]")));
+        } else if (syntax_is_parsing(&doc->syntax)) {
+            TRY(strbuf_append(out, S("parsing...")));
+        }
+        break;
+    case EDITOR_STATUS_LANGUAGE_SERVER:
+        TRY(strbuf_append(out, language_servers_status(ed, w->buffer)));
+        break;
+    case EDITOR_STATUS_VERSION_CONTROL:
+        TRY(strbuf_append(out, (Str){ed->vcs.branch, ed->vcs.branch_len}));
+        break;
+    case EDITOR_STATUS_PENDING_KEYS:
+        if (focused && ed->count > 0) TRY(strbuf_appendf(out, "%d", (int)ed->count));
+        for (i = 0; focused && i < ed->pending_count; i++) {
+            if (out->len > 0) TRY(strbuf_append_byte(out, ' '));
+            TRY(key_format(ed->pending_keys[i], out));
+        }
+        break;
+    case EDITOR_STATUS_REGISTER:
+        if (focused && ed->register_name) {
+            TRY(utf8_encode(ed->register_name, name, &name_len));
+            TRY(strbuf_appendf(out, "reg=%.*s", (int)name_len, (const char *)name));
+        }
+        break;
+    case EDITOR_STATUS_DIAGNOSTICS:
         for (i = 0; i < DIAGNOSTIC_SEVERITY_COUNT; i++) {
-            if (counts[i] == 0) continue;
-            TRY(strbuf_appendf(&right, "%c%d ", LETTER[i], (int)counts[i]));
-            any = true;
+            isize count = doc->diagnostics.by_severity[i];
+            if (count == 0) continue;
+            TRY(strbuf_appendf(out, "%s%c%d", out->len > 0 ? " " : "", LETTER[i], (int)count));
         }
-        if (any) TRY(strbuf_append(&right, S(" ")));
+        break;
+    case EDITOR_STATUS_SELECTIONS:
+        if (window_selection(w)->len > 1) {
+            TRY(strbuf_appendf(out, "%d sel", (int)window_selection(w)->len));
+        }
+        break;
+    case EDITOR_STATUS_FILE_TYPE:
+        if (doc->syntax.language) TRY(strbuf_appendf(out, "%s", doc->syntax.language->name));
+        break;
+    case EDITOR_STATUS_ENCODING:
+        if (doc->encoding != ENCODING_UTF8) TRY(strbuf_append(out, encoding_name(doc->encoding)));
+        break;
+    case EDITOR_STATUS_LINE_ENDING:
+        if (doc->line_ending == TEXT_LINE_ENDING_CRLF) TRY(strbuf_append(out, S("CRLF")));
+        break;
+    case EDITOR_STATUS_BOM:
+        if (doc->bom) TRY(strbuf_append(out, S("BOM")));
+        break;
+    case EDITOR_STATUS_POSITION:
+        cursor = !focused || mode_has_block_cursor(ed) ? cursor_pos(text, primary) : primary.head;
+        TRY(strbuf_appendf(out, "%d:%d/%d", (int)rope_byte_to_line(text, cursor) + 1,
+                           (int)view_column(&w->view, doc, cursor, document_columns(ed, doc)) + 1,
+                           (int)rope_line_count(text)));
+        break;
     }
-    if (window_selection(w)->len > 1)
-        TRY(strbuf_appendf(&right, "%d sel  ", (int)window_selection(w)->len));
-    if (doc->syntax.language) TRY(strbuf_appendf(&right, "%s  ", doc->syntax.language->name));
-    if (doc->line_ending == TEXT_LINE_ENDING_CRLF) TRY(strbuf_append(&right, S("CRLF  ")));
-    TRY(strbuf_appendf(&right, "%d:%d/%d ", (int)rope_byte_to_line(text, cursor) + 1,
-                       (int)view_column(&w->view, doc, cursor, document_tab_width(ed, doc)) + 1,
-                       (int)rope_line_count(text)));
-    right_width = (i32)grapheme_str_width(strbuf_str(&right));
-    right_x = width - right_width > used ? width - right_width : used;
-    TRY(grid_put_text_within(g, x + right_x, y, width - right_x, strbuf_str(&right),
-                             ed->theme.status, NULL));
+    return CX_OK;
+}
 
-    // The left part gets what the right leaves; the path gives way, from its
-    // left, to the marks that follow it.
-    strbuf_clear(&left);
-    if (document_is_modified(doc)) TRY(strbuf_append(&left, S(" [+]")));
-    if (ed->buffer_count > 1) {
-        TRY(strbuf_appendf(&left, "  %d/%d", (int)editor_buffer_index(ed, w->buffer) + 1,
-                           (int)ed->buffer_count));
-    }
-    // A large file is plain until it has been parsed: say that it is
-    // coming, not broken.
-    if (syntax_is_parsing(&doc->syntax)) TRY(strbuf_append(&left, S("  parsing...")));
-    {
-        Str server = language_servers_status(ed, w->buffer);
-        if (server.len > 0) {
-            TRY(strbuf_append(&left, S("  ")));
-            TRY(strbuf_append(&left, server));
+// The status line of window `w`, in row `y` from column `x`, `width` wide:
+// " NOR  path [+]            12:5/30 " and the like, by the segments of the
+// settings. The left part is drawn from the left edge, the right part against
+// it with a column to spare, and the centre part in the middle if it fits
+// between them. The file name in the left part takes what room the others
+// leave: it gives way from its left, and the segments after it give way
+// whole when they would leave it fewer than two columns. The branch name is
+// left out when it would leave fewer than STATUS_PATH_ROOM.
+static Status render_status(Editor *ed, Grid *g, const Window *w, i32 x, i32 y, i32 width) {
+    const EditorStatusList *lists[3] = {&ed->status_left, &ed->status_center, &ed->status_right};
+    Style mode_style = ed->mode == MODE_INSERT   ? ed->theme.status_insert
+                       : ed->mode == MODE_SELECT ? ed->theme.status_select
+                                                 : ed->theme.status_mode;
+    StatusPiece pieces[3][EDITOR_STATUS_SEGMENTS_MAX];
+    i32 counts[3] = {0, 0, 0}, file = -1, branch_side = -1, branch = 0, side, i;
+    i32 head, used, centre_width, right_width, right_x, centre_x, end, path_x, room, marks;
+    i32 shown = 0, at;
+    StrBuf path;
+    Str name;
+
+    for (side = 0; side < 3; side++) {
+        for (i = 0; i < lists[side]->count; i++) {
+            EditorStatusSegment segment = lists[side]->items[i];
+            StrBuf text;
+            strbuf_init(&text, ed->scratch);
+            TRY(status_segment(ed, w, segment, &text));
+            if (text.len == 0) continue;
+            if (side == 0 && segment == EDITOR_STATUS_FILE_NAME && file < 0) file = counts[0];
+            if (segment == EDITOR_STATUS_VERSION_CONTROL && branch_side < 0) {
+                branch_side = side;
+                branch = counts[side];
+            }
+            pieces[side][counts[side]++] = (StatusPiece){
+                strbuf_str(&text), (i32)grapheme_str_width(strbuf_str(&text), ed->ambiguous_wide),
+                segment == EDITOR_STATUS_MODE || segment == EDITOR_STATUS_RECORDING
+                    ? mode_style
+                    : ed->theme.status,
+                STATUS_GAPS[segment]};
         }
     }
-    room = right_x - used - 2;
+    for (;;) {
+        head = file >= 0 ? file : counts[0];
+        used = status_width(pieces[0], head, true);
+        centre_width = status_width(pieces[1], counts[1], false);
+        right_width = status_width(pieces[2], counts[2], false) + (counts[2] > 0 ? 1 : 0);
+        if (branch_side < 0 || width - used - centre_width - right_width >= STATUS_PATH_ROOM) {
+            break;
+        }
+        memmove(&pieces[branch_side][branch], &pieces[branch_side][branch + 1],
+                sizeof(StatusPiece) * (usize)(counts[branch_side] - branch - 1));
+        counts[branch_side]--;
+        if (branch_side == 0 && branch < file) file--;
+        branch_side = -1;
+    }
+
+    grid_fill(g, x, y, width, 1, ed->theme.status);
+    at = x;
+    TRY(status_put(g, y, x + width, pieces[0], head, true, &at));
+    right_x = width - right_width > used ? width - right_width : used;
+    at = x + right_x;
+    TRY(status_put(g, y, x + width, pieces[2], counts[2], false, &at));
+    end = right_x;
+    centre_x = (width - centre_width) / 2;
+    if (counts[1] > 0 && centre_x >= used && centre_x + centre_width <= right_x) {
+        at = x + centre_x;
+        TRY(status_put(g, y, x + width, pieces[1], counts[1], false, &at));
+        end = centre_x;
+    }
+
+    if (file < 0) return CX_OK;
+    path_x = used + pieces[0][file].gap;
+    room = end - path_x - 1;
     if (room <= 0) return CX_OK;
-    marks = (i32)grapheme_str_width(strbuf_str(&left));
+    marks = status_width(pieces[0] + file + 1, counts[0] - file - 1, true);
     if (room - marks < 2) {
-        strbuf_clear(&left);
+        counts[0] = file + 1;
         marks = 0;
     }
-    file = editor_display_path(ed, editor_buffer_name(w->buffer));
+    name = pieces[0][file].text;
     strbuf_init(&path, ed->scratch);
-    if (grapheme_str_width(file) > room - marks) {
+    if (pieces[0][file].width > room - marks) {
         TRY(strbuf_append(&path, S(ELLIPSIS)));
-        file = grapheme_fit_tail(file, room - marks - 1);
+        name = grapheme_fit_tail(name, room - marks - 1, ed->ambiguous_wide);
     }
-    TRY(strbuf_append(&path, file));
-    TRY(grid_put_text_within(g, x + used + 1, y, room, strbuf_str(&path), ed->theme.status,
+    TRY(strbuf_append(&path, name));
+    TRY(grid_put_text_within(g, x + path_x, y, room, strbuf_str(&path), pieces[0][file].style,
                              &shown));
-    return grid_put_text_within(g, x + used + 1 + shown, y, room - shown, strbuf_str(&left),
-                                ed->theme.status, NULL);
+    at = x + path_x + shown;
+    return status_put(g, y, x + path_x + room, pieces[0] + file + 1, counts[0] - file - 1, true,
+                      &at);
 }
 
 // Lays out the buffer line: `labels[i]` is the text for buffer i, which
@@ -1503,11 +2070,17 @@ static Status bufferline_layout(Editor *ed, Str *labels, i32 *starts, i32 *out_l
         TRY(strbuf_append_byte(&label, ' '));
         TRY(strbuf_append(&label, shown));
         if (document_is_modified(&b->doc)) TRY(strbuf_append(&label, S("[+]")));
+        if (document_disk_state(&b->doc) == DOCUMENT_DISK_CHANGED) {
+            TRY(strbuf_append(&label, S("[!]")));
+        }
+        if (document_disk_state(&b->doc) == DOCUMENT_DISK_GONE) {
+            TRY(strbuf_append(&label, S("[gone]")));
+        }
         TRY(strbuf_append_byte(&label, ' '));
         labels[i] = strbuf_str(&label);
         starts[i] = total;
         if (b == ed->buffer) current_start = total;
-        total += (i32)grapheme_str_width(labels[i]);
+        total += (i32)grapheme_str_width(labels[i], ed->ambiguous_wide);
         if (b == ed->buffer) current_end = total;
     }
     starts[ed->buffer_count] = total;
@@ -1524,29 +2097,33 @@ static Status bufferline_layout(Editor *ed, Str *labels, i32 *starts, i32 *out_l
     return CX_OK;
 }
 
-// " a.c  src/b.c[+]  tests/b.c " and the like (see bufferline_layout), the
-// current buffer's name in a style of its own, with "<" or ">" at an edge
-// where names are cut.
-static Status render_bufferline(Editor *ed, Grid *g, i32 y) {
-    Str *labels = ARENA_ARRAY(ed->scratch, Str, ed->buffer_count);
-    i32 *starts = ARENA_ARRAY(ed->scratch, i32, ed->buffer_count + 1);
+// In the top row, where there is a buffer line: " a.c  src/b.c[+]  tests/b.c "
+// and the like (see bufferline_layout), the current buffer's name in a style
+// of its own, with "<" or ">" at an edge where names are cut.
+static Status render_bufferline(Editor *ed, Grid *g, LayerFrame *f) {
+    Str *labels;
+    i32 *starts;
     i32 left, x;
     isize i;
 
+    (void)f;
+    if (editor_view_top(ed) == 0) return CX_OK;
+    labels = ARENA_ARRAY(ed->scratch, Str, ed->buffer_count);
+    starts = ARENA_ARRAY(ed->scratch, i32, ed->buffer_count + 1);
     if (!labels || !starts) return CX_ERR_OOM;
     TRY(bufferline_layout(ed, labels, starts, &left));
-    grid_fill(g, 0, y, ed->width, 1, ed->theme.bufferline);
+    grid_fill(g, 0, 0, ed->width, 1, ed->theme.bufferline);
     x = -left;
     for (i = 0; i < ed->buffer_count; i++) {
         bool current = ed->buffers[i] == ed->buffer;
         i32 used;
-        TRY(grid_put_text(g, x, y, labels[i],
+        TRY(grid_put_text(g, x, 0, labels[i],
                           current ? ed->theme.bufferline_active : ed->theme.bufferline, &used));
         x += used;
     }
-    if (left > 0) TRY(grid_put_text(g, 0, y, S("<"), ed->theme.bufferline, NULL));
+    if (left > 0) TRY(grid_put_text(g, 0, 0, S("<"), ed->theme.bufferline, NULL));
     if (left + ed->width < starts[ed->buffer_count]) {
-        TRY(grid_put_text(g, ed->width - 1, y, S(">"), ed->theme.bufferline, NULL));
+        TRY(grid_put_text(g, ed->width - 1, 0, S(">"), ed->theme.bufferline, NULL));
     }
     return CX_OK;
 }
@@ -1554,7 +2131,7 @@ static Status render_bufferline(Editor *ed, Grid *g, i32 y) {
 // The lines one step of the mouse wheel scrolls.
 #define MOUSE_WHEEL_LINES 3
 
-void editor_handle_mouse(Editor *ed, const InputEvent *e) {
+bool editor_handle_mouse(Editor *ed, const InputEvent *e) {
     bool block = mode_has_block_cursor(ed);
     LayoutRect rects[LAYOUT_NODES_MAX], area;
     Window *under;
@@ -1564,11 +2141,13 @@ void editor_handle_mouse(Editor *ed, const InputEvent *e) {
     isize pos;
     Status st = CX_OK;
 
-    if (!ed->mouse || ed->mode == MODE_PICKER || ed->mode == MODE_PROMPT) return;
+    if (!ed->mouse || ed->mode == MODE_PICKER || ed->mode == MODE_PROMPT || ed->dialog.box.shown) {
+        return false;
+    }
     arena_reset(ed->scratch);
     if (e->action == MOUSE_RELEASE) {
         ed->mouse_down = false;
-        return;
+        return false;
     }
     editor_place_windows(ed, rects);
     node = layout_window_at(&ed->layout, rects, e->column, e->row);
@@ -1587,9 +2166,11 @@ void editor_handle_mouse(Editor *ed, const InputEvent *e) {
             st = editor_focus_window(ed, edited);
         }
         settle(ed, st, "mouse");
-        return;
+        return true;
     }
-    if (e->button != MOUSE_LEFT || (e->action != MOUSE_PRESS && e->action != MOUSE_DRAG)) return;
+    if (e->button != MOUSE_LEFT || (e->action != MOUSE_PRESS && e->action != MOUSE_DRAG)) {
+        return false;
+    }
 
     if (e->action == MOUSE_PRESS) {
         ed->mouse_down = false;
@@ -1608,25 +2189,26 @@ void editor_handle_mouse(Editor *ed, const InputEvent *e) {
                 break;
             }
             settle(ed, st, "buffer");
-            return;
+            return true;
         }
-        if (!under) return;
+        if (!under) return false;
         ed->message[0] = 0;
+        ed->panel.focused = false;
         st = editor_focus_window(ed, under);
         area = editor_window_area(ed, under);
         if (st != CX_OK || e->row >= area.y + area.height) {
             settle(ed, st, "mouse");
-            return;
+            return true;
         }
         ed->mouse_down = true;
     } else if (!ed->mouse_down) {
-        return;
+        return false;
     }
 
     ed->message[0] = 0;
     area = editor_window_area(ed, ed->window);
     text = ed->doc->text;
-    pos = view_byte_at(ed->view, ed->doc, area.width, editor_tab_width(ed),
+    pos = view_byte_at(ed->view, ed->doc, area.width, editor_columns(ed),
                        (i32)num_clamp(e->column - area.x, 0, area.width - 1),
                        (i32)num_clamp(e->row - area.y, 0, area.height - 1), ed->soft_wrap);
     if (block && pos > text_line_start(text, pos) && pos == text_line_end(text, pos)) {
@@ -1639,11 +2221,12 @@ void editor_handle_mouse(Editor *ed, const InputEvent *e) {
     } else if (block) {
         r = cursor_move(text, cursor_move(text, primary, ed->mouse_anchor, false), pos, true);
     } else {
-        return;
+        return true;
     }
     st = editor_select(ed, &r, 1, 0);
     settle(ed, st, "mouse");
     ed->goals_live = false;
+    return true;
 }
 
 // What is shown in front of the command line, saying what it is for.
@@ -1668,16 +2251,18 @@ static Str prompt_label(PromptKind kind) {
     return S(":");
 }
 
-// The bottom row: the command line while one is being typed, otherwise the
-// message.
-static Status render_bottom(Editor *ed, Grid *g, i32 y, ViewCursor *out_cursor) {
+// The bottom row: the command line while one is being typed, with the
+// terminal's cursor, otherwise the message. A screen too short for status
+// lines has the row for the command line only.
+static Status render_bottom(Editor *ed, Grid *g, LayerFrame *f) {
     Str message = {(const u8 *)ed->message, (isize)strlen(ed->message)};
     Style style = ed->message_level == MESSAGE_ERROR     ? ed->theme.message_error
                   : ed->message_level == MESSAGE_WARNING ? ed->theme.message_warning
                                                          : ed->theme.message;
     StrBuf cut;
-    i32 label = 0, room, note, limit;
+    i32 label = 0, room, note, limit, y = ed->height - 1;
     isize column;
+    if (ed->height <= 2 && ed->mode != MODE_PROMPT) return CX_OK;
     grid_fill(g, 0, y, ed->width, 1, ed->theme.message);
     if (ed->mode != MODE_PROMPT && message.len == 0) {
         // Nothing else to say: what is said of the text under the cursor.
@@ -1697,14 +2282,18 @@ static Status render_bottom(Editor *ed, Grid *g, i32 y, ViewCursor *out_cursor) 
                 u8 c = said->message.ptr[k];
                 TRY(strbuf_append_byte(&line, c == '\n' || c == '\r' || c == '\t' ? (u8)' ' : c));
             }
+            if (said->related_count > 0) {
+                TRY(strbuf_appendf(&line, " (+%d related)", (int)said->related_count));
+            }
             message = strbuf_str(&line);
             style = ed->theme.diagnostic[said->severity];
         }
     }
     limit = ed->mode == MODE_PROMPT ? ed->width / 2 : ed->width;
-    if (grapheme_str_width(message) > limit) {
+    if (grapheme_str_width(message, ed->ambiguous_wide) > limit) {
         strbuf_init(&cut, ed->scratch);
-        TRY(strbuf_append(&cut, grapheme_fit_head(message, limit > 0 ? limit - 1 : 0)));
+        TRY(strbuf_append(&cut, grapheme_fit_head(message, limit > 0 ? limit - 1 : 0,
+                                                  ed->ambiguous_wide)));
         TRY(strbuf_append(&cut, S(ELLIPSIS)));
         message = strbuf_str(&cut);
     }
@@ -1712,26 +2301,56 @@ static Status render_bottom(Editor *ed, Grid *g, i32 y, ViewCursor *out_cursor) 
 
     TRY(grid_put_text(g, 0, y, prompt_label(ed->prompt_kind), ed->theme.message, &label));
     room = label < ed->width ? ed->width - label : 1;
-    note = (i32)grapheme_str_width(message);
+    note = (i32)grapheme_str_width(message, ed->ambiguous_wide);
     if (note > 0) room = room > note + 1 ? room - note - 1 : 1;
-    column = line_edit_fit(&ed->prompt, room);
+    column = line_edit_fit(&ed->prompt, room, ed->ambiguous_wide);
     TRY(grid_put_text_within(
         g, label, y, room,
         (Str){ed->prompt.buf + ed->prompt.scroll, ed->prompt.len - ed->prompt.scroll},
         ed->theme.message, NULL));
-    *out_cursor = (ViewCursor){
+    f->cursor = (ViewCursor){
         label + (i32)column < ed->width ? label + (i32)column : ed->width - 1, y, true};
     return grid_put_text(g, ed->width - note, y, message, style, NULL);
+}
+
+// The notifications, one row each from the top of the windows down, against
+// the right edge, as many as there are rows for; each cut to three quarters
+// of the screen's width.
+static Status render_notifications(Editor *ed, Grid *g, LayerFrame *f) {
+    i32 top = editor_view_top(ed), limit = ed->width - ed->width / 4, i;
+    (void)f;
+    if (limit < 3) return CX_OK;
+    for (i = 0; i < ed->notification_count && i < editor_view_height(ed); i++) {
+        const EditorMessage *m = &ed->notifications[i].message;
+        Str text = str_from_cstr(m->text);
+        Style style = style_over(ed->theme.popup, m->level == MESSAGE_ERROR ? ed->theme.message_error
+                                                  : m->level == MESSAGE_WARNING
+                                                      ? ed->theme.message_warning
+                                                      : ed->theme.message);
+        isize wanted = grapheme_str_width(text, ed->ambiguous_wide) + 2;
+        i32 width = (i32)num_min(wanted, limit);
+        if (wanted > limit) {
+            StrBuf cut;
+            strbuf_init(&cut, ed->scratch);
+            TRY(strbuf_append(&cut, grapheme_fit_head(text, limit - 3, ed->ambiguous_wide)));
+            TRY(strbuf_append(&cut, S(ELLIPSIS)));
+            text = strbuf_str(&cut);
+        }
+        grid_fill(g, ed->width - width, top + i, width, 1, style);
+        TRY(grid_put_text(g, ed->width - width + 1, top + i, text, style, NULL));
+    }
+    return CX_OK;
 }
 
 // While a typed command line is being written and its first word names a
 // command: the command's name, its other names and what it does, in a box
 // against the bottom right of the text.
-static Status render_command_doc(Editor *ed, Grid *g) {
+static Status render_command_doc(Editor *ed, Grid *g, LayerFrame *f) {
     Str line = line_edit_text(&ed->prompt);
     isize at = 0, index;
     const TypedCommand *c;
     InfoRow row;
+    (void)f;
     if (ed->mode != MODE_PROMPT || ed->prompt_kind != PROMPT_COMMAND) return CX_OK;
     index = typed_command_find(str_next_word(line, &at));
     if (index < 0) return CX_OK;
@@ -1742,9 +2361,34 @@ static Status render_command_doc(Editor *ed, Grid *g) {
 }
 
 void editor_attach_loop(Editor *ed, Loop *loop, EditorWakeFn wake, void *user) {
+    i32 i;
     ed->loop = loop;
     ed->wake = wake;
     ed->wake_user = user;
+    ed->disk_watch_on = true;
+    auto_save_update(ed);
+    disk_watch_sync(ed);
+    // The notifications made before the first frame have their time from now.
+    for (i = 0; i < ed->notification_count; i++) {
+        ed->notifications[i].until_ms = loop_now_ms(loop) + (u64)ed->notification_timeout_ms;
+    }
+    if (ed->notification_count > 0) arm_notifications(ed);
+    file_load_resume(ed);
+}
+
+Status editor_probe_health(Editor *ed) {
+    if (ed->health_probed) return CX_OK;
+    TRY(health_probe(&ed->health, ed->perm, ed->scratch));
+    ed->health_probed = true;
+    return CX_OK;
+}
+
+void editor_focus_gained(Editor *ed) {
+    Status st;
+    ed->focus_events_seen = true;
+    disk_watch_check_all(ed);
+    st = vcs_refresh_branch(ed);
+    if (st != CX_OK) editor_message(ed, true, "Branch not read: %s", status_name(st));
 }
 
 void editor_wake(Editor *ed) {
@@ -1757,22 +2401,32 @@ Status editor_add_runtime_dir(Editor *ed, Str dir) {
     return languages_file_load(&ed->languages, ed->scratch, &ed->languages_report);
 }
 
+Status editor_runtime_dirs(Arena *a, Str out[EDITOR_RUNTIME_DIRS], isize *out_count) {
+    Str dir, exe;
+    isize count = 0;
+    Status st;
+    *out_count = 0;
+    // Each of these may simply not be there to ask about.
+    if (os_env_get(a, S("CELIX_RUNTIME"), &dir) == CX_OK) out[count++] = dir;
+    st = std_dir_get(a, STD_DIR_CONFIG, &dir);
+    if (st == CX_OK) {
+        st = path_join(a, dir, S("runtime"), &out[count++]);
+    } else if (st == CX_ERR_NOT_FOUND) {
+        st = CX_OK;
+    }
+    if (st == CX_OK && os_exe_path(a, &exe) == CX_OK) {
+        st = path_join(a, path_dir(exe), S("runtime"), &out[count++]);
+    }
+    if (st == CX_OK) *out_count = count;
+    return st;
+}
+
 Status editor_find_runtime(Editor *ed) {
     ArenaMark mark = arena_mark(ed->scratch);
-    Str dir, exe;
-    Status st = CX_OK;
-    // Each of these may simply not be there to ask about.
-    if (os_env_get(ed->scratch, S("CELIX_RUNTIME"), &dir) == CX_OK) {
-        st = editor_add_runtime_dir(ed, dir);
-    }
-    if (st == CX_OK && config_user_dir(ed->scratch, &dir) == CX_OK) {
-        st = path_join(ed->scratch, dir, S("runtime"), &dir);
-        if (st == CX_OK) st = editor_add_runtime_dir(ed, dir);
-    }
-    if (st == CX_OK && os_exe_path(ed->scratch, &exe) == CX_OK) {
-        st = path_join(ed->scratch, path_dir(exe), S("runtime"), &dir);
-        if (st == CX_OK) st = editor_add_runtime_dir(ed, dir);
-    }
+    Str dirs[EDITOR_RUNTIME_DIRS];
+    isize count = 0, i;
+    Status st = editor_runtime_dirs(ed->scratch, dirs, &count);
+    for (i = 0; st == CX_OK && i < count; i++) st = editor_add_runtime_dir(ed, dirs[i]);
     arena_rewind(mark);
     // A list of languages with something wrong in it: the rest of it is
     // in use, and what is wrong is worth one line.
@@ -1783,41 +2437,60 @@ Status editor_find_runtime(Editor *ed) {
     return st;
 }
 
-// The picker's list is being matched a piece at a time: time for the next
-// piece, and a frame to show how far it has got.
-static void on_picker_slice(void *user) {
-    Editor *ed = user;
-    loop_timer_cancel(ed->picker_timer);
-    ed->picker_timer = NULL;
-    editor_wake(ed);
-}
-
-// Brings the picker's matches up to date with what has been typed, as far
-// as a frame has time for. With very many items that is not all the way:
-// the rest is done in further pieces, between which keys are still read,
-// so that typing is never held up by matching.
-static void refresh_picker(Editor *ed) {
-    bool done = true;
-    Status st = picker_filter_for(&ed->picker, ed->loop ? PICKER_SLICE_NS : 0, &done);
-    if (st != CX_OK) {
-        editor_message(ed, true, "picker: %s", status_name(st));
-        return;
+Status editor_log_path(Editor *ed, Str *out) {
+    ArenaMark mark = arena_mark(ed->scratch);
+    Str dir;
+    Status st = CX_OK;
+    if (ed->log_path.len == 0) {
+        st = std_dir_get(ed->scratch, STD_DIR_LOG, &dir);
+        if (st == CX_OK) st = path_join(ed->perm, dir, S("celix.log"), &ed->log_path);
     }
-    if (done || ed->picker_timer) return;
-    // Failing to arrange the next piece leaves the list as it is until
-    // the next key, which will try again.
-    st = loop_timer_start(ed->loop, 0, 0, on_picker_slice, ed, &ed->picker_timer, NULL);
-    (void)st;
+    arena_rewind(mark);
+    *out = st == CX_OK ? ed->log_path : (Str){0};
+    return st;
 }
 
-// A parse in the background has finished: the frame can have colour now.
-static void on_parsed(void *user) {
-    editor_wake(user);
+void editor_log_flush(Editor *ed) {
+    Err err = {0};
+    Str path = {0}, dir;
+    Status st = CX_OK;
+    if (ed->log.len == 0) return;
+    if (!ed->log_file.open) {
+        st = editor_log_path(ed, &path);
+        if (st != CX_OK) st = ERR(&err, st, "the system gives no place for it");
+        dir = path_dir(path);
+        if (st == CX_OK && dir.len > 0) {
+            st = dir_create_all(ed->scratch, dir);
+            if (st != CX_OK) {
+                st = ERR(&err, st, "cannot make '%.*s': %s", (int)dir.len, (const char *)dir.ptr,
+                         status_name(st));
+            }
+        }
+        if (st == CX_OK) st = file_open(ed->scratch, path, FILE_APPEND, &ed->log_file, &err);
+    }
+    if (st == CX_OK) {
+        st = file_write(&ed->log_file, (Str){ed->log.buf, ed->log.len});
+        if (st != CX_OK) {
+            st = ERR(&err, st, "cannot write '%.*s': %s", (int)ed->log_path.len,
+                     (const char *)ed->log_path.ptr, status_name(st));
+        }
+    }
+    if (st != CX_OK) {
+        editor_message(ed, true, "The log is off: %s", err.msg);
+        ed->log.level = LOG_OFF;
+        file_close(&ed->log_file);
+    }
+    log_clear(&ed->log);
+}
+
+static void refresh_picker(Editor *ed) {
+    Status st = match_picker(ed);
+    if (st != CX_OK) editor_message(ed, true, "picker: %s", status_name(st));
 }
 
 Status editor_update_syntax(Editor *ed, Document *d, Err *err) {
-    SyntaxBackground background = {ed->loop, on_parsed, ed};
-    if (ed->languages.runtime_dir_count == 0) return CX_OK;
+    SyntaxBackground background = {ed->loop, on_background_done, ed};
+    if (ed->languages.runtime_dir_count == 0 || d->load) return CX_OK;
     document_set_language(d, d->language_chosen ? d->language_chosen
                                                 : document_detect_language(d, &ed->languages));
     return syntax_update(&d->syntax, &ed->languages, ed->scratch, d->text,
@@ -1825,10 +2498,7 @@ Status editor_update_syntax(Editor *ed, Document *d, Err *err) {
                          ed->loop ? &background : NULL, err);
 }
 
-// Brings the syntax tree of a document on screen up to date. Whatever goes
-// wrong leaves the text plain, and is said once: the tree and the language
-// each remember that they are not to be tried again.
-static void refresh_syntax(Editor *ed, Document *d) {
+void editor_refresh_syntax(Editor *ed, Document *d) {
     Err err = {0};
     const char *problems;
     Status st = editor_update_syntax(ed, d, &err);
@@ -1874,6 +2544,10 @@ Status editor_install_grammar(Editor *ed, Language *language) {
         editor_message(ed, false, "%s: its grammar is installed already", language->name);
         return CX_OK;
     }
+    if (language->state == LANGUAGE_LOADING) {
+        editor_message(ed, false, "%s: its grammar is being loaded", language->name);
+        return CX_OK;
+    }
     // The directory the runtime directory goes in may not be there yet
     // (nothing has been configured): that one level is made too.
     parent = path_dir(dir);
@@ -1883,8 +2557,8 @@ Status editor_install_grammar(Editor *ed, Language *language) {
                        status_name(st));
         return CX_OK;
     }
-    st = grammar_install_start(&ed->grammar_install, ed->loop, language, dir, (Str){0},
-                               GRAMMAR_FETCH | GRAMMAR_BUILD, on_grammar_installed, ed);
+    st = grammar_install_start(&ed->grammar_install, ed->loop, &ed->languages, language, dir,
+                               (Str){0}, GRAMMAR_FETCH | GRAMMAR_BUILD, on_grammar_installed, ed);
     if (st == CX_ERR_BUSY) {
         editor_message(ed, true, "Another grammar is being installed: wait for it");
         return CX_OK;
@@ -1896,13 +2570,18 @@ Status editor_install_grammar(Editor *ed, Language *language) {
 }
 
 bool editor_syntax_ready(Editor *ed) {
-    refresh_syntax(ed, ed->doc);
-    if (syntax_is_current(&ed->doc->syntax)) return true;
+    const Syntax *s = &ed->doc->syntax;
+    editor_refresh_syntax(ed, ed->doc);
+    if (syntax_is_current(s)) return true;
     // Whatever went wrong in getting one has just been said, and says more.
     if (ed->message[0]) return false;
-    editor_message(ed, true, "%s",
-                   syntax_is_parsing(&ed->doc->syntax) ? "This file is still being parsed"
-                                                       : "There is no syntax tree for this file");
+    if (syntax_is_parsing(s)) {
+        editor_message(ed, true, "This file is still being parsed");
+    } else if (s->language && s->language->state == LANGUAGE_LOADING) {
+        editor_message(ed, true, "The %s grammar is still being loaded", s->language->name);
+    } else {
+        editor_message(ed, true, "There is no syntax tree for this file");
+    }
     return false;
 }
 
@@ -1912,15 +2591,14 @@ bool editor_syntax_ready(Editor *ed) {
 // draws its cursors as the mode has them; the others draw every cursor as
 // selected text and no cursor line, so that one place only looks like where
 // keys go. Each window is first scrolled to its primary cursor, and the cell
-// of the one being edited goes in `*out_primary`.
-static Status render_windows(Editor *ed, Grid *g, ViewCursor *out_cursor,
-                             ViewCursor *out_primary) {
+// of the one being edited goes in `f->primary`.
+static Status render_windows(Editor *ed, Grid *g, LayerFrame *f) {
     LayoutRect rects[LAYOUT_NODES_MAX];
     bool fits = editor_place_windows(ed, rects), block = mode_has_block_cursor(ed);
     i32 status_rows = ed->height > 2 ? 1 : 0;
-    ViewOptions options = {ed->tab_width,  ed->line_numbers, !block, ed->cursorline, ed->rulers,
+    ViewOptions options = {editor_columns(ed), ed->line_numbers, !block, ed->cursorline, ed->rulers,
                            ed->ruler_count, NULL,           ed->whitespace, 0, ed->soft_wrap,
-                           NULL,           0};
+                           NULL,           0,               ed->cursorcolumn, ed->rainbow_brackets};
     bool terminal_cursor = ed->mode == MODE_INSERT || (ed->mode <= MODE_SELECT &&
                                                        editor_cursor_shape(ed) != CURSOR_BLOCK);
     Theme theme = ed->theme, others = ed->theme;
@@ -1934,17 +2612,20 @@ static Status render_windows(Editor *ed, Grid *g, ViewCursor *out_cursor,
     if (highlight != CX_OK && ed->message[0] == 0) {
         editor_message(ed, true, "Search matches not shown: %s", status_name(highlight));
     }
+    // Before scrolling: whether a window has the diff column decides how
+    // wide its text is.
+    vcs_diff_sync(ed);
     for (i = 0; i < LAYOUT_NODES_MAX; i++) {
         Window *w = ed->windows[i];
         Range primary;
         if (!w || rects[i].width == 0) continue;
         primary = selection_primary(window_selection(w));
-        refresh_syntax(ed, &w->buffer->doc);
+        editor_refresh_syntax(ed, &w->buffer->doc);
         view_scroll_to(&w->view, &w->buffer->doc,
                        w == ed->window && !block ? primary.head
                                                  : cursor_pos(w->buffer->doc.text, primary),
                        rects[i].width, rects[i].height - status_rows,
-                       document_tab_width(ed, &w->buffer->doc), ed->scrolloff, ed->soft_wrap);
+                       document_columns(ed, &w->buffer->doc), ed->scrolloff, ed->soft_wrap);
     }
     // Before drawing: the server hears of the latest change as soon as
     // it is on screen, and a document just shown is opened in it.
@@ -1959,7 +2640,7 @@ static Status render_windows(Editor *ed, Grid *g, ViewCursor *out_cursor,
         if (!w || r.width == 0) continue;
         o.insert_mode = focused && !block;
         o.cursorline = focused && ed->cursorline;
-        o.tab_width = document_tab_width(ed, &w->buffer->doc);
+        o.cursorcolumn = focused && ed->cursorcolumn;        o.cols = document_columns(ed, &w->buffer->doc);
         if (ed->indent_guides) o.indent_guides = document_indent_width(ed, &w->buffer->doc);
         if (focused && command_awaits_jump_label(ed)) {
             o.labels = ed->jump_labels;
@@ -1975,8 +2656,8 @@ static Status render_windows(Editor *ed, Grid *g, ViewCursor *out_cursor,
         // The terminal's own cursor is drawn where the mode's shape asks
         // for it (a bar in insert mode by default), and on the command line
         // while typing there.
-        if (focused && terminal_cursor) *out_cursor = text_cursor;
-        if (focused) *out_primary = text_cursor;
+        if (focused && terminal_cursor) f->cursor = text_cursor;
+        if (focused) f->primary = text_cursor;
         if (status_rows > 0) {
             TRY(render_status(ed, g, w, r.x, r.y + r.height - 1, r.width));
         }
@@ -1988,48 +2669,86 @@ static Status render_windows(Editor *ed, Grid *g, ViewCursor *out_cursor,
         for (child = ed->layout.nodes[i].first; ed->layout.nodes[child].next >= 0;
              child = ed->layout.nodes[child].next) {
             for (y = rects[i].y; y < rects[i].y + rects[i].height; y++) {
-                TRY(grid_put_cluster(g, rects[child].x + rects[child].width, y, S("\xE2\x94\x82"),
-                                     1, ed->theme.status));
+                TRY(grid_put_cluster(g, rects[child].x + rects[child].width, y,
+                                     grid_line(g, GRID_LINE_VERTICAL), 1, ed->theme.status));
             }
         }
     }
     return CX_OK;
 }
 
-Status editor_render(Editor *ed, Grid *g, ViewCursor *out_cursor) {
+// The picker, in picker mode, with its query and the terminal's cursor: over
+// the text, leaving a margin where there is room for one; the preview, where
+// there is room for it, takes the right half.
+static Status render_picker(Editor *ed, Grid *g, LayerFrame *f) {
     i32 view_top = editor_view_top(ed), view_height = editor_view_height(ed);
-    ViewCursor primary = {0, 0, false};
+    i32 margin_x = ed->width >= 60 ? 4 : 0, margin_y = view_height >= 12 ? 1 : 0;
+    i32 width = ed->width - 2 * margin_x, list_width = width;
+    if (ed->mode != MODE_PICKER) return CX_OK;
+    refresh_picker(ed);
+    if (ed->preview.enabled && ed->picker.place && width >= PREVIEW_MIN_WIDTH) {
+        list_width = width / 2;
+        TRY(preview_render(ed, g, margin_x + list_width, view_top + margin_y, width - list_width,
+                           view_height - 2 * margin_y));
+    }
+    return picker_render(&ed->picker, &ed->theme, ed->scratch, g, margin_x, view_top + margin_y,
+                         list_width, view_height - 2 * margin_y, &f->cursor);
+}
+
+// A layer of the screen: what it draws, if anything, and the keys it takes,
+// if any (the key entries are with layer_keymap_take).
+typedef struct EditorLayer {
+    Status (*draw)(Editor *ed, Grid *g, LayerFrame *f);
+    bool (*key)(Editor *ed, Key key);
+} EditorLayer;
+
+// The layers, from the bottom up. Each one draws, if it is up, over those
+// below it. A key is offered to them from the top down, and the first that
+// takes it has it: that is the focus. Most take keys only while they are up
+// and in the modes they are drawn in; the text, at the bottom, takes every
+// key by the keymap of the mode, and so has the picker's and the command
+// line's, which are modes.
+static const EditorLayer LAYERS[] = {
+    {render_windows, mode_key},         // the windows and their status lines
+    {explorer_render, NULL},            // the panel at the left
+    {NULL, snippet_key},                // a snippet being filled in
+    {menu_render, menu_key},            // completions, code actions
+    {NULL, shell_key},                  // shell commands running
+    {NULL, explorer_key},               // the explorer while it has the focus
+    {popup_render, popup_key},          // the text popup and the signature
+    {render_notifications, NULL},       // against the top right
+    {render_bufferline, NULL},          // the top row
+    {render_bottom, NULL},              // the message, or the command line
+    {render_picker, NULL},              // with its preview
+    {which_key_render, NULL},           // what the keys that can follow do
+    {render_command_doc, NULL},         // what the typed command does
+    {NULL, argument_key},               // a command waiting for its argument key
+    {popup_render_dialog, dialog_key},  // a question
+};
+
+static void handle_key(Editor *ed, Key key) {
+    isize i;
+    arena_reset(ed->scratch);
+    ed->message[0] = 0;
+    key = key_normalize(key);
+    for (i = (isize)ARRAY_COUNT(LAYERS) - 1; i >= 0; i--) {
+        if (LAYERS[i].key && LAYERS[i].key(ed, key)) return;
+    }
+}
+
+Status editor_render(Editor *ed, Grid *g, ViewCursor *out_cursor) {
+    LayerFrame f = {{0, 0, false}, {0, 0, false}};
+    isize i;
 
     arena_reset(ed->scratch);
     *out_cursor = (ViewCursor){0, 0, false};
     if (g->width != ed->width || g->height != ed->height) return CX_ERR_INVALID_ARG;
     // Start from a clean grid; this also empties its store of long clusters,
     // which would otherwise grow from frame to frame.
-    grid_clear(g, ed->theme.text);
-    TRY(render_windows(ed, g, out_cursor, &primary));
-    TRY(menu_render(ed, g, primary));
-    TRY(popup_render(ed, g, primary));
-    if (view_top > 0) TRY(render_bufferline(ed, g, 0));
-    if (ed->height > 2) {
-        TRY(render_bottom(ed, g, ed->height - 1, out_cursor));
-    } else if (ed->mode == MODE_PROMPT) {
-        TRY(render_bottom(ed, g, ed->height - 1, out_cursor));
+    grid_clear(g, ed->theme.text, ed->ambiguous_wide);
+    for (i = 0; i < (isize)ARRAY_COUNT(LAYERS); i++) {
+        if (LAYERS[i].draw) TRY(LAYERS[i].draw(ed, g, &f));
     }
-    if (ed->mode == MODE_PICKER) {
-        refresh_picker(ed);
-        // Over the text, leaving a margin where there is room for one; the
-        // preview, where there is room for it, takes the right half.
-        i32 margin_x = ed->width >= 60 ? 4 : 0, margin_y = view_height >= 12 ? 1 : 0;
-        i32 width = ed->width - 2 * margin_x, list_width = width;
-        if (ed->preview.enabled && ed->picker.place && width >= PREVIEW_MIN_WIDTH) {
-            list_width = width / 2;
-            TRY(preview_render(ed, g, margin_x + list_width, view_top + margin_y,
-                               width - list_width, view_height - 2 * margin_y));
-        }
-        TRY(picker_render(&ed->picker, &ed->theme, ed->scratch, g, margin_x, view_top + margin_y,
-                          list_width, view_height - 2 * margin_y, out_cursor));
-    }
-    TRY(which_key_render(ed, g));
-    TRY(render_command_doc(ed, g));
+    *out_cursor = f.cursor;
     return CX_OK;
 }

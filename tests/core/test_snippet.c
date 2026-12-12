@@ -43,8 +43,10 @@ void test_snippet(void) {
     // Placeholders as their text, nested ones too, each a stop over its text.
     CHECK(puts_in(&a, "snip(${1:first}, $2)$0", "snip(first, )", "1:5-10 2:12-12 0:13-13"));
     CHECK(puts_in(&a, "${1:a ${2:b} c}d", "a b cd", "1:0-5 2:2-3 0:6-6"));
-    // A number written twice has both places.
-    CHECK(puts_in(&a, "${1:x} = $1;", "x = ;", "1:0-1 1:4-4 0:5-5"));
+    // A number written twice has both places, the later with the first's text.
+    CHECK(puts_in(&a, "${1:x} = $1;", "x = x;", "1:0-1 1:4-5 0:6-6"));
+    CHECK(puts_in(&a, "${1:ab}${2:c}${1}$2$0", "abcabc", "1:0-2 1:3-5 2:2-3 2:5-6 0:6-6"));
+    CHECK(puts_in(&a, "$1 ${1:x}", " x", "1:0-0 1:1-2 0:2-2"));
     // The first of a choice; variables by their defaults, else their names.
     CHECK(puts_in(&a, "${1|one,t\\,wo|}!", "one!", "1:0-3 0:4-4"));
     CHECK(puts_in(&a, "${1|\\,x,y|}", ",x", "1:0-2 0:2-2"));

@@ -27,6 +27,7 @@ typedef struct KeymapNode {
     i32 command;      // KEYMAP_NO_COMMAND if this node only leads further
     i32 first_child;  // index into the node array, 0 if none
     i32 next_sibling; // 0 if none
+    Str name;         // what the keys below this node are, for the hints; empty if unnamed
 } KeymapNode;
 
 typedef struct Keymap {
@@ -60,6 +61,16 @@ MUST_CHECK Status keymap_bind(Keymap *km, Arena *a, const Key *keys, isize count
 // "g g", "C-w v", "space f", and without a report of what was displaced.
 // CX_ERR_INVALID_ARG if any key is malformed.
 MUST_CHECK Status keymap_bind_text(Keymap *km, Arena *a, Str keys, i32 command);
+
+// Names the group of keys that follow the sequence, copying `name` into `a`:
+// "Window" for "space w". The sequence must already lead to further keys, so
+// name a group after binding what is in it. CX_ERR_INVALID_ARG if the
+// sequence is empty or too long, CX_ERR_NOT_FOUND if no keys follow it.
+MUST_CHECK Status keymap_set_name(Keymap *km, Arena *a, const Key *keys, isize count, Str name);
+
+// The same, with the keys written in key notation and separated by spaces.
+// CX_ERR_INVALID_ARG if any key is malformed.
+MUST_CHECK Status keymap_set_name_text(Keymap *km, Arena *a, Str keys, Str name);
 
 typedef enum KeymapStep {
     KEYMAP_UNBOUND, // no binding starts this way; the state is reset

@@ -45,6 +45,7 @@ Status file_open(Arena *scratch, Str path, FileMode mode, File *out, Err *err) {
     int fd, error;
     int flags = mode == FILE_READ     ? O_RDONLY
                 : mode == FILE_CREATE ? O_WRONLY | O_CREAT | O_TRUNC
+                : mode == FILE_APPEND ? O_WRONLY | O_CREAT | O_APPEND
                                       : O_WRONLY | O_CREAT | O_EXCL;
     Status st;
 
@@ -140,6 +141,30 @@ Status file_replace(Arena *scratch, Str from, Str to, Err *err) {
     return CX_OK;
 }
 
+Status file_rename(Arena *scratch, Str from, Str to, Err *err) {
+    ArenaMark mark = arena_mark(scratch);
+    struct stat from_sb, to_sb;
+    char *cfrom, *cto;
+    int error = 0;
+    Status st = str_to_cstr(scratch, from, &cfrom);
+    if (st == CX_OK) st = str_to_cstr(scratch, to, &cto);
+    if (st != CX_OK) {
+        arena_rewind(mark);
+        return ERR(err, st, "cannot rename '%.*s': a path is not usable", (int)from.len,
+                   (const char *)from.ptr);
+    }
+    if (lstat(cfrom, &from_sb) != 0) {
+        error = errno;
+    } else if (lstat(cto, &to_sb) == 0 &&
+               (to_sb.st_dev != from_sb.st_dev || to_sb.st_ino != from_sb.st_ino)) {
+        error = EEXIST;
+    } else if (rename(cfrom, cto) != 0) {
+        error = errno;
+    }
+    arena_rewind(mark);
+    return error != 0 ? fail(err, error, "rename", from) : CX_OK;
+}
+
 // POSIX permissions are the mode bits, owner and group. Only the superuser
 // may give a file to another owner, and an owner may only give it a group
 // they belong to, so those are best effort. A bit that grants something to
@@ -188,6 +213,7 @@ Status file_stat(Arena *scratch, Str path, FileStat *out) {
     if (error != 0) return errno_status(error);
     out->size = (i64)sb.st_size;
     out->writable = writable;
+    out->is_dir = S_ISDIR(sb.st_mode);
 #ifdef __APPLE__
     out->mtime_ns = (i64)sb.st_mtimespec.tv_sec * 1000000000 + (i64)sb.st_mtimespec.tv_nsec;
 #else
@@ -225,15 +251,85 @@ bool file_exists(Arena *scratch, Str path) {
     return exists_as(scratch, path, false);
 }
 
-bool file_same(Arena *scratch, Str a, Str b) {
+Status file_id(Arena *scratch, Str path, FileId *out) {
     ArenaMark mark = arena_mark(scratch);
-    char *ca, *cb;
-    struct stat sa, sb;
-    bool same = str_to_cstr(scratch, a, &ca) == CX_OK && str_to_cstr(scratch, b, &cb) == CX_OK &&
-                stat(ca, &sa) == 0 && stat(cb, &sb) == 0 && sa.st_dev == sb.st_dev &&
-                sa.st_ino == sb.st_ino;
+    char *cpath;
+    struct stat sb;
+    int error = 0;
+    Status st = str_to_cstr(scratch, path, &cpath);
+    *out = (FileId){0};
+    if (st == CX_OK && stat(cpath, &sb) != 0) error = errno;
     arena_rewind(mark);
-    return same;
+    if (st != CX_OK) return st;
+    if (error != 0) return errno_status(error);
+    out->volume = (u64)sb.st_dev;
+    out->index = (u64)sb.st_ino;
+    return CX_OK;
+}
+
+Status file_link(Arena *scratch, Str existing, Str link_path) {
+    ArenaMark mark = arena_mark(scratch);
+    char *cexisting, *clink;
+    int error = 0;
+    Status st = str_to_cstr(scratch, existing, &cexisting);
+    if (st == CX_OK) st = str_to_cstr(scratch, link_path, &clink);
+    if (st == CX_OK && link(cexisting, clink) != 0) error = errno;
+    arena_rewind(mark);
+    return st != CX_OK ? st : errno_status(error);
+}
+
+Status file_symlink(Arena *scratch, Str target, Str link_path) {
+    ArenaMark mark = arena_mark(scratch);
+    char *ctarget, *clink;
+    int error = 0;
+    Status st = str_to_cstr(scratch, target, &ctarget);
+    if (st == CX_OK) st = str_to_cstr(scratch, link_path, &clink);
+    if (st == CX_OK && symlink(ctarget, clink) != 0) error = errno;
+    arena_rewind(mark);
+    return st != CX_OK ? st : errno_status(error);
+}
+
+// The most links followed one after another, as Linux's own limit for a
+// path (ELOOP past it).
+#define FILE_LINK_HOPS 40
+
+// A link that leads nowhere gives the path it would lead to, so that
+// writing there makes the file the link names.
+Status file_follow_links(Arena *a, Str path, Str *out) {
+    Str at = path;
+    i32 hops;
+    *out = (Str){0};
+    for (hops = 0; hops <= FILE_LINK_HOPS; hops++) {
+        struct stat sb;
+        char *cpath, *buf;
+        ssize_t got;
+        usize cap;
+        Str target;
+        TRY(str_to_cstr(a, at, &cpath));
+        if (lstat(cpath, &sb) != 0) {
+            if (errno == ENOENT && hops > 0) break;
+            return errno_status(errno);
+        }
+        if (!S_ISLNK(sb.st_mode)) break;
+        // st_size is the target's length, but 0 for links on some file
+        // systems; a target that fills the buffer may have been cut short.
+        for (cap = (usize)sb.st_size + 1;; cap *= 2) {
+            buf = arena_push(a, cap, 1);
+            if (!buf) return CX_ERR_OOM;
+            got = readlink(cpath, buf, cap);
+            if (got < 0) return errno_status(errno);
+            if ((usize)got < cap) break;
+        }
+        target = (Str){(const u8 *)buf, (isize)got};
+        if (path_is_absolute(target)) {
+            at = target;
+        } else {
+            TRY(path_join(a, path_dir(at), target, &at));
+        }
+    }
+    if (hops > FILE_LINK_HOPS) return CX_ERR_IO;
+    *out = at;
+    return CX_OK;
 }
 
 Status dir_read(Arena *a, Str path, DirList *out, Err *err) {
@@ -244,7 +340,10 @@ Status dir_read(Arena *a, Str path, DirList *out, Err *err) {
 
     *out = (DirList){0};
     st = str_to_cstr(a, path, &cpath);
-    if (st != CX_OK) return fail(err, EINVAL, "list", path);
+    if (st != CX_OK) {
+        return ERR(err, st, "cannot list '%.*s': %s", (int)path.len, (const char *)path.ptr,
+                   status_name(st));
+    }
     dir = opendir(cpath);
     if (!dir) return fail(err, errno, "list", path);
     while (st == CX_OK && (e = readdir(dir)) != NULL) {

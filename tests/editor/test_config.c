@@ -2,6 +2,7 @@
 // wrong.
 #include "editor/config.h"
 
+#include "core/grapheme.h"
 #include "core/path.h"
 #include "core/str.h"
 #include "platform/file.h"
@@ -10,6 +11,11 @@
 #include "editor_fixture.h"
 
 #define CONFIG_FILE "celix_test_config.toml"
+
+// The style the theme draws source text called `name` in.
+static Style scope_style(const Theme *t, const char *name) {
+    return t->scopes[theme_scope_for(t, str_from_cstr(name))].style;
+}
 
 // True if problem `index` is on `line` and mentions `part`.
 static bool problem_is(Fixture *f, isize index, i32 line, const char *part) {
@@ -110,8 +116,9 @@ static void test_config_bindings(void) {
     fixture_end(&f);
 }
 
-// A binding that hides others is reported and stands; a string beginning
-// with "@" is a macro of keys; an empty string says to use no_op.
+// Replacing a group of the defaults by a command, or a default command by a
+// group, is not a problem; replacing a binding the user made is. A string
+// beginning with "@" is a macro of keys; an empty string says to use no_op.
 static void test_config_binding_forms(void) {
     static Fixture f; // too big for the stack
     if (!fixture_start(&f)) return;
@@ -125,14 +132,15 @@ static void test_config_binding_forms(void) {
                           "\"A-p\" = \"@\"\n"
                           "\"A-q\" = \"@C- x\"\n"
                           "\"A-r\" = \"\"\n"
-                          "\"A-s\" = \"@A-s\"\n"));
-    CHECK(f.ed.config.total == 6);
-    CHECK(problem_is(&f, 0, 2, "replaces the longer bindings that start with it"));
-    CHECK(problem_is(&f, 1, 3, "the binding of 'x' is gone"));
-    CHECK(problem_is(&f, 2, 6, "a macro of keys is pressed after everything else"));
-    CHECK(problem_is(&f, 3, 7, "a macro is '@' and then keys"));
-    CHECK(problem_is(&f, 4, 8, "'C-' is not a key"));
-    CHECK(problem_is(&f, 5, 9, "bind the key to \"no_op\""));
+                          "\"A-s\" = \"@A-s\"\n"
+                          "A = \"undo\"\n"
+                          "\"S-a\" = { x = \"redo\" }\n"));
+    CHECK(f.ed.config.total == 5);
+    CHECK(problem_is(&f, 0, 6, "a macro of keys is pressed after everything else"));
+    CHECK(problem_is(&f, 1, 7, "a macro is '@' and then keys"));
+    CHECK(problem_is(&f, 2, 8, "'C-' is not a key"));
+    CHECK(problem_is(&f, 3, 9, "bind the key to \"no_op\""));
+    CHECK(problem_is(&f, 4, 12, "the binding you made of 'A' is gone"));
 
     press(&f, "g g");
     CHECK(f.ed.key_state == 0 && f.ed.message[0] == 0);
@@ -144,6 +152,28 @@ static void test_config_binding_forms(void) {
     CHECK(f.ed.doc->text.len == 3);
     press(&f, "A-s");
     CHECK(f.ed.message_is_error && message_text(&f, "cannot replay a macro"));
+    fixture_end(&f);
+}
+
+// Any prefix can be made sticky from the configuration, by arming it and
+// then pressing the prefix.
+static void test_config_sticky_prefix(void) {
+    static Fixture f; // too big for the stack
+    if (!start_with(&f, "a\nb\nc\n")) return;
+
+    CHECK(load_config(&f, "[keys.normal]\nY = [\"sticky_prefix\", \"@g\"]\n"));
+    CHECK(f.ed.config.total == 0);
+    press(&f, "Y");
+    CHECK(f.ed.key_state != 0 && f.ed.sticky_state == f.ed.key_state);
+    press(&f, "e");
+    CHECK(f.ed.key_state != 0 && sel_is(&f, "6-6"));
+    press(&f, "g");
+    CHECK(f.ed.key_state != 0 && sel_is(&f, "0-1"));
+    press(&f, "esc");
+    CHECK(f.ed.key_state == 0 && f.ed.sticky_state == 0);
+    press(&f, "g");
+    CHECK(f.ed.key_state != 0 && f.ed.sticky_state == 0);
+    press(&f, "esc");
     fixture_end(&f);
 }
 
@@ -262,8 +292,9 @@ static void test_config_files(void) {
     CHECK(test_write_file(&f.check, S(CONFIG_FILE), S("[editor]\ntab-width = 3\n")));
     command(&f, "config-reload");
     CHECK(f.ed.tab_width == 3 && message_text(&f, "Configuration reloaded"));
-    press(&f, "Z"); // back to its default, a feature not built yet
-    CHECK(!f.ed.quit && message_text(&f, "not implemented"));
+    press(&f, "Z"); // back to its default
+    CHECK(!f.ed.quit && f.ed.sticky_state != 0);
+    press(&f, "esc");
 
     // Reloading a file that has gained a mistake reports it.
     CHECK(test_write_file(&f.check, S(CONFIG_FILE), S("[editor]\ntab-width = \"wide\"\n")));
@@ -339,22 +370,29 @@ static void test_config_theme(void) {
                    "faint = \"#606060\"\n"
                    "accent = \"light-yellow\"\n"));
     CHECK(f.ed.config.total == 0);
-    CHECK(style_eq(t->syntax[SCOPE_KEYWORD], (Style){color_indexed(1), COLOR_DEFAULT, 0}));
-    CHECK(style_eq(t->syntax[SCOPE_COMMENT],
-                   (Style){color_rgb(0x60, 0x60, 0x60), COLOR_DEFAULT, ATTR_ITALIC | ATTR_DIM}));
-    CHECK(style_eq(t->syntax[SCOPE_FUNCTION_BUILTIN],
-                   (Style){color_rgb(0xff, 0xb4, 0x54), COLOR_DEFAULT, 0}));
-    CHECK(t->syntax[SCOPE_STRING].fg == color_indexed(114));
-    CHECK(t->syntax[SCOPE_NUMBER].fg == color_indexed(42));
+    CHECK(style_eq(scope_style(t, "keyword"),
+                   (Style){color_indexed(1), COLOR_DEFAULT, 0, COLOR_DEFAULT}));
+    CHECK(style_eq(scope_style(t, "comment"), (Style){color_rgb(0x60, 0x60, 0x60), COLOR_DEFAULT,
+                                                      ATTR_ITALIC | ATTR_DIM, COLOR_DEFAULT}));
+    CHECK(style_eq(scope_style(t, "function.builtin"),
+                   (Style){color_rgb(0xff, 0xb4, 0x54), COLOR_DEFAULT, 0, COLOR_DEFAULT}));
+    CHECK(scope_style(t, "string").fg == color_indexed(114));
+    CHECK(scope_style(t, "number").fg == color_indexed(42));
+    // A finer name than the queries' has its own style, and the rest of
+    // its kind keep the general one.
+    CHECK(scope_style(t, "keyword.control.return").fg == color_indexed(4));
+    CHECK(scope_style(t, "keyword.control").fg == color_indexed(1));
     // A style that is given replaces the built-in one whole.
-    CHECK(style_eq(t->syntax[SCOPE_TYPE], (Style){COLOR_DEFAULT, COLOR_DEFAULT, 0}));
+    CHECK(style_eq(scope_style(t, "type"),
+                   (Style){COLOR_DEFAULT, COLOR_DEFAULT, 0, COLOR_DEFAULT}));
     // What is not given keeps the built-in style.
-    CHECK(style_eq(t->syntax[SCOPE_FUNCTION], built_in.syntax[SCOPE_FUNCTION]));
+    CHECK(style_eq(scope_style(t, "function"), scope_style(&built_in, "function")));
     CHECK(style_eq(t->status, built_in.status) && style_eq(t->text, built_in.text));
     // The interface's styles; the general name first, wherever it stands.
-    CHECK(style_eq(t->selection, (Style){color_indexed(15), color_indexed(8), 0}));
-    CHECK(style_eq(t->cursor, (Style){color_indexed(0), color_indexed(11), 0}));
-    CHECK(style_eq(t->cursor_secondary, (Style){COLOR_DEFAULT, built_in.text.bg, ATTR_REVERSE}));
+    CHECK(style_eq(t->selection, (Style){color_indexed(15), color_indexed(8), 0, COLOR_DEFAULT}));
+    CHECK(style_eq(t->cursor, (Style){color_indexed(0), color_indexed(11), 0, COLOR_DEFAULT}));
+    CHECK(style_eq(t->cursor_secondary,
+                   (Style){COLOR_DEFAULT, built_in.text.bg, ATTR_REVERSE, COLOR_DEFAULT}));
     CHECK(t->line_number.fg == color_indexed(12) && t->line_number_current.fg == color_indexed(12));
     CHECK(t->line_number_current.attrs == 0);
 
@@ -373,7 +411,8 @@ static void test_config_theme(void) {
                    "\"ui.text\" = \"#d0d0d0\"\n"
                    "\"ui.statusline\" = { fg = \"black\", bg = \"white\" }\n"));
     CHECK(f.ed.config.total == 0);
-    CHECK(style_eq(t->text, (Style){color_rgb(0xd0, 0xd0, 0xd0), color_rgb(0x10, 0x14, 0x18), 0}));
+    CHECK(style_eq(t->text, (Style){color_rgb(0xd0, 0xd0, 0xd0), color_rgb(0x10, 0x14, 0x18), 0,
+                                    COLOR_DEFAULT}));
     CHECK(t->line_number.bg == t->text.bg && t->message.bg == t->text.bg);
     CHECK(t->picker_border.bg == t->text.bg && t->past_end.bg == t->text.bg);
     CHECK(t->status.bg == color_indexed(15) && t->selection.bg == built_in.selection.bg); // their own
@@ -388,7 +427,7 @@ static void test_config_theme(void) {
                    "keyword = \"redd\"\n"                          // 2: no such colour
                    "comment = true\n"                              // 3: not a style
                    "\"ui.nonsense\" = \"red\"\n"                   // 4: no such style
-                   "nonsense = \"red\"\n"                          // 5: no such style
+                   "\"key..word\" = \"red\"\n"                     // 5: not a name
                    "string = { fg = \"green\", weight = 3 }\n"     // 6: no such field
                    "number = { modifiers = [\"bold\", \"loud\"] }\n" // 7: no such modifier
                    "type = { modifiers = \"bold\" }\n"             // 8: not a list
@@ -413,7 +452,7 @@ static void test_config_theme(void) {
             {2, "'redd' is not a colour"},
             {3, "comment must be a colour, or a table"},
             {4, "no style called 'ui.nonsense'"},
-            {5, "no style called 'nonsense'"},
+            {5, "no style called 'key..word'"},
             {6, "not 'weight'"},
             {7, "a modifier is one of"},
             {8, "modifiers must be a list"},
@@ -439,26 +478,29 @@ static void test_config_theme(void) {
         }
     }
     // What was right took effect; what was wrong kept the built-in style.
-    CHECK(t->syntax[SCOPE_OPERATOR].fg == color_indexed(6));
-    CHECK(style_eq(t->syntax[SCOPE_KEYWORD], built_in.syntax[SCOPE_KEYWORD]));
-    CHECK(style_eq(t->syntax[SCOPE_STRING], built_in.syntax[SCOPE_STRING]));
-    CHECK(style_eq(t->syntax[SCOPE_NUMBER], built_in.syntax[SCOPE_NUMBER]));
-    CHECK(style_eq(t->syntax[SCOPE_FUNCTION], built_in.syntax[SCOPE_FUNCTION]));
+    CHECK(scope_style(t, "operator").fg == color_indexed(6));
+    CHECK(style_eq(scope_style(t, "keyword"), scope_style(&built_in, "keyword")));
+    CHECK(style_eq(scope_style(t, "string"), scope_style(&built_in, "string")));
+    CHECK(style_eq(scope_style(t, "number"), scope_style(&built_in, "number")));
+    CHECK(style_eq(scope_style(t, "function"), scope_style(&built_in, "function")));
 
     // [theme] and [theme.palette] of the wrong shape.
-    CHECK(load_config(&f, "theme = \"dark\"\n"));
-    CHECK(f.ed.config.total == 1 && problem_is(&f, 0, 1, "[theme] must be a table"));
+    CHECK(load_config(&f, "theme = 3\n"));
+    CHECK(f.ed.config.total == 1 &&
+          problem_is(&f, 0, 1, "theme must be the name of a theme, or a table, not an integer"));
     CHECK(load_config(&f, "[theme]\npalette = \"dark\"\nkeyword = \"red\"\n"));
     CHECK(f.ed.config.total == 1 && problem_is(&f, 0, 2, "[theme.palette] must be a table"));
-    CHECK(t->syntax[SCOPE_KEYWORD].fg == color_indexed(1));
+    CHECK(scope_style(t, "keyword").fg == color_indexed(1));
     // The other built-in theme to start from, and a name that is not one.
     CHECK(load_config(&f, "[theme]\nkeyword = \"red\"\ninherits = \"terminal\"\n"));
     CHECK(f.ed.config.total == 0 && t->text.bg == COLOR_DEFAULT && t->text.fg == COLOR_DEFAULT);
-    CHECK(t->syntax[SCOPE_KEYWORD].fg == color_indexed(1));
-    CHECK(t->syntax[SCOPE_STRING].fg == color_indexed(2) && t->status.attrs == ATTR_REVERSE);
-    CHECK(load_config(&f, "[theme]\ninherits = \"solarized\"\nkeyword = \"red\"\n"));
-    CHECK(f.ed.config.total == 1 && problem_is(&f, 0, 2, "inherits must be the name of a built-in theme"));
-    CHECK(t->text.bg == built_in.text.bg && t->syntax[SCOPE_KEYWORD].fg == color_indexed(1));
+    CHECK(scope_style(t, "keyword").fg == color_indexed(1) &&
+          str_eq(f.ed.theme_name, S("terminal")));
+    CHECK(scope_style(t, "string").fg == color_indexed(2) && t->status.attrs == ATTR_REVERSE);
+    CHECK(load_config(&f, "[theme]\ninherits = \"celix-no-such-theme\"\nkeyword = \"red\"\n"));
+    CHECK(f.ed.config.total == 1 &&
+          problem_is(&f, 0, 2, "there is no theme called 'celix-no-such-theme'"));
+    CHECK(t->text.bg == built_in.text.bg && scope_style(t, "keyword").fg == color_indexed(1));
     CHECK(load_config(&f, "[theme]\ninherits = 3\n") && f.ed.config.total == 1);
     // The default's colours over the terminal's own background.
     CHECK(load_config(&f, "[theme]\n\"ui.background\" = { bg = \"default\" }\n") &&
@@ -471,6 +513,153 @@ static void test_config_theme(void) {
     // An empty theme is the built-in one.
     CHECK(load_config(&f, "[theme]\n") && f.ed.config.total == 0);
     CHECK(memcmp(t, &built_in, sizeof built_in) == 0);
+    fixture_end(&f);
+}
+
+#define THEME_RUNTIME "celix_theme_runtime"
+
+static const char *const THEME_FILES[] = {
+    THEME_RUNTIME "/",
+    THEME_RUNTIME "/themes/",
+    // A file inheriting a built-in theme, with a palette.
+    THEME_RUNTIME "/themes/mine.toml="
+                  "inherits = \"paper\"\n"
+                  "keyword = \"accent\"\n"
+                  "\"keyword.control.return\" = { fg = \"accent\", "
+                  "underline = { style = \"curl\", color = \"red\" } }\n"
+                  "[palette]\n"
+                  "accent = \"#123456\"\n",
+    // One inheriting that, using its palette.
+    THEME_RUNTIME "/themes/child.toml="
+                  "inherits = \"mine\"\n"
+                  "string = \"accent\"\n",
+    // Two inheriting each other.
+    THEME_RUNTIME "/themes/loop-a.toml=inherits = \"loop-b\"\nkeyword = \"red\"\n",
+    THEME_RUNTIME "/themes/loop-b.toml=inherits = \"loop-a\"\nstring = \"blue\"\n",
+    // Not TOML; a mistake on its second line; and no inherits at all.
+    THEME_RUNTIME "/themes/broken.toml=keyword = \n",
+    THEME_RUNTIME "/themes/wrong.toml="
+                  "inherits = \"paper\"\nkeyword = \"redd\"\nstring = \"red\"\n",
+    THEME_RUNTIME "/themes/plain.toml=comment = \"green\"\n",
+    THEME_RUNTIME "/themes/notes.txt=not a theme",
+};
+
+// Theme files, chosen by name from config.toml and with :theme: what they
+// inherit, what goes wrong in them, and where that is reported.
+static void test_config_theme_files(void) {
+    static Fixture f; // too big for the stack
+    const Theme one = theme_default();
+    const Theme *t;
+    Theme paper = theme_base(THEME_PAPER);
+    const ConfigProblem *p;
+
+    theme_finish(&paper);
+    if (!fixture_start(&f)) return;
+    t = &f.ed.theme;
+    CHECK(test_remove_all(&f.check, S(THEME_RUNTIME)));
+    CHECK(test_make_tree(&f.check, THEME_FILES, ARRAY_COUNT(THEME_FILES)));
+    CHECK(editor_add_runtime_dir(&f.ed, S(THEME_RUNTIME)) == CX_OK);
+    CHECK(str_eq(f.ed.theme_name, S("one-dark")));
+
+    // A built-in theme by name.
+    CHECK(load_config(&f, "theme = \"paper\"\n") && f.ed.config.total == 0);
+    CHECK(str_eq(f.ed.theme_name, S("paper")) && memcmp(t, &paper, sizeof paper) == 0);
+
+    // A file, over the built-in theme it inherits, with its palette; and
+    // one over that, which has the palette too.
+    CHECK(load_config(&f, "theme = \"mine\"\n") && f.ed.config.total == 0);
+    CHECK(str_eq(f.ed.theme_name, S("mine")) && t->text.bg == paper.text.bg);
+    CHECK(scope_style(t, "keyword").fg == color_rgb(0x12, 0x34, 0x56));
+    CHECK(style_eq(scope_style(t, "keyword.control.return"),
+                   (Style){color_rgb(0x12, 0x34, 0x56), COLOR_DEFAULT, ATTR_UNDERCURL,
+                           color_indexed(1)}));
+    CHECK(style_eq(scope_style(t, "string"), scope_style(&paper, "string")));
+    CHECK(load_config(&f, "theme = \"child\"\n") && f.ed.config.total == 0);
+    CHECK(str_eq(f.ed.theme_name, S("child")));
+    CHECK(scope_style(t, "string").fg == color_rgb(0x12, 0x34, 0x56));
+    CHECK(scope_style(t, "keyword").fg == color_rgb(0x12, 0x34, 0x56) &&
+          t->text.bg == paper.text.bg);
+
+    // [theme] over a file: its palette first, then the file's.
+    CHECK(load_config(&f, "[theme]\ninherits = \"mine\"\nstring = \"accent\"\n"
+                          "comment = \"other\"\n"
+                          "[theme.palette]\naccent = \"#abcdef\"\n"));
+    CHECK(f.ed.config.total == 1 && problem_is(&f, 0, 4, "'other' is not a colour"));
+    CHECK(f.ed.config.items[0].file.len == 0); // in config.toml
+    CHECK(scope_style(t, "string").fg == color_rgb(0xab, 0xcd, 0xef));
+    CHECK(scope_style(t, "keyword").fg == color_rgb(0x12, 0x34, 0x56));
+
+    // A circle: said once, in the file where it closes; what was read applies.
+    CHECK(load_config(&f, "theme = \"loop-a\"\n") && f.ed.config.total == 1);
+    CHECK(problem_is(&f, 0, 1, "themes inherit each other in a circle: 'loop-a'"));
+    CHECK(str_eq(path_base(f.ed.config.items[0].file), S("loop-b.toml")));
+    CHECK(scope_style(t, "keyword").fg == color_indexed(1) &&
+          scope_style(t, "string").fg == color_indexed(4) && t->text.bg == one.text.bg);
+
+    // A file that is not TOML: said with its name, and the default instead.
+    CHECK(load_config(&f, "theme = \"broken\"\n") && f.ed.config.total == 1);
+    p = &f.ed.config.items[0];
+    CHECK(str_eq(path_base(p->file), S("broken.toml")));
+    CHECK(str_eq(f.ed.theme_name, S("one-dark")) && memcmp(t, &one, sizeof one) == 0);
+    // A mistake in a file: its line, in that file; the rest applies.
+    CHECK(load_config(&f, "\n\ntheme = \"wrong\"\n") && f.ed.config.total == 1);
+    CHECK(problem_is(&f, 0, 2, "'redd' is not a colour"));
+    CHECK(str_eq(path_base(f.ed.config.items[0].file), S("wrong.toml")));
+    CHECK(str_eq(f.ed.theme_name, S("wrong")) && scope_style(t, "string").fg == color_indexed(1));
+    CHECK(t->text.bg == paper.text.bg);
+    // No inherits: over the default.
+    CHECK(load_config(&f, "theme = \"plain\"\n") && f.ed.config.total == 0);
+    CHECK(scope_style(t, "comment").fg == color_indexed(2) && t->text.bg == one.text.bg);
+    // No such theme, and a name that is not one: said in config.toml.
+    CHECK(load_config(&f, "theme = \"notes\"\n") && f.ed.config.total == 1);
+    CHECK(problem_is(&f, 0, 1, "there is no theme called 'notes'"));
+    CHECK(f.ed.config.items[0].file.len == 0 && memcmp(t, &one, sizeof one) == 0);
+    CHECK(load_config(&f, "theme = \"../themes/mine\"\n") && f.ed.config.total == 1);
+    CHECK(problem_is(&f, 0, 1, "is not the name of a theme"));
+
+    // :theme, for the session: with no name it says which.
+    CHECK(load_config(&f, ""));
+    command(&f, "theme child");
+    CHECK(str_eq(f.ed.theme_name, S("child")) && f.ed.message[0] == 0);
+    CHECK(scope_style(t, "string").fg == color_rgb(0x12, 0x34, 0x56));
+    command(&f, "theme");
+    CHECK(!f.ed.message_is_error && message_text(&f, "theme = child"));
+    command(&f, "theme terminal");
+    CHECK(str_eq(f.ed.theme_name, S("terminal")) && t->text.bg == COLOR_DEFAULT);
+    command(&f, "theme nonesuch");
+    CHECK(f.ed.message_is_error && message_text(&f, "there is no theme called 'nonesuch'"));
+    CHECK(str_eq(f.ed.theme_name, S("terminal")) && t->text.bg == COLOR_DEFAULT); // kept
+    command(&f, "theme wrong");
+    CHECK(f.ed.message_is_error && message_text(&f, "wrong.toml line 2: 'redd' is not a colour"));
+    CHECK(str_eq(f.ed.theme_name, S("wrong")));
+
+    // Its names complete: the built-in ones and the files, in order.
+    press(&f, ":");
+    type(&f, "theme ");
+    press(&f, "tab");
+    CHECK(str_eq(line_edit_text(&f.ed.prompt), S("theme broken")));
+    press(&f, "C-u");
+    type(&f, "theme p");
+    press(&f, "tab");
+    CHECK(str_eq(line_edit_text(&f.ed.prompt), S("theme paper")));
+    press(&f, "tab");
+    CHECK(str_eq(line_edit_text(&f.ed.prompt), S("theme plain")));
+    press(&f, "tab");
+    CHECK(str_eq(line_edit_text(&f.ed.prompt), S("theme p")));
+    press(&f, "C-u");
+    type(&f, "theme n");
+    press(&f, "tab");
+    CHECK(str_eq(line_edit_text(&f.ed.prompt), S("theme n"))); // notes.txt is not a theme
+    press(&f, "esc");
+
+    // The theme files that come with celix, one inheriting the other, are
+    // read without a problem.
+    CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
+    CHECK(load_config(&f, "theme = \"sepia-quiet\"\n") && f.ed.config.total == 0);
+    CHECK(str_eq(f.ed.theme_name, S("sepia-quiet")) && t->text.bg == color_rgb(0xf4, 0xec, 0xd8));
+    CHECK(scope_style(t, "keyword").attrs == ATTR_BOLD);
+
+    CHECK(test_remove_all(&f.check, S(THEME_RUNTIME)));
     fixture_end(&f);
 }
 
@@ -516,6 +705,12 @@ static void test_config_view(void) {
     CHECK(problem_is(&f, 0, 2, "line-number must be one of these"));
     CHECK(load_config(&f, "[editor]\nrulers = [80, 0]\n") && f.ed.ruler_count == 0);
     CHECK(problem_is(&f, 0, 2, "rulers must be a list of at most 8 whole numbers from 1 to 1000"));
+    // A list of words: one that is none of them is reported on its own line.
+    CHECK(load_config(&f, "[editor]\ngutters = [\n  \"spacer\",\n  \"numbers\",\n]\n"));
+    CHECK(f.ed.config.total == 1 && f.ed.gutters.count == 4);
+    CHECK(problem_is(&f, 0, 4, "gutters has no 'numbers': the choices are diagnostics"));
+    CHECK(load_config(&f, "[editor]\nstatusline-right = [1]\n") && f.ed.status_right.count == 10);
+    CHECK(problem_is(&f, 0, 2, "statusline-right must be a list of at most 16 of these, in quotes"));
     CHECK(load_config(&f, "[editor]\njump-label-alphabet = \"xyz\"\n") &&
           f.ed.config.total == 0 && str_eq(f.ed.jump_label_alphabet, S("xyz")));
     CHECK(load_config(&f, "[editor]\njump-label-alphabet = \"x\"\n") && f.ed.config.total == 1 &&
@@ -523,6 +718,11 @@ static void test_config_view(void) {
     CHECK(problem_is(&f, 0, 2, "jump-label-alphabet: a label alphabet is 2 to 32 characters"));
     CHECK(load_config(&f, "[editor]\njump-label-alphabet = 5\n") && f.ed.config.total == 1);
     CHECK(problem_is(&f, 0, 2, "jump-label-alphabet must be a string, not an integer"));
+    // The history's memory limit is that of the documents opened afterwards.
+    CHECK(f.ed.doc->history_arena.reserved >= GB(1));
+    CHECK(load_config(&f, "[editor]\nhistory-size = 16\n") && f.ed.config.total == 0);
+    CHECK(f.ed.doc->history_arena.reserved >= GB(1) && editor_new_buffer(&f.ed) == CX_OK);
+    CHECK(f.ed.doc->history_arena.reserved >= MB(16) && f.ed.doc->history_arena.reserved < GB(1));
     fixture_end(&f);
 }
 
@@ -562,6 +762,11 @@ static void test_config_session(void) {
     CHECK(f.ed.ruler_count == 1 && f.ed.message_is_error);
     command(&f, "set rulers []");
     CHECK(f.ed.ruler_count == 0 && message_text(&f, "rulers = []"));
+    // A list of words, likewise.
+    command(&f, "set gutters line-numbers spacer");
+    CHECK(f.ed.gutters.count == 2 && message_text(&f, "gutters = [\"line-numbers\", \"spacer\"]"));
+    command(&f, "set gutters [\"diff\", \"numbers\"]");
+    CHECK(f.ed.gutters.count == 2 && f.ed.message_is_error && message_text(&f, "no 'numbers'"));
     // Text: the alphabet of jump labels, as given or not at all.
     command(&f, "set jump-label-alphabet asdf");
     CHECK(str_eq(f.ed.jump_label_alphabet, S("asdf")) &&
@@ -590,15 +795,171 @@ static void test_config_session(void) {
     CHECK(load_config(&f, ""));
     command(&f, "config-open");
     CHECK(str_eq(f.ed.doc->path, S("test.toml")));
+    command(&f, "config-open-workspace");
+    CHECK(str_eq(path_base(f.ed.doc->path), S("config.toml")) &&
+          str_eq(path_base(path_dir(f.ed.doc->path)), S(".celix")));
+    fixture_end(&f);
+}
+
+// :bind and :unbind last until the configuration is loaded again, take the
+// forms a binding of the file takes, and say what is wrong with a line.
+static void test_config_bind_command(void) {
+    static Fixture f; // too big for the stack
+    if (!fixture_start(&f)) return;
+    press(&f, "i");
+    type(&f, "one two\n");
+    press(&f, "esc");
+
+    command(&f, "bind normal Q -> goto_last_line ; :set tab-width 3 ; @i x esc");
+    CHECK(f.ed.message[0] == 0);
+    press(&f, "g g Q");
+    CHECK(f.ed.tab_width == 3 && text_is(&f, "one two\nx"));
+
+    command(&f, "bind normal space w x -> wonly");
+    press(&f, "space w");
+    CHECK(f.ed.key_state != 0);
+    press(&f, "esc");
+
+    command(&f, "unbind normal Q");
+    CHECK(f.ed.message[0] == 0);
+    press(&f, "Q");
+    CHECK(f.ed.key_state == 0 && text_is(&f, "one two\nx"));
+    command(&f, "unbind normal Q");
+    CHECK(f.ed.message_is_error && message_text(&f, "not bound"));
+
+    command(&f, "bind nowhere Q -> undo");
+    CHECK(f.ed.message_is_error && message_text(&f, "no keymap called 'nowhere'"));
+    command(&f, "bind normal Qq -> undo");
+    CHECK(f.ed.message_is_error && message_text(&f, "'Qq' is not a key"));
+    command(&f, "bind normal Q -> nothing_here");
+    CHECK(f.ed.message_is_error && message_text(&f, "no command called 'nothing_here'"));
+    command(&f, "bind normal Q");
+    CHECK(f.ed.message_is_error && message_text(&f, "usage: bind"));
+
+    // Pasted text is no key: refused in the keys, accepted in a macro.
+    command(&f, "bind normal paste:x -> undo");
+    CHECK(f.ed.message_is_error && message_text(&f, "no key can be pasted text"));
+    command(&f, "unbind normal g paste:x");
+    CHECK(f.ed.message_is_error && message_text(&f, "no key can be pasted text"));
+    command(&f, "bind normal Q -> @i paste:x esc");
+    CHECK(f.ed.message[0] == 0);
+    press(&f, "Q");
+    CHECK(f.ed.doc->text.len == 10);
+    command(&f, "unbind normal Q");
+
+    command(&f, "bind normal Z -> undo");
+    command(&f, "bind normal Z x -> redo");
+    CHECK(f.ed.message_is_error == false && message_text(&f, "the binding you made of 'Z' is gone"));
+
+    CHECK(load_config(&f, ""));
+    press(&f, "g");
+    CHECK(f.ed.key_state != 0);
+    fixture_end(&f);
+}
+
+// The workspace's file: read only when the user's file allows it, and
+// laid over it without being trusted.
+static void test_config_workspace(void) {
+    static Fixture f; // too big for the stack
+    static const char *const TREE[] = {
+        "celix_test_workspace/",
+        "celix_test_workspace/.celix/",
+        "celix_test_workspace/.celix/config.toml=[editor]\ntab-width = 2\nshell = [\"evil\"]\n"
+        "[keys.normal]\nZ = \":quit!\"\nX = \"@j\"\nY = \"undo\"\n",
+        "celix_test_workspace/user.toml=[editor]\nworkspace-config = true\n",
+        "celix_test_workspace/off.toml=[editor]\ntab-width = 6\n",
+    };
+    Err err = {0};
+    Str before;
+    if (!fixture_start(&f)) return;
+    test_remove_tree(&f.check, TREE, ARRAY_COUNT(TREE));
+    CHECK(test_make_tree(&f.check, TREE, ARRAY_COUNT(TREE)));
+    CHECK(os_cwd(&f.check, &before) == CX_OK);
+    CHECK(os_chdir(&f.check, S("celix_test_workspace"), &err) == CX_OK);
+    CHECK(editor_refresh_cwd(&f.ed) == CX_OK);
+
+    CHECK(editor_load_config(&f.ed, S("off.toml"), &err) == CX_OK);
+    CHECK(f.ed.tab_width == 6 && f.ed.config.workspace.len == 0);
+
+    CHECK(editor_load_config(&f.ed, S("user.toml"), &err) == CX_OK);
+    CHECK(f.ed.tab_width == 2 && !str_eq(f.ed.shell.words[0], S("evil")));
+    CHECK(f.ed.config.total == 3 && f.ed.user_bindings.len == 1);
+    CHECK(str_find(f.ed.config.items[0].file, S(".celix")) >= 0 &&
+          str_eq(f.ed.config.items[0].file, f.ed.config.workspace));
+    CHECK(str_find(f.ed.config.items[0].text, S("only your own file")) >= 0);
+
+    f.ed.tab_width = 4;
+    command(&f, "config-reload");
+    CHECK(f.ed.tab_width == 2 && f.ed.config.total == 3);
+
+    CHECK(os_chdir(&f.check, before, &err) == CX_OK);
+    CHECK(test_remove_tree(&f.check, TREE, ARRAY_COUNT(TREE)));
+    fixture_end(&f);
+}
+
+static void test_config_reference(void) {
+    static Fixture f; // too big for the stack
+    StrBuf text;
+    if (!fixture_start(&f)) return;
+    strbuf_init(&text, &f.check);
+    CHECK(config_settings_reference(&f.ed, &f.scratch, &text) == CX_OK);
+    CHECK(str_find(strbuf_str(&text),
+                   S("| `tab-width` | 1 to 16 | `4` | Width of a tab character, in columns. |\n")) >= 0);
+    CHECK(str_find(strbuf_str(&text),
+                   S("| `line-number` | `\"absolute\"`, `\"relative\"`, `\"both\"` | `absolute` |")) >=
+          0);
+    CHECK(str_find(strbuf_str(&text), S("| `shell` | 1 to 8 words | `system shell` |")) >= 0);
+    fixture_end(&f);
+}
+
+// What the terminal says about itself: its background chooses the default
+// theme, and bindings of keys it cannot tell apart are reported.
+static void test_config_terminal(void) {
+    static Fixture f; // too big for the stack
+    if (!fixture_start(&f)) return;
+
+    CHECK(editor_set_terminal_light(&f.ed, true));
+    CHECK(str_eq(f.ed.theme_name, S("paper")));
+    CHECK(!editor_set_terminal_light(&f.ed, true));
+    CHECK(load_config(&f, "[editor]\ntab-width = 2\n") && str_eq(f.ed.theme_name, S("paper")));
+    CHECK(editor_set_terminal_light(&f.ed, false) && str_eq(f.ed.theme_name, S("one-dark")));
+    CHECK(editor_set_terminal_light(&f.ed, true));
+    CHECK(load_config(&f, "theme = \"terminal\"\n") && str_eq(f.ed.theme_name, S("terminal")));
+    CHECK(!editor_set_terminal_light(&f.ed, false) && str_eq(f.ed.theme_name, S("terminal")));
+    CHECK(load_config(&f, "[theme]\nkeyword = \"red\"\n") && !editor_set_terminal_light(&f.ed, true));
+    CHECK(load_config(&f, "") && str_eq(f.ed.theme_name, S("paper")));
+    command(&f, "theme one-dark");
+    CHECK(!editor_set_terminal_light(&f.ed, true) && str_eq(f.ed.theme_name, S("one-dark")));
+
+    CHECK(load_config(&f, "[keys.normal]\n"
+                          "C-i = \"move_right\"\n"
+                          "\"S-;\" = \"move_left\"\n"
+                          "tab = \"move_down\"\n"
+                          "[keys.insert]\n"
+                          "A-C-m = \"normal_mode\"\n"));
+    CHECK(f.ed.config.total == 0);
+    CHECK(config_report_legacy_keys(&f.ed) == CX_OK && f.ed.config.total == 3);
+    CHECK(problem_is(&f, 0, 0, "[keys.normal] C-i: a terminal without the kitty keyboard protocol "
+                               "cannot tell it from tab"));
+    CHECK(problem_is(&f, 1, 0, "[keys.normal] S-;: a terminal without the kitty"));
+    CHECK(problem_is(&f, 2, 0, "[keys.insert] C-A-m: a terminal without the kitty keyboard "
+                               "protocol cannot tell it from A-enter"));
+    CHECK(load_config(&f, "[keys.normal]\nC-i = \"move_right\"\n") && f.ed.config.total == 1);
     fixture_end(&f);
 }
 
 void test_config(void) {
+    test_config_terminal();
+    test_config_workspace();
+    test_config_reference();
+    test_config_bind_command();
     test_config_session();
     test_config_view();
     test_config_bindings();
     test_config_binding_forms();
+    test_config_sticky_prefix();
     test_config_problems();
     test_config_files();
     test_config_theme();
+    test_config_theme_files();
 }

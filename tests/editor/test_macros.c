@@ -93,11 +93,29 @@ static void test_macro_as_text(void) {
     CHECK(f.ed.message_is_error && message_text(&f, "register k does not hold keys: 'C-'"));
     CHECK(text_is(&f, "foo BAR foo\n")); // none of it ran
 
-    // A macro cannot replay a macro: it would never end.
-    CHECK(set_register(&f, 'k', "x \" k q d"));
+    // A macro may replay another, and the replayed one is a whole macro.
+    CHECK(set_register(&f, 'j', "A ! esc"));
+    CHECK(set_register(&f, 'k', "\" j q \" j q"));
     press(&f, "\" k q");
-    CHECK(text_is(&f, "")); // the rest of it carried on
-    press(&f, "u");
+    CHECK(text_is(&f, "foo BAR foo!!\n"));
+
+    // One that replays itself stops, with a message, at the eighth replay
+    // inside replays; what it did before asking ran, and the rest did not.
+    CHECK(set_register(&f, 'k', "A ! esc \" k q A ? esc"));
+    press(&f, "\" k q");
+    CHECK(f.ed.message_is_error && message_text(&f, "Macros replay each other more than 8 deep"));
+    CHECK(text_is(&f, "foo BAR foo!!!!!!!!!!\n"));
+
+    // Through others, too: two that replay each other.
+    CHECK(set_register(&f, 'j', "A ? esc \" k q"));
+    CHECK(set_register(&f, 'k', "\" j q"));
+    press(&f, "\" k q");
+    CHECK(f.ed.message_is_error && message_text(&f, "Macros replay each other"));
+    CHECK(text_is(&f, "foo BAR foo!!!!!!!!!!????\n"));
+
+    press(&f, "% c");
+    type(&f, "foo BAR foo\n");
+    press(&f, "esc g g");
     // But "." inside a macro is fine, and has its count.
     press(&f, "A ! esc");
     CHECK(set_register(&f, 'k', "2 . g h"));
@@ -183,9 +201,63 @@ static void test_macro_with_repeat(void) {
     fixture_end(&f);
 }
 
+// Text pasted into the terminal while recording is part of the macro, and a
+// paste inside an insertion is repeated with it.
+static void test_macro_with_paste(void) {
+    static Fixture f; // too big for the stack
+    if (!start_with(&f, "")) return;
+
+    press(&f, "Q g g i");
+    editor_handle_paste(&f.ed, S("ab c\nd"));
+    press(&f, "esc Q");
+    CHECK(text_is(&f, "ab c\nd") && message_text(&f, "Recorded"));
+    CHECK(register_is(&f, '@', "g g i paste:ab%20c%0Ad esc"));
+    press(&f, "q");
+    CHECK(text_is(&f, "ab c\ndab c\nd"));
+    press(&f, "2 q");
+    CHECK(text_is(&f, "ab c\ndab c\ndab c\ndab c\nd"));
+
+    // Written by hand, or carried into another register by yanking it.
+    CHECK(set_register(&f, 'k', "% d i paste:x%25y%09z esc"));
+    press(&f, "\" k q");
+    CHECK(text_is(&f, "x%y\tz"));
+
+    // Repeating the last insertion repeats what was pasted in it.
+    press(&f, "% d i");
+    editor_handle_paste(&f.ed, S("p q"));
+    type(&f, "!");
+    press(&f, "esc");
+    CHECK(text_is(&f, "p q!"));
+    press(&f, "g g .");
+    CHECK(text_is(&f, "p q!p q!"));
+    fixture_end(&f);
+}
+
+// Two pastes one after the other are kept apart when recorded and when
+// replayed: each is one edit and one undo step.
+static void test_macro_with_two_pastes(void) {
+    static Fixture f; // too big for the stack
+    if (!start_with(&f, "")) return;
+
+    press(&f, "Q");
+    editor_handle_paste(&f.ed, S("ab"));
+    editor_handle_paste(&f.ed, S("cd"));
+    press(&f, "Q");
+    CHECK(text_is(&f, "abcd") && register_is(&f, '@', "paste:ab paste:cd"));
+
+    CHECK(set_register(&f, 'k', "paste:x paste:y"));
+    press(&f, "\" k q");
+    CHECK(text_is(&f, "abcdxy"));
+    press(&f, "u");
+    CHECK(text_is(&f, "abcdx"));
+    fixture_end(&f);
+}
+
 void test_macros(void) {
+    test_macro_with_two_pastes();
     test_macro_record_and_replay();
     test_macro_as_text();
     test_repeat_insert();
     test_macro_with_repeat();
+    test_macro_with_paste();
 }

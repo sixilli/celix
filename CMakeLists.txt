@@ -13,6 +13,7 @@ option(CELIX_SANITIZE "Build with AddressSanitizer (and UBSan where available)" 
 option(CELIX_ANALYZE "Run the compiler's static analyzer (MSVC /analyze, GCC -fanalyzer)" OFF)
 option(CELIX_CLANG_TIDY "Run clang-tidy on every source file" OFF)
 option(CELIX_TRACY "Build with the Tracy profiler client (fetches Tracy)" OFF)
+option(CELIX_FUZZ "Build the fuzz targets of fuzz/ as libFuzzer executables (needs Clang)" OFF)
 
 include(CheckIPOSupported)
 check_ipo_supported(RESULT celix_ipo OUTPUT celix_ipo_output LANGUAGES C)
@@ -125,6 +126,15 @@ if(CELIX_SANITIZE)
   endif()
 endif()
 
+# Coverage instrumentation for libFuzzer in everything the targets link.
+if(CELIX_FUZZ)
+  if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
+    message(FATAL_ERROR "CELIX_FUZZ needs Clang: libFuzzer is part of its runtime")
+  endif()
+  target_compile_definitions(celix_options INTERFACE CELIX_DEBUG)
+  target_compile_options(celix_options INTERFACE -fsanitize=fuzzer-no-link)
+endif()
+
 # ---------------------------------------------------------------------------
 # Vendored dependencies (see third_party/README.md). Built with their own
 # warning settings; exposed to us as SYSTEM includes.
@@ -202,6 +212,7 @@ endif()
 #
 #   runtime/grammars/<language>.<dll|so>   a tree-sitter grammar
 #   runtime/queries/<language>/*.scm       what to make of its syntax trees
+#   runtime/themes/<name>.toml             a theme
 set(CELIX_RUNTIME_DIR ${CMAKE_BINARY_DIR}/runtime)
 add_custom_target(celix_runtime)
 
@@ -224,45 +235,38 @@ function(celix_grammar name)
   else()
     target_compile_options(grammar_${name} PRIVATE -w)
   endif()
-  # The grammar's own queries, and those written for celix, which are
-  # kept apart from vendored code and win where both have a file.
-  file(GLOB queries ${dir}/queries/*.scm ${CMAKE_SOURCE_DIR}/runtime/queries/${name}/*.scm)
-  foreach(query IN LISTS queries)
-    get_filename_component(query_name ${query} NAME)
-    set(copied ${CELIX_RUNTIME_DIR}/queries/${name}/${query_name})
-    add_custom_command(OUTPUT ${copied}
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${query} ${copied}
-      DEPENDS ${query})
-    list(APPEND copies ${copied})
-  endforeach()
-  add_custom_target(grammar_${name}_queries DEPENDS ${copies})
-  add_dependencies(celix_runtime grammar_${name} grammar_${name}_queries)
+  add_dependencies(celix_runtime grammar_${name})
 endfunction()
 
 celix_grammar(c)
 
-# The queries written for celix for a language whose grammar is installed
-# by the user (`celix --grammar install`), not built here: put in the
-# runtime directory beside the others, where they are found whichever
-# directory the grammar and its own queries went to.
-file(GLOB own_query_dirs LIST_DIRECTORIES true RELATIVE ${CMAKE_SOURCE_DIR}/runtime/queries
-     ${CMAKE_SOURCE_DIR}/runtime/queries/*)
-foreach(name IN LISTS own_query_dirs)
-  if(NOT name STREQUAL "c")
-    file(GLOB queries ${CMAKE_SOURCE_DIR}/runtime/queries/${name}/*.scm)
-    set(copies "")
-    foreach(query IN LISTS queries)
-      get_filename_component(query_name ${query} NAME)
-      set(copied ${CELIX_RUNTIME_DIR}/queries/${name}/${query_name})
-      add_custom_command(OUTPUT ${copied}
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${query} ${copied}
-        DEPENDS ${query})
-      list(APPEND copies ${copied})
-    endforeach()
-    add_custom_target(queries_${name} DEPENDS ${copies})
-    add_dependencies(celix_runtime queries_${name})
-  endif()
+# The queries, for every language whether its grammar is built here or
+# installed by the user (`celix --grammar install`): the highlight queries
+# vendored from nvim-treesitter (third_party/nvim-treesitter) and those
+# written for celix (runtime/queries), which are kept apart from vendored
+# files and win where both have a file. Some directories are no language's
+# own: their queries are added to by others ("; inherits: ecma").
+set(query_roots ${CMAKE_SOURCE_DIR}/third_party/nvim-treesitter/queries
+                ${CMAKE_SOURCE_DIR}/runtime/queries)
+set(query_copies "")
+foreach(root IN LISTS query_roots)
+  file(GLOB queries RELATIVE ${root} CONFIGURE_DEPENDS ${root}/*/*.scm)
+  foreach(query IN LISTS queries)
+    set(copied ${CELIX_RUNTIME_DIR}/queries/${query})
+    if(NOT copied IN_LIST query_copies)
+      list(APPEND query_copies ${copied})
+    endif()
+    set(query_source_${query} ${root}/${query})
+  endforeach()
 endforeach()
+foreach(copied IN LISTS query_copies)
+  file(RELATIVE_PATH query ${CELIX_RUNTIME_DIR}/queries ${copied})
+  add_custom_command(OUTPUT ${copied}
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${query_source_${query}} ${copied}
+    DEPENDS ${query_source_${query}})
+endforeach()
+add_custom_target(celix_queries DEPENDS ${query_copies})
+add_dependencies(celix_runtime celix_queries)
 
 # The list of languages, beside the grammars.
 add_custom_command(OUTPUT ${CELIX_RUNTIME_DIR}/languages.toml
@@ -271,6 +275,20 @@ add_custom_command(OUTPUT ${CELIX_RUNTIME_DIR}/languages.toml
   DEPENDS ${CMAKE_SOURCE_DIR}/runtime/languages.toml)
 add_custom_target(celix_languages DEPENDS ${CELIX_RUNTIME_DIR}/languages.toml)
 add_dependencies(celix_runtime celix_languages)
+
+# The theme files that come with celix, chosen by name: runtime/themes/<name>.toml.
+file(GLOB theme_files ${CMAKE_SOURCE_DIR}/runtime/themes/*.toml)
+set(theme_copies "")
+foreach(theme IN LISTS theme_files)
+  get_filename_component(theme_name ${theme} NAME)
+  set(copied ${CELIX_RUNTIME_DIR}/themes/${theme_name})
+  add_custom_command(OUTPUT ${copied}
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${theme} ${copied}
+    DEPENDS ${theme})
+  list(APPEND theme_copies ${copied})
+endforeach()
+add_custom_target(celix_themes DEPENDS ${theme_copies})
+add_dependencies(celix_runtime celix_themes)
 
 # libuv brings its own CMake build. Static library only, no tests, and none
 # of its targets are built unless something of ours links them.
@@ -300,11 +318,22 @@ set(CELIX_CORE_SOURCES
   src/mem/pool.c
   src/prof/prof.c
   src/core/array.c
+  src/core/bitset.c
+  src/core/hashmap.c
+  src/core/str_id.c
   src/core/autopair.c
   src/core/base64.c
   src/core/changeset.c
+  src/core/color.c
+  src/core/column_index.c
   src/core/comment.c
+  src/core/date.c
+  src/core/editorconfig.c
+  src/core/encoding.c
+  src/core/diff.c
   src/core/fuzzy.c
+  src/core/git.c
+  src/core/gitconfig.c
   src/core/glob.c
   src/core/grapheme.c
   src/core/grid.c
@@ -315,12 +344,14 @@ set(CELIX_CORE_SOURCES
   src/core/byte_ring.c
   src/core/last_line.c
   src/core/layout.c
+  src/core/log.c
   src/core/line_edit.c
   src/core/line_history.c
   src/core/markdown.c
   src/core/jump_label.c
   src/core/motion.c
   src/core/number.c
+  src/core/nvim_parsers.c
   src/core/path.c
   src/core/args.c
   src/core/reflow.c
@@ -335,8 +366,10 @@ set(CELIX_CORE_SOURCES
   src/core/textobject.c
   src/core/transaction.c
   src/core/utf8.c
+  src/core/virtual_text.c
   src/core/wrap.c
   src/syntax/language.c
+  src/syntax/locals.c
   src/syntax/scope.c
   src/syntax/syntax.c
   src/lsp/client.c
@@ -344,29 +377,46 @@ set(CELIX_CORE_SOURCES
   src/lsp/frame.c
   src/lsp/position.c
   src/lsp/settings.c
+  src/lsp/tokens.c
   src/lsp/uri.c
   src/term/encode.c
   src/term/screen.c
+  src/editor/auto_save.c
   src/editor/command.c
   src/editor/config.c
   src/editor/cursor.c
   src/editor/diagnostics.c
   src/editor/document.c
   src/editor/editor.c
+  src/editor/explorer.c
+  src/editor/file_load.c
   src/editor/file_picker.c
+  src/editor/file_style.c
   src/editor/file_walk.c
   src/editor/global_search.c
   src/editor/grammar_install.c
   src/editor/health.c
+  src/editor/diagnostic_text.c
+  src/editor/inlay_hints.c
+  src/editor/code_lens.c
+  src/editor/semantic_tokens.c
   src/editor/goto_file.c
   src/editor/jump_picker.c
+  src/editor/register_picker.c
+  src/editor/recovery.c
   src/editor/jumps.c
+  src/editor/mark_picker.c
+  src/editor/marks.c
+  src/editor/recent_files.c
   src/editor/palette.c
   src/editor/keymap.c
+  src/editor/key_reference.c
+  src/editor/disk_watch.c
   src/editor/info_box.c
   src/editor/language_servers.c
   src/editor/languages_file.c
   src/editor/menu.c
+  src/editor/panel.c
   src/editor/picker.c
   src/editor/popup.c
   src/editor/preview.c
@@ -376,27 +426,34 @@ set(CELIX_CORE_SOURCES
   src/editor/snippet_session.c
   src/editor/theme.c
   src/editor/typed.c
+  src/editor/vcs.c
+  src/editor/vcs_diff.c
   src/editor/view.c
+  src/editor/vcs.c
   src/editor/which_key.c
-  src/editor/workspace.c)
+  src/editor/workspace.c
+  src/editor/workspace_diagnostics.c)
 set(CELIX_PLATFORM_SOURCES
   src/platform/file_util.c
   src/platform/os_util.c
+  src/platform/file_watch.c
   src/platform/job.c
   src/platform/loop.c
   src/platform/process.c
+  src/platform/shutdown.c
   src/platform/tty_guard.c
   src/platform/tty_input.c
-  src/platform/uv_status.c)
+  src/platform/uv_status.c
+  src/platform/watchdog.c)
 if(WIN32)
   list(APPEND CELIX_PLATFORM_SOURCES
-    src/platform/clipboard_win32.c src/platform/dylib_win32.c src/platform/file_win32.c
-    src/platform/os_win32.c src/platform/process_tree_win32.c
+    src/platform/clipboard_win32.c src/platform/crash_win32.c src/platform/dylib_win32.c
+    src/platform/file_win32.c src/platform/os_win32.c src/platform/process_tree_win32.c
     src/platform/tty_win32.c)
 else()
   list(APPEND CELIX_PLATFORM_SOURCES
-    src/platform/clipboard_posix.c src/platform/dylib_posix.c src/platform/file_posix.c
-    src/platform/os_posix.c src/platform/process_tree_posix.c
+    src/platform/clipboard_posix.c src/platform/crash_posix.c src/platform/dylib_posix.c
+    src/platform/file_posix.c src/platform/os_posix.c src/platform/process_tree_posix.c
     src/platform/tty_posix.c)
   # We compile as strict C11, which hides everything POSIX. The platform
   # layer, and only it, asks for POSIX back. This has to come from the
@@ -455,12 +512,24 @@ add_executable(celix_tests
   tests/mem/test_arena.c
   tests/mem/test_pool.c
   tests/mem/test_sync_pool.c
+  tests/fuzz/test_fuzz_corpus.c
   tests/core/test_array.c
+  tests/core/test_bitset.c
+  tests/core/test_hashmap.c
+  tests/core/test_str_id.c
   tests/core/test_autopair.c
   tests/core/test_base64.c
   tests/core/test_changeset.c
+  tests/core/test_color.c
+  tests/core/test_column_index.c
   tests/core/test_comment.c
+  tests/core/test_date.c
+  tests/core/test_editorconfig.c
+  tests/core/test_encoding.c
+  tests/core/test_diff.c
   tests/core/test_fuzzy.c
+  tests/core/test_git.c
+  tests/core/test_gitconfig.c
   tests/core/test_glob.c
   tests/core/test_grapheme.c
   tests/core/test_grid.c
@@ -471,6 +540,7 @@ add_executable(celix_tests
   tests/core/test_byte_ring.c
   tests/core/test_last_line.c
   tests/core/test_layout.c
+  tests/core/test_log.c
   tests/core/test_line_edit.c
   tests/core/test_line_history.c
   tests/core/test_markdown.c
@@ -478,6 +548,7 @@ add_executable(celix_tests
   tests/core/test_motion.c
   tests/core/test_num.c
   tests/core/test_number.c
+  tests/core/test_nvim_parsers.c
   tests/core/test_path.c
   tests/core/test_args.c
   tests/core/test_reflow.c
@@ -492,6 +563,7 @@ add_executable(celix_tests
   tests/core/test_textobject.c
   tests/core/test_transaction.c
   tests/core/test_utf8.c
+  tests/core/test_virtual_text.c
   tests/core/test_wrap.c
   tests/platform/test_clipboard.c
   tests/platform/test_dylib.c
@@ -500,15 +572,20 @@ add_executable(celix_tests
   tests/platform/test_process.c
   tests/platform/test_os.c
   tests/platform/test_loop.c
+  tests/platform/test_file_watch.c
   tests/platform/test_tty.c
+  tests/platform/test_crash.c
+  tests/platform/test_watchdog.c
   tests/lsp/test_client.c
   tests/lsp/test_edit.c
   tests/lsp/test_frame.c
   tests/lsp/test_position.c
   tests/lsp/test_settings.c
+  tests/lsp/test_tokens.c
   tests/lsp/test_uri.c
   tests/syntax/test_language.c
   tests/syntax/test_grammars.c
+  tests/syntax/test_locals.c
   tests/syntax/test_scope.c
   tests/syntax/test_syntax.c
   tests/term/test_encode.c
@@ -517,18 +594,26 @@ add_executable(celix_tests
   tests/editor/test_document.c
   tests/editor/test_editor.c
   tests/editor/test_editor_commands.c
+  tests/editor/test_file_load.c
+  tests/editor/test_file_style.c
   tests/editor/test_file_walk.c
   tests/editor/test_global_search.c
   tests/editor/test_grammar_install.c
+  tests/editor/test_auto_save.c
   tests/editor/test_jumps.c
+  tests/editor/test_marks.c
+  tests/editor/test_recent_files.c
   tests/editor/test_picker_commands.c
   tests/editor/test_keymap.c
+  tests/editor/test_key_reference.c
   tests/editor/test_languages_file.c
   tests/editor/test_macros.c
   tests/editor/test_picker.c
   tests/editor/test_preview.c
   tests/editor/test_registers.c
+  tests/editor/test_recovery.c
   tests/editor/test_search.c
+  tests/editor/test_disk_watch.c
   tests/editor/test_shell.c
   tests/editor/test_mouse.c
   tests/editor/test_windows.c
@@ -537,21 +622,56 @@ add_executable(celix_tests
   tests/editor/test_line_ending.c
   tests/editor/test_theme.c
   tests/editor/test_tree_select.c
+  tests/editor/test_tree_indent.c
+  tests/editor/test_vcs.c
   tests/editor/test_workspace.c
+  tests/editor/test_workspace_diagnostics.c
   tests/editor/test_highlight.c
   tests/editor/test_diagnostics.c
   tests/editor/test_which_key.c
   tests/editor/test_popup.c
+  tests/editor/test_panel.c
+  tests/editor/test_explorer.c
   tests/editor/test_menu.c
   tests/editor/test_snippet_session.c
   tests/editor/test_language_servers.c
-  tests/editor/test_health.c)
-target_include_directories(celix_tests PRIVATE tests tests/editor)
+  tests/editor/test_vcs_diff.c
+  tests/editor/test_health.c
+  tests/editor/test_inlay_hints.c
+  tests/editor/test_code_lens.c
+  tests/editor/test_semantic_tokens.c
+  tests/app/test_pty.c)
+target_include_directories(celix_tests PRIVATE tests tests/editor .)
+
+# The fuzz targets (see fuzz/fuzz.h). Here each is an object library whose
+# entry point is renamed, so that one test can call them all.
+set(CELIX_FUZZ_TARGETS key input config lsp_frame lsp_action utf8 snippet encoding)
+foreach(name IN LISTS CELIX_FUZZ_TARGETS)
+  add_library(fuzz_obj_${name} OBJECT fuzz/${name}.c)
+  target_include_directories(fuzz_obj_${name} PRIVATE . src)
+  target_compile_definitions(fuzz_obj_${name} PRIVATE LLVMFuzzerTestOneInput=fuzz_${name})
+  target_link_libraries(fuzz_obj_${name} PRIVATE celix_core tree_sitter tomlc17 yyjson)
+  target_sources(celix_tests PRIVATE $<TARGET_OBJECTS:fuzz_obj_${name}>)
+  if(CELIX_FUZZ)
+    add_executable(fuzz_${name} fuzz/${name}.c)
+    target_include_directories(fuzz_${name} PRIVATE .)
+    target_link_libraries(fuzz_${name} PRIVATE celix_core tree_sitter tomlc17 yyjson)
+    target_link_options(fuzz_${name} PRIVATE -fsanitize=fuzzer)
+  endif()
+endforeach()
+target_compile_definitions(celix_tests PRIVATE FUZZ_CORPUS_DIR="${CMAKE_SOURCE_DIR}/fuzz/corpus")
 target_link_libraries(celix_tests PRIVATE celix_core tree_sitter tomlc17 yyjson)
 add_dependencies(celix_tests celix_runtime)
 # A program for the process tests to run.
 add_executable(test_child tests/child.c)
 add_dependencies(celix_tests test_child)
+# A program that dies on purpose, for the tests of dying well: linked with
+# everything, so that it dies through the editor's own handlers.
+add_executable(test_crash_child tests/crash_child.c)
+target_link_libraries(test_crash_child PRIVATE celix_core)
+target_compile_definitions(test_crash_child PRIVATE TEST_CHILD_PATH="$<TARGET_FILE:test_child>")
+add_dependencies(test_crash_child test_child)
+add_dependencies(celix_tests test_crash_child)
 # A stand-in language server for the client's tests to talk to.
 add_executable(test_lsp_server tests/lsp_server.c)
 add_dependencies(celix_tests test_lsp_server)
@@ -561,16 +681,34 @@ add_executable(fake_rg tests/fake_rg.c)
 set_target_properties(fake_rg PROPERTIES OUTPUT_NAME rg
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/fake_rg)
 add_dependencies(celix_tests fake_rg)
+# Runs a program in a pseudo-terminal, for the tests of the editor itself in
+# one (tests/app/test_pty.c).
+add_executable(test_pty_host tests/pty_host.c)
+target_link_libraries(test_pty_host PRIVATE celix_options)
+if(WIN32)
+  target_link_libraries(test_pty_host PRIVATE shell32)
+else()
+  target_compile_definitions(test_pty_host PRIVATE
+    _XOPEN_SOURCE=700 _DEFAULT_SOURCE _DARWIN_C_SOURCE)
+endif()
+add_dependencies(celix_tests test_pty_host celix)
 target_compile_definitions(celix_tests PRIVATE
+  TEST_PTY_HOST_PATH="$<TARGET_FILE:test_pty_host>"
+  TEST_CELIX_PATH="$<TARGET_FILE:celix>"
   TEST_FAKE_RG_DIR="$<TARGET_FILE_DIR:fake_rg>"
   TEST_RUNTIME_DIR="${CELIX_RUNTIME_DIR}"
   TEST_CHILD_PATH="$<TARGET_FILE:test_child>"
+  TEST_CRASH_CHILD_PATH="$<TARGET_FILE:test_crash_child>"
   TEST_LSP_SERVER_PATH="$<TARGET_FILE:test_lsp_server>")
 
 add_test(NAME unit COMMAND celix_tests)
 add_test(NAME structural-rules
   COMMAND ${CMAKE_COMMAND} -DSRC_DIR=${CMAKE_SOURCE_DIR}/src
+          -DFUZZ_DIR=${CMAKE_SOURCE_DIR}/fuzz
           -P ${CMAKE_SOURCE_DIR}/tools/check_rules.cmake)
+add_test(NAME third-party-inventory
+  COMMAND ${CMAKE_COMMAND} -DTHIRD_PARTY_DIR=${CMAKE_SOURCE_DIR}/third_party
+          -P ${CMAKE_SOURCE_DIR}/tools/check_third_party.cmake)
 add_test(NAME smoke-version COMMAND celix --version)
 add_test(NAME smoke-health
   COMMAND celix --health --config ${CMAKE_SOURCE_DIR}/tests/data/empty.toml)
@@ -599,6 +737,28 @@ set_tests_properties(bench-config-is-valid PROPERTIES
   FAIL_REGULAR_EXPRESSION "line [0-9]+ ;not present")
 add_test(NAME smoke-bad-option COMMAND celix --no-such-option)
 set_tests_properties(smoke-bad-option PROPERTIES WILL_FAIL TRUE)
+# docs/SETTINGS.md and docs/KEYS.md are what celix --settings and --keys print.
+add_test(NAME reference-settings-is-current
+  COMMAND ${CMAKE_COMMAND} -DCELIX=$<TARGET_FILE:celix> -DOPTION=--settings
+          -DREFERENCE=${CMAKE_SOURCE_DIR}/docs/SETTINGS.md
+          -P ${CMAKE_SOURCE_DIR}/tools/check_reference.cmake)
+add_test(NAME reference-keys-is-current
+  COMMAND ${CMAKE_COMMAND} -DCELIX=$<TARGET_FILE:celix> -DOPTION=--keys
+          -DREFERENCE=${CMAKE_SOURCE_DIR}/docs/KEYS.md
+          -P ${CMAKE_SOURCE_DIR}/tools/check_reference.cmake)
+# What the release executable loads before main: anything new is delay-loaded
+# above (with the libuv DLLs) or added here on purpose. Only MSVC delay-loads,
+# and only its release build is what users get. The api-ms-win-* name is an
+# API set (libuv's pipes use WaitOnAddress): the loader resolves it to
+# KERNELBASE, which every process has, so it reads no file.
+if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
+  get_filename_component(celix_linker_dir "${CMAKE_LINKER}" DIRECTORY)
+  find_program(CELIX_DUMPBIN dumpbin HINTS "${celix_linker_dir}" REQUIRED)
+  add_test(NAME release-load-time-dlls
+    COMMAND ${CMAKE_COMMAND} -DDUMPBIN=${CELIX_DUMPBIN} -DEXE=$<TARGET_FILE:celix>
+            -DALLOWED=KERNEL32.dll,api-ms-win-core-synch-l1-2-0.dll
+            -P ${CMAKE_SOURCE_DIR}/tools/check_dlls.cmake)
+endif()
 
 # ---------------------------------------------------------------------------
 # Benchmarks: `cmake --build --preset release --target bench`
@@ -614,6 +774,7 @@ target_link_libraries(micro_bench PRIVATE celix_core)
 target_compile_definitions(micro_bench PRIVATE
   BENCH_CONFIG_PATH="${CMAKE_SOURCE_DIR}/bench/config_typical.toml"
   BENCH_REPO_ROOT="${CMAKE_SOURCE_DIR}"
+  BENCH_FIXTURE_DIR="${CMAKE_BINARY_DIR}/bench-fixtures"
   BENCH_RUNTIME_DIR="${CELIX_RUNTIME_DIR}")
 add_dependencies(micro_bench celix_runtime)
 
@@ -648,6 +809,6 @@ target_link_libraries(key_probe PRIVATE celix_core)
 
 # clang-tidy on our own targets (see CELIX_CLANG_TIDY above).
 if(CELIX_CLANG_TIDY)
-  set_target_properties(celix_core celix celix_tests test_child test_lsp_server bench_floor
+  set_target_properties(celix_core celix celix_tests test_child test_crash_child test_lsp_server test_pty_host bench_floor
     startup_bench micro_bench key_probe PROPERTIES C_CLANG_TIDY "${CELIX_CLANG_TIDY_COMMAND}")
 endif()

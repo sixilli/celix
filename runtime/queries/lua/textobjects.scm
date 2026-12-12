@@ -22,3 +22,20 @@
 (comment) @comment.inside
 
 (comment)+ @comment.around
+
+; An entry: a field of a table constructor, a parameter, an argument.
+; Around takes the separator after it.
+(table_constructor
+  ((field) @entry.inside @entry.around
+   .
+   [","  ";"]? @entry.around))
+
+(parameters
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(arguments
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))

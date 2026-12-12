@@ -55,21 +55,14 @@ void which_key_after_key(Editor *ed) {
 
 // What a key does: its command's description; for a binding of several
 // steps, the steps; for a key that leads to more keys, the name of the group
-// they are (command_key_group), or how many there are if it has none.
+// they are (the node's name), or how many there are if it has none.
 static Status describe(Editor *ed, const Keymap *km, const KeymapNode *node, StrBuf *out) {
     isize i;
     if (node->command == KEYMAP_NO_COMMAND) {
         const KeymapNode *under[1];
         isize more = keymap_children(km, (i32)(node - km->items), under, 1);
-        StrBuf keys;
-        Str group;
-        strbuf_init(&keys, ed->scratch);
-        TRY(key_format_sequence(ed->pending_keys, ed->pending_count, &keys));
-        TRY(strbuf_append_byte(&keys, ' '));
-        TRY(key_format(node->key, &keys));
-        group = command_key_group(strbuf_str(&keys));
-        if (group.len > 0) {
-            return strbuf_appendf(out, "+%.*s", (int)group.len, (const char *)group.ptr);
+        if (node->name.len > 0) {
+            return strbuf_appendf(out, "+%.*s", (int)node->name.len, (const char *)node->name.ptr);
         }
         return strbuf_appendf(out, "+%d key%s", (int)more, more == 1 ? "" : "s");
     }
@@ -103,56 +96,66 @@ static int compare_register_names(const void *a, const void *b, void *ctx) {
     return x < y ? -1 : x > y;
 }
 
-// The registers that hold something, by name, each as a row: the name, and
-// the start of the first value with control characters written out (\n, \t,
-// ^X) and how many more values there are.
-static Status register_rows(Editor *ed, InfoRow *rows, isize *out_count) {
+Status which_key_value_preview(Arena *a, const Str *values, isize count, Str *out) {
+    Str first = values[0];
+    StrBuf text;
+    isize at;
+
+    *out = (Str){0};
+    strbuf_init(&text, a);
+    for (at = 0; at < first.len; at++) {
+        u8 c = first.ptr[at];
+        if (text.len >= REGISTER_PREVIEW_BYTES && (c & 0xC0) != 0x80) {
+            TRY(strbuf_append(&text, S("...")));
+            break;
+        }
+        if (c == '\n') {
+            TRY(strbuf_append(&text, S("\\n")));
+        } else if (c == '\t') {
+            TRY(strbuf_append(&text, S("\\t")));
+        } else if (c == '\r') {
+            TRY(strbuf_append(&text, S("\\r")));
+        } else if (c < 0x20 || c == 0x7F) {
+            TRY(strbuf_append_byte(&text, '^'));
+            TRY(strbuf_append_byte(&text, c ^ 0x40));
+        } else {
+            TRY(strbuf_append_byte(&text, c));
+        }
+    }
+    if (count > 1) TRY(strbuf_appendf(&text, "  (+%d more)", (int)count - 1));
+    *out = strbuf_str(&text);
+    return CX_OK;
+}
+
+Status which_key_register_rows(Editor *ed, InfoRow *rows, isize *out_count) {
     isize held[REGISTERS_MAX];
     isize count = 0, i;
 
     *out_count = 0;
     for (i = 0; i < ed->registers.len; i++) {
-        if (ed->registers.slots[i].count > 0) held[count++] = i;
+        if (ed->registers.slots[i].count > 0 && ed->registers.slots[i].name < REGISTERS_HISTORY_BASE) {
+            held[count++] = i;
+        }
     }
     sort_array(held, count, sizeof held[0], compare_register_names, &ed->registers);
     for (i = 0; i < count; i++) {
         const RegisterSlot *slot = &ed->registers.slots[held[i]];
-        Str first = slot->values[0];
-        StrBuf key, text;
+        StrBuf key;
+        Str text;
         u8 encoded[UTF8_MAX_BYTES];
-        isize len = 0, at;
+        isize len = 0;
 
         TRY(utf8_encode(slot->name, encoded, &len));
         strbuf_init(&key, ed->scratch);
         TRY(strbuf_append(&key, (Str){encoded, len}));
-        strbuf_init(&text, ed->scratch);
-        for (at = 0; at < first.len; at++) {
-            u8 c = first.ptr[at];
-            if (text.len >= REGISTER_PREVIEW_BYTES && (c & 0xC0) != 0x80) {
-                TRY(strbuf_append(&text, S("...")));
-                break;
-            }
-            if (c == '\n') {
-                TRY(strbuf_append(&text, S("\\n")));
-            } else if (c == '\t') {
-                TRY(strbuf_append(&text, S("\\t")));
-            } else if (c == '\r') {
-                TRY(strbuf_append(&text, S("\\r")));
-            } else if (c < 0x20 || c == 0x7F) {
-                TRY(strbuf_append_byte(&text, '^'));
-                TRY(strbuf_append_byte(&text, c ^ 0x40));
-            } else {
-                TRY(strbuf_append_byte(&text, c));
-            }
-        }
-        if (slot->count > 1) TRY(strbuf_appendf(&text, "  (+%d more)", (int)slot->count - 1));
-        rows[i] = (InfoRow){strbuf_str(&key), strbuf_str(&text)};
+        TRY(which_key_value_preview(ed->scratch, slot->values, slot->count, &text));
+        rows[i] = (InfoRow){strbuf_str(&key), text};
     }
     *out_count = count;
     return CX_OK;
 }
 
-Status which_key_render(Editor *ed, Grid *g) {
+Status which_key_render(Editor *ed, Grid *g, LayerFrame *f) {
     const Keymap *km = &ed->keymaps[ed->mode];
     const KeymapNode *children[WHICH_KEY_ROWS_MAX];
     InfoRow rows[WHICH_KEY_ROWS_MAX];
@@ -165,8 +168,9 @@ Status which_key_render(Editor *ed, Grid *g) {
     i32 height = editor_view_height(ed);
     bool awaiting = command_awaits_register(ed);
 
+    (void)f;
     if (ed->which_key.registers_listed || (awaiting && ed->which_key.enabled && ed->which_key.shown)) {
-        TRY(register_rows(ed, rows, &shown));
+        TRY(which_key_register_rows(ed, rows, &shown));
         return info_box_render(awaiting ? S("register") : S("registers"), rows, shown, &ed->theme,
                                ed->scratch, g, 0, editor_view_top(ed), ed->width, height);
     }
@@ -181,6 +185,8 @@ Status which_key_render(Editor *ed, Grid *g) {
         StrBuf text;
         // Keys kept for features still to come say only that: not worth a line.
         if (command == placeholder && placeholder >= 0) continue;
+        // A key that was unbound leaves a node that leads nowhere.
+        if (command == KEYMAP_NO_COMMAND && children[i]->first_child == 0) continue;
         k = 0;
         while (k < shown && (command == KEYMAP_NO_COMMAND || commands[k] != command)) k++;
         if (k < shown) {
@@ -199,10 +205,11 @@ Status which_key_render(Editor *ed, Grid *g) {
     // The keys typed so far, and the name of their group, as the title.
     strbuf_init(&title, ed->scratch);
     TRY(key_format_sequence(ed->pending_keys, ed->pending_count, &title));
-    group = command_key_group(strbuf_str(&title));
+    group = km->items[ed->key_state].name;
     if (group.len > 0) {
         TRY(strbuf_appendf(&title, ": %.*s", (int)group.len, (const char *)group.ptr));
     }
+    if (ed->sticky_state != 0) TRY(strbuf_append(&title, S(" (stays until esc)")));
     return info_box_render(strbuf_str(&title), rows, shown, &ed->theme, ed->scratch, g, 0,
                            editor_view_top(ed), ed->width, height);
 }

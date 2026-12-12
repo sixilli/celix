@@ -51,7 +51,16 @@ enum {
     KEY_MOD_CTRL = 1 << 0,
     KEY_MOD_ALT = 1 << 1,
     KEY_MOD_SHIFT = 1 << 2,
-    KEY_MOD_SUPER = 1 << 3
+    KEY_MOD_SUPER = 1 << 3,
+    // Not a key pressed: a character of pasted text, kept among keys so that
+    // a macro can carry it. The terminal never reports it. key_format_sequence
+    // writes each paste as one word, "paste:" and the text, in which
+    // whitespace, control characters and '%' are written %XX; key_parse_sequence
+    // reads that word back.
+    KEY_MOD_PASTE = 1 << 4,
+    // On the first character of each paste, so that two pastes in a row are
+    // two words and replay as two.
+    KEY_MOD_PASTE_START = 1 << 5
 };
 
 typedef struct Key {
@@ -76,6 +85,14 @@ static inline bool key_is_char(Key k) {
 // key always compares equal however the terminal reported it: Shift plus a
 // lower-case ASCII letter becomes the upper-case letter without Shift.
 Key key_normalize(Key k);
+
+// True if a terminal without the kitty keyboard protocol sends `k` as it
+// sends another key, so that a binding of `k` cannot be told from it: Ctrl
+// with i, m or [ is Tab, Enter or Escape (with any other modifiers kept);
+// and Shift with a character that is not a letter arrives as the shifted
+// character the keyboard layout makes, not as `k`. `*other` is the key
+// it arrives as, or the key with code 0 for the second kind. `k` is normalised.
+bool key_legacy_alias(Key k, Key *other);
 
 // Reads one key in the notation above. Modifier prefixes and key names are
 // case-sensitive as shown. CX_ERR_INVALID_ARG if `text` is not a key.

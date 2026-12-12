@@ -62,7 +62,8 @@ void line_edit_delete(LineEdit *e, LineEditTarget target);
 // is drawn in are on the row, keeping the part shown where it was if it can
 // and showing as much of the line as fits. Returns the column of the cursor,
 // counted from `e->scroll`. With the cursor at the end the row shows the
-// tail of the line.
-isize line_edit_fit(LineEdit *e, isize width);
+// tail of the line. Widths are counted as grapheme_width does with
+// `ambiguous_wide`.
+isize line_edit_fit(LineEdit *e, isize width, bool ambiguous_wide);
 
 #endif

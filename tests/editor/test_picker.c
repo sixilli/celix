@@ -18,13 +18,13 @@ static const char *const NAMES[] = {
     "docs/\xE6\x97\xA5\xE6\x9C\xAC.md", // two wide characters
 };
 
+// True if the selected item's text, or with columns its last field, is `want`.
 static bool selected_is(const Picker *p, const char *want) {
     const PickerItem *item = picker_selected(p);
-    bool ok = item && str_eq(item->text, str_from_cstr(want));
-    if (!ok) {
-        fprintf(stderr, "  selected is \"%.*s\"\n", item ? (int)item->text.len : 0,
-                item ? (const char *)item->text.ptr : "");
-    }
+    Str text = item ? picker_item_field(item, p->column_count > 0 ? p->column_count - 1 : 0)
+                    : (Str){0};
+    bool ok = item && str_eq(text, str_from_cstr(want));
+    if (!ok) fprintf(stderr, "  selected is \"%.*s\"\n", (int)text.len, (const char *)text.ptr);
     return ok;
 }
 
@@ -163,19 +163,6 @@ static void set_query(Picker *p, const char *text) {
     CHECK(line_edit_insert(&p->query, str_from_cstr(text)) == CX_OK);
 }
 
-// Matches in the smallest pieces there are until it is done. Returns how
-// many pieces it took; 0 on failure.
-static int match_in_pieces(Picker *p) {
-    bool done = false;
-    int pieces = 0;
-    while (!done) {
-        if (picker_filter_for(p, 1, &done) != CX_OK) return 0;
-        pieces++;
-        if (pieces > 100000) return 0;
-    }
-    return pieces;
-}
-
 // True if the two pickers have the same matches in the same order.
 static bool same_matches(const Picker *a, const Picker *b) {
     return a->match_count == b->match_count &&
@@ -183,72 +170,98 @@ static bool same_matches(const Picker *a, const Picker *b) {
             memcmp(a->matches, b->matches, (usize)a->match_count * sizeof a->matches[0]) == 0);
 }
 
-// Matching a piece at a time gives what matching in one go gives, and
-// until it is done the list in use is the last complete one.
-static void test_picker_pieces(void) {
+static int background_wakes;
+
+static void count_background_wake(void *user) {
+    (void)user;
+    background_wakes++;
+}
+
+// Asks for the matches with an event loop. True if a job was started.
+static bool filter_soon(Picker *p, Loop *loop) {
+    CHECK(picker_filter_soon(p, loop, count_background_wake, NULL) == CX_OK);
+    return picker_running(p);
+}
+
+// A long list is matched on a worker, giving what matching in one go
+// gives; until it is back the list in use is the last complete one, and a
+// result that is no longer wanted is dropped. A short one is matched there
+// and then.
+static void test_picker_background(void) {
     static Picker p, whole;
-    bool done = false;
+    Arena loop_arena;
+    Loop *loop = NULL;
+    Err err = {0};
     isize before;
-    int pieces;
 
-    CHECK(picker_begin(&p, "Pieces", never_called) == CX_OK);
+    CHECK(arena_init(&loop_arena, MB(4)) == CX_OK && loop_create(&loop_arena, &loop, &err) == CX_OK);
+    if (!loop) return;
+    CHECK(picker_begin(&p, "Background", never_called) == CX_OK);
     CHECK(picker_begin(&whole, "Whole", never_called) == CX_OK);
-    CHECK(add_many(&p, 5000) && add_many(&whole, 5000));
-    CHECK(picker_filter(&p) == CX_OK && p.match_count == 5000 && !picker_is_matching(&p));
+    CHECK(add_many(&p, 50000) && add_many(&whole, 50000));
+    CHECK(picker_filter(&p) == CX_OK && p.match_count == 50000);
 
-    // A query typed: nothing changes until matching is asked for, and
-    // then it comes in pieces, the old list standing meanwhile.
+    // A query typed: the job is started and the old list stands meanwhile.
     set_query(&p, "rare");
-    CHECK(picker_is_matching(&p) && p.match_count == 5000);
-    CHECK(picker_filter_for(&p, 1, &done) == CX_OK && !done);
-    CHECK(picker_is_matching(&p) && p.match_count == 5000 && picker_selected(&p) != NULL);
+    CHECK(filter_soon(&p, loop) && picker_is_matching(&p) && p.match_count == 50000);
     picker_move(&p, 3); // the old list can still be moved in
     CHECK(p.selected == 3);
-    pieces = match_in_pieces(&p);
-    CHECK(pieces > 5 && !picker_is_matching(&p) && p.match_count == 500 && p.selected == 0);
+    background_wakes = 0;
+    CHECK(loop_run(loop) == CX_OK && background_wakes == 1 && !picker_running(&p));
+    CHECK(!picker_is_matching(&p) && p.match_count == 5000 && p.selected == 0);
     CHECK(query(&whole, "rare") && same_matches(&p, &whole));
-    // Done is done: asking again does no work.
-    CHECK(picker_filter_for(&p, 1, &done) == CX_OK && done);
+    CHECK(!filter_soon(&p, loop)); // done is done
 
-    // More typed part of the way through: what was begun is dropped, and
-    // the answer is the one for what is typed now.
+    // More typed while it runs: what was begun is cancelled, and the answer
+    // is the one for what is typed now.
     set_query(&p, "rare 7");
-    CHECK(picker_filter_for(&p, 1, &done) == CX_OK && !done && p.match_count == 500);
-    set_query(&p, "rare 77");
-    CHECK(match_in_pieces(&p) > 0 && !picker_is_matching(&p));
-    CHECK(query(&whole, "rare 77") && same_matches(&p, &whole) && p.match_count > 0);
-    // A query that is not a longer form of the last: from every item.
-    set_query(&p, "item 12");
-    CHECK(picker_filter_for(&p, 1, &done) == CX_OK && !done);
+    CHECK(!filter_soon(&p, loop) && !picker_is_matching(&p)); // 5000 to look at: there and then
+    set_query(&p, "item");
+    CHECK(filter_soon(&p, loop));
     set_query(&p, "dir 4");
-    CHECK(match_in_pieces(&p) > 5);
+    CHECK(filter_soon(&p, loop)); // the one running is told to stop, and still has to end
+    CHECK(loop_run(loop) == CX_OK && picker_is_matching(&p));
+    CHECK(filter_soon(&p, loop) && loop_run(loop) == CX_OK && !picker_is_matching(&p));
     CHECK(query(&whole, "dir 4") && same_matches(&p, &whole));
 
-    // Items that come part of the way through are taken in before it is
-    // called done.
+    // Items that come while it runs are looked at after it.
     set_query(&p, "rare");
-    CHECK(picker_filter_for(&p, 1, &done) == CX_OK && !done);
-    CHECK(picker_add(&p, S("late/rare_one.c"), 5000) == CX_OK);
-    CHECK(picker_add(&whole, S("late/rare_one.c"), 5000) == CX_OK);
-    CHECK(match_in_pieces(&p) > 0 && p.match_count == 501);
+    CHECK(filter_soon(&p, loop));
+    CHECK(picker_add(&p, S("late/rare_one.c"), 50000) == CX_OK);
+    CHECK(picker_add(&whole, S("late/rare_one.c"), 50000) == CX_OK);
+    CHECK(loop_run(loop) == CX_OK && p.filtered_count == 50000 && picker_is_matching(&p));
+    CHECK(!filter_soon(&p, loop) && p.match_count == 5001);
     CHECK(query(&whole, "rare") && same_matches(&p, &whole));
-    // And items that come when nothing else has changed: the selection
-    // stays on its item.
+    // The list matched there and then while a job runs for the same query:
+    // the job's answer is not newer, so it is dropped and the selection stays.
+    set_query(&p, "item");
+    CHECK(filter_soon(&p, loop) && picker_filter(&p) == CX_OK);
     picker_move(&p, 2);
     before = p.matches[p.selected].item;
-    CHECK(picker_add(&p, S("rare"), 5001) == CX_OK); // as good a match as there could be
-    CHECK(picker_is_matching(&p));
-    CHECK(match_in_pieces(&p) > 0 && p.match_count == 502);
-    CHECK(p.matches[p.selected].item == before && p.matches[0].item == 5001);
+    CHECK(loop_run(loop) == CX_OK && p.matches[p.selected].item == before);
 
-    // Starting over in the middle of matching forgets the matching too.
+    // Starting over while a job runs: its answer is for items gone.
+    set_query(&p, "dir");
+    CHECK(filter_soon(&p, loop));
+    CHECK(picker_begin(&p, "Again", never_called) == CX_OK && picker_add(&p, S("one"), 0) == CX_OK);
+    CHECK(loop_run(loop) == CX_OK && p.match_count == 0 && p.count == 1);
+    CHECK(!filter_soon(&p, loop) && p.match_count == 1);
+    // And the copy of the items is made again for the new ones.
+    CHECK(add_many(&p, 20000));
+    set_query(&p, "rare");
+    CHECK(filter_soon(&p, loop) && loop_run(loop) == CX_OK && p.match_count == 2000);
+    // Put away while a job runs: nothing is woken.
     set_query(&p, "item");
-    CHECK(picker_filter_for(&p, 1, &done) == CX_OK && !done);
-    CHECK(picker_begin(&p, "Again", never_called) == CX_OK);
-    CHECK(picker_filter_for(&p, 1, &done) == CX_OK && done && p.match_count == 0);
+    CHECK(filter_soon(&p, loop));
+    picker_stop(&p);
+    background_wakes = 0;
+    CHECK(loop_run(loop) == CX_OK && background_wakes == 0 && picker_is_matching(&p));
 
     picker_destroy(&p);
     picker_destroy(&whole);
+    CHECK(job_live_count(loop) == 0);
+    loop_destroy(loop);
+    arena_destroy(&loop_arena);
 }
 
 static int by_score_then_item(const void *a, const void *b, void *ctx) {
@@ -294,6 +307,104 @@ static void test_picker_long_lists(void) {
     picker_destroy(&p);
 }
 
+static bool cell_is(const Grid *g, i32 x, i32 y, char want) {
+    return grid_cell_text(g, grid_cell_const(g, x, y)).ptr[0] == (u8)want;
+}
+
+// Items in columns: words look in the columns that filter, `%name` sends
+// them to one column, and the columns are drawn aligned under their names.
+// Items can be marked.
+// A column is as wide as its widest field however the terminal counts
+// ambiguous-width characters.
+static void test_picker_column_widths(void) {
+    static const PickerColumn columns[] = {{"line", false, false}, {"text", true, false}};
+    static Picker p;
+    Str fields[2] = {S("1"), S("\xC2\xA7\xC2\xA7\xC2\xA7\xC2\xA7\xC2\xA7\xC2\xA7")};
+
+    CHECK(picker_begin(&p, "Widths", never_called) == CX_OK);
+    picker_set_columns(&p, columns, 2);
+    CHECK(picker_add_fields(&p, fields, 0) == CX_OK);
+    CHECK(p.column_width[0][1] == 6 && p.column_width[1][1] == 12);
+    CHECK(p.column_width[0][0] == 4 && p.column_width[1][0] == 4);
+    picker_destroy(&p);
+}
+
+static void test_picker_columns(void) {
+    static const PickerColumn columns[] = {
+        {"line", false, false}, {"severity", true, false}, {"message", true, false}};
+    static const char *const ROWS[][3] = {
+        {"1:1", "error", "unused variable x"},
+        {"2:4", "warning", "unused import"},
+        {"10:2", "error", "missing semicolon"},
+        {"7:7", "hint", "consider err\nhandling"},
+    };
+    static Picker p;
+    Arena a;
+    Theme theme = theme_default();
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    usize i;
+
+    CHECK(arena_init(&a, MB(8)) == CX_OK);
+    CHECK(picker_begin(&p, "Columns", never_called) == CX_OK);
+    picker_set_columns(&p, columns, 3);
+    for (i = 0; i < ARRAY_COUNT(ROWS); i++) {
+        Str fields[3] = {str_from_cstr(ROWS[i][0]), str_from_cstr(ROWS[i][1]),
+                         str_from_cstr(ROWS[i][2])};
+        CHECK(picker_add_fields(&p, fields, (i64)i) == CX_OK);
+    }
+    CHECK(str_eq(picker_item_field(&p.items[3], 2), S("consider err handling")));
+    CHECK(str_eq(picker_item_field(&p.items[2], 0), S("10:2")) &&
+          picker_item_field(&p.items[2], 5).len == 0);
+
+    // Plain words look in the severity and the message, not the line.
+    CHECK(query(&p, "unused") && p.match_count == 2);
+    CHECK(query(&p, "10") && p.match_count == 0);
+    CHECK(query(&p, "err") && p.match_count == 3);
+    // `%name`, or the start of one, sends the words after it to that column.
+    CHECK(query(&p, "%line 10") && p.match_count == 1 && picker_selected(&p)->data == 2);
+    CHECK(query(&p, "%sev err") && p.match_count == 2);
+    CHECK(query(&p, "%sev err %mes unused") && p.match_count == 1 && picker_selected(&p)->data == 0);
+    CHECK(query(&p, "%zz") && p.match_count == 0); // no such column: an ordinary word
+    // A `%` alone matches only what has one, and grown into a column's name
+    // matches everything again: typed a letter at a time, not only the
+    // earlier matches are looked at.
+    CHECK(query(&p, "%") && p.match_count == 0);
+    CHECK(line_edit_insert(&p.query, S("s")) == CX_OK && picker_filter(&p) == CX_OK &&
+          p.match_count == 4);
+
+    // Marks, one at a time and all at once; they stay with their items
+    // whatever is typed.
+    CHECK(query(&p, ""));
+    picker_toggle_mark(&p);
+    CHECK(p.items[0].marked && p.marked_count == 1);
+    picker_mark_all(&p);
+    CHECK(p.marked_count == 4 && p.items[3].marked);
+    picker_mark_all(&p); // all marked: unmarks them
+    CHECK(p.marked_count == 0 && !p.items[0].marked);
+    CHECK(query(&p, "unused"));
+    picker_mark_all(&p);
+    CHECK(query(&p, "") && p.marked_count == 2 && p.items[1].marked && !p.items[2].marked);
+
+    // Drawn: the names over the columns, each column as wide as its widest
+    // field or name, two cells apart; a marked item has a star before it.
+    CHECK(grid_init(&g, &a, 50, 10) == CX_OK);
+    grid_clear(&g, theme.text, false);
+    CHECK(query(&p, "%mes unused"));
+    CHECK(picker_render(&p, &theme, &a, &g, 0, 0, 50, 9, &cursor) == CX_OK);
+    CHECK(row_has(&g, 0, "2/4 2 marked") && picker_list_rows(&p, 9) == 4);
+    CHECK(cell_is(&g, 2, 3, 'l') && cell_is(&g, 8, 3, 's') && cell_is(&g, 18, 3, 'm'));
+    // The shorter message is the better match, so first.
+    CHECK(cell_is(&g, 1, 4, '*') && cell_is(&g, 2, 4, '2') && cell_is(&g, 8, 4, 'w'));
+    CHECK(cell_is(&g, 18, 4, 'u') && cell_is(&g, 8, 5, 'e') && cell_is(&g, 18, 5, 'u'));
+    // The words matched are picked out in the column they matched in.
+    CHECK((grid_cell_const(&g, 18, 4)->style.attrs & ATTR_BOLD) &&
+          !(grid_cell_const(&g, 8, 4)->style.attrs & ATTR_BOLD));
+
+    picker_destroy(&p);
+    arena_destroy(&a);
+}
+
 static void test_picker_drawing(void) {
     static Picker p;
     Arena a;
@@ -316,7 +427,7 @@ static void test_picker_drawing(void) {
     // A frame with the title and the counts in it, the query, a rule, the
     // matches, and nothing outside the rectangle asked for.
     CHECK(grid_init(&g, &a, 40, 12) == CX_OK);
-    grid_clear(&g, theme.text);
+    grid_clear(&g, theme.text, false);
     CHECK(picker_render(&p, &theme, &a, &g, 2, 1, 36, 9, &cursor) == CX_OK);
     CHECK(row_is(&g, 0, "") && row_is(&g, 10, ""));
     CHECK(row_has(&g, 1, "Things") && row_has(&g, 1, "2/6 (note)"));
@@ -344,7 +455,7 @@ static void test_picker_drawing(void) {
     CHECK(picker_add(&p, S("0123456789abcdefghijklmnopqrstuvwxyz"), 0) == CX_OK);
     CHECK(picker_add(&p, S("0123456789012\xE6\x97\xA5\xE6\x9C\xAC"), 0) == CX_OK);
     CHECK(picker_filter(&p) == CX_OK);
-    grid_clear(&g, theme.text);
+    grid_clear(&g, theme.text, false);
     CHECK(picker_render(&p, &theme, &a, &g, 0, 0, 20, 8, &cursor) == CX_OK);
     CHECK(row_text(&g, 3, row) && strstr(row, "0123456789abcdef") != NULL && strstr(row, "g") == NULL);
     CHECK(row_text(&g, 4, row) && strstr(row, "0123456789012\xE6\x97\xA5") != NULL &&
@@ -357,7 +468,7 @@ static void test_picker_drawing(void) {
     CHECK(picker_add(&p, S("0123456789/0123456789/0123456789/0123456789/0123456789/file.c"), 0) ==
           CX_OK);
     CHECK(picker_filter(&p) == CX_OK);
-    grid_clear(&g, theme.text);
+    grid_clear(&g, theme.text, false);
     CHECK(picker_render(&p, &theme, &a, &g, 0, 0, 20, 8, &cursor) == CX_OK);
     CHECK(row_text(&g, 3, row) && strstr(row, "\xE2\x80\xA6") != NULL && strstr(row, "/file.c") != NULL &&
           strstr(row, "0123456789/0123456789/0123456789/0123456789/0123456789") == NULL);
@@ -369,8 +480,8 @@ static void test_picker_drawing(void) {
         snprintf(name, sizeof name, "item-%02d", n);
         CHECK(picker_add(&p, str_from_cstr(name), n) == CX_OK);
     }
-    CHECK(picker_filter(&p) == CX_OK && picker_list_rows(9) == 5);
-    grid_clear(&g, theme.text);
+    CHECK(picker_filter(&p) == CX_OK && picker_list_rows(&p, 9) == 5);
+    grid_clear(&g, theme.text, false);
     CHECK(picker_render(&p, &theme, &a, &g, 0, 0, 30, 9, &cursor) == CX_OK);
     CHECK(row_has(&g, 3, "item-00") && row_has(&g, 7, "item-04") && p.top == 0);
     picker_move(&p, 7);
@@ -386,7 +497,7 @@ static void test_picker_drawing(void) {
     CHECK(p.top == 45 && row_has(&g, 7, "item-49"));
 
     // No room for a picker: nothing is drawn, and nothing breaks.
-    grid_clear(&g, theme.text);
+    grid_clear(&g, theme.text, false);
     CHECK(picker_render(&p, &theme, &a, &g, 0, 0, 5, 9, &cursor) == CX_OK && !cursor.visible);
     CHECK(picker_render(&p, &theme, &a, &g, 0, 0, 30, 4, &cursor) == CX_OK && !cursor.visible);
     CHECK(row_is(&g, 0, "") && row_is(&g, 3, ""));
@@ -408,14 +519,18 @@ static void test_buffer_picker(void) {
     press(&f, "i x esc");
     f.ed.message[0] = 0;
 
-    press(&f, "space b");
+    press(&f, "space b b");
     CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 3);
     // The buffer shown before this one is first, this one last.
     CHECK(selected_is(&f.ed.picker, "celix_pick_beta.txt"));
-    CHECK(str_eq(f.ed.picker.items[2].text, S("celix_pick_gamma.txt [+]")));
-    // Over the text, which starts below the buffer line.
+    // Flags: the buffer being edited, with unsaved changes.
+    CHECK(str_eq(picker_item_field(&f.ed.picker.items[2], 0), S("*+")));
+    CHECK(str_eq(picker_item_field(&f.ed.picker.items[2], 1), S("celix_pick_gamma.txt")));
+    // Over the text, which starts below the buffer line; the columns' names
+    // over the list.
     CHECK(draw(&f, &g, &cursor) && row_has(&g, 2, "Buffers") && row_has(&g, 2, "3/3"));
-    CHECK(row_has(&g, 5, "celix_pick_beta.txt") && cursor.visible && cursor.y == 3);
+    CHECK(row_has(&g, 5, "flags  path") && row_has(&g, 8, "*+     celix_pick_gamma.txt"));
+    CHECK(row_has(&g, 6, "celix_pick_beta.txt") && cursor.visible && cursor.y == 3);
     CHECK(row_has(&g, 14, "PICK")); // the status line says what mode this is
 
     // Keys go to the picker: letters are typed, not run as commands.
@@ -436,7 +551,7 @@ static void test_buffer_picker(void) {
     CHECK(str_eq(f.ed.doc->path, S("celix_pick_gamma.txt")));
 
     // Moving, and leaving without choosing.
-    press(&f, "space b down C-n up tab");
+    press(&f, "space b b down C-n up tab");
     CHECK(f.ed.picker.selected == 2);
     press(&f, "home end pageup");
     CHECK(f.ed.picker.selected == 0);
@@ -444,17 +559,17 @@ static void test_buffer_picker(void) {
     CHECK(f.ed.picker.selected == 2);
     press(&f, "esc");
     CHECK(f.ed.mode == MODE_NORMAL && str_eq(f.ed.doc->path, S("celix_pick_gamma.txt")));
-    press(&f, "space b");
+    press(&f, "space b b");
     type(&f, "a");
     press(&f, "C-c");
     CHECK(f.ed.mode == MODE_NORMAL);
     // Opened again, a picker starts empty; backing out of nothing leaves.
-    press(&f, "space b");
+    press(&f, "space b b");
     CHECK(f.ed.picker.query.len == 0 && f.ed.picker.match_count == 3);
     press(&f, "backspace");
     CHECK(f.ed.mode == MODE_NORMAL);
     // Enter with nothing matching does nothing, and the picker stays.
-    press(&f, "space b");
+    press(&f, "space b b");
     type(&f, "zzzz");
     press(&f, "enter");
     CHECK(f.ed.mode == MODE_PICKER);
@@ -467,7 +582,7 @@ static void test_buffer_picker(void) {
     press(&f, "esc");
 
     // The query has a cursor, edited with the command line's keys.
-    press(&f, "space b");
+    press(&f, "space b b");
     type(&f, "alha");
     press(&f, "left left");
     type(&f, "p");
@@ -487,24 +602,24 @@ static void test_buffer_picker(void) {
     // Keys that arrive together, with no drawing between them, still act
     // on the list for everything typed: moving and choosing bring it up to
     // date first.
-    press(&f, "space b");
+    press(&f, "space b b");
     type(&f, "pick");
     press(&f, "down");
     CHECK(f.ed.picker.match_count == 3 && f.ed.picker.selected == 1);
-    press(&f, "esc space b");
+    press(&f, "esc space b b");
     type(&f, "gam");
     press(&f, "enter");
     CHECK(f.ed.mode == MODE_NORMAL && str_eq(f.ed.doc->path, S("celix_pick_gamma.txt")));
-    press(&f, "space b");
+    press(&f, "space b b");
     type(&f, "alpha");
     press(&f, "backspace backspace backspace backspace backspace");
     type(&f, "bet");
     press(&f, "enter");
     CHECK(str_eq(f.ed.doc->path, S("celix_pick_beta.txt")));
-    press(&f, "space b esc");
+    press(&f, "space b b esc");
 
     // From select mode it returns to select mode.
-    press(&f, "v space b esc");
+    press(&f, "v space b b esc");
     CHECK(f.ed.mode == MODE_SELECT);
     press(&f, "esc");
 
@@ -513,7 +628,7 @@ static void test_buffer_picker(void) {
                                   S("[keys.picker]\nC-j = \"picker_next\"\nC-k = \"picker_previous\"\n"),
                                   &(Err){0}) == CX_OK);
     CHECK(f.ed.config.total == 0);
-    press(&f, "space b C-j C-j C-k");
+    press(&f, "space b b C-j C-j C-k");
     CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.selected == 1);
     press(&f, "enter");
     CHECK(f.ed.mode == MODE_NORMAL);
@@ -531,7 +646,7 @@ static void test_buffer_picker_close(void) {
     press(&f, "i x esc");
     CHECK(f.ed.buffer_count == 3);
 
-    press(&f, "space b");
+    press(&f, "space b b");
     type(&f, "pick");
     CHECK(picker_filter(&f.ed.picker) == CX_OK && selected_is(&f.ed.picker, "celix_pick_two.txt"));
     press(&f, "C-x");
@@ -540,9 +655,14 @@ static void test_buffer_picker_close(void) {
     CHECK(selected_is(&f.ed.picker, "celix_pick_one.txt"));
 
     press(&f, "down");
-    CHECK(selected_is(&f.ed.picker, "celix_pick_three.txt [+]"));
+    CHECK(selected_is(&f.ed.picker, "celix_pick_three.txt"));
     press(&f, "C-x");
-    CHECK(f.ed.buffer_count == 2 && f.ed.message_is_error && message_text(&f, "Unsaved changes"));
+    CHECK(f.ed.buffer_count == 2 && asking(&f, "Unsaved changes in celix_pick_three.txt"));
+    press(&f, "n");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.buffer_count == 2);
+    press(&f, "C-x");
+    press(&f, "y");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.buffer_count == 1 && f.ed.picker.count == 1);
 
     press(&f, "C-l");
     CHECK(f.ed.picker.query.len == 0);
@@ -561,7 +681,7 @@ static void test_file_picker(void) {
 
     // (The current directory, not the project: where the project's top is
     // depends on what lies above the directory the tests are run in.)
-    press(&f, "space F");
+    press(&f, "space f d");
     CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count > 0);
     CHECK(strcmp(f.ed.picker.title, "Open file") == 0);
     type(&f, "probezqx");
@@ -573,13 +693,13 @@ static void test_file_picker(void) {
     // Choosing a file that is already open shows it rather than opening it
     // twice.
     command(&f, "new");
-    press(&f, "space F");
+    press(&f, "space f d");
     type(&f, "probezqx");
     press(&f, "enter");
     CHECK(str_eq(f.ed.doc->path, S(PROBE)) && f.ed.buffer_count == 2);
 
     // The project's files are a picker of the same kind.
-    press(&f, "space f");
+    press(&f, "space f f");
     CHECK(f.ed.mode == MODE_PICKER && strcmp(f.ed.picker.title, "Open file") == 0);
     press(&f, "esc");
 
@@ -681,7 +801,7 @@ static void test_file_picker_hidden_and_open(void) {
           str_eq(f.ed.picker.items[1].text, S("a.txt")));
     press(&f, "esc");
 
-    press(&f, "space b A-h");
+    press(&f, "space b b A-h");
     CHECK(f.ed.mode == MODE_PICKER && f.ed.message_is_error);
     press(&f, "esc");
 
@@ -728,7 +848,7 @@ static void test_file_picker_background(void) {
     CHECK(file_picker_open(&f.ed, S(TREE), false) == CX_OK);
     press(&f, "esc");
     CHECK(f.ed.mode == MODE_NORMAL && f.ed.file_picker.current == NULL);
-    press(&f, "space b");
+    press(&f, "space b b");
     CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 1);
     CHECK(loop_run(f.loop) == CX_OK);
     CHECK(f.ed.picker.count == 1 && f.wakes == 0 && file_picker_running(&f.ed) == 0);
@@ -813,8 +933,8 @@ static void test_file_picker_streaming(void) {
 }
 
 // In the editor, with an event loop: a list too long to match in a frame
-// is matched over several, keys are taken between them, and the frame
-// says that the list is not final yet.
+// is matched on a worker, keys are taken meanwhile, and the frame says that
+// the list is not final yet.
 static void test_picker_between_frames(void) {
     static Fixture f; // too big for the stack
     Grid g;
@@ -826,30 +946,27 @@ static void test_picker_between_frames(void) {
     if (!fixture_attach_loop(&f, NULL, NULL)) return;
     editor_resize(&f.ed, 70, 14);
 
-    // The buffer picker, with a great many items put in behind its back.
-    press(&f, "space b");
-    CHECK(f.ed.mode == MODE_PICKER && add_many(&f.ed.picker, 400000));
+    // The command palette, with a great many items put in behind its back.
+    press(&f, "space space");
+    CHECK(f.ed.mode == MODE_PICKER);
+    picker_clear_items(&f.ed.picker);
+    CHECK(add_many(&f.ed.picker, 400000) && picker_add(&f.ed.picker, S("x"), -1) == CX_OK);
+    CHECK(picker_filter(&f.ed.picker) == CX_OK);
     type(&f, "it");
     CHECK(draw(&f, &g, &cursor) && picker_is_matching(&f.ed.picker));
-    CHECK(f.ed.picker_timer != NULL && row_text(&g, 1, row) && strstr(row, "...") != NULL);
-    CHECK(f.ed.picker.match_count == 1); // still the list from before the typing
-    // Each turn of the loop asks for a frame, and each frame does a piece.
-    while (picker_is_matching(&f.ed.picker) && frames < 10000) {
-        CHECK(loop_run(f.loop) == CX_OK);
-        CHECK(draw(&f, &g, &cursor));
-        frames++;
-    }
-    CHECK(frames > 1 && f.wakes == frames && f.ed.picker_timer == NULL);
-    CHECK(f.ed.picker.match_count == 400000);
+    CHECK(picker_running(&f.ed.picker) && row_text(&g, 1, row) && strstr(row, "...") != NULL);
+    CHECK(f.ed.picker.match_count == 400001); // still the list from before the typing
+    // The job's end asks for a frame, which shows its list.
+    CHECK(loop_run(f.loop) == CX_OK && f.wakes == 1 && !picker_is_matching(&f.ed.picker));
+    CHECK(draw(&f, &g, &cursor) && f.ed.picker.match_count == 400000);
     CHECK(row_text(&g, 1, row) && strstr(row, "...") == NULL && strstr(row, "400000/400001"));
 
-    // A key between pieces changes what is being matched for.
+    // A key while it runs changes what is being matched for.
     type(&f, " rare");
-    CHECK(draw(&f, &g, &cursor) && picker_is_matching(&f.ed.picker));
+    CHECK(draw(&f, &g, &cursor) && picker_running(&f.ed.picker));
     type(&f, " 777");
-    frames = 0;
-    while (picker_is_matching(&f.ed.picker) && frames < 10000) {
-        CHECK(loop_run(f.loop) == CX_OK && draw(&f, &g, &cursor));
+    while (picker_is_matching(&f.ed.picker) && frames < 100) {
+        CHECK(draw(&f, &g, &cursor) && loop_run(f.loop) == CX_OK);
         frames++;
     }
     CHECK(f.ed.picker.match_count > 0 && f.ed.picker.match_count < 40000);
@@ -857,38 +974,93 @@ static void test_picker_between_frames(void) {
     // then, and the best match for everything typed is the one chosen.
     press(&f, "backspace backspace backspace backspace");
     type(&f, " 123453");
-    CHECK(picker_is_matching(&f.ed.picker));
+    CHECK(draw(&f, &g, &cursor) && picker_is_matching(&f.ed.picker));
     f.ed.picker.accept = remember_choice;
     chosen[0] = 0;
     press(&f, "enter");
     CHECK(f.ed.mode == MODE_NORMAL && strstr(chosen, "rare_item_123453") != NULL);
+    f.wakes = 0;
+    CHECK(loop_run(f.loop) == CX_OK && f.wakes == 0); // the job left running wakes nothing
 
     // Leaving in the middle of matching leaves nothing behind.
-    press(&f, "space b");
+    press(&f, "space space");
     CHECK(add_many(&f.ed.picker, 400000));
     type(&f, "it");
-    CHECK(draw(&f, &g, &cursor) && f.ed.picker_timer != NULL);
+    CHECK(draw(&f, &g, &cursor) && picker_running(&f.ed.picker));
     press(&f, "esc");
-    CHECK(f.ed.mode == MODE_NORMAL && f.ed.picker_timer == NULL);
-    f.wakes = 0;
-    CHECK(loop_run(f.loop) == CX_OK && f.wakes == 0);
+    CHECK(f.ed.mode == MODE_NORMAL);
+    CHECK(loop_run(f.loop) == CX_OK && f.wakes == 0 && !picker_running(&f.ed.picker));
 
-    // Closed in the middle of matching, too.
-    press(&f, "space b");
+    // Closed in the middle of matching, too: the editor waits for the job.
+    press(&f, "space space");
     CHECK(add_many(&f.ed.picker, 400000));
     type(&f, "it");
-    CHECK(draw(&f, &g, &cursor) && f.ed.picker_timer != NULL);
-    f.wakes = 0;
+    CHECK(draw(&f, &g, &cursor) && picker_running(&f.ed.picker));
     fixture_end(&f);
-    // The timer was cancelled with the editor: it never fired, and fixture_end
-    // found none left once the loop had had a turn to let go of it.
     CHECK(f.wakes == 0);
+}
+
+// A picker opened over a long list with a query already typed is matched on a
+// worker too: it opens at once and the list arrives with a wake.
+static void test_picker_open_kept_query(void) {
+    static Fixture f; // too big for the stack
+
+    if (!fixture_start(&f)) return;
+    if (!fixture_attach_loop(&f, NULL, NULL)) return;
+    CHECK(picker_begin(&f.ed.picker, "Test", remember_choice) == CX_OK);
+    CHECK(add_many(&f.ed.picker, 400000));
+    set_query(&f.ed.picker, "rare");
+    CHECK(editor_open_picker(&f.ed, NULL) == CX_OK && f.ed.mode == MODE_PICKER);
+    CHECK(picker_running(&f.ed.picker) && f.ed.picker.match_count == 0);
+    CHECK(loop_run(f.loop) == CX_OK && f.wakes == 1 && f.ed.picker.match_count == 40000);
+    press(&f, "esc");
+    fixture_end(&f);
+}
+
+// Marked items are all chosen; only a picker of places marks.
+static void test_picker_marks(void) {
+    static Fixture f; // too big for the stack
+    if (!fixture_start(&f)) return;
+    CHECK(test_make_tree(&f.check, TREE_ENTRIES, ARRAY_COUNT(TREE_ENTRIES)));
+
+    CHECK(file_picker_open(&f.ed, S(TREE), false) == CX_OK && f.ed.picker.count == 3);
+    type(&f, "mid");
+    press(&f, "C-space");
+    press(&f, "C-w");
+    type(&f, "low");
+    press(&f, "C-space");
+    press(&f, "C-w");
+    CHECK(f.ed.picker.marked_count == 2);
+    press(&f, "enter");
+    CHECK(f.ed.mode == MODE_NORMAL && f.ed.buffer_count == 2);
+    CHECK(str_ends_with(f.ed.buffers[0]->doc.path, S("mid.txt")) !=
+          str_ends_with(f.ed.buffers[1]->doc.path, S("mid.txt")));
+    CHECK(str_ends_with(f.ed.buffers[0]->doc.path, S("low.txt")) !=
+          str_ends_with(f.ed.buffers[1]->doc.path, S("low.txt")));
+
+    // Marking all and again none.
+    CHECK(file_picker_open(&f.ed, S(TREE), false) == CX_OK);
+    press(&f, "A-a");
+    CHECK(f.ed.picker.marked_count == 3);
+    press(&f, "A-a");
+    CHECK(f.ed.picker.marked_count == 0);
+    press(&f, "esc");
+
+    // The command palette runs commands, which are not places.
+    press(&f, "space space C-space");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.marked_count == 0 && f.ed.message_is_error);
+    press(&f, "esc");
+
+    CHECK(test_remove_tree(&f.check, TREE_ENTRIES, ARRAY_COUNT(TREE_ENTRIES)));
+    fixture_end(&f);
 }
 
 void test_picker(void) {
     test_picker_list();
-    test_picker_pieces();
+    test_picker_background();
     test_picker_long_lists();
+    test_picker_column_widths();
+    test_picker_columns();
     test_picker_drawing();
     test_buffer_picker();
     test_buffer_picker_close();
@@ -898,4 +1070,6 @@ void test_picker(void) {
     test_file_picker_background();
     test_file_picker_streaming();
     test_picker_between_frames();
+    test_picker_open_kept_query();
+    test_picker_marks();
 }

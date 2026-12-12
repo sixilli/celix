@@ -64,18 +64,24 @@ int str_hex_digit(u8 c) {
     return -1;
 }
 
-Status str_parse_count(Str s, isize *out) {
-    isize i, n = 0;
-    *out = 0;
-    if (s.len == 0) return CX_ERR_INVALID_ARG;
-    for (i = 0; i < s.len; i++) {
-        isize digit = (isize)s.ptr[i] - '0';
-        if (digit < 0 || digit > 9) return CX_ERR_INVALID_ARG;
-        if (n > (INT32_MAX - digit) / 10) return CX_ERR_OVERFLOW;
-        n = n * 10 + digit;
+StrSplit str_split(Str s, Str sep) {
+    ASSERT(sep.len > 0);
+    return (StrSplit){s, sep, false};
+}
+
+bool str_split_next(StrSplit *it, Str *out) {
+    isize at;
+    *out = (Str){0};
+    if (it->done) return false;
+    at = str_find(it->rest, it->sep);
+    if (at < 0) {
+        *out = it->rest;
+        it->done = true;
+        return true;
     }
-    *out = n;
-    return CX_OK;
+    *out = (Str){it->rest.ptr, at};
+    it->rest = (Str){it->rest.ptr + at + it->sep.len, it->rest.len - at - it->sep.len};
+    return true;
 }
 
 static bool is_word_space(u8 c) {

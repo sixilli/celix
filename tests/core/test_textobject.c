@@ -118,7 +118,7 @@ static void test_paragraphs(Ctx *ctx) {
 
 // A skip function for bracket counts: true inside the stretches `user`, an
 // array of from, to, from, to, ..., gives.
-static bool in_strings(void *user, isize pos) {
+static bool in_strings(const void *user, isize pos) {
     const isize *s = user;
     return (pos >= s[0] && pos < s[1]) || (pos >= s[2] && pos < s[3]);
 }
@@ -191,15 +191,22 @@ static void test_pairs(Ctx *ctx) {
         isize a = 0, b = 0;
         const char *at = strstr(code, "1]");
         CHECK(rope_from_str(&ctx->pool, str_from_cstr(code), &r) == CX_OK);
-        CHECK(textobject_any_pair(r, at - code, at - code + 1, true, NULL, NULL, &a, &b));
-        CHECK(b - a == 3 && rope_byte_at(r, a) == '[');
+        CHECK(textobject_pair_within(r, 0, r.len, at - code, at - code + 1, 0, 0, NULL, NULL, &a,
+                                     &b));
+        CHECK(b - a == 2 && rope_byte_at(r, a) == '[');
         at = strstr(code, "c)");
-        CHECK(textobject_any_pair(r, at - code, at - code + 1, false, NULL, NULL, &a, &b));
-        CHECK(rope_byte_at(r, a - 1) == '(' && rope_byte_at(r, b) == ')' && b - a == 7);
+        CHECK(textobject_pair_within(r, 0, r.len, at - code, at - code + 1, 0, 0, NULL, NULL, &a,
+                                     &b));
+        CHECK(rope_byte_at(r, a) == '(' && rope_byte_at(r, b) == ')' && b - a == 8);
         at = strstr(code, "x =");
-        CHECK(textobject_any_pair(r, at - code, at - code + 1, true, NULL, NULL, &a, &b));
-        CHECK(rope_byte_at(r, a) == '{' && b == r.len);
-        CHECK(!textobject_any_pair(r, 0, 1, true, NULL, NULL, &a, &b));
+        CHECK(textobject_pair_within(r, 0, r.len, at - code, at - code + 1, 0, 0, NULL, NULL, &a,
+                                     &b));
+        CHECK(rope_byte_at(r, a) == '{' && b == r.len - 1);
+        CHECK(!textobject_pair_within(r, 0, r.len, 0, 1, 0, 0, NULL, NULL, &a, &b));
+        // Only the bytes allowed are looked at.
+        at = strstr(code, "1]");
+        CHECK(!textobject_pair_within(r, at - code, r.len, at - code, at - code + 1, 0, 0, NULL,
+                                      NULL, &a, &b));
         // Arguments that make no sense find nothing.
         CHECK(!textobject_pair(r, 5, 3, '(', ')', true, &a, &b));
         CHECK(!textobject_pair(r, 0, r.len + 1, '(', ')', true, &a, &b));
@@ -233,10 +240,12 @@ static void test_pairs(Ctx *ctx) {
         isize a = 0, b = 0;
         isize strings[] = {5, 8, 10, 15};
         CHECK(rope_from_str(&ctx->pool, S("f(a, \")\", \"(b)\")"), &r) == CX_OK);
-        CHECK(textobject_any_pair(r, 2, 3, true, NULL, NULL, &a, &b) && a == 1 && b == 7);
-        CHECK(textobject_any_pair(r, 2, 3, true, in_strings, strings, &a, &b) && a == 1 && b == 16);
-        CHECK(textobject_any_pair(r, 12, 13, true, in_strings, strings, &a, &b) &&
-              a == 11 && b == 14);
+        CHECK(textobject_pair_within(r, 0, r.len, 2, 3, 0, 0, NULL, NULL, &a, &b) && a == 1 &&
+              b == 6);
+        CHECK(textobject_pair_within(r, 0, r.len, 2, 3, 0, 0, in_strings, strings, &a, &b) &&
+              a == 1 && b == 15);
+        CHECK(textobject_pair_within(r, 0, r.len, 12, 13, 0, 0, in_strings, strings, &a, &b) &&
+              a == 11 && b == 13);
         rope_release(&r);
     }
 }

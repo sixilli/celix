@@ -2,6 +2,9 @@
 // because they are built from the others.
 #include "platform/file.h"
 
+#include "core/path.h"
+#include "core/strbuf.h"
+
 // Read this much at a time. The size of each read matters: the operating
 // system prepares the whole of the buffer it is offered, so offering
 // megabytes to read a few hundred bytes costs a measurable part of a
@@ -40,6 +43,22 @@ Status file_read_to_end(Arena *a, File *f, isize max_bytes, Str *out) {
     return CX_OK;
 }
 
+bool file_same(Arena *scratch, Str a, Str b) {
+    FileId ia, ib;
+    return file_id(scratch, a, &ia) == CX_OK && file_id(scratch, b, &ib) == CX_OK &&
+           ia.volume == ib.volume && ia.index == ib.index;
+}
+
+Status dir_create_all(Arena *scratch, Str path) {
+    Str parent = path_dir(path);
+    Status st = dir_create(scratch, path);
+    if (st == CX_ERR_NOT_FOUND && parent.len > 0 && parent.len < path.len) {
+        TRY(dir_create_all(scratch, parent));
+        st = dir_create(scratch, path);
+    }
+    return st == CX_ERR_EXISTS && dir_exists(scratch, path) ? CX_OK : st;
+}
+
 Status file_read_all(Arena *a, Str path, isize max_bytes, Str *out, Err *err) {
     File f = {0};
     Status st;
@@ -53,4 +72,34 @@ Status file_read_all(Arena *a, Str path, isize max_bytes, Str *out, Err *err) {
                    st == CX_ERR_OVERFLOW ? "the file is too large" : status_name(st));
     }
     return CX_OK;
+}
+
+Status file_write_replacing(Arena *scratch, Str path, Str bytes, Err *err) {
+    ArenaMark mark = arena_mark(scratch);
+    StrBuf temp;
+    File f = {0};
+    Status st;
+
+    strbuf_init(&temp, scratch);
+    st = strbuf_appendf(&temp, "%.*s.celix-tmp", (int)path.len, (const char *)path.ptr);
+    if (st == CX_OK) st = file_open(scratch, strbuf_str(&temp), FILE_CREATE, &f, err);
+    if (st != CX_OK) {
+        arena_rewind(mark);
+        return st;
+    }
+    st = file_write(&f, bytes);
+    if (st == CX_OK) st = file_flush(&f);
+    file_close(&f);
+    if (st == CX_OK) {
+        st = file_replace(scratch, strbuf_str(&temp), path, err);
+    } else {
+        st = ERR(err, st, "cannot write '%.*s': %s", (int)path.len, (const char *)path.ptr,
+                 status_name(st));
+    }
+    if (st != CX_OK) {
+        Status cleanup = file_remove(scratch, strbuf_str(&temp));
+        (void)cleanup;
+    }
+    arena_rewind(mark);
+    return st;
 }

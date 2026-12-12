@@ -108,10 +108,10 @@ MUST_CHECK Status menu_follow(Editor *ed);
 // The item selected, or NULL if the menu is not up.
 const MenuItem *menu_selected_item(const Menu *m);
 
-// Draws the menu, if it is up, beside `at`, the primary cursor's cell (nothing
-// if it is not visible), from the column the word starts in, within the rows
-// the windows have.
-MUST_CHECK Status menu_render(Editor *ed, Grid *g, ViewCursor at);
+// Draws the menu, if it is up, beside `f->primary`, the primary cursor's cell
+// (nothing if it is not visible), from the column the word starts in, within
+// the rows the windows have. A layer entry: see LayerFrame.
+MUST_CHECK Status menu_render(Editor *ed, Grid *g, LayerFrame *f);
 
 // Commands.
 MUST_CHECK Status menu_next(Editor *ed);

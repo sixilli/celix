@@ -4,7 +4,7 @@
 #include "core/str.h"
 
 Status keymap_init(Keymap *km, Arena *a) {
-    KeymapNode root = {{0, 0}, KEYMAP_NO_COMMAND, 0, 0};
+    KeymapNode root = {{0, 0}, KEYMAP_NO_COMMAND, 0, 0, {0}};
     *km = (Keymap){0};
     return ARRAY_PUSH(a, km, &root);
 }
@@ -39,7 +39,7 @@ Status keymap_bind(Keymap *km, Arena *a, const Key *keys, isize count, i32 comma
         Key key = key_normalize(keys[i]);
         i32 child = find_child(km, node, key);
         if (child == 0) {
-            KeymapNode fresh = {key, KEYMAP_NO_COMMAND, 0, km->items[node].first_child};
+            KeymapNode fresh = {key, KEYMAP_NO_COMMAND, 0, km->items[node].first_child, {0}};
             TRY(ARRAY_PUSH(a, km, &fresh));
             child = (i32)(km->len - 1);
             km->items[node].first_child = child;
@@ -68,6 +68,29 @@ Status keymap_bind_text(Keymap *km, Arena *a, Str keys, i32 command) {
     if (st == CX_ERR_OVERFLOW) return CX_ERR_INVALID_ARG;
     TRY(st);
     return keymap_bind(km, a, sequence, count, command, NULL);
+}
+
+Status keymap_set_name(Keymap *km, Arena *a, const Key *keys, isize count, Str name) {
+    i32 node = 0;
+    isize i;
+    if (count < 1 || count > KEYMAP_MAX_SEQUENCE) return CX_ERR_INVALID_ARG;
+    for (i = 0; i < count; i++) {
+        node = find_child(km, node, key_normalize(keys[i]));
+        if (node == 0) return CX_ERR_NOT_FOUND;
+    }
+    if (km->items[node].first_child == 0) return CX_ERR_NOT_FOUND;
+    return str_copy(a, name, &km->items[node].name);
+}
+
+Status keymap_set_name_text(Keymap *km, Arena *a, Str keys, Str name) {
+    Key sequence[KEYMAP_MAX_SEQUENCE];
+    isize count;
+    Str bad;
+    Status st = key_parse_sequence(keys, 0, sequence, KEYMAP_MAX_SEQUENCE, &count, &bad);
+
+    if (st == CX_ERR_OVERFLOW) return CX_ERR_INVALID_ARG;
+    TRY(st);
+    return keymap_set_name(km, a, sequence, count, name);
 }
 
 KeymapStep keymap_step(const Keymap *km, i32 *state, Key key, i32 *out_command) {

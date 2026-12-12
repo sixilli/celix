@@ -32,7 +32,7 @@ void test_diagnostics(void) {
         items[1] = said(2, 4, DIAGNOSTIC_HINT, text);
         items[2] = said(3, 3, DIAGNOSTIC_ERROR, "e");  // about no text: at a place
         items[3] = said(90, 80, DIAGNOSTIC_INFO, "i"); // past the end, and backwards
-        CHECK(diagnostics_set(&d, items, 4, 50) == CX_OK);
+        CHECK(diagnostics_set(&d, 0, items, 4, 50) == CX_OK);
         memset(text, 'x', sizeof text - 1);
     }
     CHECK(d.count == 4 && d.items[0].from == 2 && d.items[1].from == 3 && d.items[2].from == 20);
@@ -87,14 +87,14 @@ void test_diagnostics(void) {
                                said(100, 110, DIAGNOSTIC_ERROR, "a"),
                                said(600, 610, DIAGNOSTIC_ERROR, "b"),
                                said(900, 905, DIAGNOSTIC_ERROR, "c")};
-        CHECK(diagnostics_set(&d, items, 4, 2000) == CX_OK);
+        CHECK(diagnostics_set(&d, 0, items, 4, 2000) == CX_OK);
         CHECK(diagnostics_first_reaching(&d, 0) == 0 && diagnostics_first_reaching(&d, 500) == 0);
         CHECK(diagnostics_first_reaching(&d, 1200) == 2);
         CHECK(diagnostics_first_reaching(&d, 1990) == 4);
-        CHECK(diagnostics_set(&d, items + 1, 3, 2000) == CX_OK);
+        CHECK(diagnostics_set(&d, 0, items + 1, 3, 2000) == CX_OK);
         CHECK(diagnostics_first_reaching(&d, 500) == 1 && diagnostics_first_reaching(&d, 110) == 1);
         CHECK(diagnostics_first_reaching(&d, 109) == 0);
-        CHECK(diagnostics_set(&d, items, 4, 2000) == CX_OK);
+        CHECK(diagnostics_set(&d, 0, items, 4, 2000) == CX_OK);
         {
             TextEdit cut = {10, 910, {0}}; // the long one is now 100 bytes, the rest places
             CHECK(changeset_from_edits(&a, 2000, &cut, 1, &cs) == CX_OK);
@@ -103,12 +103,23 @@ void test_diagnostics(void) {
         }
     }
 
-    // A new list replaces the old; an empty one empties it.
+    // A new list replaces the old of its owner; an empty one empties it.
+    // Another owner's list is kept beside it, in order with it, until its own
+    // replaces it.
     {
         Diagnostic one = said(1, 2, DIAGNOSTIC_ERROR, "one");
-        CHECK(diagnostics_set(&d, &one, 1, 10) == CX_OK && d.count == 1);
+        Diagnostic other[2] = {said(0, 1, DIAGNOSTIC_WARNING, "a"),
+                               said(5, 9, DIAGNOSTIC_HINT, "b")};
+        CHECK(diagnostics_set(&d, 0, &one, 1, 10) == CX_OK && d.count == 1);
         CHECK(d.by_severity[DIAGNOSTIC_WARNING] == 0 && d.by_severity[DIAGNOSTIC_ERROR] == 1);
-        CHECK(diagnostics_set(&d, NULL, 0, 10) == CX_OK && d.count == 0 && d.by_severity[0] == 0);
+        CHECK(diagnostics_set(&d, 3, other, 2, 10) == CX_OK && d.count == 3);
+        CHECK(d.items[0].owner == 3 && d.items[1].owner == 0 && str_eq(d.items[2].message, S("b")));
+        CHECK(d.by_severity[DIAGNOSTIC_ERROR] == 1 && d.by_severity[DIAGNOSTIC_HINT] == 1);
+        CHECK(diagnostics_set(&d, 0, &one, 1, 10) == CX_OK && d.count == 3 && d.longest == 4);
+        CHECK(str_eq(d.items[1].message, S("one")) && str_eq(d.items[0].message, S("a")));
+        CHECK(diagnostics_set(&d, 3, NULL, 0, 10) == CX_OK && d.count == 1 && d.longest == 1);
+        CHECK(d.by_severity[DIAGNOSTIC_WARNING] == 0 && str_eq(d.items[0].message, S("one")));
+        CHECK(diagnostics_set(&d, 0, NULL, 0, 10) == CX_OK && d.count == 0 && d.by_severity[0] == 0);
     }
     diagnostics_destroy(&d);
     diagnostics_destroy(&d); // harmless twice

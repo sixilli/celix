@@ -1,10 +1,26 @@
 // Helpers shared by several test files. Declared in test.h.
 #include <string.h>
 
+#include "core/path.h"
+#include "core/str.h"
 #include "platform/file.h"
+#include "platform/os.h"
+#include "platform/process.h"
+#include "port/clock.h"
 #include "syntax/language.h"
 
 #include "test.h"
+
+bool test_watch_dir(Arena *a, const char *name, Str *out) {
+    ArenaMark mark = arena_mark(a);
+    Str base;
+    *out = str_from_cstr(name);
+    if (os_env_get(a, S("CELIX_TEST_WATCH_DIR"), &base) != CX_OK || base.len == 0) {
+        arena_rewind(mark);
+        return dir_create_all(a, *out) == CX_OK;
+    }
+    return path_join(a, base, *out, out) == CX_OK && dir_create_all(a, *out) == CX_OK;
+}
 
 bool test_read_file(Arena *a, Str path, Str *out) {
     Err err = {0};
@@ -18,6 +34,17 @@ bool test_write_file(Arena *a, Str path, Str content) {
               file_flush(&f) == CX_OK;
     file_close(&f);
     return ok;
+}
+
+bool test_write_file_after(Arena *a, Str path, Str content, Str after) {
+    FileStat before, now;
+    u64 start = clock_now_ns();
+    if (file_stat(a, after, &before) != CX_OK) return false;
+    while (clock_now_ns() - start < 5000000000ull) {
+        if (!test_write_file(a, path, content) || file_stat(a, path, &now) != CX_OK) return false;
+        if (now.mtime_ns > before.mtime_ns) return true;
+    }
+    return false;
 }
 
 void test_remove_file(Arena *a, Str path) {
@@ -90,8 +117,60 @@ bool test_remove_tree(Arena *a, const char *const *entries, usize n) {
     return ok;
 }
 
+bool test_remove_all(Arena *a, Str path) {
+    ArenaMark mark = arena_mark(a);
+    DirList list;
+    bool ok = true;
+    isize i;
+    Err err = {0};
+    Status st = dir_read(a, path, &list, &err);
+
+    if (st == CX_ERR_NOT_FOUND) {
+        arena_rewind(mark);
+        return true;
+    }
+    ok = st == CX_OK;
+    for (i = 0; ok && i < list.len; i++) {
+        Str child;
+        ok = path_join(a, path, list.items[i].name, &child) == CX_OK;
+        if (ok && list.items[i].is_dir) {
+            ok = test_remove_all(a, child);
+        } else if (ok) {
+            test_set_writable(a, child, true);
+            ok = file_remove(a, child) == CX_OK;
+        }
+    }
+    ok = ok && dir_remove(a, path) == CX_OK;
+    arena_rewind(mark);
+    return ok;
+}
+
+typedef struct Ran {
+    bool ended;
+    i64 code;
+} Ran;
+
+static void ran_exit(void *user, i64 code, bool killed) {
+    Ran *r = user;
+    r->ended = true;
+    r->code = killed ? -1 : code;
+}
+
+bool test_run_in(Loop *loop, Arena *a, const char *cwd, const Str *args, isize count) {
+    ProcessOptions o = {0};
+    Ran ran = {false, 0};
+    Err err = {0};
+    o.args = args;
+    o.arg_count = count;
+    o.cwd = str_from_cstr(cwd);
+    o.on_exit = ran_exit;
+    o.user = &ran;
+    if (process_spawn(loop, a, &o, NULL, &err) != CX_OK) return false;
+    return loop_run(loop) == CX_OK && ran.ended && ran.code == 0;
+}
+
 bool test_languages_add(struct Languages *l) {
-    LanguageInfo c = {S_INIT("c"), S_INIT("c h"), {0}, {0}, {0}, {0}, NULL, 0, {0}, {0}, {0}, {0}, {0}, {0}, {0}, 0, {0}, 0};
-    LanguageInfo rust = {S_INIT("rust"), S_INIT("rs"), {0}, {0}, {0}, {0}, NULL, 0, {0}, {0}, {0}, {0}, {0}, {0}, {0}, 0, {0}, 0};
+    LanguageInfo c = {S_INIT("c"), S_INIT("c h"), {0}, {0}, {0}, NULL, 0, {0}, {0}, {0}, {0}, {0}, {0}, {0}, 0, {0}, 0, 0, 0, {0}, 0, {0}, {0}, {0}};
+    LanguageInfo rust = {S_INIT("rust"), S_INIT("rs"), {0}, {0}, {0}, NULL, 0, {0}, {0}, {0}, {0}, {0}, {0}, {0}, 0, {0}, 0, 0, 0, {0}, 0, {0}, {0}, {0}};
     return languages_add(l, &c) == CX_OK && languages_add(l, &rust) == CX_OK;
 }

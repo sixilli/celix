@@ -46,8 +46,8 @@ void test_snippet_session(void) {
     // At two cursors: the first stop's places selected at both, the primary
     // in the primary's snippet.
     put_snippet(&f, "f(${1:x}, ${2:y}) $1;$0", line_ends, 2, 1);
-    CHECK(f.ed.snippet.active && text_is(&f, "af(x, y) ;\nbf(x, y) ;\n"));
-    CHECK(sel_is(&f, "3-4 9-9 14-15* 20-20"));
+    CHECK(f.ed.snippet.active && text_is(&f, "af(x, y) x;\nbf(x, y) x;\n"));
+    CHECK(sel_is(&f, "3-4 9-10 15-16* 21-22"));
     // Typed over, a placeholder is replaced; its mirror is filled in with it.
     type(&f, "zz");
     CHECK(text_is(&f, "af(zz, y) zz;\nbf(zz, y) zz;\n"));

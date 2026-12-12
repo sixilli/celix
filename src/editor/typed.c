@@ -2,11 +2,16 @@
 #include "editor/command.h"
 
 #include "core/path.h"
+#include "core/number.h"
 #include "core/str.h"
 #include "core/strbuf.h"
 #include "core/text.h"
+#include "core/utf8.h"
 #include "editor/config.h"
+#include "editor/registers.h"
 #include "editor/shell.h"
+#include "editor/workspace.h"
+#include "platform/clipboard.h"
 #include "platform/file.h"
 #include "platform/os.h"
 
@@ -23,11 +28,30 @@ static Status expand_home(Editor *ed, Str path, Str *out) {
     return path_expand_home(ed->scratch, path, home, out);
 }
 
+// The typed command line `command`, then `argument` after a space if there
+// is one, in the scratch arena.
+static Status command_line(Editor *ed, const char *command, Str argument, Str *out) {
+    StrBuf line;
+    strbuf_init(&line, ed->scratch);
+    *out = (Str){0};
+    TRY(strbuf_append(&line, str_from_cstr(command)));
+    if (argument.len > 0) {
+        TRY(strbuf_append_byte(&line, ' '));
+        TRY(strbuf_append(&line, argument));
+    }
+    *out = strbuf_str(&line);
+    return CX_OK;
+}
+
 // Saves the document, to `path` if one is given. Reports the outcome in the
 // message line either way. Without `force`, a file that is not this
-// document's own, or that another program has changed since it was read, is
-// not written over. A file another buffer holds is never taken.
-static Status save_document(Editor *ed, Str path, bool force) {
+// document's own, or that another program has changed since it was read, or
+// that may not be written, is not written over: with `ask`, a dialog asks
+// whether to write it all the same (CX_ERR_BUSY), else the message line says
+// to add "!". A file another buffer holds is never taken. `ask` is the
+// typed command the dialog's answer runs ("write!", "write-force-quit"), or
+// NULL to ask nothing.
+static Status save_document(Editor *ed, Str path, bool force, const char *ask) {
     Err err = {0};
     Str old_path = {0};
     isize old_saved = ed->doc->saved_revision, old_drops = ed->doc->history_drops;
@@ -47,6 +71,16 @@ static Status save_document(Editor *ed, Str path, bool force) {
             return CX_ERR_EXISTS;
         }
         if (!holder && !force && file_exists(ed->scratch, path)) {
+            if (ask) {
+                StrBuf question;
+                PopupAnswer answer = {S("Write over it"), {0}};
+                strbuf_init(&question, ed->scratch);
+                TRY(strbuf_appendf(&question, "%.*s already exists.", (int)path.len,
+                                   (const char *)path.ptr));
+                TRY(command_line(ed, ask, path, &answer.line));
+                TRY(popup_ask(ed, strbuf_str(&question), &answer, 1));
+                return CX_ERR_BUSY;
+            }
             editor_message(ed, true, "%.*s already exists (add ! to write over it)",
                            (int)path.len, (const char *)path.ptr);
             return CX_ERR_EXISTS;
@@ -61,12 +95,23 @@ static Status save_document(Editor *ed, Str path, bool force) {
         editor_message(ed, true, "cannot use that file name: %s", status_name(st));
         return st;
     }
-    st = document_save(ed->doc, ed->scratch, ed->now_ms, force, &err);
+    st = document_save_check(ed->doc, ed->scratch, force, &err);
+    if (st == CX_OK) {
+        st = editor_tidy_for_save(ed, ed->buffer);
+        if (st == CX_OK) {
+            st = document_save(ed->doc, ed->scratch, ed->now_ms, force, &err);
+        } else {
+            st = ERR(&err, st, "cannot tidy the text for saving: %s", status_name(st));
+        }
+    }
     if (st != CX_OK) {
-        editor_message(ed, true, "%s%s", err.msg,
-                       st == CX_ERR_CHANGED     ? " (add ! to write over it)"
-                       : st == CX_ERR_READ_ONLY ? " (add ! to write anyway)"
-                                                : "");
+        bool question = ask && (st == CX_ERR_CHANGED || st == CX_ERR_READ_ONLY);
+        if (!question) {
+            editor_message(ed, true, "%s%s", err.msg,
+                           st == CX_ERR_CHANGED     ? " (add ! to write over it)"
+                           : st == CX_ERR_READ_ONLY ? " (add ! to write anyway)"
+                                                    : "");
+        }
         // A write that failed does not change which file the document
         // belongs to, nor what is known of that file. The saved revision
         // is forgotten if the history was dropped on the way.
@@ -76,21 +121,33 @@ static Status save_document(Editor *ed, Str path, bool force) {
             ed->doc->disk_exists = old_exists;
             ed->doc->disk = old_disk;
         }
+        if (question) {
+            PopupAnswer answer = {st == CX_ERR_CHANGED ? S("Write over it") : S("Write anyway"),
+                                  {0}};
+            TRY(command_line(ed, ask, path, &answer.line));
+            TRY(popup_ask(ed, str_from_cstr(err.msg), &answer, 1));
+            return CX_ERR_BUSY;
+        }
         return st;
     }
     language_servers_saved(ed, ed->buffer);
-    editor_message(ed, false, "Wrote %d bytes to %.*s%s", (int)ed->doc->text.len,
+    TRY(vcs_refresh_branch(ed));
+    editor_message(ed, false, "Wrote %lld bytes to %.*s%s", (long long)ed->doc->disk.size,
                    (int)ed->doc->path.len, (const char *)ed->doc->path.ptr,
                    ed->doc->saved_in_place ? " in place (a new file could not replace it)" : "");
     return CX_OK;
 }
 
 static Status write_document(Editor *ed, Str path) {
-    return save_document(ed, path, false);
+    return save_document(ed, path, false, "write!");
+}
+
+Status command_save_buffer(Editor *ed) {
+    return save_document(ed, (Str){0}, false, "write!");
 }
 
 static Status write_document_force(Editor *ed, Str path) {
-    return save_document(ed, path, true);
+    return save_document(ed, path, true, NULL);
 }
 
 // Saves the document only if it has unsaved changes, on the same terms as
@@ -104,22 +161,28 @@ static Status typed_update(Editor *ed, Str argument) {
 }
 
 // Reads the buffer's file again in place of its text. Unsaved changes are
-// refused unless `force`; with it they are discarded, though undo can still
-// bring them back.
-static Status reload_document(Editor *ed, bool force) {
+// asked about (CX_ERR_BUSY) unless `force`; with it they are discarded,
+// though undo can still bring them back. Without `force`, `b` is the buffer
+// being edited: the answer reloads that one.
+static Status reload_buffer(Editor *ed, Buffer *b, bool force) {
     Err err = {0};
-    Str name = editor_buffer_name(ed->buffer);
+    Str name = editor_buffer_name(b);
     Status st;
-    if (ed->doc->path.len == 0) {
+    if (b->doc.path.len == 0) {
         editor_message(ed, true, "This buffer has no file to reload");
         return CX_ERR_INVALID_ARG;
     }
-    if (!force && document_is_modified(ed->doc)) {
-        editor_message(ed, true, "%.*s has unsaved changes (add ! to discard them)",
-                       (int)name.len, (const char *)name.ptr);
+    if (!force && document_is_modified(&b->doc)) {
+        static const PopupAnswer DISCARD = {S_INIT("Discard them and reload"), S_INIT("reload!")};
+        StrBuf question;
+        ASSERT(b == ed->buffer);
+        strbuf_init(&question, ed->scratch);
+        TRY(strbuf_appendf(&question, "%.*s has unsaved changes.", (int)name.len,
+                           (const char *)name.ptr));
+        TRY(popup_ask(ed, strbuf_str(&question), &DISCARD, 1));
         return CX_ERR_BUSY;
     }
-    st = document_reload(ed->doc, ed->scratch, ed->now_ms, &err);
+    st = document_reload(&b->doc, ed->scratch, ed->now_ms, &err);
     if (st != CX_OK) {
         editor_message(ed, true, "%s", err.msg);
         return st;
@@ -130,42 +193,65 @@ static Status reload_document(Editor *ed, bool force) {
 
 static Status typed_reload(Editor *ed, Str argument) {
     (void)argument;
-    return reload_document(ed, false);
+    return reload_buffer(ed, ed->buffer, false);
 }
 
 static Status typed_reload_force(Editor *ed, Str argument) {
     (void)argument;
-    return reload_document(ed, true);
+    return reload_buffer(ed, ed->buffer, true);
 }
 
-// Says which buffers have unsaved changes, other than `except` if it is not
-// NULL, and how to go ahead regardless.
-static void report_unsaved(Editor *ed, const Buffer *except, const char *what) {
-    StrBuf names;
-    isize i, count = 0;
+// Reads every buffer that has a file from disk again, discarding changes.
+// Fails, having tried every buffer, if any could not be read.
+static Status typed_reload_all(Editor *ed, Str argument) {
+    isize i, done = 0;
+    Status failed = CX_OK;
+    (void)argument;
+    for (i = 0; i < ed->buffer_count; i++) {
+        Status st;
+        if (ed->buffers[i]->doc.path.len == 0) continue;
+        st = reload_buffer(ed, ed->buffers[i], true);
+        if (st == CX_OK) done++;
+        else if (failed == CX_OK) failed = st;
+    }
+    if (failed == CX_OK) editor_message(ed, false, "Reloaded %d buffer%s", (int)done, done == 1 ? "" : "s");
+    return failed;
+}
+
+// Asks, in the dialog, what to do about the buffers that have unsaved
+// changes, other than `except` if it is not NULL, naming them; the answers
+// are `answers`. Returns CX_ERR_BUSY once asked.
+static Status ask_unsaved(Editor *ed, const Buffer *except, const PopupAnswer *answers,
+                          i32 count) {
+    StrBuf question, names;
+    isize i, unsaved = 0;
     bool listing = true;
     strbuf_init(&names, ed->scratch);
     for (i = 0; i < ed->buffer_count; i++) {
         const Buffer *b = ed->buffers[i];
         Str name = editor_buffer_name(b);
         if (b == except || !document_is_modified(&b->doc)) continue;
-        count++;
+        unsaved++;
         // Best effort: a list cut short still says enough.
         if (listing && strbuf_appendf(&names, "%s%.*s", names.len > 0 ? ", " : "", (int)name.len,
                                       (const char *)name.ptr) != CX_OK) {
             listing = false;
         }
     }
-    editor_message(ed, true, "Unsaved changes in %d buffer%s (%.*s): add ! to %s anyway",
-                   (int)count, count == 1 ? "" : "s", (int)names.len, (const char *)names.ptr,
-                   what);
+    strbuf_init(&question, ed->scratch);
+    TRY(strbuf_appendf(&question, "Unsaved changes in %d buffer%s (%.*s).", (int)unsaved,
+                       unsaved == 1 ? "" : "s", (int)names.len, (const char *)names.ptr));
+    TRY(popup_ask(ed, strbuf_str(&question), answers, count));
+    return CX_ERR_BUSY;
 }
 
-// Ends the session; without `force`, not while a buffer has unsaved changes.
+// Ends the session; without `force`, not while a buffer has unsaved changes:
+// then whether to save them all first or quit without them is asked.
 static Status quit_all(Editor *ed, bool force) {
+    static const PopupAnswer QUIT[] = {{S_INIT("Save all and quit"), S_INIT("write-quit-all")},
+                                       {S_INIT("Quit without saving"), S_INIT("quit-all!")}};
     if (!force && editor_modified_count(ed) > 0) {
-        report_unsaved(ed, NULL, "quit");
-        return CX_ERR_BUSY;
+        return ask_unsaved(ed, NULL, QUIT, (i32)ARRAY_COUNT(QUIT));
     }
     ed->quit = true;
     return CX_OK;
@@ -199,14 +285,22 @@ static Status typed_quit_all_force(Editor *ed, Str argument) {
     return quit_all(ed, true);
 }
 
+// A refused write is asked about: the answer is `write-force-quit`.
 static Status typed_write_quit(Editor *ed, Str argument) {
-    TRY(write_document(ed, argument));
+    TRY(save_document(ed, argument, false, "write-force-quit"));
+    return quit_window(ed, false);
+}
+
+// Writes over what refused it, and closes the window or quits only if that
+// worked.
+static Status typed_write_force_quit(Editor *ed, Str argument) {
+    TRY(save_document(ed, argument, true, NULL));
     return quit_window(ed, false);
 }
 
 // Closes the window, or quits, even if the write fails.
 static Status typed_write_quit_force(Editor *ed, Str argument) {
-    Status ignored = write_document(ed, argument);
+    Status ignored = save_document(ed, argument, false, NULL);
     (void)ignored; // the user asked to leave regardless
     return quit_window(ed, true);
 }
@@ -254,7 +348,7 @@ static Status typed_open(Editor *ed, Str argument) {
 // the last one, and 0 the first.
 static Status typed_goto(Editor *ed, Str argument) {
     isize line;
-    Status st = str_parse_count(argument, &line);
+    Status st = number_parse_count(argument, &line);
     if (st != CX_OK) {
         editor_message(ed, true, "goto needs a line number");
         return st;
@@ -267,7 +361,7 @@ static Status typed_goto(Editor *ed, Str argument) {
 static Status history_steps(Editor *ed, Str argument, HistoryMove move) {
     isize steps = 1;
     if (argument.len > 0) {
-        Status st = str_parse_count(argument, &steps);
+        Status st = number_parse_count(argument, &steps);
         if (st != CX_OK || steps < 1) {
             editor_message(ed, true, "needs a number of steps, 1 or more");
             return CX_ERR_INVALID_ARG;
@@ -344,22 +438,38 @@ static Status find_buffer(Editor *ed, Str name, Buffer **out) {
     return CX_OK;
 }
 
+// Asks, in the dialog, whether to close the buffer `b`, which has unsaved
+// changes, all the same. Returns CX_ERR_BUSY once asked.
+Status command_ask_close_buffer(Editor *ed, const Buffer *b) {
+    Str name = editor_buffer_name(b);
+    PopupAnswer answer = {S("Close without saving"), {0}};
+    StrBuf question;
+    strbuf_init(&question, ed->scratch);
+    TRY(strbuf_appendf(&question, "Unsaved changes in %.*s.", (int)name.len,
+                       (const char *)name.ptr));
+    TRY(command_line(ed, "buffer-close!", b == ed->buffer ? (Str){0} : name, &answer.line));
+    TRY(popup_ask(ed, strbuf_str(&question), &answer, 1));
+    return CX_ERR_BUSY;
+}
+
 // Closes the buffer `argument` names, or the one shown if it is empty.
-// Without `force`, a buffer with unsaved changes is kept.
+// Without `force`, a buffer with unsaved changes is kept, and whether to
+// close it all the same is asked (CX_ERR_BUSY). The buffer picker, if open,
+// is listed again.
 static Status close_named(Editor *ed, Str argument, bool force) {
     Buffer *b = ed->buffer;
     if (argument.len > 0) TRY(find_buffer(ed, argument, &b));
-    if (!force && document_is_modified(&b->doc)) {
-        Str name = editor_buffer_name(b);
-        editor_message(ed, true, "Unsaved changes in %.*s (add ! to close anyway)",
-                       (int)name.len, (const char *)name.ptr);
-        return CX_ERR_BUSY;
-    }
-    return editor_close_buffer(ed, b);
+    if (!force && document_is_modified(&b->doc)) return command_ask_close_buffer(ed, b);
+    TRY(editor_close_buffer(ed, b));
+    return command_relist_buffer_picker(ed);
 }
 
 static Status typed_buffer_close(Editor *ed, Str argument) {
     return close_named(ed, argument, false);
+}
+
+Status command_close_buffer(Editor *ed) {
+    return close_named(ed, (Str){0}, false);
 }
 
 static Status typed_buffer_close_force(Editor *ed, Str argument) {
@@ -367,14 +477,16 @@ static Status typed_buffer_close_force(Editor *ed, Str argument) {
 }
 
 // Closes every buffer but the one shown. Without `force`, none is closed if
-// any of them has unsaved changes.
+// any of them has unsaved changes, and whether to close them all the same is
+// asked (CX_ERR_BUSY).
 static Status close_others(Editor *ed, bool force) {
+    static const PopupAnswer CLOSE = {S_INIT("Close without saving"),
+                                      S_INIT("buffer-close-others!")};
     isize i;
     if (!force) {
         for (i = 0; i < ed->buffer_count; i++) {
             if (ed->buffers[i] != ed->buffer && document_is_modified(&ed->buffers[i]->doc)) {
-                report_unsaved(ed, ed->buffer, "close them");
-                return CX_ERR_BUSY;
+                return ask_unsaved(ed, ed->buffer, &CLOSE, 1);
             }
         }
     }
@@ -384,9 +496,13 @@ static Status close_others(Editor *ed, bool force) {
     return CX_OK;
 }
 
+Status command_close_other_buffers(Editor *ed) {
+    return close_others(ed, false);
+}
+
 static Status typed_buffer_close_others(Editor *ed, Str argument) {
     (void)argument;
-    return close_others(ed, false);
+    return command_close_other_buffers(ed);
 }
 
 static Status typed_buffer_close_others_force(Editor *ed, Str argument) {
@@ -394,13 +510,29 @@ static Status typed_buffer_close_others_force(Editor *ed, Str argument) {
     return close_others(ed, true);
 }
 
+Status command_write_buffer(Editor *ed, Buffer *b, bool force, Err *err) {
+    Document *d = &b->doc;
+    Status st = document_save_check(d, ed->scratch, force, err);
+    if (st == CX_OK) {
+        st = editor_tidy_for_save(ed, b);
+        if (st == CX_OK) {
+            st = document_save(d, ed->scratch, ed->now_ms, force, err);
+        } else {
+            st = ERR(err, st, "cannot tidy %.*s for saving: %s", (int)d->path.len,
+                     (const char *)d->path.ptr, status_name(st));
+        }
+    }
+    if (st == CX_OK) language_servers_saved(ed, b);
+    return st;
+}
+
 // Saves every buffer that has changes and a file to save them to. Fails,
 // having tried every buffer, if any could not be saved; the message gives
 // the first failure.
-static Status write_all(Editor *ed, Str argument) {
+static Status save_all(Editor *ed, bool force) {
     isize i, written = 0, nameless = 0, failed = 0;
     Err err = {0}, first = {0};
-    (void)argument;
+    Status st;
     for (i = 0; i < ed->buffer_count; i++) {
         Document *d = &ed->buffers[i]->doc;
         if (!document_is_modified(d)) continue;
@@ -408,11 +540,11 @@ static Status write_all(Editor *ed, Str argument) {
             nameless++;
             continue;
         }
-        if (document_save(d, ed->scratch, ed->now_ms, false, &err) != CX_OK) {
+        st = command_write_buffer(ed, ed->buffers[i], force, &err);
+        if (st != CX_OK) {
             if (failed++ == 0) first = err;
             continue;
         }
-        language_servers_saved(ed, ed->buffers[i]);
         written++;
     }
     if (failed > 0) {
@@ -426,14 +558,91 @@ static Status write_all(Editor *ed, Str argument) {
                        nameless == 1 ? "was" : "were");
         return CX_ERR_INVALID_ARG;
     }
+    TRY(vcs_refresh_branch(ed));
     editor_message(ed, false, "Wrote %d buffer%s", (int)written, written == 1 ? "" : "s");
     return CX_OK;
+}
+
+static Status write_all(Editor *ed, Str argument) {
+    (void)argument;
+    return save_all(ed, false);
+}
+
+static Status write_all_force(Editor *ed, Str argument) {
+    (void)argument;
+    return save_all(ed, true);
 }
 
 static Status typed_write_quit_all(Editor *ed, Str argument) {
     TRY(write_all(ed, argument));
     ed->quit = true;
     return CX_OK;
+}
+
+// Ends the session after saving, even if some buffer could not be saved.
+static Status typed_write_quit_all_force(Editor *ed, Str argument) {
+    Status ignored = write_all_force(ed, argument);
+    (void)ignored; // the user asked to leave regardless
+    ed->quit = true;
+    return CX_OK;
+}
+
+// Closes every buffer, leaving the editor on a new empty one. Without
+// `force`, none is closed if any has unsaved changes: that is asked about.
+static Status close_all(Editor *ed, bool force) {
+    static const PopupAnswer CLOSE = {S_INIT("Close them without saving"),
+                                      S_INIT("buffer-close-all!")};
+    isize i;
+    if (!force && editor_modified_count(ed) > 0) return ask_unsaved(ed, NULL, &CLOSE, 1);
+    for (i = ed->buffer_count - 1; i >= 0; i--) TRY(editor_close_buffer(ed, ed->buffers[i]));
+    return CX_OK;
+}
+
+static Status typed_buffer_close_all(Editor *ed, Str argument) {
+    (void)argument;
+    return close_all(ed, false);
+}
+
+static Status typed_buffer_close_all_force(Editor *ed, Str argument) {
+    (void)argument;
+    return close_all(ed, true);
+}
+
+// Saves the buffer, then closes it.
+static Status typed_write_buffer_close(Editor *ed, Str argument) {
+    TRY(write_document(ed, argument));
+    return close_named(ed, (Str){0}, false);
+}
+
+// Closes the buffer even if saving fails.
+static Status typed_write_buffer_close_force(Editor *ed, Str argument) {
+    Status ignored = write_document_force(ed, argument);
+    (void)ignored; // the user asked to close regardless
+    return close_named(ed, (Str){0}, true);
+}
+
+// Ends the session with the exit code given, 1 if none. Without `force`,
+// not while a buffer has unsaved changes.
+static Status cquit(Editor *ed, Str argument, bool force) {
+    isize code = 1;
+    if (argument.len > 0) {
+        Status st = number_parse_count(argument, &code);
+        if (st != CX_OK || code > 255) {
+            editor_message(ed, true, "cquit needs an exit code from 0 to 255");
+            return CX_ERR_INVALID_ARG;
+        }
+    }
+    TRY(quit_all(ed, force));
+    ed->exit_code = (i32)code;
+    return CX_OK;
+}
+
+static Status typed_cquit(Editor *ed, Str argument) {
+    return cquit(ed, argument, false);
+}
+
+static Status typed_cquit_force(Editor *ed, Str argument) {
+    return cquit(ed, argument, true);
 }
 
 // Installs a grammar: the one named, or the one this file's language needs.
@@ -464,6 +673,32 @@ static Status typed_config_reload(Editor *ed, Str argument) {
         editor_message(ed, false, "Configuration reloaded");
     }
     return st;
+}
+
+// :theme <name> chooses a theme for the session; with no name, says which
+// is in use. A problem in the theme's file is said as the configuration's
+// are, and the rest of it applies.
+static Status typed_theme(Editor *ed, Str argument) {
+    Err err = {0};
+    isize before = ed->config.total;
+    Status st;
+    if (argument.len == 0) {
+        editor_message(ed, false, "theme = %.*s", (int)ed->theme_name.len,
+                       (const char *)ed->theme_name.ptr);
+        return CX_OK;
+    }
+    st = config_theme(ed, argument, &err);
+    if (st != CX_OK) {
+        editor_message(ed, true, "%s", err.msg[0] ? err.msg : status_name(st));
+        return st;
+    }
+    if (ed->config.total > before && before < ed->config.len) {
+        const ConfigProblem *p = &ed->config.items[before];
+        Str file = p->file.len > 0 ? path_base(p->file) : S("config");
+        editor_message(ed, true, "%.*s line %d: %.*s", (int)file.len, (const char *)file.ptr,
+                       (int)p->line, (int)p->text.len, (const char *)p->text.ptr);
+    }
+    return CX_OK;
 }
 
 // Says in the message line what the setting `name` is now.
@@ -529,9 +764,8 @@ static Status typed_toggle(Editor *ed, Str argument) {
 
 // Opens the configuration file: the one that was loaded, or the one that
 // would be (it may not exist yet, and is then a new file).
-static Status typed_config_open(Editor *ed, Str argument) {
+Status command_open_config(Editor *ed) {
     Str path = ed->config.path;
-    (void)argument;
     if (path.len == 0 && config_default_path(ed->scratch, &path) != CX_OK) {
         editor_message(ed, true, "The system gives no place for a configuration file");
         return CX_ERR_NOT_FOUND;
@@ -539,20 +773,33 @@ static Status typed_config_open(Editor *ed, Str argument) {
     return editor_go_to_file(ed, path);
 }
 
-// Opens the configuration file, at the line of the problem chosen, if it
-// was tied to one.
+static Status typed_config_open(Editor *ed, Str argument) {
+    (void)argument;
+    return command_open_config(ed);
+}
+
+// Opens the file of the problem chosen (an index into `ed->config`), the
+// configuration file or a theme file, at its line if it was tied to one.
 static Status go_to_config_problem(Editor *ed, const PickerItem *item) {
-    TRY(typed_config_open(ed, (Str){0}));
-    return item->data > 0 ? command_goto_line(ed, (isize)item->data) : CX_OK;
+    const ConfigProblem *p = &ed->config.items[item->data];
+    if (p->file.len > 0) {
+        TRY(editor_go_to_file(ed, p->file));
+    } else {
+        TRY(command_open_config(ed));
+    }
+    return p->line > 0 ? command_goto_line(ed, (isize)p->line) : CX_OK;
 }
 
 static Status place_of_config_problem(Editor *ed, const PickerItem *item, PickerPlace *out) {
-    *out = (PickerPlace){0, ed->config.path, item->data > 0 ? (isize)item->data - 1 : -1};
+    const ConfigProblem *p = &ed->config.items[item->data];
+    *out = (PickerPlace){0, p->file.len > 0 ? p->file : ed->config.path,
+                         p->line > 0 ? (isize)p->line - 1 : -1};
     return CX_OK;
 }
 
-// Lists in a picker what was wrong with the configuration file when it was
-// last read, each with its line; choosing one opens the file there.
+// Lists in a picker what was wrong with the configuration file, and the
+// theme files it led to, when they were last read, each with its file and
+// line; choosing one opens the file there.
 static Status typed_config_problems(Editor *ed, Str argument) {
     const ConfigReport *report = &ed->config;
     isize i;
@@ -561,11 +808,13 @@ static Status typed_config_problems(Editor *ed, Str argument) {
     ed->picker.place = place_of_config_problem;
     for (i = 0; i < report->len; i++) {
         const ConfigProblem *p = &report->items[i];
+        Str file = path_base(p->file);
         StrBuf text;
         strbuf_init(&text, ed->scratch);
+        if (file.len > 0) TRY(strbuf_appendf(&text, "%.*s ", (int)file.len, (const char *)file.ptr));
         if (p->line > 0) TRY(strbuf_appendf(&text, "line %d  ", (int)p->line));
         TRY(strbuf_append(&text, p->text));
-        TRY(picker_add(&ed->picker, strbuf_str(&text), p->line));
+        TRY(picker_add(&ed->picker, strbuf_str(&text), i));
     }
     if (report->total > report->len) {
         StrBuf note;
@@ -585,7 +834,7 @@ static Status typed_indent_style(Editor *ed, Str argument) {
     if (argument.len > 0) {
         isize spaces = 0;
         if (!str_eq(argument, S("tabs")) &&
-            (str_parse_count(argument, &spaces) != CX_OK || spaces < 1 ||
+            (number_parse_count(argument, &spaces) != CX_OK || spaces < 1 ||
              spaces > EDITOR_INDENT_MAX)) {
             editor_message(ed, true, "indent-style takes tabs, or a number of spaces from 1 to %d",
                            EDITOR_INDENT_MAX);
@@ -593,6 +842,7 @@ static Status typed_indent_style(Editor *ed, Str argument) {
         }
         d->indent_known = true;
         d->indent = (i32)spaces;
+        d->style_indent_known = false;
     }
     indent = editor_indent(ed);
     if (indent == 0) {
@@ -617,6 +867,74 @@ static Status typed_line_ending(Editor *ed, Str argument) {
     }
     editor_message(ed, false, "Line endings: %s",
                    ed->doc->line_ending == TEXT_LINE_ENDING_CRLF ? "CRLF" : "LF");
+    return CX_OK;
+}
+
+// :bom on or off: whether the file is written with a byte order mark, in its
+// encoding. A change makes the buffer count as unsaved. With no argument,
+// says which is in force.
+static Status typed_bom(Editor *ed, Str argument) {
+    bool on = ed->doc->bom;
+    if (str_eq_ascii_case(argument, S("on"))) {
+        on = true;
+    } else if (str_eq_ascii_case(argument, S("off"))) {
+        on = false;
+    } else if (argument.len > 0) {
+        editor_message(ed, true, "bom takes on or off");
+        return CX_ERR_INVALID_ARG;
+    }
+    if (on && encoding_bom(ed->doc->encoding).len == 0) {
+        Str name = encoding_name(ed->doc->encoding);
+        editor_message(ed, true, "%.*s has no byte order mark", (int)name.len,
+                       (const char *)name.ptr);
+        return CX_ERR_INVALID_ARG;
+    }
+    if (on != ed->doc->bom) {
+        ed->doc->bom = on;
+        ed->doc->saved_revision = -1;
+    }
+    editor_message(ed, false, "Byte order mark: %s", on ? "on" : "off");
+    return CX_OK;
+}
+
+// :encoding and a name (encoding_from_name): the encoding of the buffer's
+// file, kept to from then on. A buffer with no unsaved changes whose file is
+// there reads it again in that encoding, which puts right a file judged
+// wrongly; any other keeps its text, and its next save writes it in the new
+// encoding, with a byte order mark for UTF-16 and none for Windows-1252.
+// With no argument, says which is in force.
+static Status typed_encoding(Editor *ed, Str argument) {
+    Document *d = ed->doc;
+    Encoding encoding;
+    Str name;
+    if (argument.len > 0) {
+        if (!encoding_from_name(argument, &encoding)) {
+            editor_message(ed, true, "encoding takes utf-8, utf-16le, utf-16be or windows-1252");
+            return CX_ERR_INVALID_ARG;
+        }
+        if (d->path.len > 0 && d->disk_exists && !document_is_modified(d)) {
+            Encoding was = d->encoding;
+            bool was_chosen = d->encoding_chosen;
+            Err err = {0};
+            Status st;
+            d->encoding = encoding;
+            d->encoding_chosen = true;
+            st = document_reload(d, ed->scratch, ed->now_ms, &err);
+            if (st != CX_OK) {
+                d->encoding = was;
+                d->encoding_chosen = was_chosen;
+                editor_message(ed, true, "%s", err.msg);
+                return st;
+            }
+        } else if (encoding != d->encoding) {
+            d->encoding = encoding;
+            if (encoding != ENCODING_UTF8) d->bom = encoding_bom(encoding).len > 0;
+            d->saved_revision = -1;
+        }
+        d->encoding_chosen = true;
+    }
+    name = encoding_name(d->encoding);
+    editor_message(ed, false, "Encoding: %.*s", (int)name.len, (const char *)name.ptr);
     return CX_OK;
 }
 
@@ -675,6 +993,7 @@ static Status typed_cd(Editor *ed, Str argument) {
             return st;
         }
     }
+    TRY(vcs_refresh_branch(ed));
     editor_message(ed, false, "%.*s", (int)ed->cwd.len, (const char *)ed->cwd.ptr);
     return CX_OK;
 }
@@ -698,18 +1017,19 @@ static Status typed_pwd(Editor *ed, Str argument) {
 }
 
 static Status typed_lsp_restart(Editor *ed, Str argument) {
-    (void)argument;
-    return language_servers_restart(ed);
+    return language_servers_restart(ed, argument);
 }
 
 static Status typed_lsp_log(Editor *ed, Str argument) {
-    (void)argument;
-    return language_servers_log(ed);
+    return language_servers_log(ed, argument);
 }
 
 static Status typed_lsp_stop(Editor *ed, Str argument) {
-    (void)argument;
-    return language_servers_stop(ed);
+    return language_servers_stop(ed, argument);
+}
+
+static Status typed_lsp_workspace_command(Editor *ed, Str argument) {
+    return language_servers_workspace_command(ed, argument);
 }
 
 static Status typed_format(Editor *ed, Str argument) {
@@ -753,7 +1073,7 @@ static Status typed_run_shell_command(Editor *ed, Str argument) {
 static Status typed_reflow(Editor *ed, Str argument) {
     isize width = REFLOW_WIDTH_DEFAULT;
     if (argument.len > 0) {
-        Status st = str_parse_count(argument, &width);
+        Status st = number_parse_count(argument, &width);
         if (st != CX_OK || width < 1) {
             editor_message(ed, true, "reflow needs a width in columns, 1 or more");
             return CX_ERR_INVALID_ARG;
@@ -768,7 +1088,8 @@ static Status typed_registers(Editor *ed, Str argument) {
     isize i;
     (void)argument;
     for (i = 0; i < ed->registers.len; i++) {
-        if (ed->registers.slots[i].count > 0) {
+        if (ed->registers.slots[i].count > 0 &&
+            ed->registers.slots[i].name < REGISTERS_HISTORY_BASE) {
             ed->which_key.registers_listed = true;
             return CX_OK;
         }
@@ -804,6 +1125,311 @@ static Status typed_messages(Editor *ed, Str argument) {
     return editor_open_picker(ed, "No messages yet");
 }
 
+// Opens the log file, with what the log has kept written to it first.
+static Status typed_log_open(Editor *ed, Str argument) {
+    Str path;
+    Status st;
+    (void)argument;
+    editor_log_flush(ed);
+    st = editor_log_path(ed, &path);
+    if (st == CX_ERR_NOT_FOUND) {
+        editor_message(ed, true, "The system gives no place for a log");
+        return st;
+    }
+    TRY(st);
+    if (!file_exists(ed->scratch, path)) {
+        editor_message(ed, false, "Nothing has been logged in %.*s", (int)path.len,
+                       (const char *)path.ptr);
+        return CX_OK;
+    }
+    return editor_go_to_file(ed, path);
+}
+
+// :bind <mode> <keys> -> <steps>, until the configuration is reloaded; see
+// config_bind.
+static Status typed_bind(Editor *ed, Str argument) {
+    Err err = {0};
+    Str notice;
+    Status st = config_bind(ed, argument, &notice, &err);
+    if (st != CX_OK) {
+        editor_message(ed, true, "%s", err.msg);
+        return st;
+    }
+    if (notice.len > 0) {
+        editor_message_at(ed, MESSAGE_WARNING, "%.*s", (int)notice.len, (const char *)notice.ptr);
+    }
+    return CX_OK;
+}
+
+// :unbind <mode> <keys>, until the configuration is reloaded.
+static Status typed_unbind(Editor *ed, Str argument) {
+    Err err = {0};
+    Status st = config_unbind(ed, argument, &err);
+    if (st != CX_OK) editor_message(ed, true, "%s", err.msg);
+    return st;
+}
+
+// The most `:read` takes from a file.
+#define TYPED_READ_MAX MB(64)
+
+// --- Registers and the clipboard ---------------------------------------------
+
+static Status typed_yank_join(Editor *ed, Str argument) {
+    return command_register_op(ed, COMMAND_REGISTER_DEFAULT, COMMAND_OP_YANK_JOIN, argument);
+}
+static Status typed_clipboard_yank(Editor *ed, Str argument) {
+    (void)argument;
+    return command_register_op(ed, COMMAND_REGISTER_CLIPBOARD, COMMAND_OP_YANK_MAIN, (Str){0});
+}
+static Status typed_clipboard_yank_join(Editor *ed, Str argument) {
+    return command_register_op(ed, COMMAND_REGISTER_CLIPBOARD, COMMAND_OP_YANK_JOIN, argument);
+}
+static Status typed_clipboard_paste_after(Editor *ed, Str argument) {
+    (void)argument;
+    return command_register_op(ed, COMMAND_REGISTER_CLIPBOARD, COMMAND_OP_PASTE_AFTER, (Str){0});
+}
+static Status typed_clipboard_paste_before(Editor *ed, Str argument) {
+    (void)argument;
+    return command_register_op(ed, COMMAND_REGISTER_CLIPBOARD, COMMAND_OP_PASTE_BEFORE, (Str){0});
+}
+static Status typed_clipboard_paste_replace(Editor *ed, Str argument) {
+    (void)argument;
+    return command_register_op(ed, COMMAND_REGISTER_CLIPBOARD, COMMAND_OP_PASTE_REPLACE, (Str){0});
+}
+static Status typed_primary_clipboard_yank(Editor *ed, Str argument) {
+    (void)argument;
+    return command_register_op(ed, COMMAND_REGISTER_PRIMARY, COMMAND_OP_YANK_MAIN, (Str){0});
+}
+static Status typed_primary_clipboard_yank_join(Editor *ed, Str argument) {
+    return command_register_op(ed, COMMAND_REGISTER_PRIMARY, COMMAND_OP_YANK_JOIN, argument);
+}
+static Status typed_primary_clipboard_paste_after(Editor *ed, Str argument) {
+    (void)argument;
+    return command_register_op(ed, COMMAND_REGISTER_PRIMARY, COMMAND_OP_PASTE_AFTER, (Str){0});
+}
+static Status typed_primary_clipboard_paste_before(Editor *ed, Str argument) {
+    (void)argument;
+    return command_register_op(ed, COMMAND_REGISTER_PRIMARY, COMMAND_OP_PASTE_BEFORE, (Str){0});
+}
+static Status typed_primary_clipboard_paste_replace(Editor *ed, Str argument) {
+    (void)argument;
+    return command_register_op(ed, COMMAND_REGISTER_PRIMARY, COMMAND_OP_PASTE_REPLACE, (Str){0});
+}
+
+// Says how the system clipboard is reached from here.
+static Status typed_show_clipboard_provider(Editor *ed, Str argument) {
+    char how[128];
+    (void)argument;
+    clipboard_describe(ed->scratch, how, (isize)sizeof how);
+    editor_message(ed, false, "Clipboard: %s", how);
+    return CX_OK;
+}
+
+// Empties the register named, or every register if none is. The history of
+// yanks is not a register and stays.
+static Status typed_clear_register(Editor *ed, Str argument) {
+    isize i;
+    if (argument.len > 0) {
+        Utf8Decoded name = utf8_decode(argument, 0);
+        if (name.len != argument.len) {
+            editor_message(ed, true, "clear-register needs one register name");
+            return CX_ERR_INVALID_ARG;
+        }
+        return registers_set(&ed->registers, name.codepoint, NULL, 0);
+    }
+    for (i = 0; i < ed->registers.len; i++) {
+        if (ed->registers.slots[i].name < REGISTERS_HISTORY_BASE) {
+            TRY(registers_set(&ed->registers, ed->registers.slots[i].name, NULL, 0));
+        }
+    }
+    return CX_OK;
+}
+
+// --- Files, the screen and the syntax tree --------------------------------------
+
+// Renames the file of the buffer, if it has been written, and points the
+// buffer at the new name; language servers are told the old one closed and
+// hear of the new one when it is next synced. Unsaved changes stay unsaved.
+static Status typed_move(Editor *ed, Str argument) {
+    Err err = {0};
+    Str path;
+    Buffer *holder;
+    Status st;
+    if (argument.len == 0) {
+        editor_message(ed, true, "move needs a file name");
+        return CX_ERR_INVALID_ARG;
+    }
+    if (ed->doc->path.len == 0) {
+        editor_message(ed, true, "This buffer has no file to move");
+        return CX_ERR_INVALID_ARG;
+    }
+    st = expand_home(ed, argument, &path);
+    if (st != CX_OK) {
+        editor_message(ed, true, "cannot use that file name: %s", status_name(st));
+        return st;
+    }
+    holder = editor_buffer_for_path(ed, path);
+    if (holder || file_exists(ed->scratch, path)) {
+        editor_message(ed, true, "%.*s already exists", (int)path.len, (const char *)path.ptr);
+        return CX_ERR_EXISTS;
+    }
+    if (file_exists(ed->scratch, ed->doc->path)) {
+        st = file_replace(ed->scratch, ed->doc->path, path, &err);
+        if (st != CX_OK) {
+            editor_message(ed, true, "%s", err.msg);
+            return st;
+        }
+    }
+    language_servers_closing(ed, ed->buffer);
+    st = document_respell_path(ed->doc, path);
+    if (st != CX_OK) {
+        editor_message(ed, true, "cannot use that file name: %s", status_name(st));
+        return st;
+    }
+    editor_message(ed, false, "Moved to %.*s", (int)path.len, (const char *)path.ptr);
+    return CX_OK;
+}
+
+// Asks for the whole screen to be drawn again, as the terminal may show
+// something else after another program wrote on it.
+static Status typed_redraw(Editor *ed, Str argument) {
+    (void)argument;
+    ed->redraw = true;
+    return CX_OK;
+}
+
+static Status typed_yank_diagnostic(Editor *ed, Str argument) {
+    return command_yank_diagnostics(ed, argument);
+}
+
+// Opens the workspace's own configuration file, a new one if it has none.
+static Status typed_config_open_workspace(Editor *ed, Str argument) {
+    Str path;
+    (void)argument;
+    TRY(workspace_config_path(ed->scratch, ed->scratch, ed->cwd, &path));
+    return editor_go_to_file(ed, path);
+}
+
+// Says which highlight scopes cover the primary cursor's character: in a
+// popup, all of them; or, with `winner_only`, the one that colours it, in
+// the message line.
+static Status show_scopes(Editor *ed, bool winner_only) {
+    Str text;
+    TRY(syntax_scopes_at(&ed->doc->syntax, ed->scratch, ed->doc->text,
+                         range_from(selection_primary(&ed->doc->selection)), winner_only, &text));
+    if (text.len == 0) {
+        editor_message(ed, false, "No highlight scope here");
+        return CX_OK;
+    }
+    if (winner_only) {
+        editor_message(ed, false, "%.*s", (int)text.len, (const char *)text.ptr);
+        return CX_OK;
+    }
+    return popup_show(ed, text);
+}
+
+static Status typed_tree_sitter_scopes(Editor *ed, Str argument) {
+    (void)argument;
+    return show_scopes(ed, false);
+}
+
+static Status typed_tree_sitter_highlight_name(Editor *ed, Str argument) {
+    (void)argument;
+    return show_scopes(ed, true);
+}
+
+// Shows, in a popup, the syntax subtree that spans the primary selection.
+static Status typed_tree_sitter_subtree(Editor *ed, Str argument) {
+    Range primary = selection_primary(&ed->doc->selection);
+    Str text;
+    (void)argument;
+    TRY(syntax_subtree(&ed->doc->syntax, ed->scratch, range_from(primary), range_to(primary),
+                       &text));
+    if (text.len == 0) {
+        editor_message(ed, true, "This file has no syntax tree");
+        return CX_ERR_NOT_FOUND;
+    }
+    return popup_show(ed, text);
+}
+
+// --- Small ones ---------------------------------------------------------------
+
+static Status typed_echo(Editor *ed, Str argument) {
+    editor_message(ed, false, "%.*s", (int)argument.len, (const char *)argument.ptr);
+    return CX_OK;
+}
+
+static Status typed_noop(Editor *ed, Str argument) {
+    (void)ed;
+    (void)argument;
+    return CX_OK;
+}
+
+// Says what the character under the primary cursor is: the character, its
+// code point, and its UTF-8 bytes.
+static Status typed_character_info(Editor *ed, Str argument) {
+    Rope text = ed->doc->text;
+    Range cursor = selection_primary(&ed->doc->selection);
+    isize at = cursor.head > cursor.anchor ? text_prev_codepoint(text, cursor.head) : cursor.head;
+    Utf8Decoded c;
+    u8 bytes[UTF8_MAX_BYTES];
+    StrBuf hex;
+    isize i, len = 0;
+    (void)argument;
+    if (at >= text.len) {
+        editor_message(ed, false, "End of the buffer");
+        return CX_OK;
+    }
+    c = text_codepoint_at(text, at);
+    TRY(utf8_encode(c.codepoint, bytes, &len));
+    strbuf_init(&hex, ed->scratch);
+    for (i = 0; i < len; i++) TRY(strbuf_appendf(&hex, "%s%02X", i > 0 ? " " : "", (unsigned)bytes[i]));
+    if (c.codepoint < 0x20 || c.codepoint == 0x7F) {
+        editor_message(ed, false, "U+%04X (control)  UTF-8: %.*s", (unsigned)c.codepoint,
+                       (int)hex.len, (const char *)hex.ptr);
+    } else {
+        editor_message(ed, false, "%.*s  U+%04X  decimal %u  UTF-8: %.*s", (int)len,
+                       (const char *)bytes, (unsigned)c.codepoint, (unsigned)c.codepoint,
+                       (int)hex.len, (const char *)hex.ptr);
+    }
+    return CX_OK;
+}
+
+// Inserts the text of a file at every cursor, as a paste would.
+static Status typed_read(Editor *ed, Str argument) {
+    Err err = {0};
+    Str path, text = {0};
+    Status st;
+    if (argument.len == 0) {
+        editor_message(ed, true, "read needs a file name");
+        return CX_ERR_INVALID_ARG;
+    }
+    st = expand_home(ed, argument, &path);
+    if (st == CX_OK) st = file_read_all(ed->scratch, path, (isize)TYPED_READ_MAX, &text, &err);
+    if (st != CX_OK) {
+        editor_message(ed, true, "%s", err.msg[0] ? err.msg : "cannot read that file");
+        return st;
+    }
+    return command_insert_text(ed, text);
+}
+
+static Status typed_reset_diff_change(Editor *ed, Str argument) {
+    (void)argument;
+    return command_at(command_find(S("reset_diff_change")))->fn(ed);
+}
+
+static Status typed_vsplit_new(Editor *ed, Str argument) {
+    (void)argument;
+    TRY(editor_split(ed, true));
+    return editor_new_buffer(ed);
+}
+
+static Status typed_hsplit_new(Editor *ed, Str argument) {
+    (void)argument;
+    TRY(editor_split(ed, false));
+    return editor_new_buffer(ed);
+}
+
 #ifdef CELIX_DEBUG
 // Ends the program abnormally on purpose, to check by hand that the
 // terminal is put back however celix dies. Debug builds only.
@@ -822,14 +1448,21 @@ static const TypedCommand TYPED_COMMANDS[] = {
     {"update", "u", typed_update, "Save if there are changes"},
     {"reload", "rl", typed_reload, "Reload the file from disk"},
     {"reload!", "rl!", typed_reload_force, "Reload, discarding changes"},
+    {"reload-all", "rla", typed_reload_all, "Reload every buffer, discarding changes"},
     {"quit", "q", typed_quit, "Close the window, or quit"},
     {"quit!", "q!", typed_quit_force, "Close the window or quit, discarding changes"},
     {"quit-all", "qa", typed_quit_all, "Quit all"},
     {"quit-all!", "qa!", typed_quit_all_force, "Quit all, discarding changes"},
     {"vsplit", "vs", typed_vsplit, "Split right, on a file if one is named"},
+    {"vsplit-new", "vnew", typed_vsplit_new, "Split right, on an empty buffer"},
     {"hsplit", "hs sp", typed_hsplit, "Split down, on a file if one is named"},
+    {"hsplit-new", "hnew", typed_hsplit_new, "Split down, on an empty buffer"},
     {"write-all", "wa", write_all, "Save all buffers"},
+    {"write-all!", "wa!", write_all_force, "Save all buffers, overwriting files"},
     {"write-quit-all", "wqa xa", typed_write_quit_all, "Save all and quit"},
+    {"write-quit-all!", "wqa! xa!", typed_write_quit_all_force, "Save all and quit, whatever fails"},
+    {"cquit", "cq", typed_cquit, "Quit with an exit code (1 if none)"},
+    {"cquit!", "cq!", typed_cquit_force, "Quit with an exit code, discarding changes"},
     {"open", "o edit e", typed_open, "Open the named file"},
     {"new", "n", typed_new, "Open an empty buffer"},
     {"buffer-next", "bn bnext", typed_buffer_next, "Next buffer"},
@@ -837,42 +1470,88 @@ static const TypedCommand TYPED_COMMANDS[] = {
     {"buffer-close", "bc bclose", typed_buffer_close, "Close this buffer, or the one named"},
     {"buffer-close!", "bc! bclose!", typed_buffer_close_force,
      "Close the buffer, discarding changes"},
-    {"buffer-close-others", "bco bcloseothers", typed_buffer_close_others,
+    {"buffer-close-all", "bca bcloseall", typed_buffer_close_all, "Close all buffers"},
+    {"buffer-close-all!", "bca! bcloseall!", typed_buffer_close_all_force,
+     "Close all buffers, discarding changes"},
+    {"write-buffer-close", "wbc", typed_write_buffer_close, "Save and close this buffer"},
+    {"write-buffer-close!", "wbc!", typed_write_buffer_close_force,
+     "Save and close, even if saving fails"},
+    {"buffer-close-others", "bco bcloseothers bcloseother", typed_buffer_close_others,
      "Close all other buffers"},
-    {"buffer-close-others!", "bco! bcloseothers!", typed_buffer_close_others_force,
+    {"buffer-close-others!", "bco! bcloseothers! bcloseother!", typed_buffer_close_others_force,
      "Close other buffers, discarding changes"},
     {"goto", "g", typed_goto, "Go to the given line"},
-    {"earlier", "ea", typed_earlier, "Go back in history by a count"},
+    {"earlier", "ea ear", typed_earlier, "Go back in history by a count"},
     {"later", "lat", typed_later, "Go forward in history by a count"},
     {"write-quit", "wq x", typed_write_quit, "Save and close the window or quit"},
     {"write-quit!", "wq! x!", typed_write_quit_force, "Save and close, even if saving fails"},
+    {"write-force-quit", "", typed_write_force_quit, "Save over the file, then close or quit"},
     {"config-reload", "", typed_config_reload, "Reload the configuration"},
     {"config-open", "", typed_config_open, "Open the configuration file"},
+    {"config-open-workspace", "", typed_config_open_workspace, "Open the workspace configuration"},
+    {"move", "mv", typed_move, "Rename this buffer's file"},
+    {"redraw", "", typed_redraw, "Draw the whole screen again"},
+    {"yank-diagnostic", "", typed_yank_diagnostic, "Yank the diagnostics under the cursor"},
+    {"tree-sitter-scopes", "", typed_tree_sitter_scopes, "Show the highlight scopes here"},
+    {"tree-sitter-highlight-name", "", typed_tree_sitter_highlight_name,
+     "Show the highlight name here"},
+    {"tree-sitter-subtree", "", typed_tree_sitter_subtree, "Show the subtree of the selection"},
     {"config-problems", "", typed_config_problems, "List configuration problems"},
-    {"set", "", typed_set, "Set a setting: :set <name> <value>"},
-    {"get", "", typed_get, "Show a setting"},
-    {"toggle", "", typed_toggle, "Toggle a boolean setting"},
+    {"set", "set-option", typed_set, "Set a setting: :set <name> <value>"},
+    {"get", "get-option", typed_get, "Show a setting"},
+    {"toggle", "toggle-option", typed_toggle, "Toggle a boolean setting"},
+    {"theme", "", typed_theme, "Choose a theme, or show the one in use"},
     {"indent-style", "", typed_indent_style, "Set tabs or a number of spaces"},
     {"line-ending", "", typed_line_ending, "Set lf or crlf line endings"},
+    {"bom", "", typed_bom, "Turn the byte order mark on or off"},
+    {"encoding", "", typed_encoding, "Show or set the file's encoding"},
     {"set-language", "lang", typed_set_language, "Set the language, or auto to detect"},
-    {"cd", "", typed_cd, "Change directory, home if none given"},
+    {"cd", "change-current-directory", typed_cd, "Change directory, home if none given"},
     {"nohlsearch", "noh", typed_nohlsearch, "Hide search matches"},
-    {"pwd", "", typed_pwd, "Show the current directory"},
+    {"pwd", "show-directory", typed_pwd, "Show the current directory"},
     {"grammar-install", "", typed_grammar_install, "Install a grammar, named or for this file"},
-    {"lsp-log", "", typed_lsp_log, "Show the language server log"},
-    {"lsp-restart", "", typed_lsp_restart, "Restart the language server"},
-    {"lsp-stop", "", typed_lsp_stop, "Stop the language server"},
+    {"lsp-log", "", typed_lsp_log, "Show language server logs, or one named"},
+    {"lsp-restart", "", typed_lsp_restart, "Restart language servers, or the named one"},
+    {"lsp-stop", "", typed_lsp_stop, "Stop language servers, or the named one"},
+    {"lsp-workspace-command", "", typed_lsp_workspace_command, "Run a language server command"},
     {"format", "fmt", typed_format, "Format the document"},
     {"sort", "", typed_sort, "Sort selections, or the lines of one"},
     {"rsort", "", typed_rsort, "Sort selections in reverse"},
     {"reflow", "", typed_reflow, "Reflow selections to a width"},
     {"registers", "reg", typed_registers, "Show registers"},
+    {"clear-register", "", typed_clear_register, "Clear a register, or all of them"},
+    {"yank-join", "", typed_yank_join, "Yank the selections joined"},
+    {"clipboard-yank", "", typed_clipboard_yank, "Yank the main selection to the clipboard"},
+    {"clipboard-yank-join", "", typed_clipboard_yank_join, "Yank the selections joined, to the clipboard"},
+    {"clipboard-paste-after", "", typed_clipboard_paste_after, "Paste the clipboard after"},
+    {"clipboard-paste-before", "", typed_clipboard_paste_before, "Paste the clipboard before"},
+    {"clipboard-paste-replace", "", typed_clipboard_paste_replace, "Replace selections with the clipboard"},
+    {"primary-clipboard-yank", "", typed_primary_clipboard_yank, "Yank the main selection to the primary selection"},
+    {"primary-clipboard-yank-join", "", typed_primary_clipboard_yank_join, "Yank joined selections to the primary selection"},
+    {"primary-clipboard-paste-after", "", typed_primary_clipboard_paste_after, "Paste the primary selection after"},
+    {"primary-clipboard-paste-before", "", typed_primary_clipboard_paste_before, "Paste the primary selection before"},
+    {"primary-clipboard-paste-replace", "", typed_primary_clipboard_paste_replace, "Replace selections with the primary selection"},
+    {"show-clipboard-provider", "", typed_show_clipboard_provider, "Show how the clipboard is reached"},
+    {"character-info", "char", typed_character_info, "Show the character under the cursor"},
+    {"read", "r", typed_read, "Insert a file's text at the cursor"},
+    {"echo", "", typed_echo, "Show the arguments in the message line"},
+    {"noop", "", typed_noop, "Do nothing"},
+    {"reset-diff-change", "diffget diffg", typed_reset_diff_change, "Put the change at the cursor back to HEAD"},
     {"messages", "", typed_messages, "Show recent messages"},
+    {"log-open", "", typed_log_open, "Open the log file"},
     {"pipe", "", typed_pipe, "Replace selections with command output"},
     {"pipe-to", "", typed_pipe_to, "Pipe selections to a command"},
     {"insert-output", "", typed_insert_output, "Insert command output before selections"},
     {"append-output", "", typed_append_output, "Append command output after selections"},
     {"run-shell-command", "sh", typed_run_shell_command, "Run a command and show its output"},
+    {"bind", "", typed_bind, "Bind keys: :bind <mode> <keys> -> <command>"},
+    {"unbind", "", typed_unbind, "Unbind keys: :unbind <mode> <keys>"},
+    {"explorer-new", "", explorer_typed_new, "Create a file, or a directory with a '/'"},
+    {"explorer-new!", "", explorer_typed_new_force, "Create a file or directory without asking"},
+    {"explorer-rename", "", explorer_typed_rename, "Rename the entry chosen in the explorer"},
+    {"explorer-rename!", "", explorer_typed_rename_force, "Rename the chosen entry without asking"},
+    {"explorer-delete", "", explorer_typed_delete, "Delete a file or empty directory"},
+    {"explorer-delete!", "", explorer_typed_delete_force, "Delete without asking"},
 #ifdef CELIX_DEBUG
     {"debug-crash", "", typed_debug_crash, "Crash on purpose (debug only)"},
 #endif
@@ -890,7 +1569,8 @@ bool typed_command_takes_path(isize index) {
     TypedCommandFn fn = TYPED_COMMANDS[index].fn;
     return fn == typed_open || fn == write_document || fn == write_document_force ||
            fn == typed_update || fn == typed_write_quit || fn == typed_write_quit_force ||
-           fn == typed_cd || fn == typed_vsplit || fn == typed_hsplit;
+           fn == typed_write_force_quit || fn == typed_write_buffer_close ||
+           fn == typed_write_buffer_close_force || fn == typed_move || fn == typed_read || fn == typed_cd || fn == typed_vsplit || fn == typed_hsplit;
 }
 
 // ---------------------------------------------------------------------------
@@ -930,9 +1610,12 @@ Status typed_command_run(Editor *ed, Str line) {
     found = typed_command_find(name);
     if (found >= 0) {
         TypedCommandFn fn = TYPED_COMMANDS[found].fn;
-        bool saves_all = fn == write_all || fn == typed_write_quit_all;
+        bool saves_all = fn == write_all || fn == write_all_force || fn == typed_write_quit_all ||
+                         fn == typed_write_quit_all_force;
         bool saves = saves_all || fn == write_document || fn == write_document_force ||
-                     fn == typed_update || fn == typed_write_quit || fn == typed_write_quit_force;
+                     fn == typed_update || fn == typed_write_quit || fn == typed_write_quit_force ||
+                     fn == typed_write_force_quit || fn == typed_write_buffer_close ||
+                     fn == typed_write_buffer_close_force;
         Status st;
         if (saves && language_servers_save_wait(ed, line, saves_all)) return CX_OK;
         st = fn(ed, argument);

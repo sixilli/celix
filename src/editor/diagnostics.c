@@ -3,7 +3,8 @@
 #include "core/num.h"
 #include "core/str.h"
 
-// Room for every list a document is sent; one list at a time is kept.
+// Room for every list a document is sent, in each of its two arenas: the list
+// it has, and the one being made from it and a new report.
 #define DIAGNOSTICS_RESERVE MB(256)
 
 // Insertion sort by start: lists are short and mostly in order already.
@@ -16,39 +17,96 @@ static void sort_by_start(Diagnostic *items, isize count) {
     }
 }
 
-Status diagnostics_set(Diagnostics *d, const Diagnostic *items, isize count, isize text_len) {
+// Counts the items by severity again, and finds the longest.
+static void recount(Diagnostics *d) {
     isize i;
-    diagnostics_clear(d);
-    if (count == 0) return CX_OK;
-    if (!d->arena.base) TRY(arena_init(&d->arena, DIAGNOSTICS_RESERVE));
-    d->items = ARENA_ARRAY(&d->arena, Diagnostic, count);
-    if (!d->items) return CX_ERR_OOM;
-    for (i = 0; i < count; i++) {
-        Diagnostic *to = &d->items[i];
-        *to = items[i];
-        to->from = num_clamp(items[i].from, 0, text_len);
-        to->to = num_clamp(items[i].to, 0, text_len);
-        if (to->to < to->from) to->to = to->from;
-        d->longest = num_max(d->longest, num_max(to->to - to->from, 1));
-        if ((u32)to->severity >= DIAGNOSTIC_SEVERITY_COUNT) to->severity = DIAGNOSTIC_ERROR;
-        if (str_copy(&d->arena, items[i].message, &to->message) != CX_OK ||
-            str_copy(&d->arena, items[i].source, &to->source) != CX_OK ||
-            str_copy(&d->arena, items[i].said, &to->said) != CX_OK ||
-            str_copy(&d->arena, items[i].code, &to->code) != CX_OK ||
-            str_copy(&d->arena, items[i].data, &to->data) != CX_OK) {
-            diagnostics_clear(d);
-            return CX_ERR_OOM;
-        }
-        d->by_severity[to->severity]++;
+    d->longest = 0;
+    for (i = 0; i < DIAGNOSTIC_SEVERITY_COUNT; i++) d->by_severity[i] = 0;
+    for (i = 0; i < d->count; i++) {
+        const Diagnostic *item = &d->items[i];
+        d->longest = num_max(d->longest, num_max(item->to - item->from, 1));
+        d->by_severity[item->severity]++;
     }
-    d->count = count;
-    sort_by_start(d->items, count);
+}
+
+// Takes the items of `owner` out of the list, where it is: their text stays
+// in the arena until the next list is made.
+static void drop_owner(Diagnostics *d, i32 owner) {
+    isize i, n = 0;
+    for (i = 0; i < d->count; i++) {
+        if (d->items[i].owner != owner) d->items[n++] = d->items[i];
+    }
+    d->count = n;
+    d->generation++;
+    recount(d);
+}
+
+Status diagnostics_set(Diagnostics *d, i32 owner, const Diagnostic *items, isize count,
+                       isize text_len) {
+    Arena *next = &d->arenas[1 - d->current];
+    Diagnostic *list = NULL;
+    isize kept, i;
+    Status st = CX_OK;
+    drop_owner(d, owner);
+    if (count == 0) return CX_OK;
+    kept = d->count;
+    if (!next->base) st = arena_init(next, DIAGNOSTICS_RESERVE);
+    if (st == CX_OK) {
+        arena_reset(next);
+        list = ARENA_ARRAY(next, Diagnostic, kept + count);
+        if (!list) st = CX_ERR_OOM;
+    }
+    for (i = 0; st == CX_OK && i < kept + count; i++) {
+        const Diagnostic *from = i < kept ? &d->items[i] : &items[i - kept];
+        Diagnostic *to = &list[i];
+        *to = *from;
+        if (i >= kept) {
+            to->owner = owner;
+            to->from = num_clamp(from->from, 0, text_len);
+            to->to = num_clamp(from->to, 0, text_len);
+            if (to->to < to->from) to->to = to->from;
+            if ((u32)to->severity >= DIAGNOSTIC_SEVERITY_COUNT) to->severity = DIAGNOSTIC_ERROR;
+        }
+        st = str_copy(next, from->message, &to->message);
+        if (st == CX_OK) st = str_copy(next, from->source, &to->source);
+        if (st == CX_OK) st = str_copy(next, from->said, &to->said);
+        if (st == CX_OK) st = str_copy(next, from->code, &to->code);
+        if (st == CX_OK) st = str_copy(next, from->data, &to->data);
+        if (st == CX_OK && from->related_count > 0) {
+            LspRelated *related = ARENA_ARRAY(next, LspRelated, from->related_count);
+            isize k;
+            if (!related) st = CX_ERR_OOM;
+            for (k = 0; st == CX_OK && k < from->related_count; k++) {
+                related[k] = from->related[k];
+                st = str_copy(next, related[k].location.uri, &related[k].location.uri);
+                if (st == CX_OK) st = str_copy(next, related[k].message, &related[k].message);
+            }
+            to->related = related;
+        }
+    }
+    if (st != CX_OK) return st;
+    if (d->arenas[d->current].base) arena_reset(&d->arenas[d->current]);
+    d->current = 1 - d->current;
+    d->items = list;
+    d->count = kept + count;
+    sort_by_start(d->items, d->count);
+    recount(d);
     return CX_OK;
+}
+
+const char *diagnostics_severity_name(DiagnosticSeverity severity) {
+    static const char *const NAMES[DIAGNOSTIC_SEVERITY_COUNT] = {"error", "warning", "info",
+                                                                 "hint"};
+    ASSERT((u32)severity < DIAGNOSTIC_SEVERITY_COUNT);
+    return NAMES[severity];
 }
 
 void diagnostics_clear(Diagnostics *d) {
     isize s;
-    if (d->arena.base) arena_reset(&d->arena);
+    for (s = 0; s < 2; s++) {
+        if (d->arenas[s].base) arena_reset(&d->arenas[s]);
+    }
+    if (d->count > 0) d->generation++;
     d->items = NULL;
     d->count = 0;
     d->longest = 0;
@@ -56,7 +114,10 @@ void diagnostics_clear(Diagnostics *d) {
 }
 
 void diagnostics_destroy(Diagnostics *d) {
-    if (d->arena.base) arena_destroy(&d->arena);
+    isize s;
+    for (s = 0; s < 2; s++) {
+        if (d->arenas[s].base) arena_destroy(&d->arenas[s]);
+    }
     *d = (Diagnostics){0};
 }
 

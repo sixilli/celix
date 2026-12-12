@@ -21,11 +21,13 @@
 
 typedef struct Editor Editor;
 
-// More files than this and the list says so and stops. In the background
-// the limit is what the picker can still filter without being felt (see
-// README, Pickers); on the main thread it is what can be listed without
-// being felt.
-#define FILE_PICKER_MAX_FILES 200000
+// In the background there is no limit on the files, only on memory: a
+// walk keeps what it needs in an arena that reserves FILE_PICKER_WALK_BYTES,
+// and the picker its items in one that reserves a gigabyte (picker.h). When
+// either is full the list says "(there are more)" and stops, with what it
+// has. On the main thread, which a long listing would hold up, it stops after
+// FILE_PICKER_MAX_FILES_ALONE files.
+#define FILE_PICKER_WALK_BYTES GB(1)
 #define FILE_PICKER_MAX_FILES_ALONE 50000
 // Files found by one job. The first batch is what the picker shows first,
 // so it is small; a walk of a big tree is many jobs.

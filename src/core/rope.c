@@ -8,7 +8,8 @@
 //
 // A node is a leaf (height 0, holding text) or an internal node (holding
 // children that all have height - 1). Nodes are never modified once another
-// node or rope refers to them. Every function below that returns a node
+// node or rope refers to them, but by rope_replace_in_place, which changes
+// only nodes held once (see rope.h). Every function below that returns a node
 // returns an owned reference; node parameters are borrowed unless stated.
 // ---------------------------------------------------------------------------
 
@@ -366,11 +367,15 @@ void rope_builder_init(RopeBuilder *b, RopePool *p) {
     memset(b->level, 0, sizeof b->level);
     b->pool = p;
     b->pending_len = 0;
+    b->status = CX_OK;
+    b->source = NULL;
+    b->path_len = 0;
 }
 
 // Adds a finished node of height `h` to the tree under construction. Takes
 // over the caller's reference. level[h] is the node of height h + 1 being
-// filled; when it is full it is itself added one level up.
+// filled; when it is full it is itself added one level up. Higher levels
+// hold earlier text, so nothing may be pending below `h`.
 static Status builder_push(RopeBuilder *b, RopeNode *node, usize h) {
     for (;;) {
         RopeNode *parent = b->level[h];
@@ -403,7 +408,7 @@ static Status builder_flush(RopeBuilder *b, usize len) {
 
 Status rope_builder_append(RopeBuilder *b, Str bytes) {
     isize done = 0;
-    while (done < bytes.len) {
+    while (b->status == CX_OK && done < bytes.len) {
         isize room = (isize)ROPE_LEAF_CAP - b->pending_len;
         isize take = bytes.len - done < room ? bytes.len - done : room;
         if (take == 0) {
@@ -415,28 +420,35 @@ Status rope_builder_append(RopeBuilder *b, Str bytes) {
                 cut = codepoint_cut(b->pending, ROPE_LEAF_CAP - 1);
                 if (utf8_is_continuation(b->pending[cut])) cut = ROPE_LEAF_CAP;
             }
-            TRY(builder_flush(b, cut));
+            b->status = builder_flush(b, cut);
             continue;
         }
         memcpy(b->pending + b->pending_len, bytes.ptr + done, (usize)take);
         b->pending_len += take;
         done += take;
     }
-    return CX_OK;
+    return b->status;
 }
 
-Status rope_builder_finish(RopeBuilder *b, Rope *out) {
+// Joins the pending bytes and the partly filled nodes below height `top`
+// into one tree, owned by the caller (NULL if there were none), and empties
+// them. Higher levels hold earlier text, so the fold goes from the bottom
+// up, each level in front of what has been joined so far; joining puts a
+// short piece together with its neighbour, so no tiny leaf is left at a
+// seam. After a failure, here or earlier, it only frees them.
+static Status builder_fold(RopeBuilder *b, usize top, RopeNode **out) {
     RopePool *p = b->pool;
     RopeNode *root = NULL;
-    Status st = CX_OK;
+    Status st = b->status;
     usize h;
 
-    *out = rope_empty(p);
-    if (b->pending_len > 0) st = builder_flush(b, (usize)b->pending_len);
-
-    // Higher levels hold earlier text, so fold from the bottom up, each
-    // level going in front of what has been joined so far.
-    for (h = 0; h < ROPE_MAX_HEIGHT; h++) {
+    *out = NULL;
+    if (st == CX_OK && b->pending_len > 0) {
+        root = leaf_new(p, b->pending, (usize)b->pending_len, NULL, 0);
+        if (!root) st = CX_ERR_OOM;
+    }
+    b->pending_len = 0;
+    for (h = 0; h < top; h++) {
         RopeNode *level = b->level[h];
         RopeNode *part, *joined = NULL;
         if (!level) continue;
@@ -453,27 +465,136 @@ Status rope_builder_finish(RopeBuilder *b, Rope *out) {
         node_release(p, root);
         root = joined;
     }
-    b->pending_len = 0;
     if (st != CX_OK) {
         node_release(p, root);
         return st;
     }
-    *out = rope_from_root(p, root);
+    *out = root;
     return CX_OK;
+}
+
+// Adds `n`, which the builder shares. Pushed as it is when nothing is
+// pending below its height; otherwise what is pending is joined to its
+// front, and the result goes in whole or, if it came out taller, child by
+// child.
+static Status builder_push_shared(RopeBuilder *b, RopeNode *n) {
+    RopeNode *before = NULL, *joined = NULL;
+    usize h = n->height, i;
+    bool clear = b->pending_len == 0;
+    Status st;
+
+    for (i = 0; i < h && clear; i++) clear = b->level[i] == NULL;
+    if (clear) return builder_push(b, node_retain(n), h);
+    TRY(builder_fold(b, h, &before));
+    st = node_concat(b->pool, before, n, &joined);
+    node_release(b->pool, before);
+    if (st != CX_OK) return st;
+    if (joined->height == h) return builder_push(b, joined, h);
+    for (i = 0; i < joined->count && st == CX_OK; i++) {
+        st = builder_push_shared(b, joined->u.in.child[i]);
+    }
+    node_release(b->pool, joined);
+    return st;
+}
+
+// Adds the bytes [from, to) of `n`, which is at `depth` on a descent into
+// `b->source` and begins at byte `base` of it; `from` and `to` are relative
+// to `n`. Whole nodes are shared. Requires from < to <= n->bytes. Records
+// the descent in `b->path`, from `depth` down; where the last one went
+// through `n` and on into a child that begins at or before `from`, the
+// children before that one are skipped.
+//
+// Part of a leaf that does not fit after what is pending is where an edit
+// joined pieces: the leaf cut there is made three quarters full or a little
+// more, not full, so that typing at that place can go on in place.
+static Status builder_append_node(RopeBuilder *b, RopeNode *n, usize base, i32 depth, usize from,
+                                  usize to) {
+    usize offset = 0, i = 0;
+    if (depth + 1 < b->path_len && b->path[depth] == n && b->path_start[depth] == base &&
+        base + from >= b->path_start[depth + 1]) {
+        i = b->path_index[depth];
+        offset = b->path_start[depth + 1] - base;
+    }
+    ASSERT(depth < ROPE_MAX_HEIGHT);
+    b->path[depth] = n;
+    b->path_start[depth] = base;
+    b->path_len = depth + 1;
+    if (from == 0 && to == n->bytes) return builder_push_shared(b, n);
+    if (n->height == 0) {
+        usize part = to - from, total = (usize)b->pending_len + part, cut;
+        u8 buf[2 * ROPE_LEAF_CAP];
+        RopeNode *leaf;
+        if (b->pending_len == 0 || total <= ROPE_LEAF_CAP) {
+            return rope_builder_append(b, (Str){n->u.text + from, (isize)part});
+        }
+        memcpy(buf, b->pending, (usize)b->pending_len);
+        memcpy(buf + b->pending_len, n->u.text + from, part);
+        b->pending_len = 0;
+        cut = codepoint_cut(buf, total - ROPE_LEAF_CAP > ROPE_LEAF_CAP * 3 / 4
+                                     ? total - ROPE_LEAF_CAP
+                                     : ROPE_LEAF_CAP * 3 / 4);
+        leaf = leaf_new(b->pool, buf, cut, NULL, 0);
+        if (!leaf) return CX_ERR_OOM;
+        TRY(builder_push(b, leaf, 0));
+        return rope_builder_append(b, (Str){buf + cut, (isize)(total - cut)});
+    }
+    for (; i < n->count && offset < to; i++) {
+        usize end = offset + n->u.in.bytes[i];
+        if (end > from) {
+            b->path_index[depth] = (u16)i;
+            TRY(builder_append_node(b, n->u.in.child[i], base + offset, depth + 1,
+                                    (from > offset ? from : offset) - offset,
+                                    (to < end ? to : end) - offset));
+        }
+        offset = end;
+    }
+    return CX_OK;
+}
+
+Status rope_builder_append_rope(RopeBuilder *b, Rope r, isize from, isize to) {
+    i32 d;
+    ASSERT(r.pool == b->pool && 0 <= from && from <= to && to <= r.len);
+    if (b->status != CX_OK || from == to) return b->status;
+    if (b->source != r.root) {
+        node_release(b->pool, b->source);
+        b->source = node_retain(r.root);
+        b->path_len = 0;
+    }
+    // The lowest node of the last descent that holds the whole stretch; the
+    // root holds every stretch.
+    for (d = b->path_len - 1; d > 0; d--) {
+        if (b->path_start[d] <= (usize)from && (usize)to <= b->path_start[d] + b->path[d]->bytes) {
+            break;
+        }
+    }
+    if (d <= 0) {
+        b->status = builder_append_node(b, r.root, 0, 0, (usize)from, (usize)to);
+    } else {
+        b->status = builder_append_node(b, b->path[d], b->path_start[d], d,
+                                        (usize)from - b->path_start[d],
+                                        (usize)to - b->path_start[d]);
+    }
+    return b->status;
+}
+
+Status rope_builder_finish(RopeBuilder *b, Rope *out) {
+    RopeNode *root;
+    Status st = builder_fold(b, ROPE_MAX_HEIGHT, &root);
+    node_release(b->pool, b->source);
+    b->source = NULL;
+    b->path_len = 0;
+    b->status = CX_OK;
+    *out = rope_from_root(b->pool, root);
+    return st;
 }
 
 Status rope_from_str(RopePool *p, Str text, Rope *out) {
     RopeBuilder b;
-    Status st;
+    Status appended;
     rope_builder_init(&b, p);
-    st = rope_builder_append(&b, text);
-    if (st != CX_OK) {
-        // Finish frees what was built; the append's status is the one to report.
-        Status cleanup = rope_builder_finish(&b, out);
-        (void)cleanup;
-        rope_release(out);
-        return st;
-    }
+    // A failure is kept in the builder, and finish reports it.
+    appended = rope_builder_append(&b, text);
+    (void)appended;
     return rope_builder_finish(&b, out);
 }
 
@@ -525,6 +646,98 @@ Status rope_delete(Rope r, isize start, isize end, Rope *out) {
     node_release(p, right);
     if (st == CX_OK) *out = rope_from_root(p, root);
     return st;
+}
+
+Status rope_slice(Rope r, isize from, isize to, Rope *out) {
+    RopeBuilder b;
+    Status appended;
+    *out = rope_empty(r.pool);
+    if (from < 0 || to < from || to > r.len) return CX_ERR_INVALID_ARG;
+    rope_builder_init(&b, r.pool);
+    // A failure is kept in the builder, and finish reports it.
+    appended = rope_builder_append_rope(&b, r, from, to);
+    (void)appended;
+    return rope_builder_finish(&b, out);
+}
+
+Status rope_concat(Rope a, Rope b, Rope *out) {
+    RopeNode *root = NULL;
+    ASSERT(a.pool == b.pool);
+    *out = rope_empty(a.pool);
+    TRY(node_concat(a.pool, a.root, b.root, &root));
+    *out = rope_from_root(a.pool, root);
+    return CX_OK;
+}
+
+// The leaf holding [from, ...) if every node from the root down to it is
+// held once, else NULL. `path` and `index` get the internal nodes passed
+// and the child taken in each, `*out_depth` their number, `*out_at` where
+// `from` falls in the leaf. A position on a boundary goes to the leaf that
+// starts there; the end of the text, to the last leaf.
+static RopeNode *unshared_leaf(Rope r, isize from, RopeNode **path, u16 *index, i32 *out_depth,
+                               usize *out_at) {
+    RopeNode *n = r.root;
+    usize at = (usize)from;
+    i32 depth = 0;
+    *out_depth = 0;
+    *out_at = 0;
+    if (!n) return NULL;
+    while (atomic_i32_load(&n->refs) == 1) {
+        u16 i = 0;
+        if (n->height == 0) {
+            *out_depth = depth;
+            *out_at = at;
+            return n;
+        }
+        while (i + 1 < n->count && at >= n->u.in.bytes[i]) at -= n->u.in.bytes[i++];
+        path[depth] = n;
+        index[depth] = i;
+        depth++;
+        n = n->u.in.child[i];
+    }
+    return NULL;
+}
+
+bool rope_can_replace_in_place(Rope r, isize from, isize to, isize len) {
+    RopeNode *path[ROPE_MAX_HEIGHT];
+    u16 index[ROPE_MAX_HEIGHT];
+    i32 depth;
+    usize at, removed = (usize)(to - from), after;
+    RopeNode *leaf;
+    ASSERT(0 <= from && from <= to && to <= r.len && len >= 0);
+    leaf = unshared_leaf(r, from, path, index, &depth, &at);
+    if (!leaf || at + removed > leaf->count) return false;
+    after = leaf->count - removed + (usize)len;
+    return after >= 1 && after <= ROPE_LEAF_CAP;
+}
+
+void rope_replace_in_place(Rope *r, isize from, isize to, Str text) {
+    RopeNode *path[ROPE_MAX_HEIGHT];
+    u16 index[ROPE_MAX_HEIGHT];
+    i32 depth, d;
+    usize at, removed = (usize)(to - from), added = (usize)text.len, lost, gained;
+    RopeNode *leaf;
+    u8 incoming[ROPE_LEAF_CAP];
+
+    ASSERT(rope_can_replace_in_place(*r, from, to, text.len));
+    leaf = unshared_leaf(*r, from, path, index, &depth, &at);
+    lost = count_newlines(leaf->u.text + at, removed);
+    gained = count_newlines(text.ptr, added);
+    if (added > 0) memcpy(incoming, text.ptr, added);
+    memmove(leaf->u.text + at + added, leaf->u.text + at + removed, leaf->count - at - removed);
+    if (added > 0) memcpy(leaf->u.text + at, incoming, added);
+    leaf->count = (u16)(leaf->count - removed + added);
+    leaf->bytes = leaf->count;
+    leaf->newlines = leaf->newlines - lost + gained;
+    for (d = depth - 1; d >= 0; d--) {
+        RopeNode *n = path[d];
+        n->u.in.bytes[index[d]] = n->u.in.child[index[d]]->bytes;
+        n->u.in.newlines[index[d]] = n->u.in.child[index[d]]->newlines;
+        n->bytes = n->bytes - removed + added;
+        n->newlines = n->newlines - lost + gained;
+    }
+    r->len = (isize)r->root->bytes;
+    r->newlines = (isize)r->root->newlines;
 }
 
 // ---------------------------------------------------------------------------
@@ -638,6 +851,7 @@ isize rope_byte_to_line(Rope r, isize at) {
 
 isize rope_line_to_byte(Rope r, isize line) {
     const RopeNode *n = r.root;
+    const u8 *p;
     usize wanted, offset = 0, i;
     if (line <= 0 || !n) return 0;
     if (line > r.newlines) return r.len;
@@ -652,10 +866,15 @@ isize rope_line_to_byte(Rope r, isize line) {
         }
         n = n->u.in.child[i];
     }
-    for (i = 0; i < n->count; i++) {
-        if (n->u.text[i] == '\n' && --wanted == 0) break;
+    // The leaf holds at least `wanted` newlines.
+    p = n->u.text;
+    for (;;) {
+        p = memchr(p, '\n', (usize)(n->u.text + n->count - p));
+        ASSERT(p);
+        if (--wanted == 0) break;
+        p++;
     }
-    return (isize)(offset + i + 1);
+    return (isize)(offset + (usize)(p - n->u.text) + 1);
 }
 
 void rope_copy(Rope r, isize start, isize end, u8 *out) {
@@ -672,7 +891,7 @@ void rope_copy(Rope r, isize start, isize end, u8 *out) {
     }
 }
 
-Status rope_slice(Arena *a, Rope r, isize from, isize to, Str *out) {
+Status rope_copy_str(Arena *a, Rope r, isize from, isize to, Str *out) {
     u8 *buf;
     *out = (Str){0};
     if (to <= from) return CX_OK;
@@ -684,7 +903,7 @@ Status rope_slice(Arena *a, Rope r, isize from, isize to, Str *out) {
 }
 
 Status rope_to_str(Arena *a, Rope r, Str *out) {
-    return rope_slice(a, r, 0, r.len, out);
+    return rope_copy_str(a, r, 0, r.len, out);
 }
 
 // ---------------------------------------------------------------------------

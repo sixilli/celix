@@ -1,6 +1,6 @@
 // Operating-system services for the layers above core/. platform/ is the
 // only package that may include OS headers. It also implements the ports
-// declared in port/ (virtual memory, clock).
+// declared in port/ (virtual memory, clock, threads, standard directories).
 #ifndef CELIX_PLATFORM_OS_H
 #define CELIX_PLATFORM_OS_H
 
@@ -37,12 +37,6 @@ MUST_CHECK Status os_find_program(Arena *a, Str name, Str *out);
 // such a file is no program there. A name that is a path is tried where
 // it stands. Allocated in `a`. CX_ERR_NOT_FOUND if there is none.
 MUST_CHECK Status os_find_command(Arena *a, Str name, Str *out);
-
-// The directory under which a program keeps its user's configuration:
-// %APPDATA% on Windows; elsewhere $XDG_CONFIG_HOME, or ~/.config if that is
-// not set. Allocated in `a`. CX_ERR_NOT_FOUND if the environment gives no
-// answer.
-MUST_CHECK Status os_config_dir(Arena *a, Str *out);
 
 // The user's home directory: %USERPROFILE% on Windows, $HOME elsewhere.
 // Allocated in `a`. CX_ERR_NOT_FOUND if the environment gives no answer.

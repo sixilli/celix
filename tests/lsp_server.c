@@ -15,7 +15,8 @@
 // greeted), "slow" (keeps the answer to a question back until the editor
 // next says anything), "fragile" (dies when told a document was saved),
 // "format" (formats documents and stretches of them, and is slow), "formatfast" (formats them at
-// once), "formatfail" (refuses to format), "signature" (says what call a place is in, and by what characters
+// once), "formatfail" (refuses to format), "formatmute" (refuses the first
+// stretch it is asked to format and never answers the others), "signature" (says what call a place is in, and by what characters
 // being typed it is worth asking), "respell" (names
 // documents in its reports as another writer of the same names would: a
 // lower-case drive, escapes), "stale" (follows a report for a change with
@@ -28,7 +29,24 @@
 // logs a line and writes one to its error stream), "complete" (offers
 // completions, and says more of them when asked; see on_completion; and
 // signatures as "signature" does), "actions" (offers code actions, resolves
-// them and runs their commands; see on_code_action).
+// them and runs their commands; see on_code_action), "hints" (gives inlay
+// hints; see on_inlay_hint), "hintslow" (gives them as "slow" answers),
+// "related" (reports three diagnostics, with related information that is two
+// places, one, and a list that cannot be read), "workspace" (reports on a
+// file that is not open when the first document is opened, and says what is
+// wrong across the project when asked; see on_workspace_diagnostic), "pull"
+// (does not report unasked but says what is wrong with a document when asked,
+// and asks for every one to be asked again when one is saved; see
+// on_diagnostic), "pullslow" (as "pull" with the answer kept back as "slow"
+// does), "pullretry" (as "pull", but asks to be asked again the first time),
+// "pullerror" (answers every such question with an error), "tokens" (gives
+// semantic tokens, and changes to its last answer; see on_semantic_tokens),
+// "tokensbad" (answers with changes to an answer it never gave), "tokensslow"
+// (gives them as "slow" answers), "tokensmany" (gives them as "tokens" does,
+// but with enough tokens of no length after them that the editor decodes the
+// answer on a worker), "lens" (gives code lenses, resolves them and runs their
+// command; see on_code_lens), "calls"
+// (says who calls what; see on_call_hierarchy).
 // Only "utf16" does not want to hear of saves; the rest want the text too.
 //
 // What it reads it searches as text. That is enough because the editor
@@ -62,7 +80,10 @@ static char held[4096];
 // Sends the answer to a question: now, or for a "slow" server, when the
 // next message comes.
 static void answer(const Message *m, const char *reply) {
-    if (strcmp(m->manner, "slow") == 0 || strcmp(m->manner, "format") == 0) {        snprintf(held, sizeof held, "%s", reply);
+    if (strcmp(m->manner, "slow") == 0 || strcmp(m->manner, "format") == 0 ||
+        strcmp(m->manner, "hintslow") == 0 || strcmp(m->manner, "pullslow") == 0 ||
+        strcmp(m->manner, "tokensslow") == 0) {
+        snprintf(held, sizeof held, "%s", reply);
     } else {
         send(reply);
     }
@@ -121,6 +142,13 @@ static int is(const char *a, const char *b) {
     return strcmp(a, b) == 0;
 }
 
+// Whether the manner is one of those that is asked what is wrong with a
+// document, and does not say unasked.
+static int pulls(const char *manner) {
+    return is(manner, "pull") || is(manner, "pullslow") || is(manner, "pullretry") ||
+           is(manner, "pullerror");
+}
+
 // --- The greeting ---------------------------------------------------------------------
 
 // What a "settings" server was given as initialisation options, quotes
@@ -176,12 +204,12 @@ static int on_initialize(const Message *m) {
                  "\"typeDefinitionProvider\":{},\"implementationProvider\":true,"
                  "\"referencesProvider\":true,\"hoverProvider\":true,"
                  "\"documentHighlightProvider\":true,"
-                 "\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":{}%s%s%s},"
+                 "\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":{}%s%s%s%s},"
                  "\"serverInfo\":{\"name\":\"stand-in\"} } }",
                  m->id, is(m->manner, "link") ? "true" : "{\"includeText\":true}",
                  is(m->manner, "link") ? "{\"workDoneProgress\":false}" : "true",
                  is(m->manner, "format") || is(m->manner, "formatfast") ||
-                         is(m->manner, "formatfail")
+                         is(m->manner, "formatfail") || is(m->manner, "formatmute")
                      ? ",\"documentFormattingProvider\":{},\"documentRangeFormattingProvider\":true"
                  : is(m->manner, "rename") ? ",\"renameProvider\":{\"prepareProvider\":true}"
                  : is(m->manner, "signature") || is(m->manner, "complete")
@@ -196,7 +224,26 @@ static int on_initialize(const Message *m) {
                  is(m->manner, "actions")
                      ? ",\"codeActionProvider\":{\"resolveProvider\":true},"
                        "\"executeCommandProvider\":{\"commands\":[\"celix.run\"]}"
-                     : "");
+                 : is(m->manner, "lens")
+                     ? ",\"codeLensProvider\":{\"resolveProvider\":true},"
+                       "\"executeCommandProvider\":{\"commands\":[\"celix.run\"]}"
+                 : is(m->manner, "hints") || is(m->manner, "hintslow")
+                     ? ",\"inlayHintProvider\":{\"resolveProvider\":false}"
+                 : is(m->manner, "workspace")
+                     ? ",\"diagnosticProvider\":{\"interFileDependencies\":true,"
+                       "\"workspaceDiagnostics\":true}"
+                 : pulls(m->manner)
+                     ? ",\"diagnosticProvider\":{\"interFileDependencies\":false,"
+                       "\"workspaceDiagnostics\":false}"
+                     : "",
+                 is(m->manner, "tokens") || is(m->manner, "tokensbad") ||
+                         is(m->manner, "tokensslow") || is(m->manner, "tokensmany")
+                     ? ",\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":"
+                       "[\"variable\",\"function\",\"type\",\"keyword\"],"
+                       "\"tokenModifiers\":[\"declaration\",\"defaultLibrary\"]},"
+                       "\"full\":{\"delta\":true}}"
+                 : is(m->manner, "calls") ? ",\"callHierarchyProvider\":true"
+                                          : "");
         send(reply);
     }
     return 0;
@@ -260,11 +307,17 @@ static void on_answer(const Message *m) {
 
 // The name of a document as the server writes it in a report: as it was
 // given, unless it is a "respell" server, which writes a drive in lower case
-// with its colon escaped, and escapes the first letter of the file's name.
+// with its colon escaped, and escapes the first letter of the file's name;
+// or an "alias" server, which writes the name with ".alias" after it, a name
+// that a test has made a second name for the same file.
 static void spell_uri(const Message *m, char *out, size_t cap) {
     const char *name = strrchr(m->uri, '/');
     size_t n = 0;
     const char *at;
+    if (is(m->manner, "alias")) {
+        snprintf(out, cap, "%s.alias", m->uri);
+        return;
+    }
     if (!is(m->manner, "respell") || !name) {
         snprintf(out, cap, "%s", m->uri);
         return;
@@ -299,12 +352,60 @@ static long *version_of(const char *uri) {
     return &known[0].version; // more documents than a test opens
 }
 
+// The name of the file called `name` in the directory of the document `uri`.
+static void sibling(const char *uri, const char *name, char *out, size_t cap) {
+    const char *slash = strrchr(uri, '/');
+    snprintf(out, cap, "%.*s/%s", slash ? (int)(slash - uri) : 0, uri, name);
+}
+
+// A report on a file beside the document `m` names, which the editor has not
+// opened: an error on its second line.
+static void report_far(const Message *m) {
+    char reply[4096], uri[1100];
+    sibling(m->uri, "celix_lsp_far.stand", uri, sizeof uri);
+    snprintf(reply, sizeof reply,
+             "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
+             "\"params\":{\"uri\":\"%s\",\"diagnostics\":["
+             "{\"range\":{\"start\":{\"line\":1,\"character\":4},"
+             "\"end\":{\"line\":1,\"character\":5}},\"severity\":1,"
+             "\"message\":\"far\\naway\",\"code\":\"F1\"}]}}",
+             uri);
+    send(reply);
+}
+
 static void on_did_open(const Message *m) {
-    char language[64], reply[4096], uri[1024];
+    char language[64], reply[8192], uri[1100];
     *version_of(m->uri) = number_after(m->body, "\"version\":");
     string_after(m->body, "\"languageId\":\"", language, sizeof language);
     spell_uri(m, uri, sizeof uri);
+    if (pulls(m->manner)) return;
+    if (is(m->manner, "workspace") && !opened[0]) report_far(m);
     if (!opened[0]) snprintf(opened, sizeof opened, "%s", m->uri);
+    if (is(m->manner, "related")) {
+        // Three things wrong, with two related places, with one, and with a
+        // list that is none (an entry with no place).
+        snprintf(reply, sizeof reply,
+                 "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
+                 "\"params\":{\"uri\":\"%s\",\"diagnostics\":["
+                 "{\"range\":{\"start\":{\"line\":0,\"character\":0},"
+                 "\"end\":{\"line\":0,\"character\":1}},\"severity\":1,\"message\":\"first\","
+                 "\"relatedInformation\":["
+                 "{\"location\":{\"uri\":\"%s\",\"range\":{\"start\":{\"line\":1,\"character\":2},"
+                 "\"end\":{\"line\":1,\"character\":3}}},\"message\":\"declared here\"},"
+                 "{\"location\":{\"uri\":\"%s\",\"range\":{\"start\":{\"line\":2,\"character\":0},"
+                 "\"end\":{\"line\":2,\"character\":1}}},\"message\":\"and here\"}]},"
+                 "{\"range\":{\"start\":{\"line\":1,\"character\":0},"
+                 "\"end\":{\"line\":1,\"character\":1}},\"severity\":2,\"message\":\"second\","
+                 "\"relatedInformation\":["
+                 "{\"location\":{\"uri\":\"%s\",\"range\":{\"start\":{\"line\":2,\"character\":1},"
+                 "\"end\":{\"line\":2,\"character\":2}}},\"message\":\"only here\"}]},"
+                 "{\"range\":{\"start\":{\"line\":2,\"character\":0},"
+                 "\"end\":{\"line\":2,\"character\":1}},\"severity\":4,\"message\":\"third\","
+                 "\"relatedInformation\":[{\"message\":\"no place\"}]}]}}",
+                 uri, uri, uri, uri);
+        send(reply);
+        return;
+    }
     // Two things wrong, one with every field and one with few; and one
     // with no range, which is not a diagnostic at all.
     snprintf(reply, sizeof reply,
@@ -351,6 +452,7 @@ static void report_stale(const Message *m) {
 static void on_did_change(const Message *m) {
     char changed[256], reply[4096];
     *version_of(m->uri) = number_after(m->body, "\"version\":");
+    if (pulls(m->manner)) return;
     if (is(m->manner, "stale")) {
         report_stale(m);
         return;
@@ -372,6 +474,11 @@ static void on_did_change(const Message *m) {
 static void on_did_save(const Message *m) {
     char text[256], reply[4096];
     if (is(m->manner, "fragile")) exit(4);
+    if (pulls(m->manner)) {
+        // What it said may no longer hold: every document is to be asked again.
+        send("{\"jsonrpc\":\"2.0\",\"id\":960,\"method\":\"workspace/diagnostic/refresh\"}");
+        return;
+    }
     if (is(m->manner, "rename")) {
         // Edits of its own: a line put before the first, and a file deleted.
         snprintf(reply, sizeof reply,
@@ -494,7 +601,7 @@ static void on_references(const Message *m) {
 // options asked for goes before the fourth line.
 static void on_formatting(const Message *m) {
     char reply[4096];
-    if (is(m->manner, "formatfail")) {
+    if (is(m->manner, "formatfail") || is(m->manner, "formatmute")) {
         snprintf(reply, sizeof reply,
                  "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"error\":{\"code\":-32603,"
                  "\"message\":\"syntax error\"}}",
@@ -525,7 +632,9 @@ static void on_range_formatting(const Message *m) {
     const char *end = range ? strstr(range, "\"end\":") : NULL;
     long line, character, end_line, end_character;
     char reply[4096];
-    if (!end || is(m->manner, "formatfail")) {
+    static int muted;
+    if (is(m->manner, "formatmute") && muted++ > 0) return;
+    if (!end || is(m->manner, "formatfail") || is(m->manner, "formatmute")) {
         on_formatting(m); // its refusal
         return;
     }
@@ -569,6 +678,41 @@ static void on_document_highlight(const Message *m) {
                  m->id);
     }
     answer(m, reply);
+}
+
+// The inlay hints of the probe text, out of order: a parameter's name in two
+// parts before the first line's "a", a type after the second line's "b", one
+// past the end of the third line, the number of this question at the start
+// of the fourth, one with no position, and one on a line past the end. A
+// "hints" server adds 3000 more at the start of the sixth line.
+#define FLOOD_HINTS 3000
+
+static void on_inlay_hint(const Message *m) {
+    static int asked;
+    static const char FLOOD[] = ",{\"position\":{\"line\":5,\"character\":0},\"label\":\"x\"}";
+    size_t cap = 2048 + (is(m->manner, "hints") ? FLOOD_HINTS * sizeof FLOOD : 0), len;
+    char *reply = malloc(cap);
+    int i;
+    if (!reply) exit(5);
+    asked++;
+    len = (size_t)snprintf(
+        reply, cap,
+        "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"result\":["
+        "{\"position\":{\"line\":1,\"character\":5},\"label\":\": int\",\"kind\":1},"
+        "{\"position\":{\"line\":0,\"character\":4},\"label\":[{\"value\":\"na\"},"
+        "{\"value\":\"me:\",\"tooltip\":\"the name\"}],\"kind\":2,\"paddingRight\":true},"
+        "{\"position\":{\"line\":2,\"character\":40},\"label\":\"= 3\",\"paddingLeft\":true},"
+        "{\"position\":{\"line\":3,\"character\":0},\"label\":\"#%d\",\"paddingRight\":true},"
+        "{\"label\":\"nowhere\"},"
+        "{\"position\":{\"line\":99,\"character\":0},\"label\":\"end\"}",
+        m->id, asked);
+    for (i = 0; is(m->manner, "hints") && i < FLOOD_HINTS; i++) {
+        memcpy(reply + len, FLOOD, sizeof FLOOD - 1);
+        len += sizeof FLOOD - 1;
+    }
+    memcpy(reply + len, "]}", 3);
+    answer(m, reply);
+    free(reply);
 }
 
 // What the thing asked about is, by the line asked from. Ordinarily
@@ -905,6 +1049,79 @@ static void on_execute_command(const Message *m) {
     send(reply);
 }
 
+// What is wrong across the project: the first time an error; after that, a
+// report on a file beside the first document opened, one on that document,
+// and one that says nothing has changed.
+static void on_workspace_diagnostic(const Message *m) {
+    static int asked;
+    char reply[4096], pulled[1100];
+    if (asked++ == 0) {
+        snprintf(reply, sizeof reply,
+                 "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"error\":{\"code\":-32603,"
+                 "\"message\":\"not yet\"}}",
+                 m->id);
+        send(reply);
+        return;
+    }
+    sibling(opened, "celix_lsp_pulled.stand", pulled, sizeof pulled);
+    snprintf(reply, sizeof reply,
+             "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"result\":{\"items\":["
+             "{\"kind\":\"full\",\"uri\":\"%s\",\"version\":null,\"items\":["
+             "{\"range\":{\"start\":{\"line\":0,\"character\":0},"
+             "\"end\":{\"line\":0,\"character\":1}},\"severity\":2,\"message\":\"pulled\"}]},"
+             "{\"kind\":\"full\",\"uri\":\"%s\",\"version\":1,\"items\":["
+             "{\"range\":{\"start\":{\"line\":0,\"character\":0},"
+             "\"end\":{\"line\":0,\"character\":1}},\"message\":\"open already\"}]},"
+             "{\"kind\":\"unchanged\",\"uri\":\"%s\",\"resultId\":\"r1\"}]}}",
+             m->id, pulled, opened, pulled);
+    send(reply);
+}
+
+// What is wrong with one document, by the version it was last told of: an
+// error for "pullerror"; a request to be asked again, the first time, for
+// "pullretry"; for "workspace" (which also pushes) that nothing has changed;
+// otherwise one thing wrong, "pulled v<version>", with a result id, and a
+// report on a file beside the document that is not open. Asked again with
+// that id, it says nothing has changed, and says so.
+static void on_diagnostic(const Message *m) {
+    static int asked;
+    char reply[4096], previous[64], id[32], beside[1100];
+    long version = *version_of(m->uri);
+    string_after(m->body, "\"previousResultId\":\"", previous, sizeof previous);
+    snprintf(id, sizeof id, "r%ld", version);
+    if (is(m->manner, "pullerror") || (is(m->manner, "pullretry") && asked++ == 0)) {
+        snprintf(reply, sizeof reply,
+                 "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"error\":{\"code\":%s,"
+                 "\"message\":\"not now\",\"data\":{\"retriggerRequest\":true}}}",
+                 m->id, is(m->manner, "pullerror") ? "-32603" : "-32802");
+        send(reply);
+        return;
+    }
+    if (is(m->manner, "workspace") || is(previous, id)) {
+        snprintf(reply, sizeof reply,
+                 "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"result\":{\"kind\":\"unchanged\","
+                 "\"resultId\":\"%s\"}}",
+                 m->id, is(m->manner, "workspace") ? "w" : id);
+        answer(m, reply);
+        if (!is(m->manner, "workspace")) {
+            send("{\"jsonrpc\":\"2.0\",\"method\":\"window/showMessage\","
+                 "\"params\":{\"type\":3,\"message\":\"unchanged\"}}");
+        }
+        return;
+    }
+    sibling(m->uri, "celix_lsp_far.stand", beside, sizeof beside);
+    snprintf(reply, sizeof reply,
+             "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"result\":{\"kind\":\"full\",\"resultId\":\"%s\","
+             "\"items\":[{\"range\":{\"start\":{\"line\":1,\"character\":0},"
+             "\"end\":{\"line\":1,\"character\":3}},\"severity\":2,\"message\":\"pulled v%ld\"}],"
+             "\"relatedDocuments\":{\"%s\":{\"kind\":\"full\",\"items\":["
+             "{\"range\":{\"start\":{\"line\":0,\"character\":0},"
+             "\"end\":{\"line\":0,\"character\":1}},\"message\":\"related\"}]},"
+             "\"%s.same\":{\"kind\":\"unchanged\",\"resultId\":\"x\"}}}}",
+             m->id, id, version, beside, beside);
+    answer(m, reply);
+}
+
 static void on_shutdown(const Message *m) {
     char reply[256];
     if (is(m->manner, "silent")) return;
@@ -928,6 +1145,116 @@ static void on_cancel(const Message *m) {
     send(reply);
 }
 
+// The semantic tokens of a "tokens" server, whatever the text: "int" on the
+// first line a keyword, and the third character of the seventh on, five long,
+// a function of the default library. Asked for changes to its last answer, it
+// changes the second token's type to "type". Each answer is named after the
+// version of the text it was asked about. A "tokensbad" server answers with
+// changes when asked for all of them. A "tokensmany" server answers each time
+// with all of them, and MANY_TOKENS tokens of no length after.
+static void on_semantic_tokens(const Message *m) {
+    enum { MANY_TOKENS = 5000 };
+    char reply[1024];
+    long version = *version_of(m->uri);
+    if (is(m->manner, "tokensmany")) {
+        size_t cap = 256 + MANY_TOKENS * sizeof ",0,0,0,0,0", len;
+        char *many = malloc(cap);
+        int i;
+        if (!many) exit(5);
+        len = (size_t)snprintf(many, cap,
+                               "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"result\":{\"resultId\":\"r%ld\","
+                               "\"data\":[0,0,3,3,0,6,2,5,1,2",
+                               m->id, version);
+        for (i = 0; i < MANY_TOKENS; i++) {
+            memcpy(many + len, ",0,0,0,0,0", 10);
+            len += 10;
+        }
+        memcpy(many + len, "]}}", 4);
+        send(many);
+        free(many);
+        return;
+    }
+    if (is(m->manner, "tokensbad") || strstr(m->method, "/delta")) {
+        snprintf(reply, sizeof reply,
+                 "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"result\":{\"resultId\":\"r%ld\","
+                 "\"edits\":[{\"start\":8,\"deleteCount\":1,\"data\":[2]}]}}",
+                 m->id, version);
+    } else {
+        snprintf(reply, sizeof reply,
+                 "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"result\":{\"resultId\":\"r%ld\","
+                 "\"data\":[0,0,3,3,0,6,2,5,1,2]}}",
+                 m->id, version);
+    }
+    answer(m, reply);
+}
+
+// The code lenses of a "lens" server, whatever the text: on the first line,
+// "Run", whose command (see on_execute_command) names the document; on the
+// third, one without a command, which resolving gives "2 references" and the
+// same command; and one at a place that cannot be, which the editor skips.
+static void on_code_lens(const Message *m) {
+    char reply[4096];
+    if (is(m->method, "codeLens/resolve")) {
+        snprintf(reply, sizeof reply,
+                 "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"result\":{\"range\":{\"start\":{\"line\":2,"
+                 "\"character\":0},\"end\":{\"line\":2,\"character\":3}},\"command\":{\"title\":"
+                 "\"2 references\",\"command\":\"celix.run\",\"arguments\":[{\"uri\":\"%s\"}]}}}",
+                 m->id, m->uri);
+    } else {
+        snprintf(reply, sizeof reply,
+                 "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"result\":["
+                 "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,"
+                 "\"character\":3}},\"command\":{\"title\":\"Run\",\"command\":\"celix.run\","
+                 "\"arguments\":[{\"uri\":\"%s\"}]}},"
+                 "{\"range\":{\"start\":{\"line\":2,\"character\":0},\"end\":{\"line\":2,"
+                 "\"character\":3}},\"data\":{\"uri\":\"%s\"}},"
+                 "{\"range\":{\"start\":{\"line\":-1,\"character\":0},\"end\":{\"line\":0,"
+                 "\"character\":0}}}]}",
+                 m->id, m->uri, m->uri);
+    }
+    send(reply);
+}
+
+// A "calls" server's call hierarchy: at any place, "main" in this document;
+// it is called twice from "caller", on the fourth and fifth lines, and calls
+// "callee", on the sixth. Asked about calls of an item that does not carry
+// the data it gave it, it answers with an error.
+static void on_call_hierarchy(const Message *m) {
+    char reply[2048];
+    const char *range = "\"range\":{\"start\":{\"line\":0,\"character\":0},"
+                        "\"end\":{\"line\":0,\"character\":3}}";
+    if (is(m->method, "textDocument/prepareCallHierarchy")) {
+        snprintf(reply, sizeof reply,
+                 "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"result\":[{\"name\":\"main\",\"kind\":12,"
+                 "\"detail\":\"int main(void)\",\"uri\":\"%s\",%s,"
+                 "\"selectionRange\":{\"start\":{\"line\":1,\"character\":4},"
+                 "\"end\":{\"line\":1,\"character\":5}},\"data\":{\"secret\":7}}]}",
+                 m->id, m->uri, range);
+    } else if (!strstr(m->body, "\"secret\":7")) {
+        snprintf(reply, sizeof reply,
+                 "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"error\":{\"code\":-32602,"
+                 "\"message\":\"lost the data\"}}",
+                 m->id);
+    } else if (is(m->method, "callHierarchy/incomingCalls")) {
+        snprintf(reply, sizeof reply,
+                 "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"result\":[{\"from\":{\"name\":\"caller\","
+                 "\"kind\":12,\"detail\":\"void caller(void)\",\"uri\":\"%s\",%s,"
+                 "\"selectionRange\":%s},\"fromRanges\":["
+                 "{\"start\":{\"line\":3,\"character\":0},\"end\":{\"line\":3,\"character\":1}},"
+                 "{\"start\":{\"line\":4,\"character\":0},\"end\":{\"line\":4,\"character\":1}}"
+                 "]}]}",
+                 m->id, m->uri, range, range + strlen("\"range\":"));
+    } else {
+        snprintf(reply, sizeof reply,
+                 "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"result\":[{\"to\":{\"name\":\"callee\","
+                 "\"kind\":6,\"uri\":\"%s\",%s,"
+                 "\"selectionRange\":{\"start\":{\"line\":5,\"character\":0},"
+                 "\"end\":{\"line\":5,\"character\":1}}},\"fromRanges\":[]}]}",
+                 m->id, m->uri, range);
+    }
+    send(reply);
+}
+
 typedef struct Handler {
     const char *method;
     void (*handle)(const Message *m);
@@ -948,6 +1275,12 @@ static const Handler HANDLERS[] = {
     {"textDocument/rangeFormatting", on_range_formatting},
     {"textDocument/documentHighlight", on_document_highlight},
     {"textDocument/hover", on_hover},
+    {"textDocument/inlayHint", on_inlay_hint},
+    {"textDocument/semanticTokens/full", on_semantic_tokens},
+    {"textDocument/semanticTokens/full/delta", on_semantic_tokens},
+    {"textDocument/prepareCallHierarchy", on_call_hierarchy},
+    {"callHierarchy/incomingCalls", on_call_hierarchy},
+    {"callHierarchy/outgoingCalls", on_call_hierarchy},
     {"textDocument/documentSymbol", on_document_symbol},
     {"workspace/symbol", on_workspace_symbol},
     {"textDocument/prepareRename", on_prepare_rename},
@@ -958,6 +1291,10 @@ static const Handler HANDLERS[] = {
     {"textDocument/codeAction", on_code_action},
     {"codeAction/resolve", on_resolve_action},
     {"workspace/executeCommand", on_execute_command},
+    {"textDocument/codeLens", on_code_lens},
+    {"codeLens/resolve", on_code_lens},
+    {"workspace/diagnostic", on_workspace_diagnostic},
+    {"textDocument/diagnostic", on_diagnostic},
     {"shutdown", on_shutdown},
     {"$/cancelRequest", on_cancel},
 };

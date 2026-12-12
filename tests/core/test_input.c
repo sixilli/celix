@@ -33,6 +33,11 @@ static Status describe(const InputEvent *e, StrBuf *out, bool *paste_open) {
     case INPUT_FOCUS_IN: return strbuf_append(out, S("<focus-in>"));
     case INPUT_FOCUS_OUT: return strbuf_append(out, S("<focus-out>"));
     case INPUT_REPLY:
+        if (e->reply_final == ']' || e->reply_final == 'P') {
+            return strbuf_appendf(out, "<string %c %d %.*s>", e->reply_final,
+                                  (int)e->reply_param[0], (int)e->text.len,
+                                  (const char *)e->text.ptr);
+        }
         return strbuf_appendf(out, "<reply %s%c %d %d>", e->reply_private ? "?" : "",
                               e->reply_final, (int)e->reply_param[0], (int)e->reply_param[1]);
     case INPUT_UNKNOWN: return strbuf_append(out, S("<unknown>"));
@@ -225,6 +230,58 @@ void test_input(void) {
     CHECK(PARSES("\x1B[?2026;2$y", "<reply ?y 2026 2>")); // mode report
     CHECK(PARSES("\x1B[24;80R", "<reply R 24 80>"));   // cursor position
 
+    // --- String replies ---
+    CHECK(PARSES("\x1B]11;rgb:1/2/3\x1B\\", "<string ] 11 rgb:1/2/3>"));
+    CHECK(PARSES("\x1B]11;rgb:1/2/3\x07" "a", "<string ] 11 rgb:1/2/3> a"));
+    CHECK(PARSES("\x1B]52;c;\x1B\\", "<string ] 52 c;>"));
+    CHECK(PARSES("\x1BP>|name 1.0\x1B\\" "b", "<string P 0 >|name 1.0> b"));
+    CHECK(PARSES("\x1BP>|a\x07", "<unknown> C-g")); // BEL ends only an OSC
+    CHECK(PARSES("\x1B]11;rgb\r", "<unknown> enter")); // broken off by a control byte
+    CHECK(PARSES("\x1B]11;x\x1B[A", "<unknown> up"));  // and by another sequence
+    CHECK(PARSES("\x1B]11;x", "")); // never ended: nothing is reported, nothing typed
+    CHECK(PARSES("\x1B]", "A-]"));
+    CHECK(PARSES("\x1BP", "A-P"));
+    {
+        // A string longer than the parser holds is dropped; what follows it
+        // is read as it comes.
+        StrBuf long_string, want;
+        i32 i;
+        strbuf_init(&long_string, &a);
+        strbuf_init(&want, &a);
+        CHECK(strbuf_append(&long_string, S("\x1B]")) == CX_OK);
+        for (i = 0; i < 300; i++) CHECK(strbuf_append_byte(&long_string, 'x') == CX_OK);
+        CHECK(strbuf_append(&long_string, S("ab")) == CX_OK);
+        CHECK(strbuf_append(&want, S("<unknown>")) == CX_OK);
+        for (i = 0; i < 46; i++) CHECK(strbuf_append(&want, S(" x")) == CX_OK);
+        CHECK(strbuf_append(&want, S(" a b")) == CX_OK);
+        CHECK(parses(&a, strbuf_str(&long_string), strbuf_str(&want)));
+    }
+    {
+        // The wait for an Escape key does not cut a string in two; an Escape
+        // typed in the middle of one, with nothing after it, is the key.
+        InputParser p;
+        InputEvent e;
+        StrBuf buf;
+        bool paste_open = false;
+        bool ok = true;
+        Str first = S("\x1B]11;rgb:1/"), second = S("2/3\x1B\\"), third = S("\x1B]1;x\x1B");
+        strbuf_init(&buf, &a);
+        input_parser_init(&p);
+        while (ok && input_parser_next(&p, &first, &e)) ok = false;
+        ok = ok && !input_parser_has_pending(&p) && !input_parser_flush(&p, &e);
+        while (ok && input_parser_next(&p, &second, &e)) {
+            ok = describe(&e, &buf, &paste_open) == CX_OK;
+        }
+        while (ok && input_parser_next(&p, &third, &e)) ok = false;
+        ok = ok && input_parser_has_pending(&p);
+        while (ok && input_parser_flush(&p, &e)) ok = describe(&e, &buf, &paste_open) == CX_OK;
+        if (!str_eq(strbuf_str(&buf), S("<string ] 11 rgb:1/2/3> <unknown> esc"))) {
+            fprintf(stderr, "  got \"%.*s\"\n", (int)buf.len, (const char *)buf.ptr);
+            ok = false;
+        }
+        CHECK(ok && !input_parser_has_pending(&p));
+    }
+
     // --- Unknown and malformed sequences never become typing ---
     CHECK(PARSES("\x1B[99~", "<unknown>"));
     CHECK(PARSES("\x1B[5x", "<unknown>"));
@@ -247,7 +304,7 @@ void test_input(void) {
         // Bytes weighted towards the ones that mean something.
         static const u8 ALPHABET[] = {0x1B, 0x1B, '[', '[', 'O', '<', '?', ';', ':', '~', 'M', 'm', 'u',
                                       '0', '1', '2', '5', '9', 'A', 'R', 'a', ' ', '\r', 0x7F, 0x00,
-                                      0xC3, 0xA9, 0xE2, 0x82, 0xF0, 0xFF, '$', 'y'};
+                                      ']', 'P', 0x07, '\\', 0xC3, 0xA9, 0xE2, 0x82, 0xF0, 0xFF, '$', 'y'};
         input_parser_init(&p);
         for (round = 0; round < 300 && !bad; round++) {
             isize len = (isize)(test_rand(&seed) % sizeof noise), i, events = 0;

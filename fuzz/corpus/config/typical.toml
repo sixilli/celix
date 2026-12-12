@@ -1,0 +1,6 @@
+[editor]
+tab-width = 8
+
+[keys.normal]
+w = "move_right"
+"A-j" = ["extend_line_below", "yank"]

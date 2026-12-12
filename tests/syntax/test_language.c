@@ -6,6 +6,8 @@
 #include "core/path.h"
 #include "core/str.h"
 #include "platform/file.h"
+#include "platform/job.h"
+#include "platform/loop.h"
 #include "syntax/scope.h"
 #include "syntax/syntax.h"
 
@@ -25,8 +27,8 @@ static void test_language_lookup(void) {
     // with new things said of it.
     {
         LanguageInfo more = {S_INIT("c"), S_INIT("c h inc"), S_INIT("https://example.invalid/c"),
-                             S_INIT("abc123"), S_INIT("sub"), S_INIT(""), NULL, 0,
-                             {0}, {0}, {0}, {0}, {0}, {0}, {0}, 0, {0}, 0};
+                             S_INIT("abc123"), S_INIT("sub"), NULL, 0,
+                             {0}, {0}, {0}, {0}, {0}, {0}, {0}, 0, {0}, 0, 0, 0, {0}, 0, {0}, {0}, {0}};
         Language *before = languages_by_name(&l, S("c"));
         CHECK(languages_add(&l, &more) == CX_OK && l.count == 2);
         CHECK(languages_by_name(&l, S("c")) == before && languages_for_path(&l, S("x.inc"), (Str){0}) == before);
@@ -46,14 +48,18 @@ static void test_language_lookup(void) {
     CHECK(languages_for_path(&l, S(".c"), (Str){0}) == NULL);    // a hidden file called "c"
     CHECK(languages_for_path(&l, (Str){0}, (Str){0}) == NULL);
     CHECK(languages_by_name(&l, S("c")) == c && languages_by_name(&l, S("cobol")) == NULL);
+    // As a document or a query names one: by name or extension, in any case.
+    CHECK(languages_by_alias(&l, S("C")) == c && languages_by_alias(&l, S("h")) == c);
+    CHECK(languages_by_alias(&l, S("RS")) == languages_by_name(&l, S("rust")));
+    CHECK(languages_by_alias(&l, S("cobol")) == NULL && languages_by_alias(&l, (Str){0}) == NULL);
 
     // The case of an extension does not matter, unless a language says
     // which case is its own.
     CHECK(languages_for_path(&l, S("FOO.C"), (Str){0}) == c);
     CHECK(languages_for_path(&l, S("Main.Rs"), (Str){0}) == languages_by_name(&l, S("rust")));
     {
-        LanguageInfo cxx = {S_INIT("cxx"), S_INIT("C cc"), {0}, {0}, {0}, {0}, NULL, 0,
-                            {0}, {0}, {0}, {0}, {0}, {0}, {0}, 0, {0}, 0};
+        LanguageInfo cxx = {S_INIT("cxx"), S_INIT("C cc"), {0}, {0}, {0}, NULL, 0,
+                            {0}, {0}, {0}, {0}, {0}, {0}, {0}, 0, {0}, 0, 0, 0, {0}, 0, {0}, {0}, {0}};
         Language *cxx_language;
         CHECK(languages_add(&l, &cxx) == CX_OK);
         cxx_language = languages_by_name(&l, S("cxx"));
@@ -64,9 +70,9 @@ static void test_language_lookup(void) {
     // Whole names, and the interpreter of a first line, for files whose
     // extension says nothing.
     {
-        LanguageInfo sh = {S_INIT("sh"), S_INIT("sh"), {0}, {0}, {0}, {0}, NULL, 0,
+        LanguageInfo sh = {S_INIT("sh"), S_INIT("sh"), {0}, {0}, {0}, NULL, 0,
                            {0}, {0}, {0}, S_INIT("Makefile .shrc"), S_INIT("sh bash"),
-                           S_INIT("shellscript"), {0}, 0, {4, 2, true}, 0};
+                           S_INIT("shellscript"), {0}, 0, {4, 2, true}, 0, 0, 0, {0}, 0, {0}, {0}, {0}};
         Language *shell;
         CHECK(languages_add(&l, &sh) == CX_OK);
         shell = languages_by_name(&l, S("sh"));
@@ -119,16 +125,16 @@ static void test_language_loading(void) {
     CHECK(c->capture_count > 5 && c->pattern_count > 20);
     for (i = 0; i < c->capture_count; i++) has_keyword |= c->capture_scope[i] == SCOPE_KEYWORD;
     CHECK(has_keyword);
-    // The C query's one condition: "(#match? @constant ...)".
+    // The C query's conditions are all ones the editor knows, and nothing
+    // of the query was left out.
     {
-        isize conditions = 0;
+        isize conditions = 0, k;
         for (i = 0; i < c->pattern_count; i++) {
-            if (c->predicates[i].len == 0) continue;
-            conditions += c->predicates[i].len;
-            CHECK(c->predicates[i].items[0].kind == LANGUAGE_PREDICATE_MATCH);
-            CHECK(!c->predicates[i].items[0].negated);
+            for (k = 0; k < c->predicates[i].len; k++, conditions++) {
+                CHECK(c->predicates[i].items[k].kind != LANGUAGE_PREDICATE_NEVER);
+            }
         }
-        CHECK(conditions == 1);
+        CHECK(conditions > 10 && c->problems == NULL);
     }
     // Its text objects are loaded with it: each form of each object the
     // query marks has a capture that says so, and no capture says anything
@@ -146,6 +152,10 @@ static void test_language_loading(void) {
         }
         CHECK(function_around && function_inside && comment_around);
     }
+    // Its injection query names only languages the editor does not know
+    // (printf, doxygen and the like), or its own by "injection.self", which
+    // is not done: the query is let go.
+    CHECK(c->injections == NULL);
     // Again does nothing; a language with no grammar there is missing.
     CHECK(language_load(&l, c, &a, &err) == CX_OK && c->state == LANGUAGE_READY);
     CHECK(language_load(&l, rust, &a, &err) == CX_OK && rust->state == LANGUAGE_MISSING);
@@ -182,7 +192,6 @@ static const char *const RUNTIME_FILES[] = {
     BAD_RUNTIME "/queries/mid/highlights.scm=",
     BAD_RUNTIME "/queries/base/",
     BAD_RUNTIME "/queries/base/highlights.scm=",
-    BAD_RUNTIME "/queries/base/textobjects.scm=",
     BAD_RUNTIME "/grammars/",
     BAD_RUNTIME "/grammars/rust" CX_DYLIB_SUFFIX "=",
 };
@@ -281,67 +290,104 @@ static void test_language_conditions(Arena *a) {
     CHECK(scopes[string] == SCOPE_STRING && scopes[string + 2] == SCOPE_STRING &&
           scopes[string + 3] == SCOPE_STRING && scopes[string + 5] == SCOPE_STRING);
     arena_reset(a);
+
+    // What a node lies in, and what its text has in it. "none" is ordinary
+    // text over what a larger node was given, where a name the editor has
+    // no colour for leaves that as it was.
+    highlight_with_query(a,
+                         S("((identifier) @function (#has-parent? @function function_declarator))\n"
+                           "((identifier) @constant (#has-ancestor? @constant return_statement)\n"
+                           "  (#not-contains? @constant \"ou\"))\n"
+                           "(string_literal) @string\n"
+                           "(escape_sequence) @none\n"),
+                         SOURCE, &scopes);
+    CHECK(scopes != NULL);
+    if (!scopes) return;
+    CHECK(scopes[strstr(SOURCE, "f(") - SOURCE] == SCOPE_FUNCTION);
+    CHECK(scopes[limit] == SCOPE_CONSTANT && scopes[count] == SCOPE_NONE);
+    CHECK(scopes[string] == SCOPE_STRING && scopes[string + 2] == SCOPE_NONE &&
+          scopes[string + 3] == SCOPE_NONE && scopes[string + 4] == SCOPE_STRING);
+    arena_reset(a);
+
+    // A pattern that ranks itself above the rest is drawn whatever the size
+    // of its node and wherever it stands; one that ranks itself below gives
+    // way to an earlier pattern for the same node.
+    highlight_with_query(a,
+                         S("((string_literal) @string (#set! priority 105))\n"
+                           "(escape_sequence) @escape\n"
+                           "(identifier) @variable\n"
+                           "((identifier) @constant (#set! \"priority\" 95))\n"),
+                         SOURCE, &scopes);
+    CHECK(scopes != NULL);
+    if (!scopes) return;
+    CHECK(scopes[string + 2] == SCOPE_STRING && scopes[limit] == SCOPE_VARIABLE);
+    arena_reset(a);
 }
 
-// A language that adds to another's queries gets all of them, and so on up.
-// Only the language loaded needs a grammar: the others lend their files.
-static void test_language_inheritance(Arena *a) {
+// Loads C with BAD_RUNTIME ahead of the real runtime directory, and checks
+// what became of its highlight query: how many patterns it has (0 for no
+// query at all) and what the load says was left out (`problem` is a part of
+// it; NULL for nothing said).
+static void load_inheriting(Arena *a, u32 patterns, const char *problem) {
     static Languages l;
-    LanguageInfo c_info = {.name = S_INIT("c"), .file_types = S_INIT("c h"), .inherits = S_INIT("mid")};
-    LanguageInfo mid = {.name = S_INIT("mid"), .inherits = S_INIT("base")};
-    LanguageInfo base = {.name = S_INIT("base")};
     Err err = {0};
     Language *c;
-    u32 plain_objects;
-
-    CHECK(write_runtime_file(a, S("queries"), S("base"), S("highlights.scm"), S("(comment) @comment\n")));
-    CHECK(write_runtime_file(a, S("queries"), S("mid"), S("highlights.scm"), S("(string_literal) @string\n")));
-    CHECK(write_runtime_file(a, S("queries"), S("c"), S("highlights.scm"), S("(number_literal) @number\n")));
-    CHECK(write_runtime_file(a, S("queries"), S("base"), S("textobjects.scm"),
-                             S("(comment) @test.around\n(string_literal) @test.inside\n")));
 
     languages_init(&l);
     CHECK(test_languages_add(&l));
-    CHECK(languages_add_runtime_dir(&l, S(TEST_RUNTIME_DIR)) == CX_OK);
-    c = languages_by_name(&l, S("c"));
-    CHECK(language_load(&l, c, a, &err) == CX_OK);
-    plain_objects = c->object_capture_count;
-    languages_destroy(&l);
-
-    languages_init(&l);
-    CHECK(test_languages_add(&l));
-    CHECK(languages_add(&l, &c_info) == CX_OK && languages_add(&l, &mid) == CX_OK &&
-          languages_add(&l, &base) == CX_OK);
     CHECK(languages_add_runtime_dir(&l, S(BAD_RUNTIME)) == CX_OK);
     CHECK(languages_add_runtime_dir(&l, S(TEST_RUNTIME_DIR)) == CX_OK);
     c = languages_by_name(&l, S("c"));
     CHECK(language_load(&l, c, a, &err) == CX_OK && c->state == LANGUAGE_READY);
-    // The one query of each of the three, the farthest first; and the text
-    // objects of the language that has none of its own, and of the one that has.
-    CHECK(c->problems == NULL && c->highlights != NULL && c->pattern_count == 3);
-    CHECK(c->textobjects != NULL && c->object_capture_count > plain_objects);
+    CHECK((c->highlights != NULL) == (patterns > 0));
+    CHECK(c->highlights == NULL || c->pattern_count == patterns);
+    if (problem) {
+        CHECK(c->problems != NULL && strstr(c->problems, problem) != NULL);
+    } else {
+        CHECK(c->problems == NULL);
+    }
     languages_destroy(&l);
+}
 
-    // A language that adds to one that is not known, and a circle: said, not fatal.
-    languages_init(&l);
-    CHECK(test_languages_add(&l));
-    c_info.inherits = S("nowhere");
-    CHECK(languages_add(&l, &c_info) == CX_OK);
-    CHECK(languages_add_runtime_dir(&l, S(TEST_RUNTIME_DIR)) == CX_OK);
-    c = languages_by_name(&l, S("c"));
-    CHECK(language_load(&l, c, a, &err) == CX_OK && c->state == LANGUAGE_READY);
-    CHECK(c->highlights == NULL && c->problems && strstr(c->problems, "nowhere") != NULL);
-    languages_destroy(&l);
+// A query file that names others in its first lines has theirs ahead of
+// its own, and so on up. Those named need not be languages.
+static void test_language_inheritance(Arena *a) {
+    CHECK(write_runtime_file(a, S("queries"), S("base"), S("highlights.scm"), S("(comment) @comment\n")));
+    CHECK(write_runtime_file(a, S("queries"), S("mid"), S("highlights.scm"),
+                             S("; A comment first.\n;; inherits: base\n\n(string_literal) @string\n")));
+    CHECK(write_runtime_file(a, S("queries"), S("c"), S("highlights.scm"),
+                             S("; inherits: mid\n(number_literal) @number\n")));
+    load_inheriting(a, 3, NULL);
 
-    languages_init(&l);
-    CHECK(test_languages_add(&l));
-    c_info.inherits = S("c");
-    CHECK(languages_add(&l, &c_info) == CX_OK);
-    CHECK(languages_add_runtime_dir(&l, S(TEST_RUNTIME_DIR)) == CX_OK);
-    c = languages_by_name(&l, S("c"));
-    CHECK(language_load(&l, c, a, &err) == CX_OK && c->state == LANGUAGE_READY);
-    CHECK(c->highlights == NULL && c->problems && strstr(c->problems, "circle") != NULL);
-    languages_destroy(&l);
+    // A pattern the grammar lacks the node for, in a query it inherits, is
+    // left out without a word: the file is written for the grammars it serves.
+    CHECK(write_runtime_file(a, S("queries"), S("base"), S("highlights.scm"),
+                             S("(comment) @comment\n(no_such_node) @keyword\n")));
+    load_inheriting(a, 3, NULL);
+
+    // Several, one of them in brackets: that one counts in the file of the
+    // language loaded and not in a file that is itself added to another, and
+    // nothing is said if it is not there.
+    CHECK(write_runtime_file(a, S("queries"), S("mid"), S("highlights.scm"),
+                             S("; inherits: (base)\n(string_literal) @string\n")));
+    load_inheriting(a, 2, NULL);
+    CHECK(write_runtime_file(a, S("queries"), S("c"), S("highlights.scm"),
+                             S("; inherits: mid, (base),(nowhere)\n(number_literal) @number\n")));
+    load_inheriting(a, 3, NULL);
+
+    // A line after the first pattern is a comment like any other.
+    CHECK(write_runtime_file(a, S("queries"), S("c"), S("highlights.scm"),
+                             S("(number_literal) @number\n; inherits: mid\n")));
+    load_inheriting(a, 1, NULL);
+
+    // One that is not there is said, and the rest is kept; a circle leaves
+    // the language without the query.
+    CHECK(write_runtime_file(a, S("queries"), S("c"), S("highlights.scm"),
+                             S("; inherits: nowhere\n(number_literal) @number\n")));
+    load_inheriting(a, 1, "nowhere");
+    CHECK(write_runtime_file(a, S("queries"), S("c"), S("highlights.scm"),
+                             S("; inherits: c\n(number_literal) @number\n")));
+    load_inheriting(a, 0, "circle");
 }
 
 static void test_language_overrides(void) {
@@ -355,7 +401,7 @@ static void test_language_overrides(void) {
 
     // The user's query is the one used: it has a single pattern.
     load_with_query(&a, S("(comment) @comment\n"), NULL, 1, -1);
-    // Conditions of every kind the editor knows; "lua-match?" is "match?".
+    // Conditions of every kind the editor knows.
     load_with_query(&a,
                     S("((identifier) @a (#eq? @a \"x\"))\n"
                       "((identifier) @a (#not-eq? @a \"x\"))\n"
@@ -363,11 +409,22 @@ static void test_language_overrides(void) {
                       "((identifier) @a (#not-match? @a \"^x\"))\n"
                       "((identifier) @a (#set! priority 3))\n"),
                     NULL, 5, LANGUAGE_PREDICATE_ANY_OF);
-    load_with_query(&a, S("((identifier) @a (#lua-match? @a \"^x\"))\n"), NULL, 1,
+    load_with_query(&a, S("((identifier) @a (#lua-match? @a \"^%u[%w_]-$\"))\n"), NULL, 1,
                     LANGUAGE_PREDICATE_MATCH);
-    // One it does not know is named, and its pattern matches nothing.
-    load_with_query(&a, S("((identifier) @a (#has-ancestor? @a x))\n(comment) @comment\n"),
-                    "#has-ancestor?", 2, LANGUAGE_PREDICATE_NEVER);
+    load_with_query(&a, S("((identifier) @a (#contains? @a \"x\" \"y\"))\n"), NULL, 1,
+                    LANGUAGE_PREDICATE_CONTAINS);
+    load_with_query(&a, S("((identifier) @a (#not-has-parent? @a x y))\n"), NULL, 1,
+                    LANGUAGE_PREDICATE_HAS_PARENT);
+    load_with_query(&a, S("((identifier) @a (#has-ancestor? @a x))\n"), NULL, 1,
+                    LANGUAGE_PREDICATE_HAS_ANCESTOR);
+    load_with_query(&a, S("((identifier) @a (#not-kind-eq? @a x))\n"), NULL, 1,
+                    LANGUAGE_PREDICATE_KIND_EQ);
+    // One it does not know is named, and its pattern matches nothing; so
+    // is a Lua pattern that has no like.
+    load_with_query(&a, S("((identifier) @a (#is-odd? @a x))\n(comment) @comment\n"),
+                    "#is-odd?", 2, LANGUAGE_PREDICATE_NEVER);
+    load_with_query(&a, S("((identifier) @a (#lua-match? @a \"%b()\"))\n"), "#lua-match?", 1,
+                    LANGUAGE_PREDICATE_NEVER);
     // A pattern the grammar will not take is left out, with its line; the
     // rest is kept.
     load_with_query(&a, S("(comment) @comment\n(no_such_node) @keyword\n"), "line 2", 1, -1);
@@ -405,8 +462,132 @@ static void test_language_overrides(void) {
     arena_destroy(&a);
 }
 
+#define HIDDEN_RUNTIME "celix_test_hidden_runtime"
+
+// Loads C with HIDDEN_RUNTIME ahead of the real runtime directory and checks
+// what the load says of queries: that it has `expect` in it, or nothing at
+// all if that is NULL.
+static void load_hidden(Arena *a, const char *expect) {
+    static Languages l;
+    Err err = {0};
+    Language *c;
+
+    languages_init(&l);
+    CHECK(test_languages_add(&l));
+    CHECK(languages_add_runtime_dir(&l, S(HIDDEN_RUNTIME)) == CX_OK);
+    CHECK(languages_add_runtime_dir(&l, S(TEST_RUNTIME_DIR)) == CX_OK);
+    c = languages_by_name(&l, S("c"));
+    CHECK(language_load(&l, c, a, &err) == CX_OK && c->state == LANGUAGE_READY);
+    if (expect) {
+        CHECK(c->problems != NULL && strstr(c->problems, expect) != NULL);
+    } else {
+        CHECK(c->problems == NULL);
+    }
+    languages_destroy(&l);
+}
+
+// A query file of the user's that hides the one celix comes with is said so
+// when the grammar was built at another commit after the file was last
+// changed: told by the library the installer keeps for each commit.
+static void test_language_hidden_queries(void) {
+    static const Str QUERY = S_INIT(HIDDEN_RUNTIME "/queries/c/highlights.scm");
+    static const Str LIBRARY = S_INIT(HIDDEN_RUNTIME "/grammars/c" CX_DYLIB_SUFFIX);
+    static const Str BUILT = S_INIT(HIDDEN_RUNTIME "/grammars/c@abc123" CX_DYLIB_SUFFIX);
+    Arena a;
+    Str grammar;
+    Err err = {0};
+
+    CHECK(arena_init(&a, MB(64)) == CX_OK);
+    CHECK(test_remove_all(&a, S(HIDDEN_RUNTIME)));
+    CHECK(dir_create_all(&a, S(HIDDEN_RUNTIME "/grammars")) == CX_OK);
+    CHECK(dir_create_all(&a, S(HIDDEN_RUNTIME "/queries/c")) == CX_OK);
+    CHECK(file_read_all(&a, S(TEST_RUNTIME_DIR "/grammars/c" CX_DYLIB_SUFFIX), MB(32), &grammar,
+                        &err) == CX_OK);
+    CHECK(test_write_file(&a, LIBRARY, grammar));
+    CHECK(test_write_file(&a, QUERY, S("(comment) @comment\n")));
+
+    // Written before the commit was built: out of date.
+    CHECK(test_write_file_after(&a, BUILT, S("x"), QUERY));
+    load_hidden(&a, "highlights.scm hides");
+    load_hidden(&a, "built at abc123");
+    // Changed since: the user has seen the grammar as it is.
+    CHECK(test_write_file_after(&a, QUERY, S("(comment) @comment\n"), BUILT));
+    load_hidden(&a, NULL);
+    // One the installer wrote, which has its copy beside it, is not the
+    // user's to be hidden.
+    CHECK(test_write_file(&a, S(HIDDEN_RUNTIME "/queries/c/highlights.scm.installed"),
+                          S("(comment) @comment\n")));
+    CHECK(test_write_file_after(&a, BUILT, S("x"), QUERY));
+    load_hidden(&a, NULL);
+
+    CHECK(test_remove_all(&a, S(HIDDEN_RUNTIME)));
+    arena_destroy(&a);
+}
+
+static void count_load_wake(void *user) {
+    int *wakes = user;
+    (*wakes)++;
+}
+
+// With an event loop, a language is loaded on a worker: it is LOADING until
+// the loop hands the load back, which wakes whoever asked; a load that fails
+// passes its error on at the next request, once.
+static void test_language_in_background(void) {
+    static Languages l;
+    Arena a, loop_arena;
+    Loop *loop = NULL;
+    Err err = {0};
+    LanguageBackground background;
+    Language *c, *rust;
+    int wakes = 0;
+    u32 i;
+    bool has_keyword = false;
+
+    CHECK(arena_init(&a, MB(8)) == CX_OK && arena_init(&loop_arena, MB(4)) == CX_OK);
+    if (loop_create(&loop_arena, &loop, &err) != CX_OK) {
+        CHECK(false);
+        return;
+    }
+    background = (LanguageBackground){loop, count_load_wake, &wakes};
+    languages_init(&l);
+    CHECK(test_languages_add(&l));
+    CHECK(languages_add_runtime_dir(&l, S(TEST_RUNTIME_DIR)) == CX_OK);
+    c = languages_by_name(&l, S("c"));
+    CHECK(language_load_soon(&l, c, &background, &a, &err) == CX_OK);
+    CHECK(c->state == LANGUAGE_LOADING && c->highlights == NULL && l.loads_running == 1);
+    // Asked again meanwhile, in the background or not, it is left to the worker.
+    CHECK(language_load_soon(&l, c, &background, &a, &err) == CX_OK && l.loads_running == 1);
+    CHECK(language_load(&l, c, &a, &err) == CX_OK && c->state == LANGUAGE_LOADING);
+    CHECK(loop_run(loop) == CX_OK && wakes == 1 && l.loads_running == 0);
+    CHECK(c->state == LANGUAGE_READY && c->highlights && c->textobjects && c->locals);
+    for (i = 0; i < c->capture_count; i++) has_keyword |= c->capture_scope[i] == SCOPE_KEYWORD;
+    CHECK(has_keyword);
+    languages_destroy(&l);
+
+    CHECK(write_runtime_file(&a, S("grammars"), (Str){0}, S("rust" CX_DYLIB_SUFFIX),
+                             S("not a library\n")));
+    languages_init(&l);
+    CHECK(test_languages_add(&l));
+    CHECK(languages_add_runtime_dir(&l, S(BAD_RUNTIME)) == CX_OK);
+    rust = languages_by_name(&l, S("rust"));
+    CHECK(language_load_soon(&l, rust, &background, &a, &err) == CX_OK);
+    CHECK(loop_run(loop) == CX_OK && wakes == 2 && rust->state == LANGUAGE_BROKEN);
+    err = (Err){0};
+    CHECK(language_load_soon(&l, rust, &background, &a, &err) == CX_ERR_IO);
+    CHECK(strstr(err.msg, "rust") != NULL);
+    CHECK(language_load_soon(&l, rust, &background, &a, &err) == CX_OK && l.loads_running == 0);
+    languages_destroy(&l);
+    CHECK(test_remove_tree(&a, RUNTIME_FILES, ARRAY_COUNT(RUNTIME_FILES)));
+    CHECK(loop_run(loop) == CX_OK && job_live_count(loop) == 0);
+    loop_destroy(loop);
+    arena_destroy(&loop_arena);
+    arena_destroy(&a);
+}
+
 void test_language(void) {
     test_language_lookup();
     test_language_loading();
     test_language_overrides();
+    test_language_hidden_queries();
+    test_language_in_background();
 }

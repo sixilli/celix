@@ -28,10 +28,10 @@ Status goto_file_open(Editor *ed, GotoFileWhere where) {
         if (to <= text_next_grapheme(text, from)) {
             isize line_start = text_line_start(text, from), line_end = text_line_end(text, from);
             Str line;
-            TRY(rope_slice(ed->scratch, text, line_start, line_end, &line));
+            TRY(rope_copy_str(ed->scratch, text, line_start, line_end, &line));
             path = from < line_end ? path_around(line, from - line_start) : (Str){0};
         } else {
-            TRY(rope_slice(ed->scratch, text, from, to, &path));
+            TRY(rope_copy_str(ed->scratch, text, from, to, &path));
             path = str_trim(path);
         }
         if (path.len == 0) continue;

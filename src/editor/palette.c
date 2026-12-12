@@ -35,6 +35,9 @@ Status palette_open(Editor *ed) {
         if (left_out) continue;
         strbuf_init(&keys, ed->scratch);
         TRY(keymap_keys_of(keymap, (i32)i, 3, &keys));
+        if (keys.len == 0 && ed->panel.shown) {
+            TRY(keymap_keys_of(&ed->keymaps[KEYMAP_EXPLORER], (i32)i, 3, &keys));
+        }
         for (k = 0; k < KEYMAP_COUNT && keys.len == 0 && !left_out; k++) {
             StrBuf elsewhere;
             strbuf_init(&elsewhere, ed->scratch);

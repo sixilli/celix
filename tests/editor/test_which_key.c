@@ -76,6 +76,43 @@ void test_which_key(void) {
     CHECK(frame_has(&f, &g, "h, C-h, left  ") && frame_has(&f, &g, "  Window left"));
     press(&f, "esc");
 
+    press(&f, "space b");
+    CHECK(draw(&f, &g, &cursor) && frame_has(&f, &g, "w  Save buffer") &&
+          frame_has(&f, &g, "d  Close current buffer") && frame_has(&f, &g, "o  Close other buffers"));
+    press(&f, "esc space s");
+    CHECK(draw(&f, &g, &cursor) && frame_has(&f, &g, "r  Registers"));
+    press(&f, "esc space f");
+    CHECK(draw(&f, &g, &cursor) && frame_has(&f, &g, "c  Open configuration"));
+    press(&f, "esc");
+
+    // A group of the user's is named by "+name"; a default group can be
+    // renamed; a name that cannot go anywhere is a problem on its line.
+    CHECK(load_config(&f, "[keys.normal]\n"
+                          "\"C-k\" = { \"+name\" = \"Mine\", a = \"move_left\" }\n"
+                          "space = { \"+name\" = \"Leader\" }\n"
+                          "\"C-j\" = { \"+name\" = \"Nothing\" }\n"
+                          "\"C-l\" = { \"+name\" = 3, a = \"move_left\" }\n"));
+    CHECK(f.ed.config.total == 2);
+    press(&f, "C-k");
+    CHECK(draw(&f, &g, &cursor) && frame_has(&f, &g, "C-k: Mine"));
+    press(&f, "esc space");
+    CHECK(draw(&f, &g, &cursor) && frame_has(&f, &g, "space: Leader"));
+    press(&f, "esc");
+    CHECK(load_config(&f, ""));
+
+    // :bind names a group in the same notation, once there are keys under it.
+    command(&f, "bind normal C-o a -> move_left");
+    command(&f, "bind normal C-o +name -> Mine too");
+    CHECK(f.ed.message[0] == 0);
+    press(&f, "C-o");
+    CHECK(draw(&f, &g, &cursor) && frame_has(&f, &g, "C-o: Mine too"));
+    press(&f, "esc");
+    command(&f, "bind normal C-j +name -> Nothing");
+    CHECK(f.ed.message_is_error && message_text(&f, "no keys are bound under it"));
+    command(&f, "bind normal +name -> Nothing");
+    CHECK(f.ed.message_is_error && message_text(&f, "names the keys of a table"));
+    CHECK(load_config(&f, ""));
+
     // More keys than fit in the height go on in a second column.
     editor_resize(&f.ed, 100, 16);
     press(&f, "g");

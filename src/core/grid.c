@@ -17,7 +17,7 @@ static void cell_set_continuation(Cell *c, Style style) {
 }
 
 Status grid_init(Grid *g, Arena *a, i32 width, i32 height) {
-    Style plain = {COLOR_DEFAULT, COLOR_DEFAULT, 0};
+    Style plain = {COLOR_DEFAULT, COLOR_DEFAULT, 0, COLOR_DEFAULT};
     *g = (Grid){0};
     if (width < 0 || height < 0) return CX_ERR_INVALID_ARG;
     g->cells = ARENA_ARRAY(a, Cell, (isize)width * height);
@@ -25,14 +25,15 @@ Status grid_init(Grid *g, Arena *a, i32 width, i32 height) {
     g->width = width;
     g->height = height;
     strbuf_init(&g->overflow, a);
-    grid_clear(g, plain);
+    grid_clear(g, plain, false);
     return CX_OK;
 }
 
-void grid_clear(Grid *g, Style style) {
+void grid_clear(Grid *g, Style style, bool ambiguous_wide) {
     isize i, count = (isize)g->width * g->height;
     for (i = 0; i < count; i++) cell_set_blank(&g->cells[i], style);
     strbuf_clear(&g->overflow);
+    g->ambiguous_wide = ambiguous_wide;
 }
 
 Str grid_cell_text(const Grid *g, const Cell *c) {
@@ -114,7 +115,7 @@ Status grid_put_text_within(Grid *g, i32 x, i32 y, i32 max_columns, Str text, St
     while (at < text.len && column < edge) {
         isize next = grapheme_next(text, at);
         Str cluster = {text.ptr + at, next - at};
-        i32 width = grapheme_width(cluster);
+        i32 width = grapheme_width(cluster, g->ambiguous_wide);
         at = next;
         if (width == 0) continue;
         // A wide character that would cross the right edge ends the line.
@@ -155,25 +156,31 @@ void grid_fill(Grid *g, i32 x, i32 y, i32 width, i32 height, Style style) {
 
 // --- Boxes -----------------------------------------------------------------------
 
+Str grid_line(const Grid *g, GridLine which) {
+    static const Str BOX[GRID_LINE_COUNT] = {
+        S_INIT("\xE2\x94\x80"), S_INIT("\xE2\x94\x82"), S_INIT("\xE2\x94\x8C"),
+        S_INIT("\xE2\x94\x9C"), S_INIT("\xE2\x94\x94"), S_INIT("\xE2\x94\x90"),
+        S_INIT("\xE2\x94\xA4"), S_INIT("\xE2\x94\x98")};
+    static const Str ASCII[GRID_LINE_COUNT] = {S_INIT("-"), S_INIT("|"), S_INIT("+"), S_INIT("+"),
+                                               S_INIT("+"), S_INIT("+"), S_INIT("+"), S_INIT("+")};
+    return g->ambiguous_wide ? ASCII[which] : BOX[which];
+}
+
 Status grid_put_rule(Grid *g, i32 x, i32 y, i32 width, GridRule kind, Str label, Str tail,
                      Style style) {
-    // The box-drawing characters: corners, joins and lines.
-    static const Str LEFT[] = {S_INIT("\xE2\x94\x8C"), S_INIT("\xE2\x94\x9C"),
-                               S_INIT("\xE2\x94\x94")};
-    static const Str RIGHT[] = {S_INIT("\xE2\x94\x90"), S_INIT("\xE2\x94\xA4"),
-                                S_INIT("\xE2\x94\x98")};
     i32 i, used = 0;
     if (width < 2) return CX_OK;
-    TRY(grid_put_cluster(g, x, y, LEFT[kind], 1, style));
+    TRY(grid_put_cluster(g, x, y, grid_line(g, (GridLine)(GRID_LINE_LEFT_TOP + kind)), 1, style));
     for (i = 1; i < width - 1; i++) {
-        TRY(grid_put_cluster(g, x + i, y, S("\xE2\x94\x80"), 1, style));
+        TRY(grid_put_cluster(g, x + i, y, grid_line(g, GRID_LINE_HORIZONTAL), 1, style));
     }
-    TRY(grid_put_cluster(g, x + width - 1, y, RIGHT[kind], 1, style));
+    TRY(grid_put_cluster(g, x + width - 1, y, grid_line(g, (GridLine)(GRID_LINE_RIGHT_TOP + kind)),
+                         1, style));
     if (label.len > 0 && width > 6) {
         TRY(grid_put_text_within(g, x + 2, y, width - 4, label, style, &used));
     }
     if (tail.len > 0) {
-        i32 tail_width = (i32)grapheme_str_width(tail);
+        i32 tail_width = (i32)grapheme_str_width(tail, g->ambiguous_wide);
         if (used + tail_width + 6 <= width) {
             TRY(grid_put_text_within(g, x + width - 2 - tail_width, y, tail_width, tail, style,
                                      NULL));
@@ -187,8 +194,8 @@ Status grid_put_frame(Grid *g, i32 x, i32 y, i32 width, i32 height, Str title, S
     if (height < 2) return CX_OK;
     TRY(grid_put_rule(g, x, y, width, GRID_RULE_TOP, title, (Str){0}, style));
     for (i = 1; i < height - 1; i++) {
-        TRY(grid_put_cluster(g, x, y + i, S("\xE2\x94\x82"), 1, style));
-        TRY(grid_put_cluster(g, x + width - 1, y + i, S("\xE2\x94\x82"), 1, style));
+        TRY(grid_put_cluster(g, x, y + i, grid_line(g, GRID_LINE_VERTICAL), 1, style));
+        TRY(grid_put_cluster(g, x + width - 1, y + i, grid_line(g, GRID_LINE_VERTICAL), 1, style));
     }
     return grid_put_rule(g, x, y + height - 1, width, GRID_RULE_BOTTOM, (Str){0}, (Str){0}, style);
 }

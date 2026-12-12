@@ -144,6 +144,11 @@ static void on_tick(void *user) {
     while (input_parser_flush(&p->parser, &e)) report(p, &e);
 }
 
+static void on_end(void *user) {
+    Probe *p = user;
+    loop_stop(p->loop);
+}
+
 static void on_resize(void *user) {
     Probe *p = user;
     TtySize size;
@@ -203,7 +208,9 @@ int main(void) {
     // From here on, every way out must go through `done` to put the
     // terminal back.
     st = loop_create(&p->perm, &p->loop, &err);
-    if (st == CX_OK) st = tty_input_start(p->loop, &p->perm, on_input, on_resize, p, &p->input, &err);
+    if (st == CX_OK) {
+        st = tty_input_start(p->loop, &p->perm, on_input, on_resize, on_end, p, &p->input, &err);
+    }
     if (st == CX_OK) st = loop_timer_start(p->loop, 5, 5, on_tick, p, &tick, &err);
     if (st == CX_OK) {
         StrBuf line;

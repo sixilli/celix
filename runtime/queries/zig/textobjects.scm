@@ -22,3 +22,30 @@
 (comment) @comment.inside
 
 (comment)+ @comment.around
+
+; An entry: an element or a field of an initialiser list, a field of a
+; container, a parameter, an argument. Around takes the comma after it.
+(initializer_list
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+((container_field) @entry.inside @entry.around
+ .
+ ","? @entry.around)
+
+(parameters
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(arguments
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))
+
+(call_expression
+  "("
+  ((_) @entry.inside @entry.around
+   .
+   ","? @entry.around))

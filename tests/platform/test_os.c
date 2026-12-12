@@ -1,6 +1,7 @@
 #include "platform/os.h"
 
 #include "core/path.h"
+#include "port/std_dir.h"
 #ifdef _WIN32
 #include "platform/win32_internal.h"
 #endif
@@ -75,6 +76,28 @@ void test_os(void) {
     {
         Str home;
         CHECK(os_home_dir(&a, &home) == CX_OK && path_is_absolute(home));
+    }
+
+    // The standard directories, from the environment test_main points away
+    // from the user's own.
+    {
+        Str base = S(TEST_FAKE_RG_DIR "/no-config"), dir, want;
+        CHECK(std_dir_get(&a, STD_DIR_CONFIG, &dir) == CX_OK);
+        CHECK(path_join(&a, base, S("celix"), &want) == CX_OK && str_eq(dir, want));
+#ifdef _WIN32
+        CHECK(std_dir_get(&a, STD_DIR_CACHE, &dir) == CX_OK);
+        CHECK(path_join(&a, want, S("cache"), &want) == CX_OK && str_eq(dir, want));
+#else
+        {
+            // A variable that is not a full path is passed over.
+            Str home;
+            CHECK(os_env_set(&a, S("XDG_CACHE_HOME"), S("relative"), NULL) == CX_OK);
+            CHECK(os_home_dir(&a, &home) == CX_OK);
+            CHECK(std_dir_get(&a, STD_DIR_CACHE, &dir) == CX_OK);
+            CHECK(path_join(&a, home, S(".cache/celix"), &want) == CX_OK && str_eq(dir, want));
+            CHECK(os_env_set(&a, S("XDG_CACHE_HOME"), base, NULL) == CX_OK);
+        }
+#endif
     }
 
     // Changing directory, and back to where the test began.

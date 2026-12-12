@@ -11,6 +11,7 @@
 #define CELIX_CORE_TEXT_H
 
 #include "base/base.h"
+#include "core/changeset.h"
 #include "core/rope.h"
 #include "core/utf8.h"
 #include "mem/arena.h"
@@ -82,6 +83,10 @@ bool text_detect_indent(Rope r, i32 *out_indent);
 #define TEXT_BINARY_SAMPLE 8192
 bool text_is_binary(Rope r);
 
+// True if the whole text is well-formed UTF-8. Each leaf is checked on its
+// own: a rope of valid text never has a leaf that starts inside a code point.
+bool text_is_utf8(Rope r);
+
 // --- Line endings ---------------------------------------------------------------
 
 // How a text ends its lines. A lone carriage return in a text is not a line
@@ -101,24 +106,95 @@ Str text_line_ending_str(TextLineEnding ending);
 // `ending`: `s` itself when there is none to change, otherwise a copy built
 // in `a`.
 MUST_CHECK Status text_convert_line_breaks(Arena *a, Str s, TextLineEnding ending, Str *out);
+// The changes, built in `a`, that tidy a text for saving: with `trim`, the
+// spaces and tabs before each line break and at the end of the text are
+// taken out; with `final_newline`, `eol` is added to a text that does not end
+// in a line break (once any trailing blanks are gone), unless nothing is
+// left of it. An identity change if there is nothing to do.
+MUST_CHECK Status text_tidy_changes(Arena *a, Rope r, bool trim, bool final_newline, Str eol,
+                                    ChangeSet *out);
 
 // --- Display columns -----------------------------------------------------------
 
+// How the columns of text are counted, as the terminal draws it: a tab
+// reaches to the next multiple of `tab_width` (at least 1), and a character
+// of East Asian ambiguous width takes two columns if `ambiguous_wide`
+// (grapheme_width). Everything that turns text into columns takes one.
+typedef struct TextColumns {
+    i32 tab_width;
+    bool ambiguous_wide;
+} TextColumns;
+
+static inline bool text_columns_eq(TextColumns a, TextColumns b) {
+    return a.tab_width == b.tab_width && a.ambiguous_wide == b.ambiguous_wide;
+}
+
 // Columns the cluster [from, to) takes when drawn starting at `column`: its
-// display width, except that a tab reaches to the next multiple of
-// `tab_width`, and a cluster with no width of its own (a control character,
-// a byte order mark, a stray combining mark) takes one, where a stand-in
-// for it is drawn.
-isize text_cluster_columns(Rope r, isize from, isize to, isize column, i32 tab_width);
+// display width, except that a tab reaches to the next tab stop, and a
+// cluster with no width of its own (a control character, a byte order mark,
+// a stray combining mark) takes one, where a stand-in for it is drawn.
+isize text_cluster_columns(Rope r, isize from, isize to, isize column, TextColumns cols);
+
+// A walk over a text a cluster at a time (text_step), which keeps the chunk
+// it last looked in: a run of ASCII then costs no lookup in the rope per
+// character. Made by text_walk; for one rope, which must not change while
+// it is walked.
+typedef struct TextWalk {
+    Rope r;
+    Str chunk;
+    isize chunk_start;
+} TextWalk;
+
+static inline TextWalk text_walk(Rope r) {
+    TextWalk w = {r, {0}, 0};
+    return w;
+}
+
+// The end of the cluster starting at `pos` (which is before the end of the
+// text), as text_next_grapheme gives it, with the columns it takes drawn from
+// `column` in `*out_columns`, as text_cluster_columns counts them. A byte
+// below 0x80 followed by another is a cluster of its own (but for "\r\n"),
+// one column wide unless it is a tab: that much is read straight from the
+// chunk.
+static inline isize text_step(TextWalk *w, isize pos, isize column, TextColumns cols,
+                              isize *out_columns) {
+    isize i = pos - w->chunk_start, next;
+    if (i < 0 || i + 1 >= w->chunk.len) {
+        w->chunk = rope_chunk_at(w->r, pos, &w->chunk_start);
+        i = pos - w->chunk_start;
+    }
+    if (i + 1 < w->chunk.len) {
+        u8 c = w->chunk.ptr[i], after = w->chunk.ptr[i + 1];
+        if (c < 0x80 && after < 0x80 && !(c == '\r' && after == '\n')) {
+            *out_columns = c != '\t'           ? 1
+                           : cols.tab_width > 0 ? cols.tab_width - column % cols.tab_width
+                                                : 1;
+            return pos + 1;
+        }
+    }
+    next = text_next_grapheme(w->r, pos);
+    *out_columns = text_cluster_columns(w->r, pos, next, column, cols);
+    return next;
+}
+
+// Steps from `pos`, a cluster start at column `*io_column` of its line, over
+// whole clusters until `stop` (a cluster reaching past it is not stepped
+// over) or the first cluster that reaches past column `target`, which is
+// then the one that covers it. Returns where it stopped, and its column in
+// `*io_column`. Costs time proportional to the distance walked, a small
+// part of that for ASCII (text_step).
+isize text_column_walk(Rope r, isize pos, isize stop, isize target, TextColumns cols,
+                       isize *io_column);
 
 // Column of `at` within its line, counting from 0, with wide characters
-// counting 2 and a tab advancing to the next multiple of `tab_width`.
-// Costs time proportional to the distance from the start of the line.
-isize text_column_at(Rope r, isize at, i32 tab_width);
+// counting 2 and a tab advancing to the next tab stop.
+// Costs time proportional to the distance from the start of the line
+// (text_column_walk); core/column_index keeps what it found for the next.
+isize text_column_at(Rope r, isize at, TextColumns cols);
 // The position on the line starting at `line_start` that is at `column`, or
 // the nearest cluster boundary before it; the end of the line if the line is
 // shorter.
-isize text_at_column(Rope r, isize line_start, isize column, i32 tab_width);
+isize text_at_column(Rope r, isize line_start, isize column, TextColumns cols);
 
 // --- Character classes -----------------------------------------------------------
 

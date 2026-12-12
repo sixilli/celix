@@ -2,8 +2,6 @@
 
 #include <fcntl.h>
 #include <io.h>
-#include <signal.h>
-#include <stdlib.h>
 
 #include "platform/tty_internal.h"
 #include "platform/win32_internal.h"
@@ -165,36 +163,4 @@ void tty_platform_write_raw(const u8 *bytes, isize len) {
     DWORD written = 0;
     // One attempt: this runs while the process is dying.
     WriteFile(console_out(), bytes, (DWORD)len, &written, NULL);
-}
-
-// --- Dying with the terminal put back ----------------------------------------
-
-// A crash: an access violation, a divide by zero, a stack overflow.
-static LONG WINAPI on_unhandled_exception(EXCEPTION_POINTERS *info) {
-    (void)info;
-    tty_emergency_restore();
-    return EXCEPTION_CONTINUE_SEARCH; // then die in the usual way
-}
-
-// The console window closing, the user logging off, Ctrl-Break. Windows
-// calls this on a thread of its own.
-static BOOL WINAPI on_console_event(DWORD event) {
-    (void)event;
-    tty_emergency_restore();
-    return FALSE; // let the default handling end the process
-}
-
-// abort(), which is how a failed assertion ends.
-static void on_abort(int signal_number) {
-    (void)signal_number;
-    tty_emergency_restore();
-}
-
-void tty_platform_install_handlers(void) {
-    SetUnhandledExceptionFilter(on_unhandled_exception);
-    SetConsoleCtrlHandler(on_console_event, TRUE);
-    signal(SIGABRT, on_abort);
-    // No "abort() has been called" dialog box, and no error-reporting
-    // pop-up: this is a terminal program.
-    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 }

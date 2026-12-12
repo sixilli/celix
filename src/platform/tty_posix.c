@@ -96,32 +96,6 @@ void tty_platform_write_raw(const u8 *bytes, isize len) {
     (void)ignored;
 }
 
-// --- Dying with the terminal put back ----------------------------------------
-
-// Crashes, abort() (a failed assertion), and the signals that end a
-// process from outside. The handler is removed as it runs (SA_RESETHAND),
-// so raising the signal again gives it its usual effect.
-static void on_fatal_signal(int signal_number) {
-    tty_emergency_restore();
-    // Nothing can be done in a signal handler if this fails.
-    int failed = raise(signal_number);
-    (void)failed;
-}
-
-void tty_platform_install_handlers(void) {
-    static const int SIGNALS[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT,
-                                  SIGTERM, SIGHUP, SIGQUIT, SIGINT};
-    usize i;
-    for (i = 0; i < ARRAY_COUNT(SIGNALS); i++) {
-        struct sigaction action;
-        memset(&action, 0, sizeof action);
-        action.sa_handler = on_fatal_signal;
-        sigemptyset(&action.sa_mask);
-        action.sa_flags = (int)SA_RESETHAND;
-        (void)sigaction(SIGNALS[i], &action, NULL); // best effort
-    }
-}
-
 Status tty_size(TtySize *out) {
     struct winsize ws;
     *out = (TtySize){0};

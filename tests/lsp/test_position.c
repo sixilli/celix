@@ -69,6 +69,16 @@ void test_position(void) {
     CHECK(offset(r, LSP_ENCODING_UTF16, 2, 1) == 8);
     CHECK(offset(r, LSP_ENCODING_UTF8, 2, 2) == 8 && offset(r, LSP_ENCODING_UTF8, 1, 1) == 4);
 
+    // One walk to many places finds each as one look would, back along a line too.
+    {
+        LspPositionWalk walk = lsp_position_walk(r, LSP_ENCODING_UTF16);
+        CHECK(lsp_position_walk_to(&walk, (LspPosition){0, 2}) == 2);
+        CHECK(lsp_position_walk_to(&walk, (LspPosition){2, 3}) == 13);
+        CHECK(lsp_position_walk_to(&walk, (LspPosition){2, 1}) == 8);
+        CHECK(lsp_position_walk_to(&walk, (LspPosition){2, 2}) == 12);
+        CHECK(lsp_position_walk_to(&walk, (LspPosition){3, 1}) == 16);
+    }
+
     // Along a string of its own: an emoji is four bytes and two units.
     {
         Str label = S("f(\xF0\x9F\x98\x80, b)");

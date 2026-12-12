@@ -60,10 +60,30 @@ static void test_global_search_results(void) {
     if (!fixture_attach_loop(&f, NULL, NULL)) return;
     editor_resize(&f.ed, 70, 14);
 
+    // Where the probe of tools found no ripgrep: a popup in the middle says
+    // so, and where to get it, until a key puts it away.
+    f.ed.health_probed = true;
+    CHECK(global_search_start(&f.ed, S("needle"), S("."), NULL) == CX_OK);
+    CHECK(f.ed.mode == MODE_NORMAL && f.ed.popup.shown && f.ed.popup.centred);
+    {
+        Grid g;
+        ViewCursor cursor = {0, 0, false};
+        char row[512];
+        bool named = false, linked = false;
+        i32 y;
+        CHECK(draw(&f, &g, &cursor));
+        for (y = 0; y < g.height; y++) {
+            named = named || (row_text(&g, y, row) && strstr(row, "ripgrep (rg"));
+            linked = linked || (row_text(&g, y, row) && strstr(row, "github.com/BurntSushi"));
+        }
+        CHECK(named && linked);
+    }
+    press(&f, "esc");
+    CHECK(!f.ed.popup.shown);
+    f.ed.health_probed = false;
+
     if (os_find_program(&f.check, S("rg" CX_EXE_SUFFIX), &rg) != CX_OK) {
         fprintf(stderr, "  (ripgrep is not installed: global search results not tested)\n");
-        CHECK(global_search_start(&f.ed, S("needle"), S("."), NULL) == CX_OK);
-        CHECK(f.ed.mode == MODE_NORMAL && message_text(&f, "ripgrep"));
         fixture_end(&f);
         return;
     }
@@ -133,7 +153,7 @@ static void test_global_search_results(void) {
     CHECK(global_search_start(&f.ed, S("needle"), S(ROOT), NULL) == CX_OK);
     press(&f, "esc");
     CHECK(f.ed.mode == MODE_NORMAL && f.ed.global_search.process == NULL);
-    press(&f, "space b");
+    press(&f, "space b b");
     CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 1);
     CHECK(loop_run(f.loop) == CX_OK);
     CHECK(f.ed.picker.count == 1 && process_live_count(f.loop) == 0);
@@ -270,7 +290,7 @@ static void test_global_search_arguments(void) {
     press(&f, "esc");
 
     // From the key for here: in the directory the editor is in, as a pattern.
-    press(&f, "space .");
+    press(&f, "space s d");
     type(&f, "needle");
     press(&f, "enter");
     CHECK(loop_run(f.loop) == CX_OK && f.ed.mode == MODE_PICKER);

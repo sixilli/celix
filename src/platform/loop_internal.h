@@ -18,14 +18,16 @@ struct Loop {
     Pool timers;
     Pool jobs;
     Pool processes;
+    Pool watches;
     // Guards the one thing worker threads read: whether a job has been
     // told to stop, which every job has once the loop is closing.
     Mutex job_lock;
     bool closing;
 };
 
-// Each sets up its pool in a new loop (job.c, process.c).
+// Each sets up its pool in a new loop (job.c, process.c, file_watch.c).
 void job_pool_init(Loop *l, Arena *perm);
 void process_pool_init(Loop *l, Arena *perm);
+void file_watch_pool_init(Loop *l, Arena *perm);
 
 #endif

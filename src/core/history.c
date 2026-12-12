@@ -117,7 +117,7 @@ Status history_changes_to(const History *h, isize target, Arena *a, ChangeSet *o
 
     // Up to the ancestor, undoing each revision on the way.
     for (r = h->current; r != ancestor; r = h->items[r].parent) {
-        TRY(changeset_compose(a, &acc, &h->items[r].inverse, &next));
+        TRY(changeset_compose(a, a, &acc, &h->items[r].inverse, &next));
         acc = next;
         selection = &h->items[r].before;
     }
@@ -128,7 +128,7 @@ Status history_changes_to(const History *h, isize target, Arena *a, ChangeSet *o
     if (depth > 0 && !down) return CX_ERR_OOM;
     for (r = target, i = depth - 1; i >= 0; r = h->items[r].parent, i--) down[i] = r;
     for (i = 0; i < depth; i++) {
-        TRY(changeset_compose(a, &acc, &h->items[down[i]].forward, &next));
+        TRY(changeset_compose(a, a, &acc, &h->items[down[i]].forward, &next));
         acc = next;
         selection = &h->items[down[i]].after;
     }

@@ -7,6 +7,10 @@
 # from the repository and commit given here. The commit is exact on
 # purpose: a grammar is code that the editor runs.
 #
+# The highlight queries celix comes with are nvim-treesitter's, and each is
+# written for one commit of its grammar: the one given here. A grammar moved
+# to another commit may want its query changed to match.
+#
 #   [name]
 #   file-types = ["ext", ...]     file name extensions, without the dot; the
 #                                 case of letters does not matter (FOO.C is
@@ -30,13 +34,23 @@
 #   source = "https://..."        a git repository holding the grammar
 #   rev = "<commit>"              the commit of it to build
 #   path = "dir"                  where in the repository the grammar is,
-#                                 if not at its top
-#   inherits = "other"            its queries are added to that language's
-#                                 (C++'s to C's)
+#                                 if not at its top. With no `source`, a full
+#                                 path to a grammar on this machine, which is
+#                                 built where it is
+#   queries = { source = "https://...", rev = "<commit>", path = "queries" }
+#                                 where the queries are kept if not in the
+#                                 grammar's repository; `path` is the directory
+#                                 of the "*.scm" files in it, "queries" if
+#                                 not said
 #   language-server = ["prog", "arg", ...]
 #                                 the language server to start for its files,
 #                                 if it is installed: a program on PATH, or
 #                                 a full path, and its arguments
+#   language-servers = [["prog", ...], ["other", ...]]
+#                                 several (up to 4) instead of one: each file
+#                                 is open in all of them, and a question goes
+#                                 to the first that can answer it. Languages
+#                                 naming the same command share one run of it
 #   [name.config]                 settings for the language server, as a table
 #                                 (nested tables and lists are fine; dates and
 #                                 times are not). They are sent as its
@@ -54,6 +68,10 @@
 #   block-comment-tokens = { start = "/*", end = "*/" }
 #                                 what starts and ends a comment that is
 #                                 closed
+#
+# A language with no `source` and no `path` is got from nvim-treesitter's list
+# of grammars when it is named (`celix --grammar install <name>`): the grammar
+# and the queries both, at the commit that list pins.
 #
 # A file of the same name in your own runtime directory is read after this
 # one: it can add languages, and change these by naming them again.
@@ -73,8 +91,8 @@ file-types = ["c", "h"]
 comment-token = "//"
 block-comment-tokens = { start = "/*", end = "*/" }
 language-server = ["clangd"]
-source = "https://github.com/tree-sitter/tree-sitter-c"
-rev = "b780e47fc780ddc8da13afa35a3f4ed5c157823d" # v0.24.2
+source = "https://github.com/tree-sitter-grammars/tree-sitter-c"
+rev = "f3202ac4f1041e0b0a2b908147d5dd0e951da7b1" # v0.24.3
 
 [cpp]
 file-types = ["cc", "cpp", "cxx", "hh", "hpp", "hxx"]
@@ -82,8 +100,7 @@ comment-token = "//"
 block-comment-tokens = { start = "/*", end = "*/" }
 language-server = ["clangd"]
 source = "https://github.com/tree-sitter/tree-sitter-cpp"
-rev = "f41e1a044c8a84ea9fa8577fdd2eab92ec96de02" # v0.23.4
-inherits = "c"
+rev = "c009222808634c1014f82438d4883753516a2c24"
 
 [css]
 file-types = ["css"]
@@ -99,8 +116,8 @@ indent = { tab-width = 4, unit = "\t" }
 comment-token = "//"
 block-comment-tokens = { start = "/*", end = "*/" }
 language-server = ["gopls"]
-source = "https://github.com/tree-sitter/tree-sitter-go"
-rev = "1547678a9da59885853f5f5cc8a99cc203fa2e2c" # v0.25.0
+source = "https://github.com/stefanvanburen/tree-sitter-go"
+rev = "8a58344a705a0a2bc6cbfe8a47889505c7e989d5"
 
 [html]
 file-types = ["html", "htm"]
@@ -108,7 +125,7 @@ indent = { tab-width = 2, unit = "  " }
 block-comment-tokens = { start = "<!--", end = "-->" }
 language-server = ["vscode-html-language-server", "--stdio"]
 source = "https://github.com/tree-sitter/tree-sitter-html"
-rev = "5a5ca8551a179998360b4a4ca2c0f366a35acc03" # v0.23.2
+rev = "73a3947324f6efddf9e17c0ea58d454843590cc0"
 
 [java]
 file-types = ["java"]
@@ -117,7 +134,7 @@ comment-token = "//"
 block-comment-tokens = { start = "/*", end = "*/" }
 language-server = ["jdtls"]
 source = "https://github.com/tree-sitter/tree-sitter-java"
-rev = "94703d5a6bed02b98e438d7cad1136c01a60ba2c" # v0.23.5
+rev = "e10607b45ff745f5f876bfa3e94fbcc6b44bdc11"
 
 [javascript]
 file-types = ["js", "mjs", "cjs", "jsx"]
@@ -127,7 +144,7 @@ comment-token = "//"
 block-comment-tokens = { start = "/*", end = "*/" }
 language-server = ["typescript-language-server", "--stdio"]
 source = "https://github.com/tree-sitter/tree-sitter-javascript"
-rev = "44c892e0be055ac465d5eeddae6d3e194424e7de" # v0.25.0
+rev = "58404d8cf191d69f2674a8fd507bd5776f46cb11"
 
 [json]
 file-types = ["json"]
@@ -135,7 +152,7 @@ file-names = [".babelrc", ".eslintrc", ".prettierrc", ".swcrc"]
 indent = { tab-width = 2, unit = "  " }
 language-server = ["vscode-json-language-server", "--stdio"]
 source = "https://github.com/tree-sitter/tree-sitter-json"
-rev = "ee35a6ebefcef0c5c416c0d1ccec7370cfca5a24" # v0.24.8
+rev = "254c42a6476413b776221e03982ac8ae159eeb72"
 
 [lua]
 file-types = ["lua"]
@@ -147,6 +164,22 @@ block-comment-tokens = { start = "--[[", end = "]]" }
 language-server = ["lua-language-server"]
 source = "https://github.com/tree-sitter-grammars/tree-sitter-lua"
 rev = "10fe0054734eec83049514ea2e718b2a56acd0c9" # v0.5.0
+
+[markdown]
+file-types = ["md", "markdown", "mkd", "mdown"]
+indent = { tab-width = 2, unit = "  " }
+block-comment-tokens = { start = "<!--", end = "-->" }
+language-server = ["marksman", "server"]
+source = "https://github.com/tree-sitter-grammars/tree-sitter-markdown"
+rev = "41ff24a6c775492c543b09228aeb98d1cd2b3a0f"
+path = "tree-sitter-markdown"
+
+# What is inside a line of Markdown (emphasis, links, code spans): no file is
+# in it by itself; the markdown grammar's text is parsed with it.
+[markdown_inline]
+source = "https://github.com/tree-sitter-grammars/tree-sitter-markdown"
+rev = "41ff24a6c775492c543b09228aeb98d1cd2b3a0f"
+path = "tree-sitter-markdown-inline"
 
 [python]
 file-types = ["py", "pyi"]
@@ -164,6 +197,7 @@ shebangs = ["rust-script"]
 indent = { tab-width = 4, unit = "    " }
 comment-token = "//"
 block-comment-tokens = { start = "/*", end = "*/" }
+auto-pairs = ["()", "[]", "{}", "\"\""]
 language-server = ["rust-analyzer"]
 source = "https://github.com/tree-sitter/tree-sitter-rust"
 rev = "77a3747266f4d621d0757825e6b11edcbf991ca5" # v0.24.2
@@ -184,9 +218,8 @@ comment-token = "//"
 block-comment-tokens = { start = "/*", end = "*/" }
 language-server = ["typescript-language-server", "--stdio"]
 source = "https://github.com/tree-sitter/tree-sitter-typescript"
-rev = "f975a621f4e7f532fe322e13c4f79495e0a7b2e7" # v0.23.2
+rev = "75b3874edb2dc714fb1fd77a32013d0f8699989f"
 path = "typescript"
-inherits = "javascript"
 
 [tsx]
 file-types = ["tsx"]
@@ -194,9 +227,8 @@ comment-token = "//"
 block-comment-tokens = { start = "/*", end = "*/" }
 language-server = ["typescript-language-server", "--stdio"]
 source = "https://github.com/tree-sitter/tree-sitter-typescript"
-rev = "f975a621f4e7f532fe322e13c4f79495e0a7b2e7" # v0.23.2
+rev = "75b3874edb2dc714fb1fd77a32013d0f8699989f"
 path = "tsx"
-inherits = "javascript"
 
 [zig]
 file-types = ["zig"]
@@ -204,4 +236,4 @@ indent = { tab-width = 4, unit = "    " }
 comment-token = "//"
 language-server = ["zls"]
 source = "https://github.com/tree-sitter-grammars/tree-sitter-zig"
-rev = "b670c8df85a1568f498aa5c8cae42f51a90473c0" # v1.1.2
+rev = "6479aa13f32f701c383083d8b28360ebd682fb7d"

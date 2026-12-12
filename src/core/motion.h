@@ -10,6 +10,7 @@
 
 #include "base/base.h"
 #include "core/rope.h"
+#include "core/text.h"
 
 // --- Characters ------------------------------------------------------------
 
@@ -25,8 +26,8 @@ isize motion_left(Rope r, isize pos, isize count);
 // of vertical moves, so that passing through a short line does not lose it.
 // Pass a negative value to start a run: it is set from `pos`. Any other
 // kind of movement should reset it to negative.
-isize motion_down(Rope r, isize pos, isize count, i32 tab_width, isize *goal_column);
-isize motion_up(Rope r, isize pos, isize count, i32 tab_width, isize *goal_column);
+isize motion_down(Rope r, isize pos, isize count, TextColumns cols, isize *goal_column);
+isize motion_up(Rope r, isize pos, isize count, TextColumns cols, isize *goal_column);
 
 // --- Words ---------------------------------------------------------------------
 //
@@ -55,6 +56,22 @@ isize motion_prev_word_start(Rope r, isize pos, bool big);
 // End of the word `pos` is in (the position just past its last character),
 // or of the next word if `pos` is already at an end or between words.
 isize motion_next_word_end(Rope r, isize pos, bool big);
+
+// --- Sub-words ------------------------------------------------------------------
+//
+// The parts of a name: a run of capitals, a capital with the small letters
+// after it, a run of small letters, of digits or of punctuation. Underscores
+// and blanks lie between parts. HTTPServer_v2 is HTTP, Server, v and 2. Line
+// breaks are met as they are for words.
+
+// Start of the next part after `pos`.
+isize motion_next_subword_start(Rope r, isize pos);
+// Start of the part `pos` is in, or of the previous part if `pos` is
+// already at a start or between parts.
+isize motion_prev_subword_start(Rope r, isize pos);
+// End of the part `pos` is in, or of the next part if `pos` is already at an
+// end or between parts.
+isize motion_next_subword_end(Rope r, isize pos);
 
 // The starts of the words that begin in [from, to), in order, as the motions
 // above see words: a cluster that is not blank or a line break and is of

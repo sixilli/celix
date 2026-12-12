@@ -1,7 +1,9 @@
 // Diagnostics: what is said to be wrong with a document, and where.
 //
 // A language server sends the whole list for a document at once, and each
-// list replaces the one before. In between, the text is edited, and each
+// list replaces the one before from that server; the lists of the servers a
+// document is open in are kept apart, and are one list to everything that
+// draws, counts or goes through them. In between, the text is edited, and each
 // diagnostic is carried along with the text it is about (diagnostics_map),
 // so that it stays on the right words until the server sends a new list.
 //
@@ -12,6 +14,7 @@
 
 #include "base/base.h"
 #include "core/changeset.h"
+#include "lsp/client.h"
 #include "mem/arena.h"
 
 typedef enum DiagnosticSeverity {
@@ -43,22 +46,41 @@ typedef struct Diagnostic {
     Str code;
     bool code_number;
     Str data;
+    // Other places the server says it is about, with a note on each, as the
+    // client reads them (at most LSP_RELATED_MAX); in the list's arena.
+    const LspRelated *related;
+    isize related_count;
+    i32 owner; // whose list it is in (diagnostics_set)
 } Diagnostic;
 
 typedef struct Diagnostics {
-    Arena arena; // the items and their text; reserved when first needed
+    // The items and their text, in `arenas[current]`; the other is where the
+    // next list is made. Each is reserved when first needed.
+    Arena arenas[2];
+    i32 current;
     Diagnostic *items;
     isize count;
+    // Grows whenever the list is replaced or emptied, though not as the
+    // items are carried through an edit: for whoever keeps what it worked
+    // out of the list.
+    u64 generation;
     isize by_severity[DIAGNOSTIC_SEVERITY_COUNT];
     isize longest; // the most bytes any item covers, at least 1 if there are any
 } Diagnostics;
 
-// Replaces the list with a copy of `items`, which need not be in order,
-// for a text `text_len` bytes long: places past its end are moved to it,
-// and an end before its start is moved to the start.
-MUST_CHECK Status diagnostics_set(Diagnostics *d, const Diagnostic *items, isize count,
-                                  isize text_len);
-// Empties the list. Keeps the memory for the next.
+// Replaces the items of `owner` (a number the caller gives each source of
+// them) with a copy of `items`, which need not be in order and are given that
+// owner, for a text `text_len` bytes long: places past its end are moved to
+// it, and an end before its start is moved to the start. The items of other
+// owners are kept. With no items it cannot fail. On failure (out of memory)
+// the items of `owner` are gone and the others kept.
+MUST_CHECK Status diagnostics_set(Diagnostics *d, i32 owner, const Diagnostic *items,
+                                  isize count, isize text_len);
+// What a severity is called in a list of diagnostics: "error", "warning",
+// "info", "hint".
+const char *diagnostics_severity_name(DiagnosticSeverity severity);
+
+// Empties the list, of every owner. Keeps the memory for the next.
 void diagnostics_clear(Diagnostics *d);
 void diagnostics_destroy(Diagnostics *d);
 

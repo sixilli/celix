@@ -3,6 +3,7 @@
 #include "syntax/syntax.h"
 
 #include "core/str.h"
+#include "core/text.h"
 #include "platform/job.h"
 #include "syntax/scope.h"
 
@@ -19,6 +20,47 @@ typedef struct Ctx {
 // Far more than is ever needed, so that a slow machine or a sanitizer's
 // overhead does not turn into a failure.
 #define BUDGET_MS 120000
+
+// A runtime directory ahead of the real one, whose injection query puts C
+// in the strings of some calls: c("..."); joined("...", "..."), whose
+// strings are one text; C("...") and rust("..."), which name the language
+// themselves; and moved("..."), whose pattern says what celix does not do.
+#define LAYER_RUNTIME "celix_test_layers"
+static const char *const LAYER_FILES[] = {
+    LAYER_RUNTIME "/",
+    LAYER_RUNTIME "/queries/",
+    LAYER_RUNTIME "/queries/c/",
+    LAYER_RUNTIME "/queries/c/injections.scm="
+                  "((call_expression function: (identifier) @_f\n"
+                  "   arguments: (argument_list (string_literal (string_content) @injection.content)))\n"
+                  " (#eq? @_f \"c\") (#set! injection.language \"c\"))\n"
+                  "((call_expression function: (identifier) @_f\n"
+                  "   arguments: (argument_list (string_literal (string_content) @injection.content)))\n"
+                  " (#eq? @_f \"joined\") (#set! injection.language \"c\") (#set! injection.combined))\n"
+                  "((call_expression function: (identifier) @injection.language\n"
+                  "   arguments: (argument_list (string_literal (string_content) @injection.content)))\n"
+                  " (#any-of? @injection.language \"C\" \"rust\"))\n"
+                  "((call_expression function: (identifier) @_f\n"
+                  "   arguments: (argument_list (string_literal (string_content) @injection.content)))\n"
+                  " (#eq? @_f \"moved\") (#set! injection.language \"c\")\n"
+                  " (#offset! @injection.content 0 1 0 0))\n",
+    // An indent query: blocks go a level deeper, and a brace-less if's
+    // statement; a call's arguments line up after "("; a comment is left to
+    // the line before; a #define starts at column 0. The pattern for
+    // initialisers sets what celix does not do, and is turned off.
+    LAYER_RUNTIME "/queries/c/indents.scm="
+                  "(compound_statement) @indent.begin\n"
+                  "(compound_statement \"}\" @indent.end)\n"
+                  "\"}\" @indent.branch\n"
+                  "(expression_statement (_) @indent.begin \";\" @indent.end)\n"
+                  "((if_statement consequence: (_) @_c) @indent.begin\n"
+                  " (#not-kind-eq? @_c \"compound_statement\"))\n"
+                  "((argument_list) @indent.align (#set! indent.open_delimiter \"(\")\n"
+                  " (#set! indent.close_delimiter \")\"))\n"
+                  "((initializer_list) @indent.begin (#set! indent.avoid_last_matching_next 1))\n"
+                  "(comment) @indent.auto\n"
+                  "\"#define\" @indent.zero\n",
+};
 
 // The scopes of the whole of `text`, in ctx->scratch. NULL on failure.
 static u8 *scopes_of(Ctx *ctx, Syntax *s, Rope text) {
@@ -75,16 +117,16 @@ static void test_syntax_highlights(Ctx *ctx) {
     CHECK(word_is(scopes, SOURCE, "<stdio.h>", SCOPE_STRING));
     CHECK(word_is(scopes, SOURCE, "// a remark", SCOPE_COMMENT));
     CHECK(word_is(scopes, SOURCE, "static", SCOPE_KEYWORD));
-    CHECK(word_is(scopes, SOURCE, "int", SCOPE_TYPE));
+    CHECK(word_is(scopes, SOURCE, "int", SCOPE_TYPE_BUILTIN));
     CHECK(word_is(scopes, SOURCE, "Thing", SCOPE_TYPE));
     CHECK(word_is(scopes, SOURCE, "\"celix\"", SCOPE_STRING));
     CHECK(word_is(scopes, SOURCE, "42", SCOPE_NUMBER));
-    CHECK(word_is(scopes, SOURCE, "'x'", SCOPE_NUMBER)); // as the C query has it
+    CHECK(word_is(scopes, SOURCE, "'x'", SCOPE_STRING)); // "character", as the C query has it
     CHECK(word_is(scopes, SOURCE, "->", SCOPE_OPERATOR));
     CHECK(word_is(scopes, SOURCE, "size", SCOPE_PROPERTY));
     CHECK(word_is(scopes, SOURCE, "done", SCOPE_LABEL));
     CHECK(word_is(scopes, SOURCE, " ", SCOPE_NONE));
-    CHECK(word_is(scopes, SOURCE, "{", SCOPE_NONE));
+    CHECK(word_is(scopes, SOURCE, "{", SCOPE_PUNCTUATION));
     // Every identifier is a variable by the query's first pattern; later
     // patterns for the same node win over it.
     CHECK(word_is(scopes, SOURCE, "name", SCOPE_VARIABLE));
@@ -92,7 +134,7 @@ static void test_syntax_highlights(Ctx *ctx) {
     CHECK(word_is(scopes, SOURCE, "printf", SCOPE_FUNCTION));
     // And the one with a condition: all capitals is a constant.
     CHECK(word_is(scopes, SOURCE, "LIMIT", SCOPE_CONSTANT));
-    CHECK(word_is(scopes, SOURCE, "count", SCOPE_VARIABLE));
+    CHECK(word_is(scopes, SOURCE, "count", SCOPE_VARIABLE_PARAMETER));
 
     // Part of the text gives the same answer as that part of the whole,
     // wherever it is cut: through a token, at the ends, nothing at all.
@@ -166,7 +208,7 @@ static void test_syntax_broken_source(Ctx *ctx) {
     syntax_init(&s, ctx->c);
     scopes = scopes_of(ctx, &s, text);
     CHECK(scopes != NULL);
-    CHECK(word_is(scopes, SOURCE, "int", SCOPE_TYPE));
+    CHECK(word_is(scopes, SOURCE, "int", SCOPE_TYPE_BUILTIN));
     CHECK(word_is(scopes, SOURCE, "return", SCOPE_KEYWORD));
     syntax_destroy(&s);
     rope_release(&text);
@@ -177,6 +219,42 @@ static void test_syntax_broken_source(Ctx *ctx) {
     scopes = scopes_of(ctx, &s, text);
     CHECK(scopes == NULL && syntax_is_current(&s));
     syntax_destroy(&s);
+    arena_reset(&ctx->scratch);
+}
+
+// Pairs from the tree: a string's bracket is no partner of one in code, an
+// operator is no bracket, a comment's own brackets pair with each other; and
+// without a tree, every bracket is counted.
+static void test_syntax_pairs(Ctx *ctx) {
+    static const char SOURCE[] = "void f(void) { g(a, \")\", b < 2, /* (c) */ d); }\n";
+    isize call = (isize)(strstr(SOURCE, "g(") - SOURCE) + 1;
+    isize end = (isize)(strstr(SOURCE, "d);") - SOURCE) + 1;
+    isize less = (isize)(strstr(SOURCE, "<") - SOURCE);
+    isize c = (isize)(strstr(SOURCE, "c)") - SOURCE);
+    isize quoted = (isize)(strstr(SOURCE, ")\"") - SOURCE);
+    isize a = 0, b = 0;
+    Syntax s, plain;
+    Rope text;
+
+    CHECK(rope_from_str(&ctx->pool, str_from_cstr(SOURCE), &text) == CX_OK);
+    syntax_init(&s, ctx->c);
+    syntax_init(&plain, NULL);
+    CHECK(scopes_of(ctx, &s, text) != NULL);
+
+    CHECK(syntax_pair(&s, text, less + 2, less + 3, 0, 0, &a, &b) && a == call && b == end);
+    CHECK(syntax_pair(&s, text, less, less, '(', ')', &a, &b) && a == call && b == end);
+    CHECK(syntax_matching_bracket(&s, text, call, 0, text.len, &a) && a == end);
+    CHECK(syntax_matching_bracket(&s, text, end, 0, text.len, &a) && a == call);
+    CHECK(!syntax_matching_bracket(&s, text, less, 0, text.len, &a) && a == less);
+    CHECK(!syntax_matching_bracket(&s, text, quoted, 0, text.len, &a) && a == quoted);
+    CHECK(syntax_pair(&s, text, c, c + 1, 0, 0, &a, &b) && a == c - 1 && b == c + 1);
+    CHECK(!syntax_pair(&s, text, 0, 1, '[', ']', &a, &b) && a == 0 && b == 0);
+
+    CHECK(syntax_matching_bracket(&plain, text, call, 0, text.len, &a) && a == quoted);
+
+    syntax_destroy(&plain);
+    syntax_destroy(&s);
+    rope_release(&text);
     arena_reset(&ctx->scratch);
 }
 
@@ -475,7 +553,7 @@ static void test_syntax_background(Ctx *ctx) {
                                     &err) == CX_OK);
                 CHECK(syntax_is_parsing(&s) && s.tree != NULL && !s.gave_up);
                 CHECK(syntax_highlight(&s, &ctx->scratch, text, 0, 30, &scopes) == CX_OK &&
-                      scopes != NULL && scopes[0] == SCOPE_TYPE);
+                      scopes != NULL && scopes[0] == SCOPE_TYPE_BUILTIN);
             }
             CHECK(loop_run(loop) == CX_OK && wakes == 1 && s.tree != NULL);
             CHECK(!syntax_is_current(&s)); // the second edit is still to be parsed
@@ -490,8 +568,15 @@ static void test_syntax_background(Ctx *ctx) {
     arena_destroy(&loop_arena);
 }
 
-// The same range asked for twice runs the query once; an edit, or another
-// range, runs it again.
+// Every capture stands for 7.
+static u8 scope_seven(const void *ctx, Str capture) {
+    (void)ctx;
+    (void)capture;
+    return 7;
+}
+
+// The same range asked for twice runs the query once; an edit, another
+// range, or new meanings for the captures, runs it again.
 static void test_syntax_highlight_cache(Ctx *ctx) {
     Syntax s;
     Rope text;
@@ -511,7 +596,253 @@ static void test_syntax_highlight_cache(Ctx *ctx) {
     syntax_edit(&s, text, &cs);
     first = scopes_of(ctx, &s, text);
     CHECK(first != NULL && s.highlight_runs == 3);
+    // New meanings for the captures: worked out for the language loaded,
+    // and not taken from what was kept.
+    languages_set_scopes(&ctx->languages, scope_seven, NULL);
+    CHECK(syntax_highlight(&s, &ctx->scratch, text, 0, text.len, &again) == CX_OK && again &&
+          s.highlight_runs == 4 && again[0] == 7 && again[3] == 0); // "int", then a space
+    languages_set_scopes(&ctx->languages, NULL, NULL);
+    CHECK(syntax_highlight(&s, &ctx->scratch, text, 0, text.len, &again) == CX_OK && again &&
+          s.highlight_runs == 5 && again[0] == SCOPE_TYPE_BUILTIN);
 
+    syntax_destroy(&s);
+    rope_release(&text);
+    arena_reset(&ctx->scratch);
+}
+
+// Where lines start by the indent query of LAYER_FILES: lines that are there,
+// an empty line after one, and a line broken in the middle. Not with a tree
+// that is behind the text.
+static void test_syntax_indent(Ctx *ctx) {
+    static const char SOURCE[] = "void f(int a) {\n"
+                                 "    g(a,\n"
+                                 "      b);\n"
+                                 "    if (a)\n"
+                                 "        h();\n"
+                                 "    int t[] = {\n"
+                                 "    1};\n"
+                                 "    /* note\n"
+                                 "       more */\n"
+                                 "    #define Y 2\n"
+                                 "}\n";
+    // `line` holds the place: the line that starts there, or with `empty`
+    // an empty line put after the line that holds it. With `split`, the
+    // line is broken just before `line`.
+    static const struct {
+        const char *line;
+        bool empty;
+        bool split;
+        i32 column;
+    } CASES[] = {
+        {"g(a", false, false, 4},          {"b);", false, false, 6},
+        {"h();", false, false, 8},         {"1};", false, false, 4},
+        {"more", false, false, SYNTAX_INDENT_NONE},
+        {"#define", false, false, 0},      {"}\n", false, false, 0},
+        {"{\n", true, false, 4},           {"a,", true, false, 6},
+        {"h();", true, false, 4},          {"}\n", true, false, 0},
+        {"a,", false, true, 8},
+    };
+    Syntax s;
+    Rope text;
+    Err err = {0};
+    ChangeSet cs;
+    SyntaxIndent got = {0};
+    usize i;
+
+    CHECK(rope_from_str(&ctx->pool, str_from_cstr(SOURCE), &text) == CX_OK);
+    syntax_init(&s, ctx->c);
+    CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, BUDGET_MS, NULL, &err) == CX_OK);
+    CHECK(ctx->c->indents != NULL);
+    for (i = 0; i < ARRAY_COUNT(CASES); i++) {
+        isize at = (isize)(strstr(SOURCE, CASES[i].line) - SOURCE), split = at, content = at;
+        if (CASES[i].empty) {
+            split = text_line_end(text, at);
+            content = -1;
+        } else if (!CASES[i].split) {
+            split = text_line_start(text, at);
+        }
+        CHECK(syntax_indent(&s, &ctx->scratch, text, split, content, 4, (TextColumns){8, false}, &got) == CX_OK);
+        if (got.column != CASES[i].column) {
+            fprintf(stderr, "  indent case %d (\"%s\"): column %d\n", (int)i, CASES[i].line,
+                    (int)got.column);
+        }
+        CHECK(got.column == CASES[i].column);
+    }
+    // An aligned line moves with the line its "(" is on.
+    i = (usize)(strstr(SOURCE, "b);") - SOURCE);
+    CHECK(syntax_indent(&s, &ctx->scratch, text, text_line_start(text, (isize)i), (isize)i, 4,
+                        (TextColumns){8, false}, &got) == CX_OK);
+    CHECK(got.anchor == strstr(SOURCE, "(a,") - SOURCE);
+    CHECK(changeset_identity(&ctx->scratch, text.len, &cs) == CX_OK);
+    syntax_edit(&s, text, &cs);
+    CHECK(syntax_indent(&s, &ctx->scratch, text, 0, -1, 4, (TextColumns){8, false}, &got) == CX_OK &&
+          got.column == SYNTAX_INDENT_NONE);
+
+    syntax_destroy(&s);
+    rope_release(&text);
+    arena_reset(&ctx->scratch);
+}
+
+// Text in another language is coloured by its own grammar, over the
+// colours of the text around it, and is kept so through edits.
+static void test_syntax_layers(Ctx *ctx) {
+    static const char SOURCE[] = "void f(void) {\n"
+                                 "    c(\"int a = 1;\");\n"
+                                 "    joined(\"T \", \"y;\");\n"
+                                 "    C(\"int e;\");\n"
+                                 "    rust(\"int b;\");\n"
+                                 "    moved(\"int g;\");\n"
+                                 "}\n";
+    Syntax s;
+    Rope text, next;
+    TextEdit edits[2] = {{0, 0, S_INIT("int z;\n")}, {0, 0, S_INIT("2")}};
+    u8 *scopes;
+    int e;
+
+#define AT(word) (strstr(SOURCE, word) - SOURCE)
+    CHECK(rope_from_str(&ctx->pool, str_from_cstr(SOURCE), &text) == CX_OK);
+    syntax_init(&s, ctx->c);
+    scopes = scopes_of(ctx, &s, text);
+    CHECK(scopes != NULL && s.layer_count == 3);
+    if (scopes) {
+        CHECK(scopes[AT("\"int a")] == SCOPE_STRING && scopes[AT("int a")] == SCOPE_TYPE_BUILTIN);
+        CHECK(scopes[AT("1;")] == SCOPE_NUMBER);
+        CHECK(scopes[AT("T ")] == SCOPE_TYPE); // "T y;" is a declaration
+        CHECK(scopes[AT("int e")] == SCOPE_TYPE_BUILTIN);
+        CHECK(scopes[AT("int b")] == SCOPE_STRING); // no grammar for Rust
+        CHECK(scopes[AT("int g")] == SCOPE_STRING);
+    }
+#undef AT
+    // A line before them all, and a change inside one.
+    edits[1].from = edits[1].to = (isize)(strstr(SOURCE, "1;") - SOURCE) + edits[0].text.len;
+    for (e = 0; e < 2; e++) {
+        ChangeSet cs;
+        CHECK(changeset_from_edits(&ctx->scratch, text.len, &edits[e], 1, &cs) == CX_OK);
+        CHECK(changeset_apply(&cs, text, &next) == CX_OK);
+        syntax_edit(&s, text, &cs);
+        rope_release(&text);
+        text = next;
+        CHECK(same_as_fresh(ctx, &s, text) && s.layer_count == 3);
+    }
+    syntax_destroy(&s);
+    rope_release(&text);
+    arena_reset(&ctx->scratch);
+}
+
+// A layer that does not fit the time given goes to the worker, while the
+// text around it, which does, is coloured at once; and with no worker it
+// is left out until the next change.
+static void test_syntax_layers_background(Ctx *ctx) {
+    Arena loop_arena;
+    Loop *loop = NULL;
+    Err err = {0};
+    SyntaxBackground background;
+    RopeBuilder builder;
+    Syntax s;
+    Rope text = {0}, next = {0};
+    TextEdit edit = {0, 0, S_INIT("int z;\n")};
+    ChangeSet cs;
+    Status st;
+    u8 *scopes = NULL;
+    int wakes = 0, i;
+    isize inside = (isize)strlen("void f(void) { c(\"");
+
+    CHECK(arena_init(&loop_arena, MB(4)) == CX_OK);
+    CHECK(loop_create(&loop_arena, &loop, &err) == CX_OK);
+    if (!loop) return;
+    background = (SyntaxBackground){loop, count_wake, &wakes};
+    rope_builder_init(&builder, &ctx->pool);
+    st = rope_builder_append(&builder, S("void f(void) { c(\""));
+    for (i = 0; i < 2000 && st == CX_OK; i++) st = rope_builder_append(&builder, S("int a; "));
+    if (st == CX_OK) st = rope_builder_append(&builder, S("\"); }\n"));
+    CHECK(st == CX_OK && rope_builder_finish(&builder, &text) == CX_OK);
+
+    syntax_init(&s, ctx->c);
+    CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, 0, &background, &err) == CX_OK);
+    CHECK(syntax_is_current(&s) && syntax_is_parsing(&s) && s.layer_count == 1);
+    CHECK(syntax_highlight(&s, &ctx->scratch, text, 0, text.len, &scopes) == CX_OK && scopes &&
+          scopes[inside] == SCOPE_STRING);
+    // Edits made meanwhile reach the layer's tree when it comes.
+    CHECK(changeset_from_edits(&ctx->scratch, text.len, &edit, 1, &cs) == CX_OK);
+    CHECK(changeset_apply(&cs, text, &next) == CX_OK);
+    syntax_edit(&s, text, &cs);
+    rope_release(&text);
+    text = next;
+    inside += edit.text.len;
+    CHECK(loop_run(loop) == CX_OK && wakes == 1 && !syntax_is_parsing(&s));
+    CHECK(s.layer_count == 1 && s.layers[0].tree != NULL);
+    CHECK(same_as_fresh(ctx, &s, text));
+    scopes = scopes_of(ctx, &s, text);
+    CHECK(scopes && scopes[inside] == SCOPE_TYPE_BUILTIN);
+    syntax_destroy(&s);
+
+    syntax_init(&s, ctx->c);
+    CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, 0, NULL, &err) == CX_OK);
+    CHECK(syntax_is_current(&s) && !syntax_is_parsing(&s) && s.layer_count == 0);
+    syntax_destroy(&s);
+
+    rope_release(&text);
+    arena_reset(&ctx->scratch);
+    loop_destroy(loop);
+    arena_destroy(&loop_arena);
+}
+
+static u8 rainbow_theme(const void *ctx, Str name) {
+    Scope scope;
+    (void)ctx;
+    if (str_eq(name, S("rainbow.1"))) return 101;
+    if (str_eq(name, S("rainbow.2"))) return 102;
+    scope = scope_from_name(name);
+    return (u8)scope;
+}
+
+// Brackets by depth: the theme's rainbow.N where it has them, else colours of
+// its own; not inside strings or comments; the range drawn does not matter;
+// and a change of the setting is not answered from the cache.
+static void test_syntax_rainbow(Ctx *ctx) {
+    static const char SOURCE[] = "int f(void) { return ((1)); } // (\n"
+                                 "char *s = \"(\"; int g[2] = {[0] = 1};\n";
+    static const char BROKEN[] = "((( int ) ] { (\n";
+    const char *at = strstr(SOURCE, "((1))");
+    Syntax s;
+    Rope text;
+    u8 *scopes = NULL, *part = NULL;
+    isize paren = at - SOURCE, comment = (isize)(strstr(SOURCE, "// (") - SOURCE) + 3;
+    isize string = (isize)(strstr(SOURCE, "\"(\"") - SOURCE) + 1;
+    isize brace = (isize)(strstr(SOURCE, "{ return") - SOURCE);
+    isize list = (isize)(strstr(SOURCE, "{[0]") - SOURCE);
+
+    CHECK(rope_from_str(&ctx->pool, str_from_cstr(SOURCE), &text) == CX_OK);
+    syntax_init(&s, ctx->c);
+    scopes = scopes_of(ctx, &s, text);
+    CHECK(scopes && scopes[paren] == SCOPE_PUNCTUATION);
+
+    s.rainbow = true;
+    scopes = scopes_of(ctx, &s, text);
+    CHECK(scopes && scopes[(isize)(strstr(SOURCE, "(void") - SOURCE)] == SCOPE_KEYWORD);
+    CHECK(scopes && scopes[brace] == SCOPE_KEYWORD && scopes[paren] == SCOPE_STRING);
+    CHECK(scopes && scopes[paren + 1] == SCOPE_FUNCTION && scopes[paren + 3] == SCOPE_FUNCTION);
+    CHECK(scopes && scopes[paren + 4] == SCOPE_STRING);
+    CHECK(scopes && scopes[comment] == SCOPE_COMMENT && scopes[string] == SCOPE_STRING);
+    CHECK(scopes && scopes[list] == SCOPE_KEYWORD && scopes[list + 1] == SCOPE_STRING);
+    CHECK(syntax_highlight(&s, &ctx->scratch, text, paren + 1, paren + 3, &part) == CX_OK && part &&
+          part[0] == SCOPE_FUNCTION && part[1] == SCOPE_NUMBER);
+
+    languages_set_scopes(&ctx->languages, rainbow_theme, NULL);
+    scopes = scopes_of(ctx, &s, text);
+    CHECK(scopes && scopes[paren] == 102 && scopes[paren + 1] == 101 && scopes[brace] == 101);
+    languages_set_scopes(&ctx->languages, NULL, NULL);
+
+    s.rainbow = false;
+    scopes = scopes_of(ctx, &s, text);
+    CHECK(scopes && scopes[paren] == SCOPE_PUNCTUATION);
+    syntax_destroy(&s);
+    rope_release(&text);
+
+    CHECK(rope_from_str(&ctx->pool, str_from_cstr(BROKEN), &text) == CX_OK);
+    syntax_init(&s, ctx->c);
+    s.rainbow = true;
+    CHECK(scopes_of(ctx, &s, text) != NULL);
     syntax_destroy(&s);
     rope_release(&text);
     arena_reset(&ctx->scratch);
@@ -563,8 +894,10 @@ void test_syntax(void) {
     CHECK(arena_init(&ctx.scratch, MB(256)) == CX_OK);
     CHECK(arena_init(&ctx.nodes, MB(256)) == CX_OK);
     rope_pool_init(&ctx.pool, &ctx.nodes);
+    CHECK(test_make_tree(&ctx.scratch, LAYER_FILES, ARRAY_COUNT(LAYER_FILES)));
     languages_init(&ctx.languages);
     CHECK(test_languages_add(&ctx.languages));
+    CHECK(languages_add_runtime_dir(&ctx.languages, S(LAYER_RUNTIME)) == CX_OK);
     CHECK(languages_add_runtime_dir(&ctx.languages, S(TEST_RUNTIME_DIR)) == CX_OK);
     ctx.c = languages_by_name(&ctx.languages, S("c"));
     CHECK(language_load(&ctx.languages, ctx.c, &ctx.scratch, &err) == CX_OK);
@@ -572,15 +905,21 @@ void test_syntax(void) {
     if (ctx.c->state == LANGUAGE_READY) {
         test_syntax_highlights(&ctx);
         test_syntax_broken_source(&ctx);
+        test_syntax_pairs(&ctx);
+        test_syntax_rainbow(&ctx);
         test_syntax_without_a_grammar(&ctx);
         test_syntax_edits(&ctx);
         test_syntax_highlight_cache(&ctx);
+        test_syntax_layers(&ctx);
+        test_syntax_indent(&ctx);
         test_syntax_budget(&ctx);
         test_syntax_background(&ctx);
+        test_syntax_layers_background(&ctx);
     } else {
         fprintf(stderr, "  the C grammar did not load: %s\n", err.msg);
     }
     CHECK(rope_pool_live_nodes(&ctx.pool) == 0);
+    CHECK(test_remove_tree(&ctx.scratch, LAYER_FILES, ARRAY_COUNT(LAYER_FILES)));
 
     languages_destroy(&ctx.languages);
     rope_pool_destroy(&ctx.pool);

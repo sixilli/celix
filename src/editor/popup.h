@@ -21,6 +21,19 @@
 // are shown and put away apart, so a signature and what is said of a
 // completion item are up together; drawn together, neither covers the other
 // or the menu, and one without room where it goes is not drawn.
+//
+// The text popup may instead be centred on the windows (popup_show_centred):
+// it is then drawn whatever the cursor does, in normal and select mode, and
+// put away by its keys as at the cursor.
+//
+// A dialog, `Editor.dialog`, is a question with answers to choose from: a
+// centred box with the question's text and a row of buttons below it, the
+// answers in the order given and then "Cancel", one of them chosen (the first
+// to begin with) and drawn in `menu_selected`. While it is up it takes every
+// key (`[keys.dialog]`, the dialog_* commands; any other key does nothing), in
+// whatever mode, and it is drawn over everything else; the mouse and pastes
+// are ignored. An answer is a typed command line, run as if typed after ":"
+// when it is chosen; Cancel runs nothing. Either way the dialog goes first.
 #ifndef CELIX_EDITOR_POPUP_H
 #define CELIX_EDITOR_POPUP_H
 
@@ -61,12 +74,46 @@ typedef struct Popup {
     // the last key was handled (popup_settle).
     const Document *doc;
     isize at;
+    bool centred; // drawn in the middle of the windows, not at the cursor
 } Popup;
+
+// The most answers a question offers, Cancel not counted, and the longest
+// label and command line an answer has.
+#define POPUP_ANSWERS_MAX 3
+#define POPUP_LABEL_MAX 40
+#define POPUP_LINE_MAX 512
+
+// An answer to a question, as popup_ask is given it.
+typedef struct PopupAnswer {
+    Str label; // on its button
+    Str line;  // the typed command line it runs, without its ":"
+} PopupAnswer;
+
+typedef struct PopupChoice {
+    char label[POPUP_LABEL_MAX];
+    char line[POPUP_LINE_MAX];
+} PopupChoice;
+
+// The dialog: its text in `box`, which is centred, and its buttons, the last
+// of which is Cancel, with an empty line.
+typedef struct PopupDialog {
+    Popup box;
+    PopupChoice choices[POPUP_ANSWERS_MAX + 1];
+    i32 count;
+    i32 chosen;
+} PopupDialog;
 
 // Shows `text`, which is not empty, in the text popup in place of anything
 // shown there before, scrolled to its start. Any line break in it is taken
 // for one.
 MUST_CHECK Status popup_show(Editor *ed, Str text);
+// The same, centred on the windows.
+MUST_CHECK Status popup_show_centred(Editor *ed, Str text);
+// Asks `question`, which is not empty, in the dialog, in place of any
+// question up before: `answers` are its first `count` buttons (1 to
+// POPUP_ANSWERS_MAX), then Cancel. CX_ERR_OVERFLOW, and nothing asked, if a
+// label or a line is longer than the dialog keeps.
+MUST_CHECK Status popup_ask(Editor *ed, Str question, const PopupAnswer *answers, i32 count);
 // Shows `text`, which is not empty, as the signature of the call whose
 // opening bracket is at `anchor` in the document being edited, in place of
 // the signature shown before. [mark_from, mark_to) of `text` is drawn marked;
@@ -78,24 +125,39 @@ MUST_CHECK Status popup_show_signature(Editor *ed, Str text, isize mark_from, is
 void popup_hide(Editor *ed);
 // Puts the signature away, if it is up.
 void popup_hide_signature(Editor *ed);
+// Puts the dialog away, if it is up, answering nothing.
+void popup_hide_dialog(Editor *ed);
 // Takes the document and the primary cursor as they are to be where the
 // popups that are up belong: called after each key, so that popup_render can
 // tell a move that no key made (an answer from a language server) and put
 // them away.
 void popup_settle(Editor *ed);
 
-// Draws the popups that are up and drawn in the mode, beside `at`, the
+// Draws the popups that are up and drawn in the mode, beside `f->primary`, the
 // primary cursor's cell (nothing if it is not visible), within the rows the
 // windows have (editor_view_top, editor_view_height). In insert mode the text
 // popup goes beside the menu as the last frame drew it (draw the menu first),
 // and not without one. A box is not drawn without room for a frame and one row
-// of text where it goes.
-MUST_CHECK Status popup_render(Editor *ed, Grid *g, ViewCursor at);
+// of text where it goes. The dialog is not drawn here: see
+// popup_render_dialog.
+MUST_CHECK Status popup_render(Editor *ed, Grid *g, LayerFrame *f);
+// Draws the dialog, if it is up: last, over everything. With too few rows for
+// its frame, a row of text and its buttons, the text is left out, and with
+// too few for the buttons it is not drawn at all. `f` is not read.
+MUST_CHECK Status popup_render_dialog(Editor *ed, Grid *g, LayerFrame *f);
 
 // Commands, for the text popup. Each scrolls by half of the rows shown, and no
 // further than the text goes.
 MUST_CHECK Status popup_scroll_down(Editor *ed);
 MUST_CHECK Status popup_scroll_up(Editor *ed);
 MUST_CHECK Status popup_close(Editor *ed);
+
+// Commands, for the dialog: choose the first answer, Cancel, the answer
+// chosen; and move the choice along the buttons, going round the ends.
+MUST_CHECK Status popup_dialog_yes(Editor *ed);
+MUST_CHECK Status popup_dialog_no(Editor *ed);
+MUST_CHECK Status popup_dialog_accept(Editor *ed);
+MUST_CHECK Status popup_dialog_next(Editor *ed);
+MUST_CHECK Status popup_dialog_previous(Editor *ed);
 
 #endif

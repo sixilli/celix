@@ -29,6 +29,11 @@ void test_args(void) {
     CHECK(a.file_count == 2 && strcmp(a.files[0], "a.c") == 0 && strcmp(a.files[1], "b.c") == 0);
     CHECK(str_eq(a.config, S("x.toml")));
 
+    CHECK(parse("--log l.txt -v a.c -vv --verbose", &a, &err) == CX_OK);
+    CHECK(str_eq(a.log, S("l.txt")) && a.verbose == 4 && a.file_count == 1);
+    CHECK(parse("-vx", &a, &err) == CX_ERR_INVALID_ARG);
+    CHECK(parse("--log", &a, &err) == CX_ERR_INVALID_ARG);
+
     CHECK(parse("-- -x +3 --help", &a, &err) == CX_OK);
     CHECK(!a.help && !a.read_stdin && a.line == 0 && a.file_count == 3);
     CHECK(strcmp(a.files[0], "-x") == 0 && strcmp(a.files[1], "+3") == 0 &&

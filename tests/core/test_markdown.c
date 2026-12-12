@@ -27,5 +27,11 @@ void test_markdown(void) {
     CHECK(shown_as(&a, "a\r\n   ~~~~\r\nb\r\n~~~", "a\r\nb\r\n"));
     // Not fences: two backticks, four spaces before them, a backtick inline.
     CHECK(shown_as(&a, "``x``\n    ```\nsay ```\n", "``x``\n    ```\nsay ```\n"));
+    {
+        StrBuf cell;
+        strbuf_init(&cell, &a);
+        CHECK(markdown_append_cell(&cell, S("a | b || c")) == CX_OK &&
+              str_eq(strbuf_str(&cell), S("a \\| b \\|\\| c")));
+    }
     arena_destroy(&a);
 }

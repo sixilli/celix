@@ -1,5 +1,6 @@
 # Enforces the structural rules in AGENTS.md over src/. Run by ctest.
-# Usage: cmake -DSRC_DIR=<repo>/src -P check_rules.cmake
+# Usage: cmake -DSRC_DIR=<repo>/src [-DFUZZ_DIR=<repo>/fuzz] -P check_rules.cmake
+# FUZZ_DIR, when given, is checked as the package "fuzz".
 #
 #   1. No direct heap calls: our code allocates from arenas and pools.
 #   2. Layering: a package includes only itself and packages below it.
@@ -12,7 +13,7 @@ if(NOT SRC_DIR)
 endif()
 
 # Lowest layer first. A package may include from itself and anything earlier.
-set(LAYERS base port mem prof core platform syntax lsp term editor app)
+set(LAYERS base port mem prof core platform syntax lsp term editor app fuzz)
 
 set(BANNED_CALLS
     "malloc|calloc|realloc|free|strdup|strndup|_strdup|aligned_alloc|alloca|_alloca")
@@ -36,6 +37,12 @@ set(SYSTEM_HEADERS_editor tomlc17.h) # pure when given text: only toml_parse is 
 
 set(violations "")
 file(GLOB_RECURSE files RELATIVE "${SRC_DIR}" "${SRC_DIR}/*.c" "${SRC_DIR}/*.h")
+if(FUZZ_DIR)
+  file(GLOB_RECURSE fuzz_files RELATIVE "${FUZZ_DIR}" "${FUZZ_DIR}/*.c" "${FUZZ_DIR}/*.h")
+  foreach(rel IN LISTS fuzz_files)
+    list(APPEND files "fuzz/${rel}")
+  endforeach()
+endif()
 
 foreach(rel IN LISTS files)
   # --- rule 4: known package ---
@@ -47,7 +54,11 @@ foreach(rel IN LISTS files)
     continue()
   endif()
 
-  file(READ "${SRC_DIR}/${rel}" content)
+  if(FUZZ_DIR AND rel MATCHES "^fuzz/(.*)$")
+    file(READ "${FUZZ_DIR}/${CMAKE_MATCH_1}" content)
+  else()
+    file(READ "${SRC_DIR}/${rel}" content)
+  endif()
   # Drop line comments so prose may mention anything.
   string(REGEX REPLACE "//[^\n]*" "" content "${content}")
 

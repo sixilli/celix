@@ -120,3 +120,7 @@ isize utf8_count(Str s) {
     }
     return count;
 }
+
+bool utf8_starts_with_bom(Str s) {
+    return s.len >= UTF8_BOM_LEN && memcmp(s.ptr, UTF8_BOM, UTF8_BOM_LEN) == 0;
+}

@@ -5,6 +5,7 @@
 #include "core/text.h"
 #include "core/transaction.h"
 #include "editor/command.h"
+#include "editor/disk_watch.h"
 #include "editor/editor.h"
 #include "editor/popup.h"
 
@@ -185,6 +186,11 @@ static void on_exit(void *user, i64 exit_code, bool killed) {
     } else if (s->running == 0) {
         finish(ed);
     }
+    if (s->running == 0) {
+        Status st = vcs_refresh_branch(ed);
+        if (st != CX_OK) editor_message(ed, true, "Branch not read: %s", status_name(st));
+        if (disk_watch_check_all(ed)) editor_wake(ed);
+    }
 }
 
 static void on_timeout(void *user) {
@@ -256,8 +262,8 @@ Status shell_run(Editor *ed, ShellAction action, Str line) {
         if (piped) {
             ArenaMark mark = arena_mark(ed->scratch);
             Str text;
-            st = rope_slice(ed->scratch, ed->doc->text, range_from(sel->items[i]),
-                            range_to(sel->items[i]), &text);
+            st = rope_copy_str(ed->scratch, ed->doc->text, range_from(sel->items[i]),
+                               range_to(sel->items[i]), &text);
             if (st == CX_OK) st = process_write(run->process, text);
             arena_rewind(mark);
             process_close_input(run->process);

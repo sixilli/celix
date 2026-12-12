@@ -47,7 +47,9 @@ typedef struct Screen {
 // the COLORTERM and TERM environment variables, and whether this is Windows
 // Terminal. Pass empty strings for variables that are not set. Terminals
 // known to draw 24-bit colour by name count as such, "dumb" has none, a few
-// old console types have 16, and any other name is taken to have 256.
+// old console types have 16, and any other name is taken to have 256. Those
+// named, and Windows Terminal, draw styled underlines; others are taken not
+// to until they answer the query for the kitty keyboard protocol.
 TermCaps term_caps_from_environment(Str colorterm, Str term, bool windows_terminal);
 
 MUST_CHECK Status screen_init(Screen *s, TermCaps caps, TermModes modes, bool dry_run);
@@ -57,7 +59,10 @@ void screen_destroy(Screen *s);
 MUST_CHECK Status screen_resize(Screen *s, i32 width, i32 height);
 
 // Switches the terminal to the editor's screen and reporting modes, and
-// back. screen_leave does nothing unless screen_enter succeeded.
+// back. screen_leave does nothing unless screen_enter succeeded. Entering
+// also asks the terminal for its background colour
+// (term_encode_query_background), unless it has no colour, ahead of the first
+// frame, which changes that colour; the answer comes as input.
 MUST_CHECK Status screen_enter(Screen *s);
 void screen_leave(Screen *s);
 
@@ -69,9 +74,13 @@ MUST_CHECK Status screen_query(Screen *s);
 // Takes the terminal's answer to a query: a report that it has synchronised
 // output brackets every frame from the next on; a report of keyboard flags
 // switches the kitty keyboard protocol on at once (if the screen is
-// entered), and off again on leaving or if the program dies; a bracket left
-// open by a crash in mid-frame is closed too. Any other
-// reply changes nothing. An answer may come at any time, more than once.
+// entered), and off again on leaving or if the program dies, and says the
+// terminal draws styled underlines (the next present redraws everything for
+// it, if it was not known before); a bracket left
+// open by a crash in mid-frame is closed too. A report of the background
+// colour (OSC 11) that reads as a colour is kept in `caps.reported_background`;
+// one that does not changes nothing. Any other reply changes nothing. An
+// answer may come at any time, more than once.
 MUST_CHECK Status screen_take_reply(Screen *s, const InputEvent *reply);
 
 // Says what colour lies behind everything the frames draw, so that the

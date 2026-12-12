@@ -70,27 +70,27 @@ void line_edit_delete(LineEdit *e, LineEditTarget target) {
 
 // A cursor left inside a cluster (see the top of line_edit.h) stops the
 // scroll at the cursor rather than past it.
-isize line_edit_fit(LineEdit *e, isize width) {
+isize line_edit_fit(LineEdit *e, isize width, bool ambiguous_wide) {
     Str text = line_edit_text(e);
     isize shown, tail;
     bool certain;
 
     if (e->scroll > e->cursor) e->scroll = e->cursor;
-    shown = grapheme_str_width((Str){text.ptr + e->scroll, e->cursor - e->scroll});
+    shown = grapheme_str_width((Str){text.ptr + e->scroll, e->cursor - e->scroll}, ambiguous_wide);
     while (shown + 1 > width && e->scroll < e->cursor) {
         isize next = grapheme_next(text, e->scroll);
         if (next > e->cursor) next = e->cursor;
-        shown -= grapheme_width((Str){text.ptr + e->scroll, next - e->scroll});
+        shown -= grapheme_width((Str){text.ptr + e->scroll, next - e->scroll}, ambiguous_wide);
         e->scroll = next;
     }
     // Room to the right: show more of what comes before.
-    tail = grapheme_str_width((Str){text.ptr + e->scroll, text.len - e->scroll});
+    tail = grapheme_str_width((Str){text.ptr + e->scroll, text.len - e->scroll}, ambiguous_wide);
     while (e->scroll > 0) {
         isize prev = grapheme_prev_checked(text, e->scroll, &certain);
-        isize w = grapheme_width((Str){text.ptr + prev, e->scroll - prev});
+        isize w = grapheme_width((Str){text.ptr + prev, e->scroll - prev}, ambiguous_wide);
         if (tail + w + 1 > width) break;
         tail += w;
         e->scroll = prev;
     }
-    return grapheme_str_width((Str){text.ptr + e->scroll, e->cursor - e->scroll});
+    return grapheme_str_width((Str){text.ptr + e->scroll, e->cursor - e->scroll}, ambiguous_wide);
 }

@@ -4,6 +4,15 @@
 #include <signal.h>
 #include <sys/types.h>
 
+#include "base/atomic.h"
+
+// Process-wide by nature: the crash handler has no argument through which
+// to be handed the children it is to end. The process group of each child
+// running, 0 where a slot is free. Written by the main thread only (which
+// starts and finishes with every child); read by the crash handler,
+// whichever thread it runs on.
+static AtomicI32 g_groups[PROCESS_TREE_LISTED];
+
 void process_tree_prepare(uv_process_options_t *options) {
     // libuv's "detached" is setsid() in the child: a new session, and with
     // it a new process group, whose number is the child's own.
@@ -11,8 +20,15 @@ void process_tree_prepare(uv_process_options_t *options) {
 }
 
 void process_tree_attach(ProcessTree *tree, uv_process_t *child) {
-    (void)tree;
-    (void)child;
+    i32 i;
+    tree->slot = 0;
+    if (child->pid <= 0) return;
+    for (i = 0; i < PROCESS_TREE_LISTED; i++) {
+        if (atomic_i32_load(&g_groups[i]) != 0) continue;
+        atomic_i32_store(&g_groups[i], (i32)child->pid);
+        tree->slot = i + 1;
+        return;
+    }
 }
 
 void process_tree_kill(ProcessTree *tree, uv_process_t *child) {
@@ -26,5 +42,15 @@ void process_tree_kill(ProcessTree *tree, uv_process_t *child) {
 }
 
 void process_tree_release(ProcessTree *tree) {
-    (void)tree;
+    if (tree->slot > 0) atomic_i32_store(&g_groups[tree->slot - 1], 0);
+    tree->slot = 0;
+}
+
+void process_tree_kill_all(void) {
+    i32 i;
+    for (i = 0; i < PROCESS_TREE_LISTED; i++) {
+        i32 group = atomic_i32_load(&g_groups[i]);
+        // A failure means the group has gone already.
+        if (group > 0) (void)kill(-(pid_t)group, SIGKILL);
+    }
 }

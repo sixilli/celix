@@ -146,7 +146,8 @@ const MenuItem *menu_selected_item(const Menu *m) {
     return &m->items[m->matches[m->chosen].item];
 }
 
-Status menu_render(Editor *ed, Grid *g, ViewCursor at) {
+Status menu_render(Editor *ed, Grid *g, LayerFrame *f) {
+    ViewCursor at = f->primary;
     Menu *m = &ed->menu;
     const Theme *theme = &ed->theme;
     i32 top = editor_view_top(ed), bottom = top + editor_view_height(ed);
@@ -156,7 +157,8 @@ Status menu_render(Editor *ed, Grid *g, ViewCursor at) {
     m->width = 0;
     if (!m->shown || !at.visible || ed->mode != (Mode)m->mode) return CX_OK;
     for (i = 0; i < m->match_count; i++) {
-        widest = num_max(widest, grapheme_str_width(m->items[m->matches[i].item].label));
+        widest = num_max(widest,
+                         grapheme_str_width(m->items[m->matches[i].item].label, g->ambiguous_wide));
     }
     // A column of room on each side of the labels.
     width = (i32)num_min(widest + 2, num_min(MENU_WIDTH_MAX, ed->width));
@@ -175,7 +177,7 @@ Status menu_render(Editor *ed, Grid *g, ViewCursor at) {
     if (m->chosen < m->top) m->top = m->chosen;
     if (m->chosen >= m->top + height) m->top = m->chosen - height + 1;
     // The labels under the word's start, where that is on screen.
-    x = at.x - (i32)grapheme_str_width((Str){m->filtered, m->filtered_len}) - 1;
+    x = at.x - (i32)grapheme_str_width((Str){m->filtered, m->filtered_len}, g->ambiguous_wide) - 1;
     x = (i32)num_max(0, num_min(x, ed->width - width));
     for (k = 0; k < height; k++) {
         isize match = m->top + k;

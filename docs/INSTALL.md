@@ -92,6 +92,17 @@ sudo dnf install gcc git                  # Fedora
 sudo pacman -S base-devel git             # Arch
 ```
 
+## A C++ compiler
+
+A few grammars have a part written in C++ (`src/scanner.cc`). Building one
+needs a C++ compiler as well as the C compiler: the one the `CXX`
+environment variable names, or else the first found on `PATH` of `cl`
+(Windows, from its own command prompt), `c++`, `g++`, `clang++`, `zig`.
+The compilers above include one, but a `gcc` alone may not: on Debian and
+Ubuntu `build-essential` has `g++`, on Fedora it is `gcc-c++`. Without one,
+installing such a grammar says so and the rest of celix is unaffected;
+`celix --health` shows which C++ compiler will be used.
+
 ## git
 
 Windows:
@@ -177,6 +188,9 @@ Grammars are installed for your user, into the `runtime` directory beside
 your `config.toml` (`%APPDATA%\celix\runtime` on Windows,
 `~/.config/celix/runtime` elsewhere). `celix --health` lists which are
 installed and which are not.
+
+A language of your own, or one celix does not come with, is added the way
+[LANGUAGES.md](LANGUAGES.md) says.
 
 A grammar is code that celix loads and runs. celix only fetches the ones
 its list of languages names, each at an exact commit; if you add entries

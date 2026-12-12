@@ -137,8 +137,9 @@ source = "https://github.com/tree-sitter/tree-sitter-rust"
 rev = "77a3747266f4d621d0757825e6b11edcbf991ca5"
 ```
 
-celix comes with a list of fifteen: bash, c, cpp, css, go, html, java,
-javascript, json, lua, python, rust, toml, typescript, zig. A
+celix comes with a list of eighteen: bash, c, cpp, css, go, html, java,
+javascript, json, lua, markdown, markdown_inline (only ever inside
+Markdown), python, rust, toml, typescript, tsx, zig. A
 `languages.toml` in your own runtime directory is read after it and can
 add languages or change these.
 
@@ -157,8 +158,10 @@ the first found of `cl` (Windows, and only from its own command prompt),
 `cc`, `gcc`, `clang`, `zig`. [docs/INSTALL.md](docs/INSTALL.md) says how to
 get one on each system; `celix --health` shows which will be used. What is installed goes into the first
 runtime directory (below), under `grammars/`, with the source under
-`grammars/sources/` and the grammar's own highlight query under
-`queries/`.
+`grammars/sources/`. The query files of the grammar's repository go under
+`queries/`, but not one that celix already has in another runtime
+directory: for the languages on its list it comes with highlight queries
+(below), and those are the ones written for the commit that is built.
 
 **The runtime directories.** Grammars and the query files that go with
 them live in one:
@@ -168,6 +171,8 @@ runtime/languages.toml
 runtime/grammars/<language>.dll      (.so on Linux and macOS)
 runtime/queries/<language>/highlights.scm
 runtime/queries/<language>/textobjects.scm
+runtime/queries/<language>/indents.scm
+runtime/queries/<language>/locals.scm
 ```
 
 Three places are searched, in this order, each file on its own, so that a
@@ -182,32 +187,84 @@ those that are missing, and anything wrong with a `languages.toml`.
 
 The build itself makes one grammar, C, from the source vendored under
 `third_party/grammars/`, so that C works with nothing installed and the
-tests have a grammar to use. Queries come from each grammar's own
-repository or are written here, never from Helix (see Licensing).
+tests have a grammar to use.
+
+**Where the queries come from.** The highlight queries are
+nvim-treesitter's, vendored under `third_party/nvim-treesitter/` (Apache
+2.0) and copied into the runtime directory by the build; the text-object
+queries are written here (`runtime/queries/`). None is from Helix (see
+Licensing). Three things follow from using nvim-treesitter's:
+
+- **A query and its grammar go together.** Each query is written for one
+  commit of its grammar, so the `source` and `rev` of every language in
+  `languages.toml` are the ones nvim-treesitter pins at the commit the
+  queries were taken from (`third_party/README.md` records it). Update
+  the two together.
+- **The names are Neovim's**: `@keyword.return`, `@variable.member`,
+  `@function.method.call`, and those are the names a theme styles (see
+  Themes). `@none` draws ordinary text over what a larger node was given;
+  `@spell`, `@nospell` and `@conceal` mean nothing here.
+- **A query file may add to others**, named in comment lines at its top:
+  `; inherits: ecma,jsx`. Those are directories of queries, not
+  necessarily languages; a name in brackets counts only in the file of
+  the language being loaded.
+
+**Adding a language of your own**: give it a section in your own
+`languages.toml` with `file-types`, and run `celix --grammar install
+<name>`. `docs/LANGUAGES.md` walks through it. The grammar comes from
+`source` and `rev` if the section gives them, from `path` (a full path to
+a grammar on this machine, built where it is) if it gives that, and
+otherwise from nvim-treesitter's list at the commit celix pins, queries
+included. `queries = { source, rev, path }` names a repository of queries
+kept apart from the grammar.
 
 **Known limits:**
 
-- **Only C has been seen working.** The other fourteen grammars have
-  been fetched and built on Windows from the list as it stands (26
-  seconds for all of them), but loading them and reading their highlight
-  queries has not been checked. A query may use conditions celix does not
-  know, or scope names it draws plainly.
+- **They have been seen working on Windows only** (all but tsx): fetched and
+  built from the list as it stands (about 30 seconds for all of them), loaded
+  with nothing left out of their queries, and a sample of each parsed and
+  coloured (`CELIX_TEST_GRAMMARS=1`, see `tests/syntax/test_grammars.c`).
+  On Linux only C has been run.
+- **Nested languages are layers**: the code in a Markdown fence, the
+  script in an HTML page and the like are parsed with their own grammar,
+  where the language's `injections.scm` (vendored from nvim-treesitter)
+  says, up to four deep, and coloured over the text around them. A
+  language whose grammar is not installed keeps the colours around it.
+  Patterns that use `#offset!`, `#gsub!`, `injection.self` or
+  `injection.parent` are left out. Text objects, pairs and the
+  syntax-aware selections use the document's own tree only. The layers
+  are looked for again over the whole tree after every change: 2000
+  layers cost about 9 ms a key (`bench/micro.c`).
 - **Text objects exist for nine languages** (`m a f` and the like: C, Go,
   Java, JavaScript, Lua, Python, Rust, TypeScript, Zig): the grammars'
   repositories do not have such queries, so each is written here.
-- **Grammars with a part written in C++ are refused.** None of the
-  fifteen has one.
-- **A query that is already installed is kept** when a grammar is built
-  again, since it may be the user's own. Updating a grammar to a new
-  commit therefore does not update its query.
+- **A grammar with a part written in C++** needs a C++ compiler (`$CXX`,
+  then `cl`, `c++`, `g++`, `clang++`, `zig`); without one its install
+  ends with a message. None of the eighteen has such a part. A grammar
+  that needs `tree-sitter generate` is refused.
+- **A query file in your runtime directory is kept** when a grammar is
+  built again, if you put it there or changed it, and it is used ahead of
+  the one celix comes with.
 - **One install at a time in the editor**; from a shell, one after
-  another, not side by side.
+  another. Each commit of a grammar is kept beside the others
+  (`grammars/<name>@<commit>`), and the one in use is a copy under the
+  plain name, so going back to a commit built before compiles nothing.
+  Queries are those of the last install.
+- **A language is loaded on a worker** the first time one of its files
+  is opened in a running editor: the file is drawn plain at once and
+  gains colour when the language is ready. A file named on the command
+  line waits for its language before the first frame.
+- **Rainbow brackets** (`rainbow-brackets`, off by default) colour
+  brackets by depth in the tree, with the theme's `rainbow.1` and up, or
+  its keyword, string, function, type, constant and number colours when
+  it has none. Depth starts again in a nested language.
 - **Languages are told apart** by a whole file name, then the extension
   (exact case first, then any case), then the interpreter named on a
   `#!` first line: `file-names`, `file-types` and `shebangs` in
   `languages.toml`.
-- **Markdown is not in the list**: its grammar is two grammars that work
-  together, which needs nested languages.
+- **Markdown's grammar is two that work together**: one for its blocks,
+  and `markdown_inline` for what is inside a line (emphasis, links, code
+  spans), which is a layer; install both.
 - **Nothing checks what was fetched** beyond git's own check that it is
   the commit asked for.
 
@@ -273,7 +330,10 @@ Threads and shared text:
   atomically, and allocated from a thread-safe pool. Taking a snapshot of a
   document is retaining its root, so a parser, a save or a language-server
   sync can read a consistent version on another thread while editing
-  continues.
+  continues. One case changes a node: an edit inside a single leaf whose
+  whole path from the root is held by the document alone (typing within
+  an undo step, with no snapshot out) is made in that leaf. A node any
+  snapshot can reach is never changed.
 - Editor state is touched only by the main thread. Background jobs receive
   snapshots and plain data, and hand results back to the main thread.
 
@@ -300,6 +360,23 @@ Undo history:
 
 Details and the allowed exceptions are in AGENTS.md.
 
+### Ending badly
+
+- **A crash** (a fatal signal, an unhandled exception) puts the terminal
+  back, ends the child processes, and adds one line to the log. It writes
+  no recovery files: the handler may have interrupted an edit, and
+  walking the text from there is not sound.
+- **A request to end** (SIGTERM, SIGHUP, SIGINT; console close, Ctrl-Break
+  on Windows) and **a failed assertion on the main thread** write each
+  unsaved buffer to `<file>.celix-recovery` beside its file (a buffer
+  with no file goes to the log's directory). The file itself is never
+  written. Opening a file that has a recovery file says so; nothing is
+  restored or deleted for the user.
+- **A watchdog thread** logs when the main loop has not turned for five
+  seconds, and when it turns again.
+- **Known limits:** Windows log-off and shutdown go the way of a crash.
+  A child outlives an editor killed outright with SIGKILL.
+
 ### Key bindings
 
 Rebinding keys is a core part of how people use a modal editor, so it is a
@@ -315,9 +392,24 @@ first-class feature and not a layer added on top.
   run in order; a nested table of further keys (a custom minor mode); a
   macro of raw keys, written `"@j j d"` (pressed as if typed; in a list it
   can only be last); or a command registered by a plugin. It can also unbind
-  a default. A binding that makes others unreachable is reported, and
-  stands; `:config-problems` lists what was reported, and `enter` on one
-  opens the file at that line.
+  a default. `:config-problems` lists what was reported, and `enter` on
+  one opens the file at that line.
+- A key either runs something or leads to further keys, never both, so a
+  new binding takes the place of the ones it makes unreachable. Replacing
+  what the defaults bind that way is the point of rebinding and is not
+  reported. Replacing a binding of your own is: two of your bindings cannot
+  both stand, and the report says which was lost.
+- A table of keys can name its group for the which-key hints with the
+  entry `"+name"`:
+  `space = { "+name" = "Leader", w = { "+name" = "Window", v = "vsplit" } }`.
+- `:bind <mode> <keys> -> <steps>` binds keys for the session, and
+  `:unbind <mode> <keys>` removes a binding (and everything below it):
+  `:bind normal space x -> :write ; buffer_close`. The steps are what a
+  binding in the file may be, separated by a `;` standing on its own; an
+  `@keys` step takes the rest of the line, so it comes last. Both last
+  until the configuration is reloaded. `:bind normal space x +name -> Mine`
+  names the group the keys lead to. Keys written as pasted text
+  (`paste:`) are refused in a binding: nothing can press them.
 - User bindings are merged over the defaults per mode, key by key, so
   changing one key does not mean restating the rest.
 - One documented key notation (`C-x`, `A-left`, `S-tab`, `space`, ...) is
@@ -359,6 +451,7 @@ Selection first, as in Helix and Kakoune: select something, then act on it.
   whatever its line ending, `.` not crossing lines. `core/regex.h` is the
   full statement.
 - Case is "smart": ignored unless the pattern contains a capital letter.
+  `search-smart-case = false` under `[editor]` makes case always count.
 - A match is never empty. Nothing in an editor wants the empty match of
   `x*` at every position, and ruling it out removes a class of loops that
   do not advance.
@@ -366,18 +459,19 @@ Selection first, as in Helix and Kakoune: select something, then act on it.
   grows with the size of the text; a pattern that backtracks without end
   ("catastrophic") is abandoned and reported, in well under a second.
 - Search (`/`, `?`) and the commands that reshape the selection by pattern
-  (`s`, `S`, `K`, `A-K`) show their effect while the pattern is typed, and
+  (`s`, `S`, `A-k`, `A-K`) show their effect while the pattern is typed, and
   Escape puts the selection and the view back.
-- `n` and `N` go round the ends of the document and say so. In select mode
-  each match is added to the selection rather than moved to.
+- `n` and `N` go round the ends of the document and say so; with
+  `search-wrap-around = false` they stop at the last match and say "No
+  more matches". In select mode each match is added to the selection
+  rather than moved to.
 - Select, split, keep and remove apply the pattern to each selection on its
   own, so `^` and `$` there mean the ends of the selection.
-- **Known cost:** PCRE2 matches against contiguous memory, so each search
-  first copies the document out of the rope (about 0.05 ns per byte: 5 ms
-  for 100 MB, plus the memory). Backward search walks matches from the top
-  of the document. Both are fine for ordinary files and are the place to
-  look if very large files search slowly; the alternatives are matching
-  chunk by chunk with PCRE2's partial matching, or an engine of our own.
+- Matching runs over the rope's chunks, with no copy of the document.
+  **Known cost:** a pattern that uses `\G` or a `(*VERB)` cannot be matched
+  that way and first copies the document out of the rope (about 0.05 ns
+  per byte, plus the memory). Backward search walks matches from the top
+  of the document.
 
 ### Registers
 
@@ -442,10 +536,38 @@ same key doing the same job in normal, select and insert mode, in the `g`,
 - The layout comes from Helix's published keymap documentation. It is a
   description of which key does what, written out afresh as our own table
   of bindings to our own commands; nothing is taken from Helix's source.
-- Keys whose feature does not exist here yet are still in the table, bound
-  to a placeholder that says "... is not implemented yet". Nothing does
-  something surprising in the meantime, and the whole layout can be read in
-  one place (`src/editor/command.c`). ROADMAP.md lists them.
+- A key whose feature does not exist here yet (only `space G`, debugging,
+  today) is still in the table, bound to a placeholder that says "... is
+  not implemented yet". The whole layout can be read in one place
+  (`src/editor/command.c`).
+- `Z` stays in the view keys: each key under `z` then runs without the
+  prefix, until a key that is not one of them, which leaves and is pressed
+  as usual. Any prefix can be made to stay the same way from the
+  configuration: `Y = ["sticky_prefix", "@g"]`.
+- `g m` goes to the buffer, other than this one, edited most recently.
+- `] e` and `[ e` go to the next and previous entry of a list (an
+  argument, an element, a field; `m a e`, `m i e`), `] x` and `[ x` to the
+  next and previous markup element (HTML, JSX; `m a x`, `m i x`).
+- The `space` menu is laid out in groups, so its keys differ from Helix's:
+
+  | Keys | Does | In Helix |
+  |---|---|---|
+  | `K` | Show hover info | `space k` |
+  | `A-k` | Keep selections matching a pattern | `K` |
+  | `space space` | Command palette | `space ?` (also kept) |
+  | `space f f`, `f d`, `f o`, `f c` | Find file; in this directory; file under selection; open the configuration | `space f`, `space F`, `g f`, `:config-open` |
+  | `space s s`, `s S`, `s g`, `s d`, `s j`, `s r` | File symbols; project symbols; search project; search directory; jump list; registers | `space s`, `S`, `/`, `.`, `j`, none |
+  | `space c c`, `c b`, `c l` | Toggle comment; block; line | `space c`, `C`, `A-c` |
+  | `space c a`, `c r`, `c f`, `c h` | Code actions; rename; format; select references | `space a`, `r`, `=`, `h` |
+  | `space b b`, `b n`, `b p`, `b a` | Buffers; next; previous; last used | `space b`, `g n`, `g p`, `g a` |
+  | `space b w`, `b d`, `b o` | Save; close the buffer; close the others | `:w`, `:bc`, `:bco` |
+  | `space g g`, `g n`, `g p` | Changed files; next and previous change | `space g`, `] g`, `[ g` |
+  | `space g r`, `g b` | Put the change under the cursor back to `HEAD`; who changed the line last | `:reset-diff-change`, none |
+  | `space d d`, `d D`, `d n`, `d p` | File diagnostics; all; next; previous | `space d`, `D`, `] d`, `[ d` |
+
+  `space /`, `=`, `g f`, `g n`, `g p`, `g a`, `] g`, `[ g`, `] d` and `[ d`
+  keep their Helix meaning as well; the clipboard keys (`space y Y p P R`)
+  and `space '` are unchanged.
 - Behaviour behind a key is ours and can differ in detail. Known
   differences are listed in ROADMAP.md under "Helix keymap parity".
 
@@ -490,9 +612,9 @@ same key doing the same job in normal, select and insert mode, in the `g`,
   forward returns to it.
 - Recording while part of the way back discards what lay ahead, as a
   browser does. Thirty places are kept. Closing a buffer drops its jumps.
-- A jump is a position in the text as it was. Text edited since is not
-  accounted for yet; a jump that would fall outside the text is brought to
-  its end.
+- A jump follows its text: every edit, undo, redo, language-server edit
+  and reload carries the recorded places along. A place whose text has
+  been deleted is left where the text was.
 
 ### Macros and repeat
 
@@ -508,9 +630,13 @@ again, exactly as if typed.
 - Replayed keys go through the keymaps in force at the time, so a macro
   means what its keys mean now.
 - Each replayed command is its own undo step, as if typed.
-- A macro may use `.`. A macro may not replay a macro: one that replayed
-  itself would never end.
-- Pasted text is not part of what is recorded.
+- A macro may use `.`, and may replay another macro, up to eight deep.
+  Past that the whole replay stops with a message, which is how a macro
+  that replays itself ends.
+- Text pasted from the terminal while recording, or during an insertion
+  that `.` repeats, is kept and pasted again on replay. In a register
+  each paste is one word, `paste:` and the text, with blanks, control characters and
+  `%` written `%XX`: `g g i paste:ab%20c esc`.
 
 ### Indentation
 
@@ -565,6 +691,13 @@ format-on-save = false    # the default; true has the language server format bef
 language-server-timeout = 20   # seconds a language server is given to answer
 shell = ["sh", "-c"]      # what runs a shell command line; ["cmd", "/C"] on Windows
 jump-label-alphabet = "abcdefghijklmnopqrstuvwxyz"   # the letters `g w` labels words with
+search-smart-case = true  # the default; false makes case always count in a search
+search-wrap-around = true # the default; false stops `n` and `N` at the last match
+inlay-hints = false       # the default; true draws the language server's inlay hints
+auto-reload = true        # the default; false only reports a file changed on disk
+insert-final-newline = false      # true has a save end the file with a line break
+trim-trailing-whitespace = false  # true has a save take blanks off the ends of lines
+editorconfig = true       # the default; false ignores .editorconfig files
 ```
 
 - The bracket that pairs with the one under the cursor is drawn in
@@ -679,7 +812,7 @@ the keys typed so far and the name of their group. A list taller than the
 screen goes on in further columns. It goes when the sequence ends or is
 abandoned.
 
-The command palette (`space ?`) lists the same descriptions with their
+The command palette (`space space`, or `space ?`) lists the same descriptions with their
 keys, to choose from by typing. It leaves out what a list is no use for:
 commands a single key of the mode runs, and commands that belong to
 another mode or keymap (typing, the command line, a picker, a menu).
@@ -702,9 +835,8 @@ able to show their own. Its look is `ui.popup.info` (the box) and
 
 - **Keys bound to a feature not written yet are left out**, so a prefix's
   list can look shorter than Helix's.
-- **Group names are for the default prefixes only** (`g`, `z`, `m`, `[`,
-  `]`, `space`, `C-w`, `space w`): the configuration cannot name a group
-  yet, so a prefix of your own says how many keys follow it.
+- **A prefix of your own says how many keys follow it** unless its table
+  names it with `"+name"` (or `:bind ... +name -> Name`).
 - **A list too long for the screen even in columns** shows as many as fit
   and how many more there are.
 - **Commands waiting for a character** (`f`, `t`, `r`, `m a`) show no
@@ -724,8 +856,8 @@ does; the typing, matching, scrolling, drawing and keys come with it.
 - The picker's keys are a keymap of their own, `[keys.picker]` in the
   configuration: arrows, `C-n`/`C-p` and `tab`/`S-tab` to move, `enter` to
   choose, `esc` to leave. Anything else typed goes into the query.
-- `space b` picks a buffer: the one shown before this one first.
-- `space f` picks a file of the project; `space F` one below the current
+- `space b b` picks a buffer: the one shown before this one first.
+- `space f f` picks a file of the project; `space f d` one below the current
   directory. Files open in a buffer come first. Hidden files are left out
   unless `file-picker-show-hidden` is set or `A-h` is pressed in the
   picker (`.git` never shows), and so is whatever `.gitignore` and
@@ -750,25 +882,33 @@ does; the typing, matching, scrolling, drawing and keys come with it.
     straight after typing still chooses the best match for all of it.
   - When the query has only had more typed on its end, only the items that
     matched before are looked at again.
-  - A frame spends at most about 4 ms matching. A list too long for that
-    is matched over several frames, with keys read in between; the list
-    on screen is the last complete one, and dots after the count
+  - A pass over fewer than 10,000 items is matched at once. A longer one
+    is matched on a worker thread, with keys read meanwhile; the list on
+    screen is the last complete one, and dots after the count
     ("120/200000...") say that it is not yet the one for what has been
-    typed. Typing more drops the work under way and starts on the new
-    query. `enter` and the movement keys do not wait for a frame: they
-    finish the matching on the spot, so that they act on the right list.
+    typed. Typing more cancels the work under way and starts on the new
+    query. `enter` and the movement keys do not wait: they finish the
+    matching on the spot, so that they act on the right list.
+- **Columns:** the buffer, diagnostics and symbol pickers show their
+  items in named columns under a heading row. A plain word may match any
+  column that takes words; `%name` sends the words after it to the column
+  whose name starts with `name` (`%sev err %mes unused`).
+- **Marks:** `C-space` marks the selected item and `A-a` marks or unmarks
+  every match; `enter` then opens every marked item. Only pickers whose
+  items are places can mark.
 - **Known limits:**
-  - The file list stops at 200,000 files (the picker then says
-    there are more). Before the editor has its event loop, and in tests,
-    the walk is on the main thread and stops at 50,000.
+  - The file list has no fixed limit: it stops when its 1 GB of
+    reserved memory is full (the picker then says there are more). Before
+    the editor has its event loop, and in tests, the walk is on the main
+    thread and stops at 50,000. Git's `core.excludesFile` is honoured
+    when its path is absolute.
   - Items may arrive while the picker is open (global search does this);
     only the new ones are looked at, and the item selected stays
     selected.
-  - Matching is on the main thread, in pieces (above), not on a worker.
-    The worst case is one letter that all 200,000 files have: about 25 ms
-    of matching in all, so the right list is some six frames late, though
-    nothing is held up meanwhile. Pressing `enter` or a movement key in
-    that window does hold things up, for what is left of the 25 ms.
+  - Pressing `enter` or a movement key while a worker is matching holds
+    things up for one pass on the main thread (about 25 ms for one letter
+    that all of 200,000 files have), and so does reopening the last
+    picker with its query.
   - A list of more than 20,000 matches is not sorted through: its best
     2,000 come first, in order, and the rest follow in no particular
     order. Typing another letter gives a shorter list that is.
@@ -805,12 +945,17 @@ tree-sitter, and is coloured from it.
 - **Only the screen is asked about.** Each frame runs the highlight query
   over the lines on screen, not the document.
 - **Scopes.** A query labels text with dotted names ("function.builtin").
-  The editor knows a fixed set (`syntax/scope.h`); a finer name falls back
-  to the longest leading part it knows. The theme has one style per scope.
+  The theme styles whichever of them it names; a finer name falls back
+  to the longest leading part the theme has (see "Themes"), worked out
+  when a query or a theme is loaded.
   Where labels overlap, the innermost wins, and for the same piece of text
-  the pattern written last in the query.
-- **Query conditions** understood: `#eq?`, `#match?`, `#any-of?` and their
-  `not-` forms. Others are ignored, which treats them as true.
+  the pattern written last in the query; a pattern that sets itself a
+  priority (`(#set! priority 105)`, where the rest have 100) wins or
+  gives way whatever its place.
+- **Query conditions** understood: `#eq?`, `#any-of?`, `#contains?`,
+  `#match?`, `#lua-match?`, `#has-parent?`, `#has-ancestor?` and their
+  `not-` forms. A pattern with any other draws nothing, and `--health`
+  names it.
 - **Failure leaves plain text.** A missing grammar is not an error. A
   grammar or query that will not load is reported once, in the message
   line and by `--health`, with the file and line.
@@ -821,7 +966,7 @@ tree-sitter, and is coloured from it.
   | Key | |
   |---|---|
   | `A-o`, `A-up` | out: the node around the selection |
-  | `A-i`, `A-down` | in: the first node inside it |
+  | `A-i`, `A-down` | in: back to what `A-o` grew from, else the first node inside it |
   | `A-n`, `A-right` | the node after it |
   | `A-p`, `A-left` | the node before it |
   | `A-a` | it and every node beside it, as separate selections |
@@ -865,8 +1010,8 @@ tree-sitter, and is coloured from it.
   its own; `]` and `[` take a count, are jumps (`C-o` goes back), and in
   select mode reach to the object and keep what is selected.
   The query for C is written for this project
-  (`runtime/queries/c/textobjects.scm`); queries a grammar's own
-  repository does not have are kept there, apart from vendored code.
+  (`runtime/queries/c/textobjects.scm`); the queries written here are
+  kept there, apart from vendored ones.
 
 **Known limits:**
 
@@ -881,33 +1026,35 @@ tree-sitter, and is coloured from it.
 - **A background parse holds a snapshot of the text**, so a very large
   file is in memory once more while it is edited during its parse; and
   the tree itself is several times the size of the text.
-- **One language per document.** Nested languages (a regex in a string,
-  code in Markdown) are not parsed.
-- **Finer scopes than the editor's fixed set cannot be told apart**, in
-  queries or in themes: "keyword.control" is drawn as "keyword".
 - **Text objects for nine languages**, and of the kinds above only. C
   has no tests, so `T` finds nothing in it. A language with no
   `textobjects.scm` says so.
 - **Inside a function or a type includes its braces.**
 - **Around the last parameter takes no comma**: the one before it is
   left behind when it is deleted.
-- **Brackets and quotes are found by counting characters**, not from the
-  syntax tree: one inside a string or a comment counts like any other,
-  and a quote with a backslash before it is still a quote. Quotes pair
-  up along one line only.
+- **Brackets and quotes are found from the syntax tree** when it is up
+  to date (`m m`, the pair objects, `m s`, `m r`, `m d`, and the bracket
+  highlight): a bracket in a string or a comment is never the partner of
+  one outside it, and inside a string or a comment its own are paired.
+  Without a tree, at an error node, or right after an edit inside a macro,
+  they are counted as characters, and quotes then pair up along one line
+  only.
 - **`] f` selects the function**, with the cursor at the end reached
   first. Whether Helix selects it or only moves to it has not been
   checked.
 - **Conditions in a text-object query** (`#eq?` and the like) are not
   looked at.
-- **`A-i` does not retrace `A-o`.** Helix remembers the selections
-  `A-o` grew from and `A-i` steps back through them; here `A-i` always
-  goes to the first node inside, which is the same only when the
-  selection began there.
 - **The tree keys wait for a parse** if the document has changed since
   the last frame, on the main thread, for up to the frame's 50 ms; in a
   file still being parsed in the background they say so and do nothing.
-- **No indentation from the tree.**
+- **Locals** (`locals.scm`, nvim-treesitter's): a name is looked up in
+  the scopes around it. A parameter's uses are coloured as the parameter;
+  with no language server able to answer, `g d` goes to the definition
+  and `space c h` selects every place naming the symbol. Only part of the
+  tree around the place asked about is read (1 MB for the commands, 16 KB
+  for colour); a name whose scope does not fit in it is left unknown, not
+  guessed. A C function called from another function is not found (the
+  query makes the function a scope that holds its own name).
 - **Lines of over 256 KB** are coloured for their first 256 KB.
 - **Documents of 2 GB or more** have no tree: tree-sitter counts in 32
   bits.
@@ -919,7 +1066,8 @@ tree-sitter, and is coloured from it.
 - A query the grammar will not take whole loses the patterns at fault and
   keeps the rest; `--health` names what was left out, and any condition
   (`#name?`) celix does not know, whose patterns then draw nothing.
-  `#lua-match?` is read as `#match?`.
+  The pattern of `#lua-match?` is a Lua pattern and is read as one, but
+  for `%b` and `%f`, which make their patterns draw nothing too.
   `.h` is taken to be C.
 - **macOS is compile-checked only**, as elsewhere: loading a grammar there
   has not been run.
@@ -953,8 +1101,10 @@ Rules that keep this safe (see also AGENTS.md, Threads):
 - The editor has no event loop before its first frame, nor when run for
   `--health`; features that need one say so rather than block.
 
-What uses it today: parsing large files (Syntax, above), listing files
-for the file picker, and global search (below).
+What uses it today: parsing large files (Syntax, above), reading files
+of 8 MB and over (the status line says `loading N%`; such a file takes no
+edits or saves until it has all arrived), listing files for the file
+picker, matching long picker lists, and global search (below).
 
 **Known limits:**
 
@@ -976,7 +1126,7 @@ for the file picker, and global search (below).
 ### Global search
 
 `space /` asks for a pattern and looks for it in every file of the
-project, showing the lines that match in a picker; `space .` looks below
+project, showing the lines that match in a picker; `space s d` looks below
 the current directory only.
 
 - The line may begin with `-F`, for a pattern taken literally, and with
@@ -1037,7 +1187,7 @@ to get them.
     the status line (`E2 W1`), and, when the cursor is on one and nothing
     else is being said, written in the message line.
   - `] d` / `[ d` select the next / previous one, going round the ends;
-    `[ D` / `] D` the first / last; `space d` lists them all in a picker.
+    `[ D` / `] D` the first / last; `space d d` lists them all in a picker.
   - `g d` goes to where the thing under the cursor is defined: straight
     there if the server names one place, through a picker if several.
     `C-o` comes back. `g D` goes to its declaration, `g y` to the
@@ -1049,23 +1199,23 @@ to get them.
     shown, typing began, or another such question was asked is dropped.
   - `:lsp-restart` starts the file's server again (or tries again to
     start one that could not be); `:lsp-stop` stops it.
-  - `space k` asks what is under the cursor and shows the answer in a
+  - `K` asks what is under the cursor and shows the answer in a
     popup at the cursor (`C-d`/`C-u` scroll it, any other key puts it
     away; `[keys.popup]` rebinds). `:format` asks the server to format
     the document and applies its edits as one undo step.
-  - `space s` lists the symbols of the file in a picker, and `space S`
-    those of the project, asked again as you type; `space r` renames the
+  - `space s s` lists the symbols of the file in a picker, and `space s S`
+    those of the project, asked again as you type; `space c r` renames the
     thing under the cursor everywhere, in files that are not open too
     (they are opened, changed and left for you to save). A server's edits
     are made all or none: one that would create, rename or delete a file
     is refused, as is one for a text older than the one on screen.
-  - `space a` asks what the server offers to do with the selection (a
+  - `space c a` asks what the server offers to do with the selection (a
     fix for a diagnostic there, a refactoring) and lists it in a menu at
     the cursor; `enter` does the one selected, any key not the menu's
     puts it away. Actions the server marks as disabled are left out.
-  - `space h` selects every place in the file where the thing under the
-    cursor is named. `space D` lists what is wrong in every open file,
-    as `space d` does for this one. `=` has the server format each
+  - `space c h` selects every place in the file where the thing under the
+    cursor is named. `space d D` lists what is wrong in every open file,
+    as `space d d` does for this one. `=` has the server format each
     selection (at most eight at once), all or none.
   - In insert mode, completions are offered in a menu at the cursor as
     you type (from the second character of a word, or one of the server's
@@ -1117,14 +1267,36 @@ to get them.
   with it. Everything happens on the main thread, in the event loop's
   callbacks.
 
+**Inlay hints.** With `inlay-hints = true` (`:toggle inlay-hints`), what
+the server says of the text is drawn among it in `ui.virtual.inlay-hint`
+(`.type` and `.parameter` laid over it): the name of the parameter an
+argument is for, the type a variable was given. They are asked for the
+lines on screen and a screenful either side, a tenth of a second after
+the text and the view come to rest, and again after an edit or a scroll
+past them. An edit drops the hints of the lines it touches at once and
+carries the others along. They are virtual text (`core/virtual_text`): the
+cursor never rests in one, a click on one lands on the character after
+it, soft wrap counts its width, and selections draw around it.
+
 **Known limits:**
 
-- **No inlay hints or semantic tokens yet.** In a snippet, a tab stop
+- **Inlay hints are plain text.** Their tooltips and the edits a server
+  attaches to them are not used; a label over 48 columns is cut; a
+  document holds at most 4096. They are asked for the focused window
+  only, so a second window on another file shows none until it is focused.
+- **Semantic tokens** from the first server that offers them are drawn
+  over the tree's colours, asked for 100 ms after the last change for the
+  documents on screen; an edit drops the tokens it touches until the next
+  answer. A full answer of 300,000 tokens takes about 110 ms on the main
+  thread. `space c C` lists incoming and outgoing calls.
+- In a snippet, a tab stop
   written twice starts empty at its second place, and a variable
   (`$TM_FILENAME`) is put in as its name or its default, not its value.
-- **One server per language.** Helix can run several for one language
-  (a linter beside a type checker); here `language-server` names one.
-  C and C++ each start their own `clangd`, even in the same project.
+- **Several servers per language**: `language-servers = [["a"], ["b"]]`
+  names up to four. Every one is told of the text; a question goes to the
+  first that can answer it, and answers are not merged; diagnostics from
+  all of them are shown together. Languages that name the same command
+  share one server in a project, as C and C++ share `clangd`.
 - **The language id sent is the language's name in `languages.toml`**
   unless the language gives a `language-id`. Most servers expect exactly
   the name (`c`, `cpp`, `rust`, `python`, `typescript`, ...); some want
@@ -1147,7 +1319,6 @@ to get them.
 - **Quitting ends servers at once** rather than asking them to shut
   down, so that quitting is never held up by one. Every process a server
   started goes with it.
-- **No automatic restart** after a server dies.
 - **At most 16 servers** at once, and 64 questions waiting on each.
 - **On Windows, a server installed as a `.cmd` or `.bat` file** (as npm
   installs them) is run through the command interpreter, and an
@@ -1172,7 +1343,8 @@ to get them.
   celix and typing `:o file` leaves one buffer, not two.
 - Closing the last buffer leaves a new scratch buffer: there is always
   something to edit.
-- `:q` refuses while any buffer has unsaved changes and names them. `:wa`
+- `:q` asks while any buffer has unsaved changes, naming them: save all
+  and quit, or quit without saving. `:q!` does not ask. `:wa`
   saves every changed buffer that has a file, and fails (having saved the
   rest) if one has none.
 - `:w` refuses a file another program has changed since it was read, one
@@ -1189,21 +1361,111 @@ to get them.
   one undo step, keeping the cursor at its line and column where the new
   text has them. It refuses a buffer with unsaved changes; `:reload!`
   discards them (undo brings them back).
+- **Marks** (`space m`): a mark is one character naming the primary
+  selection's place in a buffer; it follows edits as the jump list does,
+  belongs to the editor, not a window, and goes when its buffer closes.
+- **Recent files** (`space f r`): the last 50 files opened, kept across
+  sessions in the data directory. The list is read when the picker is
+  first opened and written when the editor ends, so a crash loses that
+  session's additions.
+- **Auto-save** is off by default: `auto-save-focus-lost` writes every
+  changed buffer that has a file when the terminal loses focus, and
+  `auto-save-delay` writes a buffer left alone that many milliseconds.
+  It refuses what `:w` refuses, and says so once per buffer.
+- **The file explorer** (`space e`) is a tree of the current directory
+  in a panel at the left, outside the windows. Nothing is read before it
+  is first shown, and each directory once, when opened. New, rename and
+  delete ask first; rename never writes over a file and open buffers
+  follow it; a directory that is not empty is not deleted. It does not
+  notice changes made outside the editor (`R` reads again), and a
+  directory too large for its 8 MB listing is not opened.
 - Several files on the command line are all opened; the first is shown.
+- A file changed by another program is noticed as it happens: the
+  directories of the open files are watched (after the first frame, at
+  most 64 of them), and a burst of writes is one look at the disk. It is
+  also looked for when the terminal gets the focus back, when a buffer is
+  shown, and when a shell command ends (and every two seconds, for files
+  no watch covers, in a terminal that does not report focus). A buffer
+  with no unsaved changes is reloaded in place, as one undo step; set
+  `auto-reload = false` to be told instead. A buffer with unsaved changes
+  is never touched: the message says so once, and `[!]` marks it in the
+  status line and the buffer line until it is saved or reloaded. A file
+  that has gone is marked `[gone]`, and `:w` writes it again.
+- A UTF-8 byte order mark is taken off the text on loading and written
+  back on saving; the status line says `BOM`, and `:bom on` or `:bom off`
+  changes it.
+- A file that is not UTF-8 is converted: UTF-16 (by its byte order mark,
+  or by its zero bytes without one) and, for anything else that is not
+  valid UTF-8, Windows-1252. The text is edited as UTF-8 and written back
+  in the file's encoding; the status line names it, and `:encoding` shows
+  or sets it. A save that the encoding cannot hold fails, naming the
+  line, and changes nothing.
+- Saving a file reached through a symbolic link writes the file the link
+  leads to; the link stays.
+- `insert-final-newline` and `trim-trailing-whitespace` tidy the text just
+  before a save, as an undo step of its own. Both can be set per language
+  in `languages.toml`, and a `.editorconfig` overrides either.
+- `.editorconfig` files above a file are read when it is opened, nearest
+  first up to one with `root = true`: `indent_style`, `indent_size`,
+  `tab_width`, `charset` (`utf-8`, `utf-8-bom`), `insert_final_newline`,
+  `trim_trailing_whitespace`, and `end_of_line` for a file that has no
+  line break yet. `:indent-style` still overrides them for a buffer. A
+  line that is not understood is reported and the rest is used.
+
+### Version control
+
+- The branch of the work tree the current directory is in is shown in the
+  status line (the first seven characters of the commit when the head is
+  detached). It is read from the `.git` directory, without running git,
+  after the first frame, and again when the terminal gets the focus back,
+  after a save, after `:cd` and when a shell command ends.
+- `space g g` lists the changed files of the work tree (`M A D R ? U` and
+  the path), read from `git status` in the background; `enter` opens one.
+- A column left of the line numbers marks the lines that differ from the
+  file at `HEAD`: added (`diff.plus`), changed (`diff.delta`), and the
+  line after a removed stretch (`diff.minus`). The file at `HEAD` is
+  fetched with `git show` after the first frame, and again after a save
+  or a reload; the diff (`core/diff`, Myers over lines, CRLF and LF lines
+  equal) runs on a worker thread a tenth of a second after the last
+  change. `diff-gutter = false` under `[editor]` takes the column away.
+  A file git does not know has no column.
+- `] g` and `[ g` select the next and previous changed stretch (with a
+  count, the count-th), `[ G` and `] G` the first and last.
+- `space g r` puts every changed stretch a selection touches back to what
+  `HEAD` has, as one edit that `u` undoes: added lines go, removed lines
+  come back, changed lines are replaced, in the document's line ending.
+- `space g b` says in the message line who changed the cursor's line last:
+  the commit, its author, the day and the first line of its message, from
+  `git blame` of `HEAD` in the background. The line is found at `HEAD`
+  through the diff, so an edited buffer is blamed rightly; a line not
+  there yet says "Not committed yet".
+- A move of `HEAD` made outside the editor (a commit, a checkout, a
+  reset) is noticed wherever the branch is read again: what `HEAD` is at
+  is read from the git directory's files, and only if it has moved is the
+  file at `HEAD` fetched again.
+
+**Known limits:**
+
+- **A file over 16 MB has no marks.**
+- **A removal at the very end of the file** is blamed as git has it:
+  `space g b` on the empty last line shows git's own complaint.
+- **`] g` and its kin go by the marks on screen**, which are a tenth of a
+  second behind the text.
 
 ### Configuration and plugins
 
 Configuration follows Helix's model rather than Neovim's: it is data, not a
 program.
 
-- One TOML file, `config.toml`, holds everything: editor settings, keymaps,
-  theme, language and language-server settings. (Settings, keymaps and
-  the theme are read today; `src/editor/config.h` shows the format.)
+- One TOML file, `config.toml`, holds editor settings, keymaps and the
+  theme (`src/editor/config.h` shows the format). Languages and their
+  servers are in `languages.toml`. `docs/CONFIGURATION.md` is the guide.
 - It is looked for at `%APPDATA%\celix\config.toml` on Windows and
   `~/.config/celix/config.toml` elsewhere, or wherever `--config` says.
 - `:config-reload` applies an edited file without restarting, and
   `celix --health` lists everything wrong with it, by line.
-- The same file lists the directories to search for Lua plugins:
+- The same file is to list the directories to search for Lua plugins
+  (not read today: `[plugins]` is reported as unknown until plugins exist):
 
   ```toml
   [plugins]
@@ -1247,7 +1509,7 @@ program.
 
 ### Themes
 
-There are two built-in themes:
+There are three built-in themes:
 
 - **`one-dark`**, the default: the dark colours of "One", from
   [vim-one](https://github.com/rakr/vim-one), which follow Atom's One
@@ -1257,14 +1519,39 @@ There are two built-in themes:
 - **`terminal`**: only the terminal's own sixteen colours and a few
   attributes. It follows the terminal's palette, light or dark, and
   leaves the background alone. How well it reads depends on that palette.
-  Choose it with `inherits = "terminal"`.
+- **`paper`**: a light theme of this project's own colours, dark text
+  on warm white.
 
-A `[theme]` section in `config.toml` replaces any style of the theme in
-use by name:
+`theme = "name"` at the top of `config.toml` chooses one, and `:theme
+name` does for the session (with completion; `:theme` alone says which
+is in use). A name that is not built in is a file, `<name>.toml`, looked
+for in `themes/` of the configuration directory and then of each runtime
+directory. Only the file chosen and those it builds on are read, none at
+start-up but the one in use. `runtime/themes/sepia.toml` and
+`sepia-quiet.toml` are small examples.
+
+```toml
+# ~/.config/celix/themes/mine.toml
+inherits = "paper"            # a built-in theme or another file; without it, one-dark
+keyword = "plum"
+"keyword.conditional" = { fg = "plum", modifiers = ["bold"] }
+"diagnostic.error" = { underline = { style = "curl", color = "red" } }
+
+[palette]
+plum = "#9a3577"
+```
+
+A theme file may build on another up to eight deep; a circle of themes
+building on each other is reported and read once. Colour names come from
+the file's own `[palette]` first, then from those it builds on.
+
+A `[theme]` section in `config.toml` replaces any style by name, over
+the theme its `inherits` names (TOML cannot hold both `theme = "x"` and a
+`[theme]` table, so the table names its base itself):
 
 ```toml
 [theme]
-inherits = "one-dark"                                 # or "terminal"; this is the default
+inherits = "one-dark"                                 # a built-in theme or a file; this is the default
 keyword = "purple"                                    # a colour: the foreground
 comment = { fg = "faint", modifiers = ["italic"] }
 "function.builtin" = { fg = "#73d0ff", modifiers = ["bold"] }
@@ -1277,10 +1564,14 @@ faint = "#5c6773"
 selection = "#33415e"
 ```
 
-- **Names** are of two kinds. Source text: the scopes of
-  `syntax/scope.h` (`keyword`, `string`, `comment`, `function`,
-  `function.builtin`, `type`, `constant`, `number`, `operator`,
-  `punctuation`, `variable`, `property`, `label` and the rest). The
+- **Names** are of two kinds. Source text: any dotted name a highlight
+  query captures (`keyword`, `keyword.return`, `string`, `comment`,
+  `function.builtin`, `function.method.call`, `variable.member`, `type`,
+  `constant`, `number` and the rest: the queries celix comes with use
+  nvim-treesitter's names). A capture takes the style of the longest
+  leading part of its name the theme has: `function.method.call`, else
+  `function.method`, else `function`. This is worked out when a query or a theme is loaded,
+  not per frame. A theme can style 255 such names. The
   editor's interface: `ui.text`, `ui.background`, `ui.selection`,
   `ui.cursor`, `ui.cursor.primary`, `ui.cursor.normal`,
   `ui.cursor.select`, `ui.cursor.match`,
@@ -1297,8 +1588,9 @@ selection = "#33415e"
   line's). What a language server says: `error`, `warning`,
   `info`, `hint` for the mark in the gutter and the message, and
   `diagnostic.error` (and `.warning`, `.info`, `.hint`) laid over the
-  text it is about, of which only the colour and modifiers are used
-  (underlined by default).
+  text it is about, of which only the colour, underline and modifiers
+  are used (a curl under errors and warnings, dots under the others, by
+  default).
 - **A general name covers the particular ones**: `ui.cursor` is every
   cursor and `ui.cursor.primary` the main one. It does not matter which
   is written first.
@@ -1309,6 +1601,12 @@ selection = "#33415e"
   a terminal that cannot show a colour, the nearest it can is used.
 - **Modifiers**: `bold`, `dim`, `italic`, `underlined`, `reversed`,
   `crossed_out`.
+- **Underlines**: `underline = { style = "curl", color = "red" }` in a
+  style's table; the styles are `line`, `curl`, `dotted`, `dashed` and
+  `double`. A terminal known to draw them (kitty, WezTerm, Alacritty,
+  foot, Ghostty, Rio, Contour, Windows Terminal, and any that answers the
+  kitty keyboard query) gets them; any other gets a plain underline in
+  the text's colour.
 - **A style that is given replaces the built-in one whole.** `comment =
   { modifiers = ["italic"] }` is italic in the text's own colour, not
   italic and still gray.
@@ -1318,16 +1616,20 @@ selection = "#33415e"
   around its cells, and the strip left when the window is not a whole
   number of cells across, are the same colour and not the terminal's.
   The terminal's own is put back on leaving, and if celix dies.
-- **Mistakes** are reported by line, in the message line and by
-  `celix --health`, and everything that is right still applies.
+- **Mistakes** are reported by file and line, in the message line, by
+  `:config-problems` (which opens the theme file at the line) and by
+  `celix --health`, and everything that is right still applies. A theme
+  that is not there falls back to the default.
 - The format follows Helix's themes, so one of those is most of the way
   to working here. `:config-reload` applies a change at once.
 
 **Known limits:**
 
-- **One theme, written into `config.toml`**, laid over one of the two
-  built in. There are no theme files and no themes of your own to choose
-  between by name.
+- **`:theme` lasts until the configuration is reloaded**, and replaces
+  the theme whole: the `[theme]` overrides of `config.toml` are not laid
+  over it.
+- **Windows Terminal is taken to be 1.19 or later** for styled
+  underlines; an older one may draw them wrongly.
 - **Colouring the terminal's margin depends on the terminal.** It is
   asked with the usual request (OSC 11) and given its own colour back
   with OSC 111. One that knows neither is unchanged, margin and all. One
@@ -1336,8 +1638,7 @@ selection = "#33415e"
   to, but few have been tried. Only a background written as red, green
   and blue can be asked for.
 - **The default is dark, whatever the terminal is.** It is not chosen to
-  suit a light terminal, and there is no light counterpart yet (vim-one
-  has one). To keep the terminal's own background under the default's
+  suit a light terminal; `theme = "paper"` is the light one. To keep the terminal's own background under the default's
   colours: `"ui.background" = { bg = "default" }`.
 - **Which colour goes on what is this project's doing**, not vim-one's:
   the colours are its, but its rules are for Vim's syntax groups, which
@@ -1345,23 +1646,20 @@ selection = "#33415e"
 - **A name with a dot in it must be in quotes**, as TOML requires; left
   bare it is read as a table inside a table, which is reported, with the
   quoted form to use.
-- **A name finer than the editor's scopes sets nothing** and is not
-  reported: `"keyword.control" = ...` from a Helix theme is passed over,
-  since nothing is drawn that finely. If the theme has no plain
-  `keyword`, the built-in style for it stays.
-- **Helix's interface names that have no counterpart here** (`ui.menu`,
-  `ui.popup`, other `ui.virtual` names, the general `diagnostic`, and so
+- **A misspelt name for source text is not reported**: any dotted name
+  may be one a query captures, so `kyword = "red"` is kept and styles
+  nothing.
+- **Helix's interface names that have no counterpart here** (`ui.popup`, other `ui.virtual` names, the general `diagnostic`, and so
   on) are
   reported as unknown.
-- **Underline styles and colours** (curly, coloured) are not supported.
 
 ### Licensing
 
 Helix is MPL-2.0. celix takes ideas from it, not code: nothing is copied or
 translated from Helix's source, and its query files are not reused.
-Tree-sitter queries come from the grammar repositories themselves or are
-written here. The licence of every vendored dependency and grammar is
-recorded next to it.
+Highlight queries are nvim-treesitter's (Apache 2.0), vendored unmodified;
+the other tree-sitter queries are written here. The licence of every
+vendored dependency, grammar and query is recorded next to it.
 
 The fuzzy matcher scores matches the way the fzy program does (MIT). That
 is an algorithm, described in its documentation and reimplemented in many
@@ -1493,15 +1791,18 @@ tools\msvc.cmd ctest --preset msvc-release
 src/<package>/   implementation and internal headers, one directory per layer
 tests/<package>/ unit tests, mirroring src/
 bench/           benchmarks and recorded results
+fuzz/            fuzz targets for the parsers (the `fuzz` preset, clang only)
 tools/           build and check scripts
 runtime/         what celix loads at run time and is not built from C: the
                  list of languages, queries written for this project
-docs/            pages for people using celix: INSTALL.md
+docs/            pages for people using celix: installing, getting started,
+                 configuration, troubleshooting, and the generated key and
+                 setting references
 ```
 
 Reserved, created when they have content: `include/celix/` for a public C
-API (there is none today; the plugin API is Lua), `fuzz/` for fuzz targets
-(with the first parser), `examples/` for example Lua configuration, and
+API (there is none today; the plugin API is Lua), `examples/` for example
+Lua configuration, and
 `third_party/` exists and holds vendored dependencies with their licences,
 including the grammars the build makes (`third_party/grammars/`). The
 build assembles `runtime/` beside the executable.

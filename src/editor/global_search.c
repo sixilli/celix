@@ -270,9 +270,13 @@ Status global_search_start(Editor *ed, Str pattern, Str root, const GlobalSearch
         editor_message(ed, true, "Global search is not available here");
         return CX_OK;
     }
-    if (os_find_program(ed->scratch, S("rg" CX_EXE_SUFFIX), &rg) != CX_OK) {
-        editor_message(ed, true, "Global search needs ripgrep (rg), which is not installed");
-        return CX_OK;
+    TRY(editor_probe_health(ed));
+    rg = ed->health.path[HEALTH_RG];
+    if (rg.len == 0) {
+        StrBuf text;
+        strbuf_init(&text, ed->scratch);
+        TRY(health_missing_text(HEALTH_RG, &text));
+        return popup_show_centred(ed, strbuf_str(&text));
     }
     // What `n` goes by afterwards, so that the match can be found again
     // in the file that is opened.

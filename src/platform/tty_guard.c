@@ -3,24 +3,31 @@
 #include "platform/tty_internal.h"
 
 #include "base/atomic.h"
+#include "platform/crash.h"
 
 // Process-wide by nature: there is one terminal, and a crash handler has no
 // argument through which to be handed anything. Written only by the main
 // thread while disarmed; read by whoever wins the race to disarm.
 static struct {
     AtomicI32 armed;
-    AtomicI32 handlers_installed;
+    AtomicI32 hooked;
     TtyState saved;
     u8 exit_sequence[TTY_EXIT_SEQUENCE_MAX];
     isize exit_len;
 } g_guard;
 
+static void restore_on_panic(void *user, const char *expr, const char *file, int line) {
+    (void)user;
+    (void)expr;
+    (void)file;
+    (void)line;
+    tty_emergency_restore();
+}
+
 void tty_guard_arm(const TtyState *saved) {
     g_guard.saved = *saved;
-    if (atomic_i32_exchange(&g_guard.handlers_installed, 1) == 0) {
-        tty_platform_install_handlers();
-        panic_set_hook(tty_emergency_restore);
-    }
+    crash_install();
+    if (atomic_i32_exchange(&g_guard.hooked, 1) == 0) panic_add_hook(restore_on_panic, NULL);
     atomic_i32_store(&g_guard.armed, 1);
 }
 

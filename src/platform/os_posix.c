@@ -13,8 +13,10 @@
 #include <mach-o/dyld.h> // _NSGetExecutablePath
 #endif
 
+#include "core/path.h"
 #include "core/str.h"
 #include "port/clock.h"
+#include "port/std_dir.h"
 #include "port/thread.h"
 #include "port/vm.h"
 
@@ -70,6 +72,19 @@ void thread_join(Thread *t) {
     t->handle = 0;
 }
 
+ThreadId thread_self(void) {
+    pthread_t self = pthread_self();
+    ThreadId id = {0};
+    memcpy(&id.value, &self, sizeof self);
+    return id;
+}
+
+bool thread_is_self(ThreadId id) {
+    pthread_t other;
+    memcpy(&other, &id.value, sizeof other);
+    return pthread_equal(other, pthread_self()) != 0;
+}
+
 #ifndef MAP_ANONYMOUS
 #define MAP_ANONYMOUS MAP_ANON
 #endif
@@ -99,6 +114,12 @@ u64 clock_now_ns(void) {
 
 u64 clock_process_age_ns(void) {
     return 0; // no portable, precise source
+}
+
+i64 clock_unix_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (i64)ts.tv_sec * 1000 + (i64)ts.tv_nsec / 1000000;
 }
 
 Status os_env_get(Arena *a, Str name, Str *out) {
@@ -210,9 +231,22 @@ Status os_home_dir(Arena *a, Str *out) {
     return os_env_get(a, S("HOME"), out);
 }
 
-Status os_config_dir(Arena *a, Str *out) {
-    Str home;
-    if (os_env_get(a, S("XDG_CONFIG_HOME"), out) == CX_OK) return CX_OK;
-    TRY(os_home_dir(a, &home));
-    return str_concat(a, home, S("/.config"), out);
+Status std_dir_get(Arena *a, StdDir which, Str *out) {
+    static const struct {
+        Str variable;
+        Str under_home; // where it is when the variable does not say
+    } PLACES[] = {
+        [STD_DIR_CONFIG] = {S_INIT("XDG_CONFIG_HOME"), S_INIT(".config")},
+        [STD_DIR_DATA] = {S_INIT("XDG_DATA_HOME"), S_INIT(".local/share")},
+        [STD_DIR_CACHE] = {S_INIT("XDG_CACHE_HOME"), S_INIT(".cache")},
+        [STD_DIR_LOG] = {S_INIT("XDG_STATE_HOME"), S_INIT(".local/state")},
+    };
+    Str base;
+    *out = (Str){0};
+    if (os_env_get(a, PLACES[which].variable, &base) != CX_OK || !path_is_absolute(base)) {
+        Str home;
+        TRY(os_home_dir(a, &home));
+        TRY(path_join(a, home, PLACES[which].under_home, &base));
+    }
+    return path_join(a, base, S("celix"), out);
 }

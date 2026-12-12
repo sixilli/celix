@@ -6,6 +6,102 @@ Appended after each milestone. Newest first. Produced by
 Startup rows are wall-clock milliseconds from process creation to exit, over
 200 runs. "Added" is the celix median minus the floor median.
 
+## 2026-12-12: eighth and ninth rounds
+
+Windows 11 Pro, development desktop, MinGW GCC 13.2, release. One run, on
+a machine that had just built everything; the "before" figures are the
+agents' own, taken on the same machine while it was shared, so differences
+under about 30% mean nothing.
+
+| Run (median of 200) | ms |
+|---|---|
+| Empty program (floor) | 3.90 |
+| First frame, no file | 11.30 |
+| First frame, typical config, README.md | 12.24 |
+| `--health` | 107.7 |
+
+Time inside `main` before the first frame: 2.2 ms. The MinGW executable
+spends the rest loading, as it did before these rounds (14 ms was
+measured for the same row before the eighth round's start-up work).
+
+| Micro-benchmark | Now | Before |
+|---|---|---|
+| first frame, C file, C not loaded (new) | 3.0 ms | 47 ms |
+| language load, C (foreground) | 29.4 ms | 35 to 48 ms |
+| typing after a 10 MB paste, same step, at end (new) | 0.23 us | 477 to 675 us |
+| typing after a 10 MB paste, same step, middle (new) | 0.16 us | 3.6 to 5.6 ms |
+| view frame, ordinary lines, 10 KB file (new) | 41 us | 200 to 222 us |
+| view frame, ordinary lines, 10 MB file (new) | 54 us | 240 to 316 us |
+| editor frame, ordinary lines, 10 KB file, j/k (new) | 48 us | 222 to 228 us |
+| editor frame, ordinary lines, 10 MB file, j/k (new) | 56 us | 317 to 322 us |
+| editor frame, 10 MB line, typing at end: first / steady | 4.7 ms / 16 us | 532 ms / 38 us |
+| editor frame, 10 MB line, typing at end, wrap: first / steady | 49 ms / 90 us | 2.11 s / 1.01 ms |
+| editor frame, 10 MB line, scrolling in middle, wrap (steady) | 162 us | 2.08 ms |
+| column index lookup, 10 MB line (new) | 23 us | |
+| highlight 50 lines, kept from the frame before | 2.5 us | 1.9 us (2026-12-10) |
+| highlight 50 lines, not kept (new; locals included) | 451 us | 456 us without locals |
+| highlight 20 lines, 800 deep / with rainbow brackets (new) | 1.12 ms / 1.06 ms | |
+| definition from the tree, `command.c` (new) | 8.1 ms | |
+| semantic tokens, full answer, per token (new) | 263 ns | |
+| view frame, 300000 semantic tokens (new) | 11.6 us | |
+| view frame, 100000 selections | 9.1 us | |
+| picker filter, 50000 paths (one pass) | 5.7 ms | 5.05 ms (2026-12-07) |
+| transaction, 100 MB, 10000 edits (apply) | 9.5 ms | |
+| undo, 100 MB, 10000 edits | 7.7 ms | |
+| 100000 cursors, type + frame, per key | 9.4 ms | 9.4 to 13.9 ms |
+| health_probe (PATH walk) | 0.92 ms | |
+
+- **Faster:** frames over ordinary lines (three to four times: each line
+  is looked up once and stepped through, not looked up from the rope's
+  root per character), long lines (a column index beside the document),
+  typing in the undo step of a large paste (long inserts are shared, not
+  copied per key), and the first frame of a file whose language is not
+  loaded (the load is on a worker).
+- **Not slower in this run:** locals in an uncached highlight (451 us
+  against the 456 us measured without them; the agent's own run had 896
+  us, on a loaded machine), rainbow brackets, the compositor's layers.
+- **Still slow:** 100,000 cursors at 9.4 ms a key (the rope builder
+  descends from the root for every retained stretch); the first wrapped
+  frame of a 10 MB line at 49 ms; a full semantic-token answer applied on
+  the main thread (79 ms for 300,000 tokens); incremental search over a
+  1 GB file at about 50 ms a key (the 1 GB row, run by its agent only:
+  first frame 1.1 ms, loaded in 0.93 s, 1.1 GB of memory at the peak).
+- `--health` takes 108 ms against 87 ms on 2026-12-10 (C alone
+  installed then). It loads every language in the foreground, and each
+  now has `locals.scm` and `indents.scm` as well; which of that is the
+  21 ms has not been measured.
+
+## 2026-12-10: highlight queries from nvim-treesitter
+
+Windows 11 Pro, development desktop, MinGW GCC 13.2, release.
+
+| Micro-benchmark | Now | Before |
+|---|---|---|
+| language load, C: find, load the library, compile both queries | 16.2 ms | 2.6 ms (2026-12-06, highlights only) |
+| ... of which tree-sitter compiling the highlight query, 6.7 KB | 11.2 ms | the grammar's own was 1.4 KB |
+| ... of which tree-sitter compiling the text-object query, 2.0 KB | 3.4 ms | not there then |
+| regex from lua pattern (new) | 168 ns | |
+| regex compile | 8.8 us | 10.4 us |
+| parse C, `src/editor/command.c`, per byte | 111 ns | 88 ns (when it was 94 KB; 194 KB now) |
+| parse C, a generated parser, 3.9 MB, per byte | 93 ns | 90 ns |
+| highlight 50 lines, kept from the frame before | 1.9 us | |
+| view frame, 1 MB C line, at start | 9.5 us | |
+
+**Loading a language got slower, and this is the thing to watch.** The
+queries are four to five times the size of the grammars' own, and
+tree-sitter's compiling of them is nearly all of the load: 11.2 of the
+16.2 ms for C. What was added here (the conditions' patterns made from
+Lua's and compiled, the files a query adds to found and read) is under
+1 ms of it. `--health`, which loads every language, takes 578 ms with all
+sixteen installed against 87 ms with C alone: about 33 ms a language on
+average, once, on the main thread, the first time a file of it is opened.
+Nothing of it is before the first frame. Compiling a query on a worker is
+the answer if it is felt (ROADMAP, Syntax).
+
+Drawing is as it was: a frame colours only the lines on screen, and the
+priority a pattern may set is one more byte a byte of text while that is
+done.
+
 ## 2026-12-07: simplification pass
 
 Windows 11 Pro, development desktop, MSVC 19.44, release.

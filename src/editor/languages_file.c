@@ -6,6 +6,7 @@
 
 #include "core/path.h"
 #include "core/strbuf.h"
+#include "core/utf8.h"
 #include "editor/editor.h"
 #include "lsp/settings.h"
 #include "platform/file.h"
@@ -136,25 +137,46 @@ static bool read_indent(Reader *r, Str name, toml_datum_t value, LanguageInfo *i
     return true;
 }
 
-// language-server: the program, then its arguments, each a string, the
-// program not empty. Views into the TOML, in an array in scratch.
-static Status read_server(Reader *r, Str name, toml_datum_t value, LanguageInfo *info,
-                          bool *out_ok) {
-    Str *server;
-    bool fine = true;
-    int k;
+// language-server: one server, the program, then its arguments, each a
+// string, the program not empty: ["clangd"]. language-servers (`several`): a
+// list of from 1 to LANGUAGE_SERVERS_NAMED_MAX of those. Views into the TOML,
+// in arrays in scratch.
+static Status read_servers(Reader *r, Str name, bool several, toml_datum_t value,
+                           LanguageInfo *info, bool *out_ok) {
+    LanguageCommand *servers;
+    int count = several && value.type == TOML_ARRAY ? value.u.arr.size : 1;
+    bool fine = value.type == TOML_ARRAY && value.u.arr.size > 0;
+    int c, k;
     *out_ok = false;
-    if (value.type != TOML_ARRAY || value.u.arr.size == 0) {
+    if (!several && !fine) {
         problem(r, value.lineno, "[%.*s] language-server must be a list: [\"clangd\"]",
                 (int)name.len, (const char *)name.ptr);
         return CX_OK;
     }
-    server = ARENA_ARRAY(r->scratch, Str, value.u.arr.size);
-    if (!server) return CX_ERR_OOM;
-    for (k = 0; k < value.u.arr.size && fine; k++) {
-        toml_datum_t item = value.u.arr.elem[k];
-        fine = item.type == TOML_STRING && (k > 0 || item.u.str.len > 0);
-        if (fine) server[k] = (Str){(const u8 *)item.u.str.ptr, item.u.str.len};
+    fine = fine && count <= LANGUAGE_SERVERS_NAMED_MAX;
+    servers = ARENA_ARRAY(r->scratch, LanguageCommand, count);
+    if (!servers) return CX_ERR_OOM;
+    for (c = 0; c < count && fine; c++) {
+        toml_datum_t command = several ? value.u.arr.elem[c] : value;
+        Str *args = NULL;
+        fine = command.type == TOML_ARRAY && command.u.arr.size > 0;
+        if (fine) {
+            args = ARENA_ARRAY(r->scratch, Str, command.u.arr.size);
+            if (!args) return CX_ERR_OOM;
+        }
+        for (k = 0; fine && k < command.u.arr.size; k++) {
+            toml_datum_t item = command.u.arr.elem[k];
+            fine = item.type == TOML_STRING && (k > 0 || item.u.str.len > 0);
+            if (fine) args[k] = (Str){(const u8 *)item.u.str.ptr, item.u.str.len};
+        }
+        if (fine) servers[c] = (LanguageCommand){args, command.u.arr.size};
+    }
+    if (!fine && several) {
+        problem(r, value.lineno,
+                "[%.*s] language-servers is a list of up to %d servers, each the program and "
+                "its arguments as strings: [[\"clangd\"], [\"efm-langserver\"]]",
+                (int)name.len, (const char *)name.ptr, LANGUAGE_SERVERS_NAMED_MAX);
+        return CX_OK;
     }
     if (!fine) {
         problem(r, value.lineno,
@@ -163,8 +185,8 @@ static Status read_server(Reader *r, Str name, toml_datum_t value, LanguageInfo 
                 (int)name.len, (const char *)name.ptr);
         return CX_OK;
     }
-    info->server = server;
-    info->server_count = value.u.arr.size;
+    info->servers = servers;
+    info->server_count = count;
     *out_ok = true;
     return CX_OK;
 }
@@ -193,6 +215,33 @@ static bool read_block_tokens(Reader *r, Str name, toml_datum_t value, LanguageI
     return true;
 }
 
+// auto-pairs: a list of strings of two characters each, an opener and its
+// closer: ["()", "[]", "\"\""]. The list may be empty. `*out_ok` is false, with the
+// problem counted, otherwise.
+static Status read_auto_pairs(Reader *r, Str name, toml_datum_t value, StrBuf *pairs,
+                              bool *out_ok) {
+    int k;
+    *out_ok = value.type == TOML_ARRAY;
+    for (k = 0; *out_ok && k < value.u.arr.size; k++) {
+        toml_datum_t item = value.u.arr.elem[k];
+        Str pair = {(const u8 *)item.u.str.ptr, item.type == TOML_STRING ? item.u.str.len : 0};
+        Utf8Decoded open = {0}, close = {0};
+        if (pair.len > 0) open = utf8_decode(pair, 0);
+        if (open.valid && open.len < pair.len) close = utf8_decode(pair, open.len);
+        if (close.valid && open.len + close.len == pair.len) {
+            TRY(strbuf_append(pairs, pair));
+        } else {
+            *out_ok = false;
+        }
+    }
+    if (!*out_ok) {
+        problem(r, value.lineno,
+                "[%.*s] auto-pairs is a list of strings of an opener and a closer: [\"()\"]",
+                (int)name.len, (const char *)name.ptr);
+    }
+    return CX_OK;
+}
+
 // A name ends up in file names and in the name of a function: small
 // letters, digits, - and _.
 static bool is_language_name(Str name) {
@@ -205,10 +254,42 @@ static bool is_language_name(Str name) {
     return true;
 }
 
+// queries: { source = "https://...", rev = "<commit>", path = "queries" }:
+// where the queries are kept if not in the grammar's repository. `source`
+// and `rev` are needed; `path`, the directory of the "*.scm" files in the
+// repository, is "queries" if not said. False, with the problem counted,
+// otherwise.
+static bool read_queries(Reader *r, Str name, toml_datum_t value, LanguageInfo *info) {
+    Str source = {0}, rev = {0}, path = {0};
+    bool fine = value.type == TOML_TABLE;
+    int k;
+    for (k = 0; fine && k < value.u.tab.size; k++) {
+        Str key = {(const u8 *)value.u.tab.key[k], value.u.tab.len[k]};
+        toml_datum_t item = value.u.tab.value[k];
+        Str *into = str_eq(key, S("source")) ? &source
+                    : str_eq(key, S("rev"))  ? &rev
+                    : str_eq(key, S("path")) ? &path
+                                             : NULL;
+        fine = into && item.type == TOML_STRING;
+        if (fine) *into = (Str){(const u8 *)item.u.str.ptr, item.u.str.len};
+    }
+    if (!fine || source.len == 0 || rev.len == 0) {
+        problem(r, value.lineno,
+                "[%.*s] queries must be { source = \"https://...\", rev = \"<commit>\", "
+                "path = \"queries\" }: source and rev are needed",
+                (int)name.len, (const char *)name.ptr);
+        return false;
+    }
+    info->queries_source = source;
+    info->queries_rev = rev;
+    info->queries_path = path;
+    return true;
+}
+
 // One language: a table of what is said of it.
 static Status read_language(Reader *r, Str name, toml_datum_t table) {
     LanguageInfo info = {0};
-    StrBuf types, names, shebangs;
+    StrBuf types, names, shebangs, pairs;
     bool ok = true;
     int i;
 
@@ -221,6 +302,7 @@ static Status read_language(Reader *r, Str name, toml_datum_t table) {
     strbuf_init(&types, r->scratch);
     strbuf_init(&names, r->scratch);
     strbuf_init(&shebangs, r->scratch);
+    strbuf_init(&pairs, r->scratch);
     for (i = 0; i < table.u.tab.size; i++) {
         Str key = {(const u8 *)table.u.tab.key[i], table.u.tab.len[i]};
         toml_datum_t value = table.u.tab.value[i];
@@ -231,8 +313,8 @@ static Status read_language(Reader *r, Str name, toml_datum_t table) {
             fine = read_string(r, name, key, value, &info.rev);
         } else if (str_eq(key, S("path"))) {
             fine = read_string(r, name, key, value, &info.path);
-        } else if (str_eq(key, S("inherits"))) {
-            fine = read_string(r, name, key, value, &info.inherits);
+        } else if (str_eq(key, S("queries"))) {
+            fine = read_queries(r, name, value, &info);
         } else if (str_eq(key, S("file-types"))) {
             TRY(read_words(r, name, key, value, &types, &fine));
         } else if (str_eq(key, S("file-names"))) {
@@ -248,16 +330,21 @@ static Status read_language(Reader *r, Str name, toml_datum_t table) {
             }
         } else if (str_eq(key, S("indent"))) {
             fine = read_indent(r, name, value, &info);
-        } else if (str_eq(key, S("format-on-save"))) {
+        } else if (str_eq(key, S("format-on-save")) || str_eq(key, S("insert-final-newline")) ||
+                   str_eq(key, S("trim-trailing-whitespace"))) {
+            LanguageSwitch *into = str_eq(key, S("format-on-save")) ? &info.format_on_save
+                                   : str_eq(key, S("insert-final-newline"))
+                                       ? &info.insert_final_newline
+                                       : &info.trim_trailing_whitespace;
             fine = value.type == TOML_BOOLEAN;
             if (fine) {
-                info.format_on_save = value.u.boolean ? LANGUAGE_SWITCH_ON : LANGUAGE_SWITCH_OFF;
+                *into = value.u.boolean ? LANGUAGE_SWITCH_ON : LANGUAGE_SWITCH_OFF;
             } else {
-                problem(r, value.lineno, "[%.*s] format-on-save must be true or false",
-                        (int)name.len, (const char *)name.ptr);
+                problem(r, value.lineno, "[%.*s] %.*s must be true or false", (int)name.len,
+                        (const char *)name.ptr, (int)key.len, (const char *)key.ptr);
             }
-        } else if (str_eq(key, S("language-server"))) {
-            TRY(read_server(r, name, value, &info, &fine));
+        } else if (str_eq(key, S("language-server")) || str_eq(key, S("language-servers"))) {
+            TRY(read_servers(r, name, str_eq(key, S("language-servers")), value, &info, &fine));
         } else if (str_eq(key, S("config"))) {
             Status made = value.type == TOML_TABLE ? lsp_settings_from_toml(r->scratch, value,
                                                                            &info.config)
@@ -286,6 +373,9 @@ static Status read_language(Reader *r, Str name, toml_datum_t table) {
                         (const char *)name.ptr);
                 fine = false;
             }
+        } else if (str_eq(key, S("auto-pairs"))) {
+            TRY(read_auto_pairs(r, name, value, &pairs, &fine));
+            info.auto_pairs_set = fine;
         } else if (str_eq(key, S("block-comment-tokens"))) {
             fine = read_block_tokens(r, name, value, &info);
         } else {
@@ -305,6 +395,7 @@ static Status read_language(Reader *r, Str name, toml_datum_t table) {
     info.file_types = strbuf_str(&types);
     info.file_names = strbuf_str(&names);
     info.shebangs = strbuf_str(&shebangs);
+    info.auto_pairs = strbuf_str(&pairs);
     return languages_add(r->languages, &info);
 }
 

@@ -60,6 +60,14 @@ void test_arena(void) {
     CHECK(!arena_try_extend(&a, NULL, 0, 10));
     CHECK(a.used == 100 + KB(300));
 
+    // What it holds: what it handed out, up to its top, and nothing else.
+    {
+        u8 outside = 0;
+        CHECK(arena_holds(&a, p) && arena_holds(&a, a.base + a.used - 1));
+        CHECK(!arena_holds(&a, a.base + a.used) && !arena_holds(&a, &outside));
+        CHECK(!arena_holds(&a, NULL));
+    }
+
     // Exhaustion and overflow report failure instead of crashing.
     CHECK(arena_push(&a, MB(2), 1) == NULL);
     CHECK(arena_push_array(&a, 16, SIZE_MAX / 8, 8) == NULL);

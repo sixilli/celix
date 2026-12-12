@@ -225,14 +225,15 @@ bool text_line_is_blank(Rope r, isize at) {
 // Display columns
 // ---------------------------------------------------------------------------
 
-isize text_cluster_columns(Rope r, isize from, isize to, isize column, i32 tab_width) {
+isize text_cluster_columns(Rope r, isize from, isize to, isize column, TextColumns cols) {
     u8 buf[64];
     if (to - from == 1 && rope_byte_at(r, from) == TAB_BYTE) {
-        return tab_width > 0 ? tab_width - column % tab_width : 1;
+        return cols.tab_width > 0 ? cols.tab_width - column % cols.tab_width : 1;
     }
     // The width is settled by the first few code points, so a prefix is
     // enough for a cluster too long for the buffer.
-    return num_max(grapheme_width(text_slice(r, from, to, buf, (isize)sizeof buf)), 1);
+    return num_max(
+        grapheme_width(text_slice(r, from, to, buf, (isize)sizeof buf), cols.ambiguous_wide), 1);
 }
 
 bool text_is_binary(Rope r) {
@@ -245,6 +246,17 @@ bool text_is_binary(Rope r) {
         if (memchr(chunk.ptr, 0, (usize)len)) return true;
     }
     return false;
+}
+
+bool text_is_utf8(Rope r) {
+    RopeIter it;
+    Str chunk;
+    isize start;
+    rope_iter_init(&it, r, 0);
+    while (rope_iter_next(&it, &chunk, &start)) {
+        if (!utf8_is_valid(chunk)) return false;
+    }
+    return true;
 }
 
 TextLineEnding text_detect_line_ending(Rope r, TextLineEnding none) {
@@ -285,30 +297,52 @@ Status text_convert_line_breaks(Arena *a, Str s, TextLineEnding ending, Str *out
     return CX_OK;
 }
 
-isize text_column_at(Rope r, isize at, i32 tab_width) {
-    isize pos = text_line_start(r, at), column = 0;
-    while (pos < at) {
-        isize next = text_next_grapheme(r, pos);
-        if (next > at) break; // `at` is inside a cluster
-        column += text_cluster_columns(r, pos, next, column, tab_width);
+Status text_tidy_changes(Arena *a, Rope r, bool trim, bool final_newline, Str eol,
+                         ChangeSet *out) {
+    ChangeSet cs = {0};
+    isize at = 0, kept = 0, tail = r.len;
+    *out = (ChangeSet){0};
+    while (trim && at < r.len) {
+        isize start = text_trailing_start(r, at), end = text_line_end(r, at);
+        if (start < end) {
+            TRY(changeset_retain(a, &cs, start - kept));
+            TRY(changeset_delete(a, &cs, end - start));
+            kept = end;
+            if (end == r.len) tail = start;
+        }
+        at = text_next_line_start(r, at);
+    }
+    TRY(changeset_retain(a, &cs, r.len - kept));
+    if (final_newline && tail > 0 && rope_byte_at(r, tail - 1) != '\n') {
+        TRY(changeset_insert(a, &cs, eol));
+    }
+    *out = cs;
+    return CX_OK;
+}
+
+isize text_column_walk(Rope r, isize pos, isize stop, isize target, TextColumns cols,
+                       isize *io_column) {
+    TextWalk w = text_walk(r);
+    isize column = *io_column;
+    while (pos < stop) {
+        isize width, next = text_step(&w, pos, column, cols, &width);
+        if (next > stop || column + width > target) break;
+        column += width;
         pos = next;
     }
+    *io_column = column;
+    return pos;
+}
+
+isize text_column_at(Rope r, isize at, TextColumns cols) {
+    isize column = 0;
+    text_column_walk(r, text_line_start(r, at), at, PTRDIFF_MAX, cols, &column);
     return column;
 }
 
-isize text_at_column(Rope r, isize line_start, isize column, i32 tab_width) {
-    isize end = text_line_end(r, line_start);
-    isize pos = line_start, col = 0;
-    while (pos < end) {
-        isize next = text_next_grapheme(r, pos);
-        isize width;
-        if (next > end) next = end;
-        width = text_cluster_columns(r, pos, next, col, tab_width);
-        if (col + width > column) break; // the target lies in or before this cluster
-        col += width;
-        pos = next;
-    }
-    return pos;
+isize text_at_column(Rope r, isize line_start, isize column, TextColumns cols) {
+    isize col = 0;
+    return text_column_walk(r, line_start, text_line_end(r, line_start), column, cols, &col);
 }
 
 // ---------------------------------------------------------------------------

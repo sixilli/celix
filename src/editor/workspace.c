@@ -34,3 +34,11 @@ Status workspace_root(Arena *a, Arena *scratch, Str start, Str *out) {
     }
     return CX_OK;
 }
+
+Status workspace_config_path(Arena *a, Arena *scratch, Str start, Str *out) {
+    Str root, dir;
+    *out = (Str){0};
+    TRY(workspace_root(a, scratch, start, &root));
+    TRY(path_join(a, root, S(".celix"), &dir));
+    return path_join(a, dir, S("config.toml"), out);
+}

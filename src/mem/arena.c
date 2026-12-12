@@ -63,6 +63,12 @@ bool arena_try_extend(Arena *a, const void *ptr, usize old_size, usize new_size)
     return arena_set_used(a, start + new_size);
 }
 
+// Compared as integers: C orders only pointers into the same object.
+bool arena_holds(const Arena *a, const void *ptr) {
+    uintptr_t at = (uintptr_t)ptr, base = (uintptr_t)a->base;
+    return a->base && at >= base && at - base < a->used;
+}
+
 void *arena_push_zero(Arena *a, usize size, usize align) {
     void *p = arena_push(a, size, align);
     if (p) memset(p, 0, size);

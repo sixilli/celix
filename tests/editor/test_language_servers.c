@@ -6,6 +6,7 @@
 #include "core/path.h"
 #include "core/str.h"
 #include "platform/file.h"
+#include "platform/os.h"
 
 #include "editor_fixture.h"
 
@@ -26,6 +27,18 @@ static void on_wake(void *user) {
 
 typedef bool (*Condition)(Fixture *f);
 
+// True if field `column` of the picker's item `at` is `want`.
+static bool field_is(Fixture *f, isize at, isize column, const char *want) {
+    Str field = at < f->ed.picker.count ? picker_item_field(&f->ed.picker.items[at], column)
+                                        : (Str){0};
+    bool ok = str_eq(field, str_from_cstr(want));
+    if (!ok) {
+        fprintf(stderr, "  item %d field %d is \"%.*s\"\n", (int)at, (int)column, (int)field.len,
+                (const char *)field.ptr);
+    }
+    return ok;
+}
+
 // Runs the loop, drawing a frame after each turn, until `done` holds. False
 // if it never did. A turn at a time, not until a wake, since what is waited
 // for may be something the editor rightly does not wake for (an answer
@@ -45,8 +58,13 @@ static bool await(Fixture *f, Waiting *w, Condition done) {
     return done(f);
 }
 
+// The first server of the document being edited, or NULL.
+static LanguageServer *first_server(const Fixture *f) {
+    return f->ed.buffer->server.count > 0 ? f->ed.buffer->server.links[0].server : NULL;
+}
+
 static LspState state(Fixture *f) {
-    LanguageServer *s = f->ed.buffer->server.server;
+    LanguageServer *s = first_server(f);
     return s ? s->client.state : LSP_STOPPED;
 }
 
@@ -61,6 +79,9 @@ static bool is_failed(Fixture *f) {
 }
 static bool has_two_diagnostics(Fixture *f) {
     return f->ed.doc->diagnostics.count == 2;
+}
+static bool has_three_diagnostics(Fixture *f) {
+    return f->ed.doc->diagnostics.count == 3;
 }
 static bool has_changed_diagnostic(Fixture *f) {
     const Diagnostics *d = &f->ed.doc->diagnostics;
@@ -99,8 +120,31 @@ static bool in_picker(Fixture *f) {
 static bool has_message(Fixture *f) {
     return f->ed.message[0] != 0;
 }
+static bool has_notification(Fixture *f) {
+    return f->ed.notification_count > 0;
+}
+// True if the newest notification shown contains `part`.
+static bool notice_is(const Fixture *f, const char *part) {
+    bool ok = f->ed.notification_count > 0 &&
+              strstr(f->ed.notifications[0].message.text, part) != NULL;
+    if (!ok) {
+        fprintf(stderr, "  notification is \"%s\"\n",
+                f->ed.notification_count > 0 ? f->ed.notifications[0].message.text : "");
+    }
+    return ok;
+}
 static bool reported(Fixture *f) {
-    return strstr(f->ed.message, "reported") != NULL;
+    return f->ed.notification_count > 0 &&
+           strstr(f->ed.notifications[0].message.text, "reported") != NULL;
+}
+// Looks through the messages kept, not at the message line: a notice that
+// comes while an error is shown does not take its place there.
+static bool was_cancelled(Fixture *f) {
+    isize i;
+    for (i = 0; i < EDITOR_MESSAGES_KEPT; i++) {
+        if (strstr(f->ed.messages[i].text, "cancelled")) return true;
+    }
+    return false;
 }
 static bool no_server_slot_used(Fixture *f) {
     isize i;
@@ -135,7 +179,7 @@ static bool signature_is(Fixture *f, const char *want) {
 }
 
 static const LspClient *client_of(const Fixture *f) {
-    const LanguageServer *s = f->ed.buffer->server.server;
+    const LanguageServer *s = first_server(f);
     return s ? &s->client : NULL;
 }
 static bool has_settings_answer(Fixture *f) {
@@ -200,7 +244,7 @@ static void test_language_servers_conversation(void) {
     snprintf(server, sizeof server, "language-server = ['%s', 'good']", TEST_LSP_SERVER_PATH);
     if (!open_probe(&f, &w, server)) return;
     // Off unless the application turns them on: nothing is started.
-    CHECK(draw(&f, &g, &cursor) && f.ed.buffer->server.server == NULL && f.ed.doc->syntax.language);
+    CHECK(draw(&f, &g, &cursor) && f.ed.buffer->server.count == 0 && f.ed.doc->syntax.language);
     f.ed.use_language_servers = true;
 
     // Shown, so started; the status line says it is on its way.
@@ -225,8 +269,11 @@ static void test_language_servers_conversation(void) {
     CHECK(style_eq(grid_cell_const(&g, 0, 0)->style, f.ed.theme.diagnostic[DIAGNOSTIC_ERROR]));
     CHECK(style_eq(grid_cell_const(&g, 0, 1)->style, f.ed.theme.diagnostic[DIAGNOSTIC_WARNING]));
     CHECK(str_eq(grid_cell_text(&g, grid_cell_const(&g, 0, 2)), S(" "))); // nothing said of line 3
-    CHECK((grid_cell_const(&g, 5 + 3, 1)->style.attrs & ATTR_UNDERLINE) != 0); // "b" of "int b"
-    CHECK((grid_cell_const(&g, 5 + 1, 1)->style.attrs & ATTR_UNDERLINE) == 0);
+    // "b" of "int b": a curl in the warning's colour.
+    CHECK((grid_cell_const(&g, 5 + 3, 1)->style.attrs & ATTR_UNDERLINES) == ATTR_UNDERCURL);
+    CHECK(grid_cell_const(&g, 5 + 3, 1)->style.underline ==
+          f.ed.theme.diagnostic[DIAGNOSTIC_WARNING].fg);
+    CHECK((grid_cell_const(&g, 5 + 1, 1)->style.attrs & ATTR_UNDERLINES) == 0);
     // Unused and deprecated, as the server tagged it: dim, and struck through.
     CHECK((grid_cell_const(&g, 5 + 3, 1)->style.attrs & (ATTR_DIM | ATTR_STRIKE)) ==
           (ATTR_DIM | ATTR_STRIKE));
@@ -234,9 +281,10 @@ static void test_language_servers_conversation(void) {
     f.ed.message[0] = 0; // (the hint that a grammar can be had)
     CHECK(draw(&f, &g, &cursor) && row_has(&g, 9, "caf\xC3\xA9 \"q\" [7]"));
     // All of them, to choose from.
-    press(&f, "space d");
+    press(&f, "space d d");
     CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 2);
-    CHECK(str_eq(f.ed.picker.items[1].text, S("2:3 warning opened as stand [W1]")));
+    CHECK(field_is(&f, 1, 0, "2:3") && field_is(&f, 1, 1, "warning") &&
+          field_is(&f, 1, 2, "opened as stand [W1]"));
     press(&f, "down enter");
     CHECK(f.ed.mode == MODE_NORMAL && sel_is(&f, "9-12"));
     press(&f, "g g");
@@ -267,7 +315,7 @@ static void test_language_servers_conversation(void) {
     press(&f, "i");
     type(&f, "Y");
     press(&f, "esc , g g");
-    CHECK(await(&f, &w, has_third_version) && f.ed.buffer->server.version == 3);
+    CHECK(await(&f, &w, has_third_version) && f.ed.buffer->server.links[0].version == 3);
     CHECK(str_starts_with(d->items[0].message, S("v3 change [Y]")));
     // The last of the three places, told first so that the others are
     // still where the server expects them: line 3, after "YXint a;" and
@@ -323,12 +371,14 @@ static void test_language_servers_conversation(void) {
     command(&f, "format");
     CHECK(message_text(&f, "cannot format"));
 
-    // Saving tells it; the stand-in has something to say about that.
+    // Saving tells it; the stand-in has something to say about that, which
+    // comes as a notification and leaves the message line alone.
     command(&f, "w");
     CHECK(message_text(&f, "Wrote"));
-    f.ed.message[0] = 0;
-    CHECK(await(&f, &w, has_message));
-    CHECK(message_text(&f, "saved badly") && f.ed.message_is_error);
+    f.ed.notification_count = 0;
+    CHECK(await(&f, &w, has_notification));
+    CHECK(notice_is(&f, "saved badly") &&
+          f.ed.notifications[0].message.level == MESSAGE_ERROR && message_text(&f, "Wrote"));
 
     // Stopped, it is gone and what it said with it; restarted, it says it again.
     command(&f, "lsp-stop");
@@ -339,7 +389,8 @@ static void test_language_servers_conversation(void) {
     CHECK(message_text(&f, "is not running"));
     command(&f, "lsp-restart");
     CHECK(await(&f, &w, is_ready) && await(&f, &w, has_two_diagnostics));
-    CHECK(f.ed.buffer->server.server->generation == 2 && f.ed.buffer->server.version == 1);
+    CHECK(first_server(&f) && first_server(&f)->generation == 2 &&
+          f.ed.buffer->server.links[0].version == 1);
 
     // The picker keeps where each diagnostic starts: a list that replaces
     // the one it was made from while it is open does not send it elsewhere.
@@ -350,9 +401,11 @@ static void test_language_servers_conversation(void) {
                                {.from = 0, .to = 0, .message = S_INIT("c")}};
         later[2].from = at;
         later[2].to = at + 1;
-        press(&f, "space d");
+        press(&f, "space d d");
         CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 2);
-        CHECK(diagnostics_set(&f.ed.doc->diagnostics, later, 3, f.ed.doc->text.len) == CX_OK);
+        CHECK(diagnostics_set(&f.ed.doc->diagnostics,
+                              (i32)(first_server(&f) - f.ed.language_servers.items), later, 3,
+                              f.ed.doc->text.len) == CX_OK);
         press(&f, "down enter");
         CHECK(f.ed.mode == MODE_NORMAL &&
               range_from(selection_primary(&f.ed.doc->selection)) == at);
@@ -361,7 +414,7 @@ static void test_language_servers_conversation(void) {
     // A buffer closed is closed in the server too: no more is heard of it,
     // and with no file left the server is stopped and its place is free.
     command(&f, "bc!");
-    CHECK(f.ed.buffer_count == 1 && f.ed.buffer->server.server == NULL);
+    CHECK(f.ed.buffer_count == 1 && f.ed.buffer->server.count == 0);
     CHECK(draw(&f, &g, &cursor) && f.ed.doc->diagnostics.count == 0);
     CHECK(await(&f, &w, no_server_slot_used));
 
@@ -381,6 +434,21 @@ static void test_language_servers_spelling(void) {
     close_probe(&f);
 }
 
+// A report may name the file by another name for it, a hard link.
+static void test_language_servers_identity(void) {
+    static Fixture f;
+    Waiting w = {0};
+    char server[600];
+
+    snprintf(server, sizeof server, "language-server = ['%s', 'alias']", TEST_LSP_SERVER_PATH);
+    if (!open_probe(&f, &w, server)) return;
+    CHECK(file_link(&f.check, S(PROBE), S(PROBE ".alias")) == CX_OK);
+    f.ed.use_language_servers = true;
+    CHECK(await(&f, &w, is_ready) && await(&f, &w, has_two_diagnostics));
+    CHECK(file_remove(&f.check, S(PROBE ".alias")) == CX_OK);
+    close_probe(&f);
+}
+
 // A report for a version older than the text the server was last told of is
 // dropped, even when it comes after one for the version.
 static void test_language_servers_stale(void) {
@@ -392,13 +460,49 @@ static void test_language_servers_stale(void) {
     if (!open_probe(&f, &w, server)) return;
     f.ed.use_language_servers = true;
     CHECK(await(&f, &w, is_ready) && await(&f, &w, has_two_diagnostics));
-    f.ed.message[0] = 0;
+    f.ed.notification_count = 0;
     press(&f, "i");
     type(&f, "X");
     press(&f, "esc");
     CHECK(await(&f, &w, reported));
     CHECK(f.ed.doc->diagnostics.count == 1 &&
           str_eq(f.ed.doc->diagnostics.items[0].message, S("fresh")));
+    close_probe(&f);
+}
+
+// Related information is kept on each diagnostic, and a list that cannot
+// be read costs that list and not the report. The message under the cursor
+// says there are related places; the command goes straight to the only one,
+// or offers several in a picker.
+static void test_language_servers_related(void) {
+    static Fixture f;
+    Waiting w = {0};
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    const Diagnostics *d;
+    char server[600];
+
+    snprintf(server, sizeof server, "language-server = ['%s', 'related']", TEST_LSP_SERVER_PATH);
+    if (!open_probe(&f, &w, server)) return;
+    f.ed.use_language_servers = true;
+    CHECK(await(&f, &w, is_ready) && await(&f, &w, has_three_diagnostics));
+    d = &f.ed.doc->diagnostics;
+    CHECK(d->items[0].related_count == 2 && d->items[1].related_count == 1);
+    CHECK(d->items[2].related_count == 0 && d->items[2].related == NULL);
+    CHECK(str_eq(d->items[0].related[1].message, S("and here")) &&
+          d->items[0].related[1].location.range.start.line == 2);
+    f.ed.message[0] = 0;
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 9, "first (+2 related)"));
+    press(&f, "space d r");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 2);
+    press(&f, "esc j");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 9, "second (+1 related)"));
+    press(&f, "space d r");
+    CHECK(f.ed.mode == MODE_NORMAL &&
+          rope_byte_to_line(f.ed.doc->text, range_from(selection_primary(&f.ed.doc->selection))) ==
+              2);
+    press(&f, "h space d r");
+    CHECK(strstr(f.ed.message, "No related places") != NULL);
     close_probe(&f);
 }
 
@@ -455,10 +559,10 @@ static void test_language_servers_places(void) {
     CHECK(editor_add_runtime_dir(&f.ed, S(RUNTIME)) == CX_OK);
     for (i = 0; i < n; i++) {
         snprintf(paths[i], sizeof paths[i], "celix_lsp_many_%02d.m%02d", (int)i + 1, (int)i + 1);
-        snprintf(entries_text[i], sizeof entries_text[i], "%s=", paths[i]);
+        snprintf(entries_text[i], sizeof entries_text[i], "%.39s=", paths[i]);
         entries[i + 2] = entries_text[i];
         CHECK(test_write_file(&f.check, str_from_cstr(paths[i]), S("x\n")));
-        snprintf(line, sizeof line, "o %s", paths[i]);
+        snprintf(line, sizeof line, "o %.39s", paths[i]);
         command(&f, line);
     }
     CHECK(f.ed.buffer_count == n);
@@ -505,10 +609,10 @@ static void test_language_servers_late(void) {
 
     // What the thing under the cursor is: shown if the cursor has stayed,
     // dropped if it has moved.
-    press(&f, "space k");
+    press(&f, "K");
     command(&f, "w");
     CHECK(await(&f, &w, popup_up) && no_question_waits(&f));
-    press(&f, "esc space k l");
+    press(&f, "esc K l");
     command(&f, "w");
     CHECK(await(&f, &w, no_question_waits) && !f.ed.popup.shown);
     close_probe(&f);
@@ -544,7 +648,7 @@ static void test_language_servers_windows(void) {
     CHECK(await(&f, &w, no_question_waits) && !on_line_seven(&f));
 
     // A popup is for the window that asked only, at its cursor.
-    press(&f, "space k C-w v");
+    press(&f, "K C-w v");
     command(&f, "w");
     CHECK(await(&f, &w, no_question_waits) && !f.ed.popup.shown);
     close_probe(&f);
@@ -565,14 +669,14 @@ static void test_language_servers_hover(void) {
 
     // Nothing to say: said so, and no popup.
     f.ed.message[0] = 0;
-    press(&f, "space k");
+    press(&f, "K");
     CHECK(await(&f, &w, has_message) && message_text(&f, "Nothing is said") && !f.ed.popup.shown);
     // Plain text, in a popup below the cursor.
-    press(&f, "j space k");
+    press(&f, "j K");
     CHECK(await(&f, &w, popup_up) && popup_is(&f, "plain words"));
     CHECK(draw(&f, &g, &cursor) && row_has(&g, 3, "plain words"));
     // Markdown: as written, but for the lines of its code fences.
-    press(&f, "j space k");
+    press(&f, "j K");
     CHECK(await(&f, &w, popup_up) &&
           popup_is(&f, "int c;\n\nThe **third** line, which is said of at such length that no "
                        "popup of eighty columns or fewer holds it in one row."));
@@ -584,11 +688,11 @@ static void test_language_servers_hover(void) {
     if (!open_probe(&f, &w, server)) return;
     f.ed.use_language_servers = true;
     CHECK(await(&f, &w, is_ready) && await(&f, &w, has_two_diagnostics));
-    press(&f, "space k");
+    press(&f, "K");
     CHECK(await(&f, &w, popup_up) && popup_is(&f, "a `string`"));
-    press(&f, "j space k");
+    press(&f, "j K");
     CHECK(await(&f, &w, popup_up) && popup_is(&f, "int b;"));
-    press(&f, "j space k");
+    press(&f, "j K");
     CHECK(await(&f, &w, popup_up) && popup_is(&f, "first\n\nint c;"));
     close_probe(&f);
 }
@@ -642,11 +746,14 @@ static void test_language_servers_document_symbols(void) {
         f.ed.use_language_servers = true;
         CHECK(await(&f, &w, is_ready) && await(&f, &w, has_two_diagnostics));
 
-        press(&f, "space s");
+        press(&f, "space s s");
         CHECK(await(&f, &w, in_picker) && f.ed.picker.count == 3);
-        CHECK(item_has(&f, 0, "Class") && item_has(&f, 0, "Outer:2"));
-        CHECK(item_has(&f, 1, "Method") && item_has(&f, 1, "inner (Outer):4"));
-        CHECK(item_has(&f, 2, "Function") && item_has(&f, 2, "top:7"));
+        CHECK(field_is(&f, 0, 0, "Class") && field_is(&f, 0, 1, "Outer") &&
+              field_is(&f, 0, 2, "") && field_is(&f, 0, 3, "2"));
+        CHECK(field_is(&f, 1, 0, "Method") && field_is(&f, 1, 1, "inner") &&
+              field_is(&f, 1, 2, "Outer") && field_is(&f, 1, 3, "4"));
+        CHECK(field_is(&f, 2, 0, "Function") && field_is(&f, 2, 1, "top") &&
+              field_is(&f, 2, 3, "7"));
         type(&f, "top");
         CHECK(selected_is_at(&f, 6));
         press(&f, "enter");
@@ -670,16 +777,23 @@ static void test_language_servers_workspace_symbols(void) {
     f.ed.use_language_servers = true;
     CHECK(await(&f, &w, is_ready) && await(&f, &w, has_two_diagnostics));
 
-    press(&f, "space S");
+    press(&f, "space s S");
     wanted_items = 2;
     wanted_first = "alpha";
     CHECK(await(&f, &w, has_wanted_items));
-    CHECK(item_has(&f, 0, "Function") && item_has(&f, 0, PROBE ":2"));
-    CHECK(item_has(&f, 1, "Struct") && item_has(&f, 1, "omega (lib)") && item_has(&f, 1, PROBE ":1"));
+    CHECK(field_is(&f, 0, 0, "Function") && field_is(&f, 0, 3, PROBE ":2"));
+    CHECK(field_is(&f, 1, 0, "Struct") && field_is(&f, 1, 1, "omega") &&
+          field_is(&f, 1, 2, "lib") && field_is(&f, 1, 3, PROBE ":1"));
+    // A filter on a column is the picker's alone: the server is not asked again.
+    type(&f, "%kind str");
+    CHECK(await(&f, &w, has_wanted_items) && f.ed.language_servers.symbol_query_len == 0);
+    CHECK(picker_filter(&f.ed.picker) == CX_OK && f.ed.picker.match_count == 1 &&
+          field_is(&f, f.ed.picker.matches[0].item, 1, "omega"));
+    press(&f, "C-l");
     type(&f, "x");
     wanted_items = 1;
     wanted_first = "hit_x";
-    CHECK(await(&f, &w, has_wanted_items) && item_has(&f, 0, "Variable"));
+    CHECK(await(&f, &w, has_wanted_items) && field_is(&f, 0, 0, "Variable"));
     type(&f, "y");
     wanted_first = "hit_xy";
     CHECK(await(&f, &w, has_wanted_items));
@@ -696,16 +810,17 @@ static void test_language_servers_workspace_symbols(void) {
     if (!open_probe(&f, &w, server)) return;
     f.ed.use_language_servers = true;
     CHECK(await(&f, &w, is_ready) && await(&f, &w, has_two_diagnostics));
-    press(&f, "space S");
+    press(&f, "space s S");
     CHECK(await(&f, &w, one_question_waits));
-    f.ed.message[0] = 0;
+    f.ed.notification_count = 0;
     type(&f, "a");
-    CHECK(await(&f, &w, has_message) && message_text(&f, "cancelled") && questions_waiting(&f) == 1);
+    CHECK(await(&f, &w, has_notification) && notice_is(&f, "cancelled") &&
+          questions_waiting(&f) == 1);
     CHECK(f.ed.picker.count == 0);
-    f.ed.message[0] = 0;
+    f.ed.notification_count = 0;
     press(&f, "esc");
-    CHECK(await(&f, &w, no_question_waits) && await(&f, &w, has_message));
-    CHECK(message_text(&f, "cancelled") && f.ed.mode == MODE_NORMAL);
+    CHECK(await(&f, &w, no_question_waits) && await(&f, &w, has_notification));
+    CHECK(notice_is(&f, "cancelled") && f.ed.mode == MODE_NORMAL);
     close_probe(&f);
 }
 
@@ -947,11 +1062,11 @@ static void test_language_servers_highlight(void) {
     f.ed.use_language_servers = true;
     CHECK(await(&f, &w, is_ready) && await(&f, &w, has_two_diagnostics));
     cursor_at(&f, 11);
-    press(&f, "space h");
+    press(&f, "space c h");
     CHECK(await(&f, &w, three_selected) && sel_is(&f, "4-5 11-12* 18-19"));
     cursor_at(&f, 2);
     f.ed.message[0] = 0;
-    press(&f, "space h");
+    press(&f, "space c h");
     CHECK(await(&f, &w, has_message) && message_text(&f, "Nothing under the cursor is named"));
     CHECK(sel_is(&f, "2-3"));
     close_probe(&f);
@@ -961,7 +1076,7 @@ static void test_language_servers_highlight(void) {
     f.ed.use_language_servers = true;
     CHECK(await(&f, &w, is_ready) && await(&f, &w, has_two_diagnostics));
     cursor_at(&f, 11);
-    press(&f, "space h");
+    press(&f, "space c h");
     CHECK(questions_waiting(&f) == 1);
     press(&f, "i");
     type(&f, "X");
@@ -974,8 +1089,258 @@ static void test_language_servers_highlight(void) {
     if (!open_probe(&f, &w, server)) return;
     f.ed.use_language_servers = true;
     CHECK(await(&f, &w, is_ready) && await(&f, &w, has_two_diagnostics));
-    press(&f, "space h");
+    press(&f, "space c h");
     CHECK(message_text(&f, "cannot say where things are named"));
+    close_probe(&f);
+}
+
+// Whether the document holds the hint the server gives as the answer to its
+// `n`th question about inlay hints.
+static bool has_answer_hint(Fixture *f, char n) {
+    const InlayHints *h = &f->ed.doc->inlay_hints;
+    const u8 want[] = {'#', (u8)n, ' '};
+    isize i;
+    for (i = 0; i < h->count; i++) {
+        if (str_eq(h->items[i].text, (Str){want, 3})) return true;
+    }
+    return false;
+}
+static bool has_first_hints(Fixture *f) {
+    return has_answer_hint(f, '1');
+}
+static bool has_second_hints(Fixture *f) {
+    return has_answer_hint(f, '2');
+}
+static bool has_third_hints(Fixture *f) {
+    return has_answer_hint(f, '3');
+}
+static bool hints_asked(Fixture *f) {
+    return f->ed.language_servers.hints.ed != NULL;
+}
+static bool hints_not_waiting(Fixture *f) {
+    return f->ed.language_servers.hints.ed == NULL;
+}
+
+// Inlay hints are asked for once the setting is on, drawn where the server
+// says or as near as there is, asked for again after an edit, which drops
+// those of the edited line at once, and after ambiguous-width changes, which
+// drops them all, and dropped with the setting; an answer about text that
+// has changed since is not used.
+static void test_language_servers_inlay_hints(void) {
+    static Fixture f;
+    Waiting w = {0};
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    char server[600];
+
+    snprintf(server, sizeof server, "language-server = ['%s', 'hints']", TEST_LSP_SERVER_PATH);
+    if (!open_probe(&f, &w, server)) return;
+    f.ed.use_language_servers = true;
+    CHECK(await(&f, &w, is_ready) && await(&f, &w, has_two_diagnostics));
+    CHECK(!hints_asked(&f) && !f.ed.language_servers.hints_timer);
+    command(&f, "set inlay-hints true");
+    CHECK(await(&f, &w, has_first_hints) && draw(&f, &g, &cursor));
+    CHECK(row_has(&g, 0, "int name: a;") && row_has(&g, 1, "int b: int;"));
+    CHECK(row_has(&g, 2, "int c; = 3") && row_has(&g, 3, "#1 4") && row_has(&g, 5, "xxxxxxxxxx"));
+    cursor_at(&f, 21);
+    press(&f, "i");
+    type(&f, "3");
+    press(&f, "esc");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "int name: a;") && !row_has(&g, 3, "#1"));
+    CHECK(await(&f, &w, has_second_hints) && draw(&f, &g, &cursor) && row_has(&g, 3, "#2 34"));
+    command(&f, "set ambiguous-width wide");
+    CHECK(draw(&f, &g, &cursor) && f.ed.doc->inlay_hints.count == 0);
+    CHECK(await(&f, &w, has_third_hints) && f.ed.doc->inlay_hints.ambiguous_wide);
+    command(&f, "toggle inlay-hints");
+    CHECK(draw(&f, &g, &cursor) && !row_has(&g, 0, "name:") && f.ed.doc->inlay_hints.count == 0);
+    CHECK(!hints_asked(&f) && !f.ed.language_servers.hints_timer);
+    close_probe(&f);
+
+    snprintf(server, sizeof server, "language-server = ['%s', 'hintslow']", TEST_LSP_SERVER_PATH);
+    if (!open_probe(&f, &w, server)) return;
+    f.ed.use_language_servers = true;
+    command(&f, "set inlay-hints true");
+    CHECK(await(&f, &w, is_ready) && await(&f, &w, hints_asked));
+    cursor_at(&f, 21);
+    press(&f, "i");
+    type(&f, "3");
+    press(&f, "esc");
+    CHECK(await(&f, &w, hints_not_waiting) && f.ed.doc->inlay_hints.count == 0);
+    close_probe(&f);
+}
+
+// The tokens of the document being edited.
+static const SemanticTokens *tokens_of(const Fixture *f) {
+    return &f->ed.doc->semantic_tokens;
+}
+static u8 scope_named(const Fixture *f, const char *name) {
+    return theme_scope_for(&f->ed.theme, str_from_cstr(name));
+}
+// True if the text `word` on row `y` of `g` is drawn in the colour the theme
+// gives source text called `name`, and that is not the colour of plain text.
+static bool drawn_as(Fixture *f, const Grid *g, i32 y, const char *word, const char *name) {
+    Color want = f->ed.theme.scopes[scope_named(f, name)].style.fg;
+    isize n = (isize)strlen(word);
+    i32 x, k;
+    for (x = 0; x + n <= g->width; x++) {
+        for (k = 0; k < n; k++) {
+            Str t = grid_cell_text(g, grid_cell_const(g, x + k, y));
+            if (t.len != 1 || t.ptr[0] != (u8)word[k]) break;
+        }
+        if (k < n) continue;
+        for (k = 0; k < n; k++) {
+            if (grid_cell_const(g, x + k, y)->style.fg != want) {
+                fprintf(stderr, "  \"%s\" is %x, not %x\n", word,
+                        (unsigned)grid_cell_const(g, x + k, y)->style.fg, (unsigned)want);
+                return false;
+            }
+        }
+        return want != f->ed.theme.text.fg;
+    }
+    fprintf(stderr, "  no \"%s\" on row %d\n", word, (int)y);
+    return false;
+}
+static bool has_both_tokens(Fixture *f) {
+    return tokens_of(f)->count == 2;
+}
+static bool has_changed_tokens(Fixture *f) {
+    const SemanticTokens *t = tokens_of(f);
+    return t->count == 2 && t->items[1].scope == scope_named(f, "type.builtin");
+}
+static bool tokens_asked(Fixture *f) {
+    isize i;
+    for (i = 0; i < LANGUAGE_SERVERS_TOKENS_MAX; i++) {
+        if (f->ed.language_servers.tokens[i].ed) return true;
+    }
+    return false;
+}
+static bool tokens_answered(Fixture *f) {
+    return f->ed.buffer->server.tokens_asked && !tokens_asked(f);
+}
+static bool stale_answer_kept(Fixture *f) {
+    return tokens_of(f)->answer_count == 10;
+}
+static bool decoding(Fixture *f) {
+    return f->ed.buffer->server.tokens_decode != NULL;
+}
+static bool nothing_decoding(Fixture *f) {
+    return f->ed.language_servers.decodes_running == 0;
+}
+static bool logged(const Fixture *f, const char *part) {
+    return str_find((Str){f->ed.log.buf, f->ed.log.len}, str_from_cstr(part)) >= 0;
+}
+
+// Semantic tokens are asked for once a document is open, and drawn over the
+// tree's colours in the theme's style of what the server calls them; an edit
+// drops those it touches at once and has them asked for again, as changes to
+// the answer before. An answer about text that has changed since is kept for
+// the next to change but not drawn; one that cannot be used is logged and
+// leaves none.
+static void test_language_servers_semantic_tokens(void) {
+    static Fixture f;
+    Waiting w = {0};
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    char server[600];
+
+    snprintf(server, sizeof server, "language-server = ['%s', 'tokens']", TEST_LSP_SERVER_PATH);
+    if (!open_probe(&f, &w, server)) return;
+    f.ed.use_language_servers = true;
+    CHECK(await(&f, &w, is_ready) && client_of(&f) && client_of(&f)->can_tokens);
+    CHECK(client_of(&f) && client_of(&f)->can_tokens_delta);
+    CHECK(await(&f, &w, has_both_tokens));
+    cursor_at(&f, 21); // off the tokens, whose colours the cursor's would hide
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(tokens_of(&f)->items[0].scope == scope_named(&f, "keyword"));
+    CHECK(tokens_of(&f)->items[1].scope == scope_named(&f, "function.builtin"));
+    CHECK(drawn_as(&f, &g, 0, "int", "keyword"));
+    CHECK(drawn_as(&f, &g, 6, "seven", "function.builtin"));
+    CHECK(str_eq((Str){tokens_of(&f)->answer_id, tokens_of(&f)->answer_id_len}, S("r1")));
+    cursor_at(&f, 30);
+    press(&f, "i");
+    type(&f, "x");
+    press(&f, "esc");
+    CHECK(tokens_of(&f)->count == 1 && draw(&f, &g, &cursor));
+    CHECK(!drawn_as(&f, &g, 6, "s", "function.builtin"));
+    CHECK(await(&f, &w, has_changed_tokens) && tokens_of(&f)->items[1].from == 29);
+    CHECK(tokens_of(&f)->items[1].to == 34);
+    command(&f, "theme terminal");
+    CHECK(tokens_of(&f)->count == 0);
+    CHECK(await(&f, &w, has_changed_tokens));
+    close_probe(&f);
+
+    snprintf(server, sizeof server, "language-server = ['%s', 'tokensslow']", TEST_LSP_SERVER_PATH);
+    if (!open_probe(&f, &w, server)) return;
+    f.ed.use_language_servers = true;
+    CHECK(await(&f, &w, is_ready) && await(&f, &w, tokens_asked));
+    cursor_at(&f, 0);
+    press(&f, "i");
+    type(&f, "x");
+    press(&f, "esc");
+    CHECK(await(&f, &w, stale_answer_kept) && tokens_of(&f)->count == 0);
+    close_probe(&f);
+
+    snprintf(server, sizeof server, "language-server = ['%s', 'tokensbad']", TEST_LSP_SERVER_PATH);
+    if (!open_probe(&f, &w, server)) return;
+    f.ed.use_language_servers = true;
+    CHECK(await(&f, &w, is_ready) && await(&f, &w, tokens_answered));
+    CHECK(tokens_of(&f)->count == 0 && tokens_of(&f)->answer_count == 0);
+    CHECK(logged(&f, "were not used"));
+    close_probe(&f);
+
+    // A large answer is decoded on a worker. One whose text the server has
+    // been told has changed while it was decoded is dropped when it is done;
+    // the next, about the text as it is, is used.
+    snprintf(server, sizeof server, "language-server = ['%s', 'tokensmany']", TEST_LSP_SERVER_PATH);
+    if (!open_probe(&f, &w, server)) return;
+    f.ed.use_language_servers = true;
+    CHECK(await(&f, &w, is_ready) && await(&f, &w, decoding));
+    cursor_at(&f, 30);
+    press(&f, "i");
+    type(&f, "x");
+    press(&f, "esc");
+    CHECK(draw(&f, &g, &cursor)); // tells the server
+    CHECK(await(&f, &w, nothing_decoding) && tokens_of(&f)->count == 0);
+    CHECK(await(&f, &w, has_both_tokens) && tokens_of(&f)->items[1].from == 29);
+    close_probe(&f);
+}
+
+// Incoming and outgoing calls of what is at the cursor are offered in a
+// picker of kind, name, detail and place; the item the server gave is handed
+// back to it whole.
+static void test_language_servers_calls(void) {
+    static Fixture f;
+    Waiting w = {0};
+    char server[600];
+
+    snprintf(server, sizeof server, "language-server = ['%s', 'calls']", TEST_LSP_SERVER_PATH);
+    if (!open_probe(&f, &w, server)) return;
+    f.ed.use_language_servers = true;
+    CHECK(await(&f, &w, is_ready) && await(&f, &w, has_two_diagnostics));
+    press(&f, "space c C i");
+    CHECK(await(&f, &w, in_picker) && f.ed.picker.count == 2);
+    CHECK(field_is(&f, 0, 0, "Function") && field_is(&f, 0, 1, "caller") &&
+          field_is(&f, 0, 2, "void caller(void)") && field_is(&f, 0, 3, PROBE ":4"));
+    CHECK(field_is(&f, 1, 3, PROBE ":5") && selected_is_at(&f, 3));
+    press(&f, "down");
+    CHECK(selected_is_at(&f, 4));
+    press(&f, "enter");
+    wanted_line = 4;
+    CHECK(f.ed.mode == MODE_NORMAL && on_wanted_line(&f));
+
+    press(&f, "space c C o");
+    CHECK(await(&f, &w, in_picker) && f.ed.picker.count == 1);
+    CHECK(field_is(&f, 0, 0, "Method") && field_is(&f, 0, 1, "callee") && field_is(&f, 0, 2, "") &&
+          field_is(&f, 0, 3, PROBE ":6") && selected_is_at(&f, 5));
+    press(&f, "esc");
+    close_probe(&f);
+
+    snprintf(server, sizeof server, "language-server = ['%s', 'good']", TEST_LSP_SERVER_PATH);
+    if (!open_probe(&f, &w, server)) return;
+    f.ed.use_language_servers = true;
+    CHECK(await(&f, &w, is_ready));
+    press(&f, "space c C o");
+    CHECK(f.ed.mode == MODE_NORMAL && strstr(f.ed.message, "cannot find calls"));
     close_probe(&f);
 }
 
@@ -988,6 +1353,8 @@ static void test_language_servers_format_selections(void) {
     char server[600];
     Range two[2] = {{4, 5, -1}, {18, 19, -1}};
     Range overlapping[2] = {{27, 28, -1}, {35, 36, -1}};
+    Range many[10] = {{0, 1, -1},   {2, 3, -1},   {4, 5, -1},   {7, 8, -1},   {9, 10, -1},
+                      {11, 12, -1}, {14, 15, -1}, {16, 17, -1}, {18, 19, -1}, {21, 22, -1}};
 
     // A server that formats whole documents only.
     snprintf(server, sizeof server, "language-server = ['%s', 'good']", TEST_LSP_SERVER_PATH);
@@ -1029,6 +1396,39 @@ static void test_language_servers_format_selections(void) {
     CHECK(message_text(&f, "Cannot format: syntax error"));
     close_probe(&f);
 
+    // More selections than questions may wait at once: asked in groups as
+    // answers come in, and made together.
+    snprintf(server, sizeof server, "language-server = ['%s', 'formatfast']",
+             TEST_LSP_SERVER_PATH);
+    if (!open_probe(&f, &w, server)) return;
+    f.ed.use_language_servers = true;
+    CHECK(await(&f, &w, is_ready) && await(&f, &w, has_two_diagnostics));
+    CHECK(editor_select(&f.ed, many, 10, 0) == CX_OK);
+    press(&f, "=");
+    CHECK(questions_waiting(&f) == LANGUAGE_SERVERS_QUESTIONS_MAX);
+    CHECK(await(&f, &w, no_question_waits));
+    CHECK(text_is(&f, "[0:0-0:1]n[0:2-0:3] [0:4-0:5];\n[1:0-1:1]n[1:2-1:3] [1:4-1:5];\n"
+                      "[2:0-2:1]n[2:2-2:3] [2:4-2:5];\n[3:0-3:1]\n5\n6\n7 seven\n8\n"));
+    press(&f, "u");
+    CHECK(text_is(&f, original));
+    close_probe(&f);
+
+    // One answer refused with others waiting: those are called off at the
+    // server, and those not yet asked never are.
+    snprintf(server, sizeof server, "language-server = ['%s', 'formatmute']",
+             TEST_LSP_SERVER_PATH);
+    if (!open_probe(&f, &w, server)) return;
+    f.ed.use_language_servers = true;
+    CHECK(await(&f, &w, is_ready) && await(&f, &w, has_two_diagnostics));
+    CHECK(editor_select(&f.ed, many, 10, 0) == CX_OK);
+    press(&f, "=");
+    CHECK(questions_waiting(&f) == LANGUAGE_SERVERS_QUESTIONS_MAX);
+    CHECK(await(&f, &w, no_question_waits) && text_is(&f, original));
+    CHECK(f.ed.language_servers.format_sequence == 0);
+    CHECK(message_text(&f, "Cannot format: syntax error"));
+    CHECK(await(&f, &w, was_cancelled));
+    close_probe(&f);
+
     // Typed on before the answer comes: it is about text that is no more.
     snprintf(server, sizeof server, "language-server = ['%s', 'format']", TEST_LSP_SERVER_PATH);
     if (!open_probe(&f, &w, server)) return;
@@ -1046,6 +1446,138 @@ static void test_language_servers_format_selections(void) {
 
 // `space D`: the diagnostics of every open document; choosing one shows its
 // buffer, and going back returns to where the cursor was.
+// True if some item of the document's diagnostics has exactly this message.
+static bool diagnostic_says(const Fixture *f, const char *message) {
+    const Diagnostics *d = &f->ed.doc->diagnostics;
+    isize i;
+    for (i = 0; i < d->count; i++) {
+        if (str_eq(d->items[i].message, str_from_cstr(message))) return true;
+    }
+    return false;
+}
+static bool says_pulled_v1(Fixture *f) {
+    return diagnostic_says(f, "pulled v1");
+}
+static bool says_pulled_v2(Fixture *f) {
+    return diagnostic_says(f, "pulled v2");
+}
+static bool says_pulled_v2_and_pushed_v2(Fixture *f) {
+    return f->ed.doc->diagnostics.count == 2 && diagnostic_says(f, "pulled v2") &&
+           !diagnostic_says(f, "pulled v1");
+}
+static bool was_told_unchanged(Fixture *f) {
+    isize i;
+    for (i = 0; i < f->ed.notification_count; i++) {
+        if (strstr(f->ed.notifications[i].message.text, "unchanged")) return true;
+    }
+    return false;
+}
+// The version of the text asked about by the one pull question waiting, or -1
+// if none or several wait.
+static i64 pull_waiting_version(const Fixture *f) {
+    const LanguageServers *all = &f->ed.language_servers;
+    i64 version = -1;
+    isize i, n = 0;
+    for (i = 0; i < LANGUAGE_SERVERS_PULLS_MAX; i++) {
+        if (all->pulls[i].ed) {
+            version = all->pulls[i].version;
+            n++;
+        }
+    }
+    return n == 1 ? version : -1;
+}
+static bool pull_waits_for_v1(Fixture *f) {
+    return pull_waiting_version(f) == 1;
+}
+static bool pull_waits_for_v2(Fixture *f) {
+    return pull_waiting_version(f) == 2;
+}
+static bool pull_was_answered(Fixture *f) {
+    const BufferServer *bs = &f->ed.buffer->server;
+    isize i, waiting = 0;
+    for (i = 0; i < LANGUAGE_SERVERS_PULLS_MAX; i++) {
+        waiting += f->ed.language_servers.pulls[i].ed != NULL;
+    }
+    return bs->count > 0 && bs->links[0].pull_known && waiting == 0;
+}
+
+// A server that is asked what is wrong with a document, besides one that
+// says it unasked: each is asked on its own after the document is opened and
+// after each change, and its answer replaces only its own items; what the
+// answer says of other documents goes where pushed reports go; asked again
+// (the server says so when a document is saved) it is sent the id of its last
+// answer and, saying nothing has changed, leaves its items.
+static void test_language_servers_pull_diagnostics(void) {
+    static Fixture f;
+    Waiting w = {0};
+    char server[800];
+    const LspClient *pulling;
+
+    snprintf(server, sizeof server, "language-servers = [['%s', 'pull'], ['%s', 'good']]",
+             TEST_LSP_SERVER_PATH, TEST_LSP_SERVER_PATH);
+    if (!open_probe(&f, &w, server)) return;
+    f.ed.use_language_servers = true;
+    CHECK(await(&f, &w, says_pulled_v1) && await(&f, &w, has_three_diagnostics));
+    pulling = client_of(&f);
+    CHECK(pulling && pulling->can_pull_diagnostics);
+    CHECK(f.ed.buffer->server.links[0].server->closed.count == 1);
+    CHECK(f.ed.buffer->server.links[0].pull_id_len == 2);
+
+    press(&f, "i");
+    type(&f, "X");
+    press(&f, "esc");
+    CHECK(await(&f, &w, says_pulled_v2_and_pushed_v2));
+
+    command(&f, "w");
+    CHECK(await(&f, &w, was_told_unchanged));
+    CHECK(f.ed.doc->diagnostics.count == 2 && diagnostic_says(&f, "pulled v2"));
+    close_probe(&f);
+}
+
+// A server that cannot answer now and says so is asked once more; one that
+// answers with an error is not asked again for that text, and the editor
+// goes on.
+static void test_language_servers_pull_failures(void) {
+    static Fixture f;
+    Waiting w = {0};
+    char server[600];
+
+    snprintf(server, sizeof server, "language-server = ['%s', 'pullretry']", TEST_LSP_SERVER_PATH);
+    if (!open_probe(&f, &w, server)) return;
+    f.ed.use_language_servers = true;
+    CHECK(await(&f, &w, says_pulled_v1));
+    close_probe(&f);
+
+    snprintf(server, sizeof server, "language-server = ['%s', 'pullerror']", TEST_LSP_SERVER_PATH);
+    if (!open_probe(&f, &w, server)) return;
+    f.ed.use_language_servers = true;
+    CHECK(await(&f, &w, pull_was_answered));
+    CHECK(f.ed.doc->diagnostics.count == 0 && state(&f) == LSP_READY);
+    close_probe(&f);
+}
+
+// An answer about the text as it was before a change is dropped; the one
+// asked after the change is used.
+static void test_language_servers_pull_late(void) {
+    static Fixture f;
+    Waiting w = {0};
+    char server[600];
+
+    snprintf(server, sizeof server, "language-server = ['%s', 'pullslow']", TEST_LSP_SERVER_PATH);
+    if (!open_probe(&f, &w, server)) return;
+    f.ed.use_language_servers = true;
+    CHECK(await(&f, &w, pull_waits_for_v1));
+    press(&f, "i");
+    type(&f, "X");
+    press(&f, "esc");
+    CHECK(await(&f, &w, pull_waits_for_v2));
+    CHECK(f.ed.doc->diagnostics.count == 0);
+    command(&f, "w");
+    CHECK(await(&f, &w, says_pulled_v2));
+    CHECK(f.ed.doc->diagnostics.count == 1);
+    close_probe(&f);
+}
+
 static void test_language_servers_workspace_diagnostics(void) {
     static Fixture f;
     Waiting w = {0};
@@ -1058,16 +1590,79 @@ static void test_language_servers_workspace_diagnostics(void) {
     command(&f, "o celix_lsp_probe2.stand");
     f.ed.use_language_servers = true;
     CHECK(await(&f, &w, both_buffers_have_diagnostics));
-    press(&f, "space D");
+    press(&f, "space d D");
     CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 4);
-    CHECK(str_eq(f.ed.picker.items[1].text, S(PROBE ":2:3 warning opened as stand [W1]")));
-    CHECK(str_eq(f.ed.picker.items[2].text,
-                 S("celix_lsp_probe2.stand:1:1 error caf\xC3\xA9 \"q\" [7]")));
+    CHECK(field_is(&f, 1, 0, PROBE ":2:3") && field_is(&f, 1, 1, "warning") &&
+          field_is(&f, 1, 2, "opened as stand [W1]"));
+    CHECK(field_is(&f, 2, 0, "celix_lsp_probe2.stand:1:1") && field_is(&f, 2, 1, "error") &&
+          field_is(&f, 2, 2, "caf\xC3\xA9 \"q\" [7]"));
     press(&f, "down enter");
     CHECK(f.ed.mode == MODE_NORMAL && f.ed.buffer == f.ed.buffers[0] && sel_is(&f, "9-12"));
     press(&f, "C-o");
     CHECK(f.ed.buffer == f.ed.buffers[1]);
     CHECK(test_remove_tree(&f.check, second, ARRAY_COUNT(second)));
+    close_probe(&f);
+}
+
+static isize closed_kept(Fixture *f) {
+    const LanguageServer *s = first_server(f);
+    return s ? s->closed.count : -1;
+}
+static bool keeps_one_closed(Fixture *f) {
+    return closed_kept(f) == 1;
+}
+static bool keeps_none_closed(Fixture *f) {
+    return closed_kept(f) == 0;
+}
+static bool not_pulling(Fixture *f) {
+    const LanguageServer *s = first_server(f);
+    return s && !s->pulling;
+}
+static bool lists_five(Fixture *f) {
+    return f->ed.mode == MODE_PICKER && f->ed.picker.count == 5;
+}
+
+// `space D` lists too what a server says of files that are not open, and
+// what it says across the project when asked; choosing one opens its file
+// there. Opened, the file's document takes over; stopped, the server's word
+// goes with it.
+static void test_language_servers_closed_diagnostics(void) {
+    static Fixture f;
+    Waiting w = {0};
+    PickerPlace place;
+    char server[600];
+    const char *const others[] = {"celix_lsp_far.stand="};
+
+    snprintf(server, sizeof server, "language-server = ['%s', 'workspace']", TEST_LSP_SERVER_PATH);
+    if (!open_probe(&f, &w, server)) return;
+    CHECK(test_write_file(&f.check, S("celix_lsp_far.stand"), S("int a;\nint b;\n")));
+    f.ed.use_language_servers = true;
+    CHECK(await(&f, &w, has_two_diagnostics) && await(&f, &w, keeps_one_closed));
+    // After the open document's, its message on one line, its column as the
+    // server counts. The server's refusal to say more changes nothing.
+    press(&f, "space d D");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 3);
+    CHECK(field_is(&f, 2, 0, "celix_lsp_far.stand:2:5") && field_is(&f, 2, 1, "error") &&
+          field_is(&f, 2, 2, "far away [F1]"));
+    CHECK(await(&f, &w, not_pulling) && f.ed.picker.count == 3 && closed_kept(&f) == 1);
+    CHECK(f.ed.picker.place(&f.ed, &f.ed.picker.items[2], &place) == CX_OK && place.line == 1 &&
+          place.buffer_id == 0 && str_ends_with(place.path, S("celix_lsp_far.stand")));
+    press(&f, "down down enter");
+    CHECK(f.ed.mode == MODE_NORMAL && f.ed.buffer_count == 2 && sel_is(&f, "11-12"));
+    CHECK(await(&f, &w, keeps_none_closed) && await(&f, &w, has_two_diagnostics));
+    press(&f, "C-o");
+    CHECK(f.ed.buffer == f.ed.buffers[0]);
+    // Answered this time while the picker is open: a file not kept before is
+    // added, and the open document's report passed over.
+    press(&f, "space d D");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 4);
+    CHECK(await(&f, &w, lists_five) && closed_kept(&f) == 1);
+    CHECK(field_is(&f, 4, 0, "celix_lsp_pulled.stand:1:1") && field_is(&f, 4, 1, "warning") &&
+          field_is(&f, 4, 2, "pulled"));
+    press(&f, "esc");
+    command(&f, "lsp-stop");
+    CHECK(await(&f, &w, is_stopped) && closed_kept(&f) == 0);
+    CHECK(test_remove_tree(&f.check, others, ARRAY_COUNT(others)));
     close_probe(&f);
 }
 
@@ -1105,7 +1700,7 @@ static bool edits_answered(Fixture *f) {
 // `offered` first; then waits for what is said of it.
 static void rename_at(Fixture *f, Waiting *w, isize at, const char *offered, const char *name) {
     cursor_at(f, at);
-    press(f, "space r");
+    press(f, "space c r");
     CHECK(await(f, w, in_prompt) && prompt_holds(f, offered));
     while (line_edit_text(&f->ed.prompt).len > 0) press(f, "backspace");
     type(f, name);
@@ -1143,7 +1738,7 @@ static void test_language_servers_rename(void) {
     // Nothing there to rename.
     cursor_at(&f, 23);
     f.ed.message[0] = 0;
-    press(&f, "space r");
+    press(&f, "space c r");
     CHECK(await(&f, &w, has_message) && message_text(&f, "Nothing to rename here"));
 
     // Offered the word under the cursor, then made in both files: the one not
@@ -1188,7 +1783,7 @@ static void test_language_servers_rename_edges(void) {
     f.ed.use_language_servers = true;
     CHECK(await(&f, &w, is_ready));
     cursor_at(&f, 27);
-    press(&f, "space r");
+    press(&f, "space c r");
     CHECK(await(&f, &w, in_prompt) && prompt_holds(&f, "seven"));
     press(&f, "esc");
     rename_at(&f, &w, 27, "seven", "hang");
@@ -1228,7 +1823,7 @@ static void test_language_servers_code_actions(void) {
     // The first two lines: both diagnostics are sent, each with its own
     // message, its code as it came and its data. The disabled action and the
     // one with no title are not offered.
-    press(&f, "x x space a");
+    press(&f, "x x space c a");
     CHECK(await(&f, &w, menu_up) && f.ed.menu.match_count == 3);
     CHECK(said(&f, "{'severity':2,'code':'W1','source':'stand-in','message':'opened as "));
     CHECK(said(&f, "'tags':[1,2],'data':{'fix':[1,'x']}}"));
@@ -1240,7 +1835,7 @@ static void test_language_servers_code_actions(void) {
     CHECK(!f.ed.menu.shown && f.ed.mode == MODE_NORMAL);
 
     // Its edits are made.
-    press(&f, "g g space a");
+    press(&f, "g g space c a");
     CHECK(await(&f, &w, menu_up) && choose(&f, "Make it long"));
     press(&f, "enter");
     CHECK(await(&f, &w, starts_with_long));
@@ -1248,15 +1843,26 @@ static void test_language_servers_code_actions(void) {
     press(&f, "u");
 
     // Its command is run, and the server's edits made.
-    press(&f, "g g space a");
+    press(&f, "g g space c a");
     CHECK(await(&f, &w, menu_up) && choose(&f, "Run a command"));
     press(&f, "enter");
     CHECK(await(&f, &w, starts_with_comment));
     CHECK(text_is(&f, "// ran\nint a;\nint b;\nint c;\n4\n5\n6\n7 seven\n8\n"));
     press(&f, "u");
 
+    // The commands a server lists can be asked for by name or chosen from a
+    // list; one it does not list, or arguments that are not an array, are said.
+    command(&f, "lsp-workspace-command celix.nothing");
+    CHECK(message_text(&f, "lists the command celix.nothing"));
+    command(&f, "lsp-workspace-command celix.run {}");
+    CHECK(message_text(&f, "JSON array"));
+    command(&f, "lsp-workspace-command");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 1 &&
+          str_eq(f.ed.picker.items[0].text, S("celix.run")));
+    press(&f, "esc");
+
     // Neither: asked about again, and the edits it then has are made.
-    press(&f, "g g space a");
+    press(&f, "g g space c a");
     CHECK(await(&f, &w, menu_up) && choose(&f, "Resolve me"));
     press(&f, "enter");
     CHECK(await(&f, &w, second_line_long));
@@ -1267,17 +1873,64 @@ static void test_language_servers_code_actions(void) {
     // None.
     cursor_at(&f, 21);
     f.ed.message[0] = 0;
-    press(&f, "space a");
+    press(&f, "space c a");
     CHECK(await(&f, &w, has_message) && message_text(&f, "No code actions"));
 
     // An answer to text that has changed since is dropped.
     cursor_at(&f, 23);
-    press(&f, "space a");
+    press(&f, "space c a");
     CHECK(questions_waiting(&f) == 1);
     press(&f, "i");
     type(&f, "X");
     press(&f, "esc");
     CHECK(await(&f, &w, no_question_waits) && !f.ed.menu.shown);
+    close_probe(&f);
+}
+
+static const CodeLenses *lenses_of(const Fixture *f) {
+    return &f->ed.doc->code_lenses;
+}
+static bool lenses_resolved(Fixture *f) {
+    const CodeLenses *l = lenses_of(f);
+    return l->count == 2 && l->items[1].title.len > 0;
+}
+
+// Code lenses are asked for once a document is open and drawn after their
+// lines; one without a command has it asked for when it is on screen, and one
+// at a place that cannot be is skipped. The lens on the cursor's line is run,
+// and its command's edits made; an edit drops the lenses of the lines it
+// touches. They can be listed, and turned off.
+static void test_language_servers_code_lens(void) {
+    static Fixture f;
+    Waiting w = {0};
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    char server[600];
+
+    snprintf(server, sizeof server, "language-server = ['%s', 'lens']", TEST_LSP_SERVER_PATH);
+    if (!open_probe(&f, &w, server)) return;
+    f.ed.use_language_servers = true;
+    CHECK(await(&f, &w, is_ready) && client_of(&f)->can_code_lens);
+    CHECK(client_of(&f)->can_resolve_code_lens);
+    CHECK(await(&f, &w, lenses_resolved) && lenses_of(&f)->items[1].pos == 14);
+    CHECK(str_eq(lenses_of(&f)->items[0].title, S("Run")));
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "Run") && row_has(&g, 2, "2 references"));
+
+    press(&f, "space c L p");
+    CHECK(in_picker(&f) && f.ed.picker.count == 2);
+    press(&f, "esc");
+    cursor_at(&f, 7);
+    press(&f, "space c L l");
+    CHECK(message_text(&f, "No code lens"));
+
+    cursor_at(&f, 0);
+    press(&f, "space c L l");
+    CHECK(await(&f, &w, starts_with_comment));
+    CHECK(text_is(&f, "// ran\nint a;\nint b;\nint c;\n4\n5\n6\n7 seven\n8\n"));
+    CHECK(lenses_of(&f)->count == 1 && lenses_of(&f)->items[0].pos == 21);
+
+    command(&f, "set code-lens false");
+    CHECK(draw(&f, &g, &cursor) && lenses_of(&f)->count == 0 && !row_has(&g, 3, "references"));
     close_probe(&f);
 }
 
@@ -1559,10 +2212,12 @@ static void test_language_servers_progress_and_log(void) {
     CHECK(await(&f, &w, is_indexing_and_logged));
     CHECK(draw(&f, &g, &cursor) && row_has(&g, 8, ": indexing 3/7 42%"));
 
-    // Saved: the server ends the work, and the status line goes back to saying nothing.
+    // Saved: the server ends the work, and the status line goes back to
+    // saying nothing; a notification in the corner says it is done.
     command(&f, "w");
-    CHECK(await(&f, &w, is_not_indexing));
-    CHECK(draw(&f, &g, &cursor) && !row_has(&g, 8, "indexing"));
+    CHECK(await(&f, &w, is_not_indexing) && notice_is(&f, ": indexing done"));
+    CHECK(draw(&f, &g, &cursor) && !row_has(&g, 8, "indexing") &&
+          row_has(&g, 0, "indexing done"));
 
     command(&f, "lsp-log");
     CHECK(f.ed.buffer_count == 2 && f.ed.doc->read_only && f.ed.doc->text.len >= 30);
@@ -1593,7 +2248,7 @@ static void test_language_servers_crash(void) {
     if (!open_probe(&f, &w, server)) return;
     f.ed.use_language_servers = true;
     CHECK(await(&f, &w, is_ready) && await(&f, &w, has_two_diagnostics));
-    s = f.ed.buffer->server.server;
+    s = first_server(&f);
 
     // The stand-in dies when told of a save: it is said, and it comes back,
     // with the file open in it again.
@@ -1653,7 +2308,8 @@ static void test_language_servers_timeout(void) {
     if (!open_probe(&f, &w, server)) return;
     command(&f, "set language-server-timeout 9");
     f.ed.use_language_servers = true;
-    CHECK(await(&f, &w, is_ready) && f.ed.buffer->server.server->client.timeout_ms == 9000);
+    CHECK(await(&f, &w, is_ready) && first_server(&f) &&
+          first_server(&f)->client.timeout_ms == 9000);
     close_probe(&f);
 
     snprintf(server, sizeof server, "language-server = ['%s', 'good']\ntimeout = 7",
@@ -1661,7 +2317,8 @@ static void test_language_servers_timeout(void) {
     if (!open_probe(&f, &w, server)) return;
     command(&f, "set language-server-timeout 9");
     f.ed.use_language_servers = true;
-    CHECK(await(&f, &w, is_ready) && f.ed.buffer->server.server->client.timeout_ms == 7000);
+    CHECK(await(&f, &w, is_ready) && first_server(&f) &&
+          first_server(&f)->client.timeout_ms == 7000);
     close_probe(&f);
 }
 
@@ -1676,7 +2333,7 @@ static void test_language_servers_missing(void) {
     // Not there: said once, and not tried again at every frame.
     f.ed.message[0] = 0;
     CHECK(draw(&f, &g, &cursor) && message_text(&f, "celix-no-such-server is not installed"));
-    CHECK(f.ed.buffer->server.server && f.ed.buffer->server.server->start_failed);
+    CHECK(first_server(&f) && first_server(&f)->start_failed);
     f.ed.message[0] = 0;
     CHECK(draw(&f, &g, &cursor) && f.ed.message[0] == 0 && row_has(&g, 8, "not started"));
     press(&f, "g d");
@@ -1701,7 +2358,139 @@ static void test_language_servers_none(void) {
     fixture_end(&f);
 }
 
+// Whose diagnostic the document's `i`th is: the place in the list of servers
+// of the server that said it.
+static isize said_by(const Fixture *f, isize i) {
+    const LanguageServer *s = f->ed.language_servers.items + f->ed.doc->diagnostics.items[i].owner;
+    return s == f->ed.buffer->server.links[0].server ? 0 : 1;
+}
+static bool has_four_diagnostics(Fixture *f) {
+    return f->ed.doc->diagnostics.count == 4;
+}
+static bool each_said_v2(Fixture *f) {
+    const Diagnostics *d = &f->ed.doc->diagnostics;
+    return d->count == 2 && said_by(f, 0) != said_by(f, 1) &&
+           str_starts_with(d->items[0].message, S("v2")) &&
+           str_starts_with(d->items[1].message, S("v2"));
+}
+static bool only_first_has_said(Fixture *f) {
+    return f->ed.doc->diagnostics.count == 1 && said_by(f, 0) == 0;
+}
+
+// A language with two servers, each counting along a line its own way (the
+// first in UTF-16, not able to find anything; the second in UTF-8, dying when
+// told of a save): the document is open in both, both are told of each change
+// as each wants it, a question goes to the first that can answer it, and what
+// each says is wrong is placed as it counts, kept apart and shown together.
+// One that crashes takes its own diagnostics with it, and the other goes on.
+// Each can be named in :lsp-restart and :lsp-log.
+static void test_language_servers_several(void) {
+    static Fixture f;
+    Waiting w = {0};
+    Arena a;
+    Str link = {0}, full = {0}, name;
+    LanguageServer *first, *second;
+    const Diagnostics *d;
+    StrBuf line;
+    char *servers = NULL, *restart = NULL, *log = NULL;
+    u32 generation;
+    Status gone;
+
+    CHECK(arena_init(&a, KB(64)) == CX_OK);
+    CHECK(str_concat(&a, S("celix_lsp_second"),
+                     str_ends_with(S(TEST_LSP_SERVER_PATH), S(".exe")) ? S(".exe") : (Str){0},
+                     &link) == CX_OK);
+    gone = file_remove(&a, link); // what a run before may have left
+    CHECK(gone == CX_OK || gone == CX_ERR_NOT_FOUND);
+    CHECK(file_link(&a, S(TEST_LSP_SERVER_PATH), link) == CX_OK);
+    CHECK(os_full_path(&a, link, &full) == CX_OK);
+    name = path_base(full);
+    strbuf_init(&line, &a);
+    CHECK(strbuf_appendf(&line, "language-servers = [['%.*s', 'utf16'], ['%s', 'fragile']]",
+                         (int)full.len, (const char *)full.ptr, TEST_LSP_SERVER_PATH) == CX_OK &&
+          str_to_cstr(&a, strbuf_str(&line), &servers) == CX_OK);
+    strbuf_clear(&line);
+    CHECK(strbuf_appendf(&line, "lsp-restart %.*s", (int)name.len, (const char *)name.ptr) ==
+              CX_OK &&
+          str_to_cstr(&a, strbuf_str(&line), &restart) == CX_OK);
+    strbuf_clear(&line);
+    CHECK(strbuf_appendf(&line, "lsp-log %.*s", (int)name.len, (const char *)name.ptr) == CX_OK &&
+          str_to_cstr(&a, strbuf_str(&line), &log) == CX_OK);
+    if (!servers || !restart || !log || !open_probe(&f, &w, servers)) return;
+    CHECK(test_write_file(&f.check, S(PROBE), S("int a;\n\xCE\xB1\xCE\xB2 b;\nint c;\n4\n5\n6\n7 seven\n8\n")));
+    command(&f, "reload");
+    f.ed.use_language_servers = true;
+    CHECK(await(&f, &w, has_four_diagnostics) && f.ed.buffer->server.count == 2);
+    first = f.ed.buffer->server.links[0].server;
+    second = f.ed.buffer->server.links[1].server;
+    d = &f.ed.doc->diagnostics;
+    // Both say the warning is from the third to the sixth unit of the second
+    // line, " b;" after two letters of two bytes each: in UTF-16, from byte 11;
+    // in UTF-8, from byte 9.
+    CHECK(d->items[2].from == 9 && d->items[2].to == 12 && said_by(&f, 2) == 1);
+    CHECK(d->items[3].from == 11 && d->items[3].to == 14 && said_by(&f, 3) == 0);
+
+    // A change: the first is sent the whole text, the second the change; the
+    // report of each replaces only what it said before.
+    press(&f, "i");
+    type(&f, "X");
+    press(&f, "esc");
+    CHECK(await(&f, &w, each_said_v2));
+    CHECK(f.ed.buffer->server.links[0].version == 2 && f.ed.buffer->server.links[1].version == 2);
+    CHECK(str_starts_with(d->items[said_by(&f, 0) == 0 ? 0 : 1].message, S("v2 whole")));
+
+    // The first cannot find definitions; the second can, and is asked.
+    press(&f, "j g d");
+    CHECK(await(&f, &w, on_line_seven));
+
+    // The second dies when told of a save: its diagnostics go and the first's
+    // stay, with the first still running; started again, it says its own again.
+    command(&f, "w");
+    CHECK(await(&f, &w, only_first_has_said) && first->client.state == LSP_READY);
+    CHECK(await(&f, &w, has_three_diagnostics) && second->client.state == LSP_READY);
+
+    // Named, only that one starts again.
+    generation = second->generation;
+    command(&f, restart);
+    CHECK(first->generation == 2 && second->generation == generation);
+    CHECK(await(&f, &w, has_four_diagnostics));
+    command(&f, log);
+    CHECK(message_text(&f, "has logged nothing"));
+    command(&f, "lsp-stop nothing-so-called");
+    CHECK(message_text(&f, "called nothing-so-called"));
+
+    close_probe(&f);
+    CHECK(file_remove(&a, link) == CX_OK);
+    arena_destroy(&a);
+}
+
+// Two languages that name the same server share one run of it, which is told
+// each document's own language.
+static void test_language_servers_shared(void) {
+    static Fixture f;
+    Waiting w = {0};
+    char server[1400];
+    const char *const second[] = {"celix_lsp_probe.other="};
+
+    snprintf(server, sizeof server,
+             "language-server = ['%s', 'good']\n"
+             "[other]\nfile-types = [\"other\"]\nlanguage-server = ['%s', 'good']",
+             TEST_LSP_SERVER_PATH, TEST_LSP_SERVER_PATH);
+    if (!open_probe(&f, &w, server)) return;
+    CHECK(test_write_file(&f.check, S("celix_lsp_probe.other"), S("int a;\nint b;\n")));
+    command(&f, "o celix_lsp_probe.other");
+    f.ed.use_language_servers = true;
+    CHECK(await(&f, &w, both_buffers_have_diagnostics));
+    CHECK(f.ed.buffers[0]->server.links[0].server == f.ed.buffers[1]->server.links[0].server);
+    CHECK(str_eq(f.ed.buffers[0]->doc.diagnostics.items[1].message, S("opened as stand [W1]")));
+    CHECK(str_eq(f.ed.buffers[1]->doc.diagnostics.items[1].message, S("opened as other [W1]")));
+    CHECK(test_remove_tree(&f.check, second, ARRAY_COUNT(second)));
+    close_probe(&f);
+}
+
 void test_language_servers(void) {
+    test_language_servers_several();
+    test_language_servers_shared();
     test_language_servers_none();
     test_language_servers_missing();
     test_language_servers_conversation();
@@ -1710,15 +2499,25 @@ void test_language_servers(void) {
     test_language_servers_format();
     test_language_servers_format_selections();
     test_language_servers_highlight();
+    test_language_servers_inlay_hints();
+    test_language_servers_semantic_tokens();
+    test_language_servers_calls();
+    test_language_servers_pull_diagnostics();
+    test_language_servers_pull_failures();
+    test_language_servers_pull_late();
     test_language_servers_workspace_diagnostics();
+    test_language_servers_closed_diagnostics();
     test_language_servers_rename();
     test_language_servers_code_actions();
+    test_language_servers_code_lens();
     test_language_servers_rename_edges();
     test_language_servers_format_on_save();
     test_language_servers_signature();
     test_language_servers_signature_with_menu();
     test_language_servers_spelling();
+    test_language_servers_identity();
     test_language_servers_stale();
+    test_language_servers_related();
     test_language_servers_hidden();
     test_language_servers_places();
     test_language_servers_hover();

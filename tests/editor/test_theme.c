@@ -2,6 +2,7 @@
 #include "editor/theme.h"
 
 #include "core/str.h"
+#include "syntax/scope.h"
 
 #include "test.h"
 
@@ -14,6 +15,101 @@ static Color color_of(const char *name) {
 static bool is_color(const char *name) {
     Color c;
     return theme_color_from_name(str_from_cstr(name), &c);
+}
+
+// The style the theme draws source text called `name` in.
+static Style scope_style(const Theme *t, const char *name) {
+    return t->scopes[theme_scope_for(t, str_from_cstr(name))].style;
+}
+
+// True if the two themes have the same styles of the interface.
+static bool same_interface(const Theme *a, const Theme *b) {
+    return memcmp(a, b, offsetof(Theme, scope_count)) == 0;
+}
+
+// Source text: names a theme gives styles to, and what a capture of a
+// query that is finer than any of them is drawn in.
+static void test_theme_scopes(void) {
+    const Style marker = {color_indexed(200), color_indexed(201), ATTR_ITALIC, COLOR_DEFAULT};
+    const Style other = {color_indexed(3), COLOR_DEFAULT, 0, COLOR_DEFAULT};
+    Theme t = theme_base(THEME_TERMINAL);
+    int scope;
+    i32 i;
+
+    // Every built-in theme styles what marked-up text is made of, the
+    // finer names by way of the coarser.
+    for (i = 0; i < THEME_BASE_COUNT; i++) {
+        Theme base = theme_base((ThemeBase)i);
+        CHECK(scope_style(&base, "markup.heading.2").attrs & ATTR_BOLD);
+        CHECK(scope_style(&base, "markup.italic").attrs & ATTR_ITALIC);
+        CHECK(theme_scope_for(&base, S("markup.raw.block")) != 0 &&
+              theme_scope_for(&base, S("markup.link.label")) != 0);
+    }
+
+    // Every name the queries are known to use can be given a style, and
+    // nothing of the interface changes.
+    for (scope = SCOPE_NONE + 1; scope < SCOPE_COUNT; scope++) {
+        const char *name = scope_name((Scope)scope);
+        Theme before = t;
+        CHECK(theme_set(&t, str_from_cstr(name), marker) == THEME_KEY_SET);
+        CHECK(style_eq(scope_style(&t, name), marker));
+        CHECK(same_interface(&before, &t));
+    }
+
+    // A finer name has a style of its own; what is finer still falls back
+    // to the longest name the theme has, part by part.
+    t = theme_base(THEME_TERMINAL);
+    CHECK(theme_set(&t, S("keyword.control"), marker) == THEME_KEY_SET);
+    CHECK(theme_set(&t, S("keyword.control.return.value"), other) == THEME_KEY_SET);
+    CHECK(style_eq(scope_style(&t, "keyword.control.return"), marker));
+    CHECK(style_eq(scope_style(&t, "keyword.control.return.value"), other));
+    CHECK(style_eq(scope_style(&t, "keyword.control.return.values"), marker)); // not a part
+    CHECK(style_eq(scope_style(&t, "keyword.operator"), scope_style(&t, "keyword")));
+    CHECK(theme_scope_for(&t, S("keyword.control")) != theme_scope_for(&t, S("keyword")));
+    // What the theme has nothing for is plain text, entry 0.
+    CHECK(theme_scope_for(&t, S("keywords")) == 0 && theme_scope_for(&t, S("variable.other")) == 0);
+    CHECK(theme_scope_for(&t, S("")) == 0 && theme_scope_for(&t, S(".")) == 0);
+    CHECK(style_eq(t.scopes[0].style, (Style){0}));
+
+    // Names that mean the same are one entry, under either name: a capture
+    // of either, and anything finer, finds what the theme gave the other.
+    CHECK(theme_set(&t, S("constant.numeric"), other) == THEME_KEY_SET);
+    CHECK(theme_scope_for(&t, S("number")) == theme_scope_for(&t, S("constant.numeric")));
+    CHECK(style_eq(scope_style(&t, "number"), other));
+    CHECK(style_eq(scope_style(&t, "constant.numeric.integer"), other)); // not "constant"
+    CHECK(style_eq(scope_style(&t, "float"), other));
+    CHECK(theme_set(&t, S("number"), marker) == THEME_KEY_SET);
+    CHECK(style_eq(scope_style(&t, "constant.numeric"), marker));
+    CHECK(style_eq(scope_style(&t, "constant.character"), scope_style(&t, "constant")));
+
+    // Names that are not names, or belong to the interface, set nothing.
+    {
+        Theme before = t;
+        static const char *const NOT_NAMES[] = {
+            "ui.cursor.nonesuch", "ui", "diagnostic.nonesuch", "diff.nonesuch", "",
+            ".keyword", "keyword.", "key..word", "key word", "keyword/x", "k\xC3\xA9"};
+        usize n;
+        for (n = 0; n < ARRAY_COUNT(NOT_NAMES); n++) {
+            CHECK(theme_set(&t, str_from_cstr(NOT_NAMES[n]), marker) == THEME_KEY_UNKNOWN);
+        }
+        CHECK(memcmp(&before, &t, sizeof t) == 0);
+        CHECK(theme_set(&t, S("uix.y"), marker) == THEME_KEY_SET); // only the part "ui" is theirs
+    }
+
+    // There is room for a bounded number of names; past it a name is
+    // refused, and the names there were still work.
+    t = theme_base(THEME_TERMINAL);
+    for (i = t.scope_count; i < THEME_SCOPES_MAX; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "markup.n%d", (int)i);
+        CHECK(theme_set(&t, str_from_cstr(name), other) == THEME_KEY_SET);
+    }
+    CHECK(t.scope_count == THEME_SCOPES_MAX);
+    CHECK(theme_set(&t, S("markup.one.more"), marker) == THEME_KEY_FULL);
+    CHECK(theme_set(&t, S("keyword"), marker) == THEME_KEY_SET); // one it has
+    CHECK(style_eq(scope_style(&t, "markup.n200"), other));
+    CHECK(style_eq(scope_style(&t, "keyword"), marker));
+    CHECK(style_eq(scope_style(&t, "markup.one.more"), (Style){0}));
 }
 
 void test_theme(void) {
@@ -29,13 +125,13 @@ void test_theme(void) {
         "ui.virtual.whitespace", "ui.virtual.indent-guide", "ui.virtual.jump-label",
         "error", "warning", "info", "hint", "diagnostic.error", "diagnostic.warning",
         "diagnostic.info", "diagnostic.hint", "ui.cursorline", "ui.virtual.ruler",
-        "ui.cursor.match", "ui.search.match"};
+        "ui.cursor.match", "ui.search.match", "diff.plus", "diff.delta", "diff.minus"};
     static const char *const ATTRS[] = {"bold", "dim", "italic", "underlined", "reversed", "crossed_out"};
-    const Style marker = {color_indexed(200), color_indexed(201), ATTR_ITALIC};
+    static const char *const UNDERLINES[] = {"line", "curl", "dotted", "dashed", "double"};
+    const Style marker = {color_indexed(200), color_indexed(201), ATTR_ITALIC, COLOR_DEFAULT};
     Theme t = theme_base(THEME_TERMINAL);
     u32 attr = 0, all = 0;
     isize i;
-    int scope;
 
     // Colours: the terminal's sixteen by name, any of its 256 by number,
     // and any colour at all by its red, green and blue.
@@ -55,28 +151,33 @@ void test_theme(void) {
     // Attributes: each name its own bit.
     for (i = 0; i < (isize)ARRAY_COUNT(ATTRS); i++) {
         CHECK(theme_attr_from_name(str_from_cstr(ATTRS[i]), &attr));
-        CHECK(attr != 0 && (attr & all) == 0 && (attr & ~(u32)ATTR_ALL) == 0);
+        CHECK(attr != 0 && (attr & all) == 0 && (attr & ~(u32)ATTR_MODIFIERS) == 0);
         all |= attr;
     }
-    CHECK(all == ATTR_ALL);
+    CHECK(all == ATTR_MODIFIERS);
     CHECK(!theme_attr_from_name(S("underline"), &attr) && attr == 0);
     CHECK(!theme_attr_from_name(S("Bold"), &attr) && !theme_attr_from_name(S(""), &attr));
-
-    // Every scope can be set by its name, and only it changes.
-    for (scope = SCOPE_NONE + 1; scope < SCOPE_COUNT; scope++) {
-        const char *name = scope_name((Scope)scope);
-        Theme before = t;
-        CHECK(theme_set(&t, str_from_cstr(name), marker) == THEME_KEY_SET);
-        CHECK(style_eq(t.syntax[scope], marker));
-        before.syntax[scope] = marker;
-        CHECK(memcmp(&before, &t, sizeof t) == 0);
+    // Underlines: each shape its own bit, among the underlines.
+    all = 0;
+    for (i = 0; i < (isize)ARRAY_COUNT(UNDERLINES); i++) {
+        CHECK(theme_underline_from_name(str_from_cstr(UNDERLINES[i]), &attr));
+        CHECK(attr != 0 && (attr & all) == 0 && (attr & ~(u32)ATTR_UNDERLINES) == 0);
+        all |= attr;
     }
+    CHECK(all == ATTR_UNDERLINES);
+    CHECK(!theme_underline_from_name(S("wavy"), &attr) && attr == 0);
+    CHECK(!theme_underline_from_name(S("Curl"), &attr) && !theme_underline_from_name(S(""), &attr));
+
+    test_theme_scopes();
+
     // Every name of the interface can be set, and changes the theme.
     for (i = 0; i < (isize)ARRAY_COUNT(UI_NAMES); i++) {
         Theme fresh = theme_base(THEME_TERMINAL);
         Theme base = fresh;
         CHECK(theme_set(&fresh, str_from_cstr(UI_NAMES[i]), marker) == THEME_KEY_SET);
         CHECK(memcmp(&base, &fresh, sizeof fresh) != 0);
+        CHECK(memcmp(&base.scope_count, &fresh.scope_count,
+                     sizeof fresh - offsetof(Theme, scope_count)) == 0);
         CHECK(theme_set(&t, str_from_cstr(UI_NAMES[i]), marker) == THEME_KEY_SET);
     }
     // And with all of them set, no style of the interface is as it was.
@@ -126,22 +227,14 @@ void test_theme(void) {
     t = theme_base(THEME_TERMINAL);
     CHECK(theme_set(&t, S("ui.background"), marker) == THEME_KEY_SET);
     CHECK(t.text.bg == marker.bg && t.text.fg == COLOR_DEFAULT && t.text.attrs == 0);
-    CHECK(theme_set(&t, S("ui.text"), (Style){color_indexed(3), COLOR_DEFAULT, ATTR_DIM}) ==
+    CHECK(theme_set(&t, S("ui.text"), (Style){color_indexed(3), COLOR_DEFAULT, ATTR_DIM, 0}) ==
           THEME_KEY_SET);
     CHECK(t.text.bg == marker.bg && t.text.fg == color_indexed(3) && t.text.attrs == ATTR_DIM);
 
-    // Names that set nothing: a finer scope than is drawn, and nonsense.
+    // Finishing a theme with no background of its own changes nothing.
     t = theme_base(THEME_TERMINAL);
     {
         Theme before = t;
-        CHECK(theme_set(&t, S("keyword.control"), marker) == THEME_KEY_FINER);
-        CHECK(theme_set(&t, S("function.builtin.static"), marker) == THEME_KEY_FINER);
-        CHECK(theme_set(&t, S("ui.cursor.nonesuch"), marker) == THEME_KEY_UNKNOWN);
-        CHECK(theme_set(&t, S("ui"), marker) == THEME_KEY_UNKNOWN);
-        CHECK(theme_set(&t, S("nonsense"), marker) == THEME_KEY_UNKNOWN);
-        CHECK(theme_set(&t, S(""), marker) == THEME_KEY_UNKNOWN);
-        CHECK(memcmp(&before, &t, sizeof t) == 0);
-        // Finishing a theme with no background of its own changes nothing.
         theme_finish(&t);
         CHECK(memcmp(&before, &t, sizeof t) == 0);
     }
@@ -150,31 +243,60 @@ void test_theme(void) {
     theme_finish(&t);
     CHECK(t.line_number.bg == marker.bg && t.cursor.bg == marker.bg && t.message.bg == marker.bg);
     CHECK(t.selection.bg == color_indexed(8)); // had its own
-    CHECK(t.syntax[SCOPE_KEYWORD].bg == COLOR_DEFAULT); // only its foreground is ever used
+    CHECK(scope_style(&t, "keyword").bg == COLOR_DEFAULT); // only its foreground is ever used
+
+    // The text a diagnostic is about: a curl for what is wrong, dots for
+    // the rest, in the colour of the severity, in every built-in theme.
+    for (i = 0; i < THEME_BASE_COUNT; i++) {
+        Theme b = theme_base((ThemeBase)i);
+        CHECK(b.diagnostic_text[DIAGNOSTIC_ERROR].attrs == ATTR_UNDERCURL);
+        CHECK(b.diagnostic_text[DIAGNOSTIC_WARNING].attrs == ATTR_UNDERCURL);
+        CHECK(b.diagnostic_text[DIAGNOSTIC_HINT].attrs == ATTR_UNDERDOTTED);
+        CHECK(b.diagnostic_text[DIAGNOSTIC_ERROR].underline == b.diagnostic[DIAGNOSTIC_ERROR].fg);
+        CHECK(b.diagnostic_text[DIAGNOSTIC_INFO].underline == b.diagnostic[DIAGNOSTIC_INFO].fg);
+        CHECK(b.diagnostic_text[DIAGNOSTIC_ERROR].fg == COLOR_DEFAULT); // the text keeps its own
+    }
 
     // The built-in themes. The default has colours and a background of
     // its own, and is ready to draw with: the background is under
-    // everything. The other leaves every background to the terminal.
+    // everything. The terminal's leaves every background to the terminal.
+    // Paper is light: dark text on a light background.
     {
         Theme one = theme_default(), terminal = theme_base(THEME_TERMINAL);
+        Theme paper = theme_base(THEME_PAPER);
         ThemeBase base = THEME_TERMINAL;
         CHECK(color_is_rgb(one.text.fg) && color_is_rgb(one.text.bg));
         CHECK(one.line_number.bg == one.text.bg && one.message.bg == one.text.bg);
         CHECK(one.selection.bg != one.text.bg && one.cursor.bg != one.text.bg);
         CHECK(one.status.bg != one.text.bg && one.status_mode.bg != one.status.bg);
-        CHECK(color_is_rgb(one.syntax[SCOPE_KEYWORD].fg) && one.syntax[SCOPE_COMMENT].attrs == ATTR_ITALIC);
-        CHECK(one.syntax[SCOPE_VARIABLE].fg == COLOR_DEFAULT); // the text's own colour
+        CHECK(color_is_rgb(scope_style(&one, "keyword").fg));
+        CHECK(scope_style(&one, "comment").attrs == ATTR_ITALIC);
+        CHECK(scope_style(&one, "variable").fg == COLOR_DEFAULT); // the text's own colour
         // What tells things apart on screen is told apart.
         CHECK(!style_eq(one.cursor, one.cursor_secondary) && !style_eq(one.cursor, one.selection));
         CHECK(!style_eq(one.text, one.selection) && !style_eq(one.line_number, one.line_number_current));
-        CHECK(one.syntax[SCOPE_COMMENT].fg != one.text.fg && one.syntax[SCOPE_STRING].fg != one.text.fg);
-        CHECK(one.syntax[SCOPE_COMMENT].fg != one.selection.bg); // a selected comment can be read
+        CHECK(scope_style(&one, "comment").fg != one.text.fg);
+        CHECK(scope_style(&one, "string").fg != one.text.fg);
+        CHECK(scope_style(&one, "comment").fg != one.selection.bg); // a selected comment can be read
         CHECK(terminal.text.fg == COLOR_DEFAULT && terminal.text.bg == COLOR_DEFAULT);
-        CHECK(!color_is_rgb(terminal.syntax[SCOPE_KEYWORD].fg));
+        CHECK(!color_is_rgb(scope_style(&terminal, "keyword").fg));
+        {
+            u32 fg = paper.text.fg, bg = paper.text.bg;
+            u32 fg_sum = ((fg >> 16) & 0xFF) + ((fg >> 8) & 0xFF) + (fg & 0xFF);
+            u32 bg_sum = ((bg >> 16) & 0xFF) + ((bg >> 8) & 0xFF) + (bg & 0xFF);
+            CHECK(color_is_rgb(fg) && color_is_rgb(bg) && bg_sum > 3 * 0xE0 && fg_sum < 3 * 0x50);
+        }
+        CHECK(!style_eq(paper.cursor, paper.selection) && paper.selection.bg != paper.text.bg);
+        CHECK(scope_style(&paper, "keyword").fg != scope_style(&paper, "string").fg);
         CHECK(theme_base_from_name(S("one-dark"), &base) && base == THEME_ONE_DARK);
         CHECK(theme_base_from_name(S("terminal"), &base) && base == THEME_TERMINAL);
+        CHECK(theme_base_from_name(S("paper"), &base) && base == THEME_PAPER);
         CHECK(!theme_base_from_name(S("One-Dark"), &base) && base == THEME_ONE_DARK);
         CHECK(!theme_base_from_name(S(""), &base));
+        for (i = 0; i < THEME_BASE_COUNT; i++) {
+            CHECK(theme_base_from_name(str_from_cstr(theme_base_name((ThemeBase)i)), &base) &&
+                  base == (ThemeBase)i);
+        }
         // The unfinished default, finished, is the default.
         terminal = theme_base(THEME_ONE_DARK);
         CHECK(terminal.line_number.bg == COLOR_DEFAULT);

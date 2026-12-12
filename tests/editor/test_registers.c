@@ -70,6 +70,155 @@ static void test_registers_store(void) {
     arena_destroy(&a);
 }
 
+static void test_yank_history(void) {
+    static Registers r; // large: not for the stack
+    static Fixture f;   // too big for the stack
+    Arena a;
+    const Str *values;
+    isize count, i;
+    Str one = S("a"), two = S("b"), big;
+    u8 *bytes;
+
+    CHECK(registers_init(&r) == CX_OK && arena_init(&a, MB(8)) == CX_OK);
+    CHECK(!registers_history_get(&r, 0, &values, &count) && count == 0);
+    CHECK(registers_history_push(&r, &one, 1) == CX_OK);
+    CHECK(registers_history_push(&r, &one, 1) == CX_OK); // equal to the newest: not added
+    CHECK(registers_history_push(&r, &two, 1) == CX_OK);
+    CHECK(registers_history_push(&r, NULL, 0) == CX_OK && r.history_len == 2);
+    CHECK(registers_history_get(&r, 0, &values, &count) && str_eq(values[0], two));
+    CHECK(registers_history_get(&r, 1, &values, &count) && str_eq(values[0], one));
+    CHECK(!registers_history_get(&r, 2, &values, &count));
+
+    // The count is bounded: the oldest go. No register holds the entries.
+    for (i = 0; i < 3 * REGISTERS_HISTORY_MAX; i++) {
+        Str n = {(const u8 *)"x", 1};
+        u8 digit[2] = {(u8)('A' + i % 26), (u8)('a' + i / 26)};
+        n = (Str){digit, 2};
+        CHECK(registers_history_push(&r, &n, 1) == CX_OK);
+    }
+    CHECK(r.history_len == REGISTERS_HISTORY_MAX);
+    CHECK(registers_history_get(&r, REGISTERS_HISTORY_MAX - 1, &values, &count));
+    CHECK(values[0].ptr[0] == (u8)('A' + (3 * REGISTERS_HISTORY_MAX - REGISTERS_HISTORY_MAX) % 26));
+    CHECK(!registers_history_get(&r, REGISTERS_HISTORY_MAX, &values, &count));
+
+    // The bytes are bounded: the oldest go to make room, and a value larger
+    // than the bound is not kept at all.
+    bytes = arena_push(&a, REGISTERS_HISTORY_BYTES + 1, 1);
+    CHECK(bytes != NULL);
+    if (bytes) {
+        memset(bytes, 'z', REGISTERS_HISTORY_BYTES + 1);
+        big = (Str){bytes, (isize)(REGISTERS_HISTORY_BYTES / 3 + 1)};
+        for (i = 0; i < 3; i++) {
+            bytes[0] = (u8)('x' + i);
+            CHECK(registers_history_push(&r, &big, 1) == CX_OK);
+        }
+        CHECK(r.history_len == 2);
+        CHECK(registers_history_get(&r, 1, &values, &count) && values[0].ptr[0] == 'y');
+        big.len = (isize)REGISTERS_HISTORY_BYTES + 1;
+        CHECK(registers_history_push(&r, &big, 1) == CX_OK);
+        CHECK(r.history_len == 2);
+    }
+    registers_destroy(&r);
+    arena_destroy(&a);
+
+    if (!start_with(&f, "aa\nbb\n")) return;
+    press(&f, "space s y");
+    CHECK(f.ed.mode == MODE_NORMAL && message_text(&f, "Nothing has been yanked"));
+    press(&f, "x y j x y g g p");
+    CHECK(text_is(&f, "aa\nbb\nbb\n"));
+    // The cycle replaces what was put with the next older yank, and comes
+    // round to the newest.
+    press(&f, "A-y");
+    CHECK(text_is(&f, "aa\naa\nbb\n"));
+    press(&f, "A-y");
+    CHECK(text_is(&f, "aa\nbb\nbb\n"));
+    // Moving the selection ends the cycle.
+    press(&f, "k A-y");
+    CHECK(message_text(&f, "Paste something first, then cycle through the yanks"));
+    // The picker pastes an entry, and the cycle goes on from it.
+    press(&f, "g g space s y");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 2);
+    type(&f, "aa");
+    press(&f, "enter");
+    CHECK(text_is(&f, "aa\naa\nbb\nbb\n"));
+    press(&f, "A-y");
+    CHECK(text_is(&f, "aa\nbb\nbb\nbb\n"));
+    fixture_end(&f);
+}
+
+#define READ_PROBE "celix_read_probe_zqx.txt"
+
+static void test_typed_register_commands(void) {
+    static Fixture f; // too big for the stack
+    if (!start_with(&f, "a\nb\n")) return;
+
+    // The selections joined with what is given, or the line break; a
+    // register named by `clear-register` is empty afterwards, and the
+    // history of yanks is not a register.
+    press(&f, "% s");
+    type(&f, "[ab]");
+    press(&f, "enter");
+    command(&f, "yank-join ,");
+    press(&f, ", p");
+    CHECK(text_is(&f, "aa,b\nb\n"));
+    press(&f, "u");
+    command(&f, "clear-register");
+    press(&f, "p");
+    CHECK(message_text(&f, "Nothing has been yanked"));
+    press(&f, "space s y");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 1);
+    press(&f, "esc");
+
+    // The clipboard and primary commands act as their keys do.
+    command(&f, "clipboard-yank");
+    CHECK(message_text(&f, "Yanked 1 selection to the clipboard"));
+    command(&f, "clipboard-paste-before");
+    CHECK(text_is(&f, "aa\nb\n"));
+    command(&f, "primary-clipboard-yank-join");
+    command(&f, "primary-clipboard-paste-replace");
+    CHECK(text_is(&f, "aa\nb\n"));
+    command(&f, "show-clipboard-provider");
+    CHECK(message_text(&f, "Clipboard: "));
+    fixture_end(&f);
+}
+
+static void test_typed_odds(void) {
+    static Fixture f; // too big for the stack
+    if (!start_with(&f, "\xC3\xA9x\n")) return;
+
+    command(&f, "character-info");
+    CHECK(message_text(&f, "U+00E9") && message_text(&f, "C3 A9"));
+    command(&f, "echo hello there");
+    CHECK(message_text(&f, "hello there"));
+    command(&f, "noop");
+    CHECK(text_is(&f, "\xC3\xA9x\n"));
+    CHECK(typed_command_find(S("set-option")) == typed_command_find(S("set")));
+
+    CHECK(test_write_file(&f.check, S(READ_PROBE), S("from file\r\n")));
+    command(&f, "read " READ_PROBE);
+    CHECK(text_is(&f, "\xC3\xA9" "from file\nx\n"));
+    command(&f, "read " READ_PROBE "_missing");
+    CHECK(f.ed.message_is_error);
+    test_remove_file(&f.check, S(READ_PROBE));
+
+    command(&f, "vnew");
+    CHECK(f.ed.layout.window_count == 2 && text_is(&f, ""));
+    command(&f, "q");
+    command(&f, "new");
+    press(&f, "i");
+    type(&f, "x");
+    press(&f, "esc");
+    CHECK(f.ed.buffer_count == 3);
+    command(&f, "bca");
+    CHECK(f.ed.buffer_count == 3 && asking(&f, "Unsaved changes"));
+    press(&f, "y");
+    CHECK(f.ed.buffer_count == 1 && text_is(&f, ""));
+
+    command(&f, "cquit 3");
+    CHECK(f.ed.quit && f.ed.exit_code == 3);
+    fixture_end(&f);
+}
+
 static void test_register_commands(void) {
     static Fixture f; // too big for the stack
     Grid g;
@@ -283,9 +432,38 @@ static void test_terminal_clipboard(void) {
     fixture_end(&f);
 }
 
+// :yank-diagnostic puts the messages of the diagnostics under the cursor in
+// a register, one value each; :redraw asks the application for a full redraw.
+static void test_yank_diagnostic(void) {
+    static Fixture f; // too big for the stack
+    Diagnostic items[2] = {{.from = 0, .to = 2, .severity = DIAGNOSTIC_ERROR,
+                            .message = S_INIT("bad word")},
+                           {.from = 1, .to = 4, .severity = DIAGNOSTIC_WARNING,
+                            .message = S_INIT("odd word")}};
+    if (!start_with(&f, "ab cd\n")) return;
+    command(&f, "yank-diagnostic a");
+    CHECK(f.ed.message_is_error && message_text(&f, "No diagnostic"));
+    CHECK(diagnostics_set(&f.ed.doc->diagnostics, 0, items, 2, 6) == CX_OK);
+    press(&f, "l");
+    command(&f, "yank-diagnostic a");
+    CHECK(!f.ed.message_is_error && message_text(&f, "Yanked 2 diagnostics"));
+    CHECK(holds(&f.ed.registers, 'a', "bad word", 2));
+    command(&f, "yank-diagnostic ab");
+    CHECK(f.ed.message_is_error && message_text(&f, "one register"));
+
+    CHECK(!f.ed.redraw);
+    command(&f, "redraw");
+    CHECK(f.ed.redraw);
+    fixture_end(&f);
+}
+
 void test_registers(void) {
+    test_yank_diagnostic();
     test_terminal_clipboard();
     test_registers_store();
+    test_yank_history();
+    test_typed_register_commands();
+    test_typed_odds();
     test_register_commands();
     test_special_registers();
     test_insert_register();

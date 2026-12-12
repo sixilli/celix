@@ -1,29 +1,49 @@
 // Theme: the styles the editor draws with. One struct of named styles; the
 // renderer never chooses a colour itself.
 //
-// There are two built-in themes (ThemeBase), and each style of the one in
+// There are three built-in themes (ThemeBase), and each style of the one in
 // use can be replaced by name. The names are of two kinds:
 //
-//   - what a piece of source text is: the scopes of syntax/scope.h
-//     ("keyword", "function.builtin", "comment");
-//   - a part of the editor's own interface, all beginning "ui."
-//     ("ui.selection", "ui.statusline").
+//   - what a piece of source text is: any dotted name a highlight query
+//     gives its captures ("keyword", "keyword.return",
+//     "function.builtin"). Text a query names is drawn in the style of the
+//     longest leading part of its name that the theme has, so a theme can be
+//     as fine or as coarse as it likes. A name that syntax/scope.h knows by
+//     another ("conditional" is "keyword") is that one.
+//   - a part of the editor's own interface, all beginning "ui." but for
+//     those of diagnostics and the diff gutter ("ui.selection",
+//     "ui.statusline", "error", "diagnostic.error", "diff.plus").
 //
-// Some names are a general form of others: "ui.cursor" is every cursor and
-// "ui.cursor.primary" the main one, which "ui.cursor.normal" and
-// "ui.cursor.select" tell by mode; "ui.statusline"
+// Some names of the interface are a general form of others: "ui.cursor" is
+// every cursor and "ui.cursor.primary" the main one, which
+// "ui.cursor.normal" and "ui.cursor.select" tell by mode; "ui.statusline"
 // is the row and the mode's name in it, which "ui.statusline.normal",
 // ".insert" and ".select" tell by mode. Setting the general name sets the
 // particular ones too, so set the general first.
 //
-// This module is the names and the colours. Reading them from a
-// configuration file is config.c's.
+// This module is the names and the colours. Reading them from a file, and
+// finding a theme by name, is config.c's.
 #ifndef CELIX_EDITOR_THEME_H
 #define CELIX_EDITOR_THEME_H
 
+#include "core/diff.h"
 #include "core/grid.h"
 #include "editor/diagnostics.h"
-#include "syntax/scope.h"
+
+// The most names of source text a theme can style, plain text (index 0)
+// included, and the most bytes their names can take together. A value of a
+// syntax highlight is an index below THEME_SCOPES_MAX, so it fits a byte.
+#define THEME_SCOPES_MAX 256
+#define THEME_SCOPE_TEXT_MAX 4096
+
+// A name of source text and its style. Only the foreground, the attributes
+// and the underline's colour are used, laid over the text's own style; a
+// default foreground leaves the colour alone.
+typedef struct ThemeScope {
+    Style style;
+    u16 at; // the name: `len` bytes of the theme's `scope_text` from here
+    u16 len;
+} ThemeScope;
 
 typedef struct Theme {
     Style text;
@@ -58,10 +78,14 @@ typedef struct Theme {
     Style status_insert;
     Style status_select;
     Style cursor_select;
+    // The diff gutter's marks, by DiffMark ("diff.plus", "diff.delta",
+    // "diff.minus"); nothing is drawn for DIFF_MARK_NONE.
+    Style diff[DIFF_MARK_COUNT];
     // A diagnostic, by severity: its mark in the gutter and its message.
     Style diagnostic[DIAGNOSTIC_SEVERITY_COUNT];
     // Laid over the text a diagnostic is about, as syntax styles are: only
-    // the foreground (when not default) and the attributes are used.
+    // the foreground (when not default), the attributes and the underline's
+    // colour are used.
     Style diagnostic_text[DIAGNOSTIC_SEVERITY_COUNT];
     // Laid over the text a server calls unnecessary (unused, unreachable) or
     // deprecated, after the style of its severity, in the same way.
@@ -80,21 +104,35 @@ typedef struct Theme {
     Style jump_label;
     // Laid over the text with style_over, so that what they leave at the
     // default shows what is beneath: the line of the primary cursor (with
-    // the `cursorline` setting), the columns of the `rulers` setting, the
-    // bracket that pairs with the one under the primary cursor, and every
-    // match of the last search on screen.
+    // the `cursorline` setting), its column (with the `cursorcolumn`
+    // setting), the columns of the `rulers` setting, the bracket that pairs
+    // with the one under the primary cursor, and every match of the last
+    // search on screen.
     Style cursorline;
+    Style cursorcolumn;
     Style ruler;
     Style cursor_match;
     Style search_match;
-    // What each kind of source text looks like. Only the foreground and
-    // the attributes are used, laid over the text's own style; a default
-    // foreground leaves the colour alone.
-    Style syntax[SCOPE_COUNT];
+    // Inlay hints, laid over the text's style with style_over, and the one
+    // for a hint's kind, where it is given, laid over that.
+    Style inlay_hint;
+    Style inlay_hint_type;
+    Style inlay_hint_parameter;
+    // The text of a line's diagnostic drawn after it (`inline-diagnostics`),
+    // by severity, laid with style_over over its `diagnostic` style: as that
+    // is, where this leaves it at the default.
+    Style inline_diagnostic[DIAGNOSTIC_SEVERITY_COUNT];
     // Which of the buffer line's two styles theme_set has been given (bit 0
     // the row, bit 1 the current name): theme_finish gives the others the
     // status line's.
     u32 bufferline_given;
+    // What each kind of source text looks like, by name: entries 1 to
+    // `scope_count` - 1 in the order they were first set. Entry 0 is
+    // plain text, and styles nothing.
+    i32 scope_count;
+    i32 scope_text_len;
+    ThemeScope scopes[THEME_SCOPES_MAX];
+    char scope_text[THEME_SCOPE_TEXT_MAX];
 } Theme;
 
 // The themes that are built in.
@@ -105,30 +143,39 @@ typedef enum ThemeBase {
     THEME_ONE_DARK,
     // Only attributes and the terminal's own 16 colours: it follows the
     // terminal's palette, light or dark, and leaves its background alone.
-    THEME_TERMINAL
+    THEME_TERMINAL,
+    // Dark text on a warm white, in fixed colours of this project's own.
+    THEME_PAPER,
+    THEME_BASE_COUNT
 } ThemeBase;
 
 // A built-in theme, as something to lay styles over with theme_set: call
 // theme_finish when that is done.
 Theme theme_base(ThemeBase base);
-// "one-dark" or "terminal". False, and the default, for any other name.
+// "one-dark", "terminal" or "paper". False, and the default, for any other
+// name.
 bool theme_base_from_name(Str name, ThemeBase *out);
+// The name a built-in theme goes by.
+const char *theme_base_name(ThemeBase base);
 
 // The default theme, ready to draw with.
 Theme theme_default(void);
 
 typedef enum ThemeKey {
     THEME_KEY_SET,     // the style was put in place
-    THEME_KEY_FINER,   // a finer form of a scope the editor knows
-                       // ("keyword.control"): nothing is drawn that finely,
-                       // so there is nothing to set, and nothing wrong
-    THEME_KEY_UNKNOWN  // no such name
+    THEME_KEY_UNKNOWN, // no such name: one of the interface's that is not
+                       // known, or not a name at all
+    THEME_KEY_FULL     // a new name of source text, and there is no room
+                       // for it (THEME_SCOPES_MAX, THEME_SCOPE_TEXT_MAX)
 } ThemeKey;
 
 // Replaces the style that goes by `key`, whole: what `style` leaves at its
 // default is default afterwards, whatever the built-in theme had there.
 // Two names are not whole styles: "ui.background" sets only the background
-// that everything is drawn over, and "ui.text" leaves it alone.
+// that everything is drawn over, and "ui.text" leaves it alone. A name of
+// source text is any dotted name not of the interface ("ui", "diagnostic"
+// and "diff" and the names under them), each of its parts letters, digits,
+// "_" or "-".
 ThemeKey theme_set(Theme *t, Str key, Style style);
 
 // Call after the last theme_set: gives the buffer line the status line's
@@ -137,6 +184,14 @@ ThemeKey theme_set(Theme *t, Str key, Style style);
 // background to every style that has none of its own, so that a theme with
 // a background is drawn over all of the screen and not just under the text.
 void theme_finish(Theme *t);
+
+// Which of the theme's styles of source text (an index into `scopes`) a
+// highlight query's capture name is drawn in: the style of the name
+// itself, or else of the longest leading part of it that the theme has, a
+// part that syntax/scope.h knows by another name counting as that name. 0,
+// plain text, if none. Its cost grows with the theme's names: ask it once
+// for each capture of a query, not for each piece of text drawn.
+u8 theme_scope_for(const Theme *t, Str name);
 
 // A colour from how a theme writes one: a name ("red", "light-blue",
 // "gray", "default"), "#rrggbb" or "#rgb" (each digit doubled: "#f80" is
@@ -147,5 +202,9 @@ bool theme_color_from_name(Str name, Color *out);
 // An attribute from its name: "bold", "dim", "italic", "underlined",
 // "reversed", "crossed_out". False if there is no such attribute.
 bool theme_attr_from_name(Str name, u32 *out);
+
+// The attribute of an underline from the name of its shape: "line",
+// "curl", "dotted", "dashed", "double". False if there is no such shape.
+bool theme_underline_from_name(Str name, u32 *out);
 
 #endif

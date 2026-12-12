@@ -39,18 +39,42 @@ isize lsp_units_to_bytes(Str s, isize units, LspEncoding encoding) {
 }
 
 isize lsp_position_offset(Rope r, LspPosition position, LspEncoding encoding) {
-    isize at, end, units = 0;
+    LspPositionWalk w = lsp_position_walk(r, encoding);
+    return lsp_position_walk_to(&w, position);
+}
+
+isize lsp_position_walk_to(LspPositionWalk *w, LspPosition position) {
     if (position.line < 0) return 0;
-    if (position.line > r.newlines) return r.len;
-    at = rope_line_to_byte(r, position.line);
-    end = text_line_end(r, at);
-    while (at < end && units < position.character) {
-        Utf8Decoded d = text_codepoint_at(r, at);
-        isize width = units_of(d, encoding);
-        // A distance that lands inside this character means its start.
-        if (units + width > position.character) break;
-        units += width;
-        at += d.len;
+    if (position.line > w->r.newlines) return w->r.len;
+    if (position.line != w->line) {
+        w->line = position.line;
+        w->line_start = rope_line_to_byte(w->r, position.line);
+        w->line_end = text_line_end(w->r, w->line_start);
+        w->at = w->line_start;
+        w->units = 0;
+    } else if (position.character < w->units) {
+        w->at = w->line_start;
+        w->units = 0;
     }
-    return at;
+    while (w->at < w->line_end && w->units < position.character) {
+        isize i = w->at - w->chunk_start;
+        Utf8Decoded d;
+        isize width;
+        if (i < 0 || i >= w->chunk.len) {
+            w->chunk = rope_chunk_at(w->r, w->at, &w->chunk_start);
+            i = w->at - w->chunk_start;
+        }
+        if (w->chunk.ptr[i] < 0x80) {
+            w->at++;
+            w->units++;
+            continue;
+        }
+        d = text_codepoint_at(w->r, w->at);
+        width = units_of(d, w->encoding);
+        // A distance that lands inside this character means its start.
+        if (w->units + width > position.character) break;
+        w->units += width;
+        w->at += d.len;
+    }
+    return w->at;
 }

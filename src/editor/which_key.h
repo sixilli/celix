@@ -10,6 +10,9 @@
 
 #include "base/base.h"
 #include "core/grid.h"
+#include "editor/info_box.h"
+#include "editor/view.h"
+#include "mem/arena.h"
 #include "platform/loop.h"
 
 typedef struct Editor Editor;
@@ -32,8 +35,20 @@ void which_key_after_key(Editor *ed);
 // Draws the hints over the text area (the rows above the status line), if
 // they are to be shown. While a command waits for the name of a register,
 // the hints are the registers that hold something, each with the start of
-// its first value; `:reg` shows the same list until the next key.
-MUST_CHECK Status which_key_render(Editor *ed, Grid *g);
+// its first value; `:reg` shows the same list until the next key. `f` is not
+// read.
+MUST_CHECK Status which_key_render(Editor *ed, Grid *g, LayerFrame *f);
+
+// One line standing for a register's `count` values (at least one): the
+// start of the first with control characters written out (\n, \t, ^X), and
+// how many more values there are. The text is allocated in `a`.
+MUST_CHECK Status which_key_value_preview(Arena *a, const Str *values, isize count, Str *out);
+
+// The registers that hold something, by name, each as a row: the name, and
+// the start of the first value with control characters written out (\n, \t,
+// ^X) and how many more values there are. `rows` has room for REGISTERS_MAX
+// rows; the text is in the scratch arena. The count is in `out_count`.
+MUST_CHECK Status which_key_register_rows(Editor *ed, InfoRow *rows, isize *out_count);
 
 // Lets go of the timer, if one is waiting. For the editor's teardown.
 void which_key_stop(Editor *ed);

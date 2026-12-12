@@ -35,6 +35,7 @@ typedef struct Seen {
     char progress_title[64];
     char progress_message[96];
     i32 progress_percentage; // -2 once nothing is in progress
+    char progress_ended[64]; // the title of the work last told of as ended
     // Answers.
     int answers;
     Status answer_status;
@@ -105,6 +106,9 @@ static void on_progress(void *user, LspClient *c) {
     keep(s->progress_message, sizeof s->progress_message,
          p ? str_from_cstr(p->message) : (Str){0});
     s->progress_percentage = p ? p->percentage : -2;
+    if (c->progress_ended.active) {
+        keep(s->progress_ended, sizeof s->progress_ended, str_from_cstr(c->progress_ended.title));
+    }
     s->progresses++;
     loop_stop(s->loop);
 }
@@ -212,7 +216,8 @@ static bool contains(const char *text, const char *part) {
 static bool start_with(LspClient *c, Seen *s, Loop *loop, Str root, const char *manner,
                        Str settings, u64 limit_ms) {
     Str command[2];
-    LspEvents events = {s, on_state, on_diagnostics, on_message, on_progress, NULL};
+    LspEvents events = {s, on_state, on_diagnostics, on_message, on_progress, NULL, NULL, NULL,
+                        NULL, NULL};
     Err err = {0};
     *s = (Seen){0};
     s->loop = loop;
@@ -261,7 +266,8 @@ void test_client(void) {
     // --- A whole conversation with a server that behaves --------------------------
     {
         Str command[2] = {SERVER, S_INIT("good")};
-        LspEvents events = {s, on_state, on_diagnostics, on_message, on_progress, NULL};
+        LspEvents events = {s, on_state, on_diagnostics, on_message, on_progress, NULL, NULL, NULL,
+                        NULL, NULL};
         LspChange change = {{{2, 3}, {2, 4}}, S_INIT("x\ny\tz")};
 
         *s = (Seen){0};
@@ -593,10 +599,17 @@ void test_client(void) {
         CHECK(await(s, &s->answers, 3) && s->action_count == 4);
         CHECK(lsp_execute_command(&c, s->actions[1].json, on_done, s) == CX_OK);
         CHECK(await(s, &s->answers, 4) && s->answer_status == CX_OK && lsp_client_pending(&c) == 0);
+        // A command by name, only if the server lists it, with arguments that
+        // are an array.
+        CHECK(lsp_workspace_command(&c, S("celix.nothing"), (Str){0}, on_done, s) ==
+              CX_ERR_UNSUPPORTED);
+        CHECK(lsp_workspace_command(&c, S("celix.run"), S("{}"), on_done, s) == CX_ERR_INVALID_ARG);
+        CHECK(lsp_workspace_command(&c, S("celix.run"), S("[1,\"a\"]"), on_done, s) == CX_OK);
+        CHECK(await(s, &s->answers, 5) && s->answer_status == CX_OK && lsp_client_pending(&c) == 0);
         // Not answered in time: the asker is told.
         CHECK(lsp_code_actions(&c, uri, (LspRange){{8, 0}, {8, 1}}, NULL, 0, on_code_actions, s) ==
               CX_OK);
-        CHECK(await(s, &s->answers, 5) && s->answer_status == CX_ERR_TIMEOUT);
+        CHECK(await(s, &s->answers, 6) && s->answer_status == CX_ERR_TIMEOUT);
     }
     lsp_client_destroy(&c);
     CHECK(loop_run(loop) == CX_OK && process_live_count(loop) == 0);
@@ -647,9 +660,10 @@ void test_client(void) {
     CHECK(lsp_client_progress(&c) == NULL);
     CHECK(await(s, &s->progresses, 2));
     CHECK(strcmp(s->progress_title, "indexing") == 0 && s->progress_percentage == 42);
-    CHECK(strcmp(s->progress_message, "3/7") == 0);
+    CHECK(strcmp(s->progress_message, "3/7") == 0 && s->progress_ended[0] == 0);
     CHECK(lsp_did_save(&c, uri, text) == CX_OK);
     CHECK(await(s, &s->progresses, 3) && s->progress_percentage == -2);
+    CHECK(strcmp(s->progress_ended, "indexing") == 0 && !c.progress_ended.active);
     CHECK(lsp_client_progress(&c) == NULL);
     {
         Str log;
@@ -663,7 +677,8 @@ void test_client(void) {
     // --- Nothing to start -------------------------------------------------------------
     {
         Str missing[1] = {S_INIT("celix-no-such-language-server")};
-        LspEvents events = {s, on_state, on_diagnostics, on_message, on_progress, NULL};
+        LspEvents events = {s, on_state, on_diagnostics, on_message, on_progress, NULL, NULL, NULL,
+                        NULL, NULL};
         *s = (Seen){0};
         s->loop = loop;
         err = (Err){0};

@@ -9,6 +9,7 @@
 #include "core/utf8.h"
 #include "editor/command.h"
 #include "editor/editor.h"
+#include "platform/file_watch.h"
 #include "platform/job.h"
 #include "platform/loop.h"
 #include "platform/process.h"
@@ -37,6 +38,7 @@ static inline bool fixture_start(Fixture *f) {
                editor_init(&f->ed, &f->perm, &f->scratch, &err) == CX_OK;
     if (f->ready) editor_resize(&f->ed, 30, 8);
     if (f->ready) f->ed.doc->line_ending = TEXT_LINE_ENDING_LF;
+    if (f->ready) f->ed.editorconfig = false; // the tests' files are not under someone's settings
     CHECK(f->ready);
     return f->ready;
 }
@@ -64,7 +66,8 @@ static inline void fixture_end(Fixture *f) {
     if (f->ready) editor_destroy(&f->ed);
     if (f->loop) {
         CHECK(loop_run(f->loop) == CX_OK && job_live_count(f->loop) == 0 &&
-              process_live_count(f->loop) == 0 && loop_live_timers(f->loop) == 0);
+              process_live_count(f->loop) == 0 && loop_live_timers(f->loop) == 0 &&
+              file_watch_live_count(f->loop) == 0);
         loop_destroy(f->loop);
         arena_destroy(&f->loop_arena);
     }
@@ -232,6 +235,18 @@ static inline bool load_config(Fixture *f, const char *toml) {
 static inline bool message_text(Fixture *f, const char *part) {
     bool ok = strstr(f->ed.message, part) != NULL;
     if (!ok) fprintf(stderr, "  message is \"%s\"\n", f->ed.message);
+    return ok;
+}
+
+// True if a question is up in the dialog and its text contains `part`.
+static inline bool asking(Fixture *f, const char *part) {
+    Str flat = {0};
+    char *text = NULL;
+    bool ok;
+    arena_reset(&f->check);
+    ok = f->ed.dialog.box.shown && rope_to_str(&f->check, f->ed.dialog.box.text, &flat) == CX_OK &&
+         str_to_cstr(&f->check, flat, &text) == CX_OK && strstr(text, part) != NULL;
+    if (!ok) fprintf(stderr, "  dialog: \"%s\"\n", text ? text : "(none)");
     return ok;
 }
 

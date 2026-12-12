@@ -35,6 +35,32 @@ LspPosition lsp_position_at(Rope r, isize pos, LspEncoding encoding);
 // falls inside a character is the start of that character.
 isize lsp_position_offset(Rope r, LspPosition position, LspEncoding encoding);
 
+// A walk over a text to many of a server's positions, each found as
+// lsp_position_offset finds it: one on the line of the one before and not
+// before it costs only the distance between them, not a walk from the line's
+// start, and a run of ASCII costs no lookup in the rope per character. Made
+// by lsp_position_walk; for one rope, which must not change while it is
+// walked.
+typedef struct LspPositionWalk {
+    Rope r;
+    LspEncoding encoding;
+    isize line; // the line it is on, -1 before the first position
+    isize line_start;
+    isize line_end;
+    isize at;    // where it is on that line
+    isize units; // and how far along it that is
+    Str chunk;   // the rope's chunk it last read, from `chunk_start`
+    isize chunk_start;
+} LspPositionWalk;
+
+static inline LspPositionWalk lsp_position_walk(Rope r, LspEncoding encoding) {
+    LspPositionWalk w = {r, encoding, -1, 0, 0, 0, 0, {0}, 0};
+    return w;
+}
+
+// The byte offset `position` means, as lsp_position_offset says.
+isize lsp_position_walk_to(LspPositionWalk *w, LspPosition position);
+
 // The byte offset in `s`, a text of one line, at the distance `units` along
 // it; the end of `s` if that is past it, and the start of a character if it
 // falls inside one. For what a server counts along a string of its own

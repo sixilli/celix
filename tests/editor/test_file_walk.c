@@ -2,6 +2,9 @@
 #include "editor/file_walk.h"
 
 #include "platform/file.h"
+#include "platform/os.h"
+
+#include "core/strbuf.h"
 
 #include "test.h"
 
@@ -77,6 +80,14 @@ static void test_dir_read(Arena *a) {
     CHECK(list.len == 0 && strstr(err.msg, "nowhere") != NULL);
     CHECK(dir_read(a, S(ROOT "/main.c"), &list, NULL) != CX_OK); // a file is not a directory
     CHECK(dir_read(a, S(""), &list, NULL) != CX_OK);
+    {
+        Arena full;
+        CHECK(arena_init(&full, KB(64)) == CX_OK);
+        CHECK(arena_push(&full, full.reserved - 4, 1) != NULL);
+        CHECK(dir_read(&full, S(ROOT), &list, &err) == CX_ERR_OOM);
+        CHECK(list.len == 0 && strstr(err.msg, "cannot list") != NULL);
+        arena_destroy(&full);
+    }
 
     CHECK(dir_create(a, S(ROOT "/src")) == CX_ERR_EXISTS);
     CHECK(dir_create(a, S(ROOT "/no/such/parent")) == CX_ERR_NOT_FOUND);
@@ -157,6 +168,91 @@ static void test_walk(Arena *a, Arena *scratch) {
     CHECK(walk.count == 0 && err.msg[0] != 0 && scratch->used == scratch_before);
 }
 
+// One directory at a time, judged as the walk judges it: the rules of the
+// directories above it count, down to its own.
+static void test_walk_dir(Arena *a, Arena *scratch) {
+    DirList list;
+    Err err = {0};
+    usize scratch_before = scratch->used;
+
+    CHECK(file_walk_dir(a, scratch, S(ROOT), S(""), false, &list, &err) == CX_OK);
+    CHECK(list.len == 6 && has_entry(&list, "main.c", false) && has_entry(&list, "keep.log", false) &&
+          has_entry(&list, "src", true) && has_entry(&list, "empty", true) &&
+          has_entry(&list, "README.md", false) && has_entry(&list, "\xC3\xA9t\xC3\xA9", true));
+    CHECK(file_walk_dir(a, scratch, S(ROOT), S(""), true, &list, &err) == CX_OK);
+    CHECK(list.len == 8 && has_entry(&list, ".gitignore", false) && !has_entry(&list, ".git", true));
+    CHECK(file_walk_dir(a, scratch, S(ROOT), S("src/gen"), false, &list, &err) == CX_OK);
+    CHECK(list.len == 2 && has_entry(&list, "hand.c", false) && has_entry(&list, "made.h", false));
+    CHECK(file_walk_dir(a, scratch, S(ROOT), S("src/deep"), false, &list, &err) == CX_OK);
+    CHECK(list.len == 1 && has_entry(&list, "keep.txt", false));
+    CHECK(scratch->used == scratch_before);
+    CHECK(file_walk_dir(a, scratch, S(ROOT), S("nowhere"), false, &list, &err) == CX_ERR_NOT_FOUND);
+    CHECK(list.len == 0 && err.msg[0] != 0 && scratch->used == scratch_before);
+}
+
+#define EXCLUDES_ROOT "celix_test_walk_excludes"
+
+static const char *const EXCLUDES_TREE[] = {
+    EXCLUDES_ROOT "/",
+    EXCLUDES_ROOT "/.git/",
+    EXCLUDES_ROOT "/.git/config=x",
+    EXCLUDES_ROOT "/.excluded=skip.txt\n",
+    EXCLUDES_ROOT "/a.txt=x",
+    EXCLUDES_ROOT "/skip.txt=x",
+};
+
+// The repository's core.excludesFile names a file of rules, which apply.
+static void test_walk_excludes_file(Arena *a, Arena *scratch) {
+    StrBuf config;
+    Str cwd;
+    isize i;
+    FileWalk walk;
+    Err err = {0};
+
+    test_remove_tree(scratch, EXCLUDES_TREE, ARRAY_COUNT(EXCLUDES_TREE));
+    CHECK(test_make_tree(scratch, EXCLUDES_TREE, ARRAY_COUNT(EXCLUDES_TREE)));
+    CHECK(os_cwd(scratch, &cwd) == CX_OK);
+    strbuf_init(&config, scratch);
+    CHECK(strbuf_append(&config, S("[core]\n\texcludesFile = ")) == CX_OK);
+    for (i = 0; i < cwd.len; i++) {
+        CHECK(strbuf_append_byte(&config, cwd.ptr[i] == '\\' ? '/' : cwd.ptr[i]) == CX_OK);
+    }
+    CHECK(strbuf_append(&config, S("/" EXCLUDES_ROOT "/.excluded\n")) == CX_OK);
+    CHECK(test_write_file(scratch, S(EXCLUDES_ROOT "/.git/config"), strbuf_str(&config)));
+
+    CHECK(file_walk(a, scratch, S(EXCLUDES_ROOT), 0, false, NULL, NULL, &walk, &err) == CX_OK);
+    CHECK(walk.count == 1 && str_eq(walk.paths[0], S("a.txt")) && !walk.truncated);
+
+    CHECK(test_write_file(scratch, S(EXCLUDES_ROOT "/.git/config"),
+                          S("[core]\n\texcludesFile = .excluded\n")));
+    CHECK(file_walk(a, scratch, S(EXCLUDES_ROOT), 0, false, NULL, NULL, &walk, &err) == CX_OK);
+    CHECK(walk.count == 1 && str_eq(walk.paths[0], S("a.txt")) && !walk.truncated);
+    CHECK(test_remove_tree(scratch, EXCLUDES_TREE, ARRAY_COUNT(EXCLUDES_TREE)));
+}
+
+// A scratch arena with too little room to finish ends the walk where it is,
+// truncated and not in error: with some amount of room, between "cannot
+// begin" and "enough", the walk lists some of the files.
+static void test_walk_runs_out(Arena *a) {
+    usize room;
+    bool partial = false;
+    Arena small;
+    CHECK(arena_init(&small, KB(64)) == CX_OK);
+    for (room = 512; room < small.reserved && !partial; room += 512) {
+        FileWalk walk;
+        Err err = {0};
+        Status st;
+        ArenaMark mark = arena_mark(&small);
+        CHECK(arena_push(&small, small.reserved - room, 1) != NULL);
+        st = file_walk(a, &small, S(ROOT), 0, false, NULL, NULL, &walk, &err);
+        partial = st == CX_OK && walk.truncated && walk.count > 0;
+        arena_rewind(mark);
+        arena_reset(a);
+    }
+    CHECK(partial);
+    arena_destroy(&small);
+}
+
 void test_file_walk(void) {
     Arena a, scratch;
     CHECK(arena_init(&a, MB(16)) == CX_OK && arena_init(&scratch, MB(16)) == CX_OK);
@@ -166,6 +262,12 @@ void test_file_walk(void) {
     test_dir_read(&a);
     arena_reset(&a);
     test_walk(&a, &scratch);
+    arena_reset(&a);
+    test_walk_dir(&a, &scratch);
+    arena_reset(&a);
+    test_walk_excludes_file(&a, &scratch);
+    arena_reset(&a);
+    test_walk_runs_out(&a);
     CHECK(test_remove_tree(&scratch, TREE, ARRAY_COUNT(TREE)));
     {
         DirList gone;

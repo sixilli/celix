@@ -18,8 +18,8 @@ Status info_box_render(Str title, const InfoRow *rows, isize count, const Theme 
     Status st = CX_OK;
 
     for (i = 0; i < count; i++) {
-        key_width = num_max(key_width, grapheme_str_width(rows[i].key));
-        text_width = num_max(text_width, grapheme_str_width(rows[i].text));
+        key_width = num_max(key_width, grapheme_str_width(rows[i].key, g->ambiguous_wide));
+        text_width = num_max(text_width, grapheme_str_width(rows[i].text, g->ambiguous_wide));
     }
     if (count == 0 || height < 3) return CX_OK;
     // One column of lines if they fit in the height; otherwise as many as
@@ -31,7 +31,7 @@ Status info_box_render(Str title, const InfoRow *rows, isize count, const Theme 
     per = num_min((count + columns - 1) / columns, height - 2);
     // Wide enough for its lines and its title; no wider than allowed.
     inner = (i32)num_max(PAD + columns * cell + (columns - 1) * COLUMN_GAP + PAD,
-                         grapheme_str_width(title) + (isize)2 * PAD + 2);
+                         grapheme_str_width(title, g->ambiguous_wide) + (isize)2 * PAD + 2);
     box_width = (i32)num_min(inner + 2, columns > 1 ? width : num_min(INFO_BOX_MAX_WIDTH, width));
     box_height = (i32)per + 2;
     if (box_width < 10) return CX_OK;

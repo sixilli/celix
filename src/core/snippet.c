@@ -28,6 +28,23 @@ static void take_stop(SnippetParse *p, i64 n, isize from) {
     p->stops[p->count++] = (SnippetStop){n, from, p->out.len};
 }
 
+// Keeps a bare place of tab stop `n` at the end of the output, which starts
+// with the text of the first earlier place of `n` that has any, so that a
+// mirror of a placeholder is selected and replaced with it. Tab stop 0 is
+// never a mirror.
+static Status take_mirror(SnippetParse *p, i64 n) {
+    isize i, from = p->out.len;
+    for (i = 0; n > 0 && i < p->count; i++) {
+        const SnippetStop *first = &p->stops[i];
+        if (first->number != n || first->to == first->from) continue;
+        TRY(strbuf_append(&p->out, (Str){strbuf_str(&p->out).ptr + first->from,
+                                         first->to - first->from}));
+        break;
+    }
+    take_stop(p, n, from);
+    return CX_OK;
+}
+
 // The order tab stops are visited in: by number with 0 last, then by place.
 static int compare_stops(const void *a, const void *b, void *ctx) {
     const SnippetStop *x = a, *y = b;
@@ -100,7 +117,7 @@ static Status snippet_pass(SnippetParse *p, const isize *literal, isize literal_
             n = read_number(s, &at);
             name = n < 0 ? read_name(s, &at) : (Str){0};
             if (n >= 0) {
-                take_stop(p, n, p->out.len);
+                TRY(take_mirror(p, n));
             } else if (name.len > 0) {
                 TRY(strbuf_append(&p->out, name));
             } else {
@@ -115,7 +132,7 @@ static Status snippet_pass(SnippetParse *p, const isize *literal, isize literal_
         if ((n >= 0 || name.len > 0) && c == '}') {
             at++;
             if (n >= 0) {
-                take_stop(p, n, p->out.len);
+                TRY(take_mirror(p, n));
             } else {
                 TRY(strbuf_append(&p->out, name));
             }

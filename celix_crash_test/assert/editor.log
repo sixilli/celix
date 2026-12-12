@@ -1,0 +1,2 @@
+2026-12-12T21:13:07.380Z ERROR C:/Users/Owner/projects/celix/tests/crash_child.c:129: assertion failed: deliberately
+2026-12-12T21:13:07.384Z WARN  the unsaved changes of celix_crash_test\assert\notes.txt are in celix_crash_test\assert\notes.txt.celix-recovery

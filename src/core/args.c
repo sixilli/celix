@@ -2,20 +2,14 @@
 
 #include <string.h>
 
+#include "core/number.h"
 #include "core/str.h"
 
 // The digits of `digits` as a number of at least 1 that fits in an i32.
 static bool parse_count(Str digits, i32 *out) {
-    i64 n = 0;
-    isize i;
+    isize n;
     *out = 0;
-    if (digits.len == 0) return false;
-    for (i = 0; i < digits.len; i++) {
-        if (digits.ptr[i] < '0' || digits.ptr[i] > '9') return false;
-        n = n * 10 + (digits.ptr[i] - '0');
-        if (n > INT32_MAX) return false;
-    }
-    if (n == 0) return false;
+    if (number_parse_count(digits, &n) != CX_OK || n == 0) return false;
     *out = (i32)n;
     return true;
 }
@@ -60,6 +54,10 @@ Status args_parse(int argc, char **argv, Args *out, Err *err) {
             out->version = true;
         } else if (strcmp(arg, "--health") == 0) {
             out->health = true;
+        } else if (strcmp(arg, "--settings") == 0) {
+            out->settings = true;
+        } else if (strcmp(arg, "--keys") == 0) {
+            out->keys = true;
         } else if (strcmp(arg, "--startup-time") == 0) {
             out->startup_time = true;
         } else if (strcmp(arg, "--grammar") == 0) {
@@ -76,6 +74,14 @@ Status args_parse(int argc, char **argv, Args *out, Err *err) {
             if (i + 1 >= argc) return ERR(err, CX_ERR_INVALID_ARG, "%s needs a file name", arg);
             i++;
             out->config = str_from_cstr(argv[i]);
+        } else if (strcmp(arg, "--log") == 0) {
+            if (i + 1 >= argc) return ERR(err, CX_ERR_INVALID_ARG, "%s needs a file name", arg);
+            i++;
+            out->log = str_from_cstr(argv[i]);
+        } else if (strcmp(arg, "--verbose") == 0) {
+            out->verbose++;
+        } else if (arg[0] == '-' && arg[1] == 'v' && strspn(arg + 1, "v") == strlen(arg + 1)) {
+            out->verbose += (i32)strlen(arg + 1);
         } else if (strcmp(arg, "-") == 0) {
             out->read_stdin = true;
         } else if (arg[0] == '-') {

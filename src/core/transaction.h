@@ -20,6 +20,11 @@ typedef struct Transaction {
     Selection selection;
 } Transaction;
 
+// The selection after `t`, in `a`: its own, or `selection` carried through
+// its changes. CX_ERR_INVALID_ARG if its own does not fit the new text.
+MUST_CHECK Status transaction_selection(Arena *a, const Transaction *t,
+                                        const Selection *selection, Selection *out);
+
 // Applies `t` to a document's text and selection. `text` and `selection`
 // are unchanged. The caller owns `*out_text`; `*out_selection` is in `a`.
 //

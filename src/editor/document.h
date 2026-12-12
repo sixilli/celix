@@ -13,12 +13,20 @@
 #define CELIX_EDITOR_DOCUMENT_H
 
 #include "base/base.h"
+#include "core/column_index.h"
+#include "core/encoding.h"
 #include "core/history.h"
 #include "core/rope.h"
 #include "core/selection.h"
 #include "core/text.h"
 #include "core/transaction.h"
+#include "editor/code_lens.h"
+#include "editor/diagnostic_text.h"
 #include "editor/diagnostics.h"
+#include "editor/file_load.h"
+#include "editor/inlay_hints.h"
+#include "editor/semantic_tokens.h"
+#include "editor/vcs_diff.h"
 #include "mem/arena.h"
 #include "platform/file.h"
 #include "syntax/syntax.h"
@@ -56,8 +64,31 @@ typedef struct DocumentSpans {
     struct DocumentSpans *next_parked;
 } DocumentSpans;
 
+// How a document's file stands against what the document last read or
+// wrote of it, when the user has been told (document_disk_state).
+typedef enum DocumentDiskState {
+    DOCUMENT_DISK_SAME,    // as it was, or nothing has been said about it
+    DOCUMENT_DISK_CHANGED, // another program has written it
+    DOCUMENT_DISK_GONE,    // it has been removed
+} DocumentDiskState;
+
 // How many of a document's latest changes say where they began.
 #define DOCUMENT_CHANGES_KEPT 16
+
+// The columns of the line of a document asked about last (document_column),
+// found in its text as it was at the document's change `changes`.
+typedef struct DocumentColumns {
+    ColumnIndex index;
+    u64 changes;
+} DocumentColumns;
+
+// A selection that document_grow_selection replaced, and where its arena
+// stood before it was kept.
+typedef struct DocumentGrown {
+    Selection from;
+    ArenaMark mark;
+    struct DocumentGrown *before;
+} DocumentGrown;
 
 typedef struct Document {
     RopePool *ropes;
@@ -68,6 +99,15 @@ typedef struct Document {
     Selection selection;
     DocumentSelection *parked; // the other windows' selections, carried along
     DocumentSpans *spans;      // spans parked here, carried along
+    // Counts every change to `selection`, which every change to the text is.
+    u64 selection_changes;
+    // The selections document_grow_selection replaced, the latest first, in
+    // `grown_arena` (reserved when first needed). They hold only while the
+    // selection is the one the latest grew to: while `selection_changes` is
+    // `grown_at`.
+    DocumentGrown *grown;
+    u64 grown_at;
+    Arena grown_arena;
     History history;
     // How many times the history has been dropped to make room for a new
     // step (document_commit). A revision index taken before a drop means
@@ -76,6 +116,13 @@ typedef struct Document {
     // The text is only to be read (a log): document_apply refuses changes
     // to it with CX_ERR_READ_ONLY. Set by whoever makes the document.
     bool read_only;
+    // The text is not the whole of the file: the rest is still being read
+    // in the background, by `load` (editor/file_load), or reading it failed
+    // part of the way (`load` is NULL then). document_apply and
+    // document_save refuse to change or write such a text (CX_ERR_BUSY);
+    // document_reload, once nothing is being read, reads the file whole.
+    bool partial;
+    FileLoad *load;
     Str path;             // empty for a document with no file yet
     Str uri;              // path as a file: URI, in `meta`; empty until document_uri builds it
     isize saved_revision; // the revision that matches the file on disk; -1 if none
@@ -86,6 +133,16 @@ typedef struct Document {
     bool disk_known;
     bool disk_exists;
     FileStat disk;
+    // What the user was last told about the file changing on disk
+    // (editor/disk_watch), with `disk` as it was then: a save or a reload
+    // changes `disk`, and the telling no longer holds (document_disk_state).
+    DocumentDiskState disk_alert;
+    FileStat disk_alert_seen; // the file as it was found then
+    FileStat disk_alert_base;
+    bool disk_alert_base_exists;
+    // The last check could not look at the file (anything but "not there"),
+    // and said so: not said again until a check succeeds.
+    bool disk_stat_failed;
     // The last save wrote into the file itself, because a new file could
     // not be put in its place.
     bool saved_in_place;
@@ -99,6 +156,27 @@ typedef struct Document {
     // first line break when it was read (text_detect_line_ending), or
     // TEXT_LINE_ENDING_NATIVE for a text that had none; :line-ending changes it.
     TextLineEnding line_ending;
+    // The file begins with a byte order mark, in its encoding (Windows-1252
+    // has none). It is not part of the text: document_load takes it out,
+    // document_save puts it back, and :bom changes whether it is.
+    bool bom;
+    // The encoding of the file. The text is UTF-8 whatever it is:
+    // document_load converts from it and document_save back to it.
+    // `encoding_chosen`: the user named it (:encoding), and reading the file
+    // again keeps to it rather than judging it anew.
+    Encoding encoding;
+    bool encoding_chosen;
+    // What an .editorconfig file asked of this document (file_style_apply),
+    // over what the file was found to use, the language's defaults and the
+    // editor's settings, but not over :indent-style. `style_indent_known` says
+    // `style_indent` is to be used as `indent` is; a `style_tab_width` of 0
+    // asks nothing. Switches that are LANGUAGE_SWITCH_UNSET leave the
+    // decision to the language and the settings.
+    bool style_indent_known;
+    i32 style_indent;
+    i32 style_tab_width;
+    LanguageSwitch style_final_newline;
+    LanguageSwitch style_trim_whitespace;
     // The syntax tree, if the text is in a language the editor knows. It
     // is told of every change here; whoever wants to read it brings it up
     // to date first (syntax_update).
@@ -114,12 +192,37 @@ typedef struct Document {
     // What a language server has said is wrong with the text, carried
     // along with every change.
     Diagnostics diagnostics;
+    // What a language server says of the text that is drawn among it
+    // (editor/inlay_hints.h): the virtual text the view draws. Every change
+    // carries it along, but for the hints on the lines it touched.
+    InlayHints inlay_hints;
+    // What a language server says each name of the text is
+    // (editor/semantic_tokens.h), drawn over the syntax tree's colours. Every
+    // change carries them along, but for the tokens it touched.
+    SemanticTokens semantic_tokens;
+    // The commands a language server attaches to stretches of the text
+    // (editor/code_lens.h), drawn after their lines. Every change carries them
+    // along, but for the lenses on the lines it touched.
+    CodeLenses code_lenses;
+    // The hints merged with the text of the diagnostics and the lenses (document_virtual),
+    // as many severities of them as `inline_diagnostics` says, none if 0.
+    // The cache is behind a pointer so that it can be brought up to date
+    // for a document that is only read.
+    DiagnosticText *diagnostic_text;
+    i32 inline_diagnostics;
+    // How the text differs from the file at git's HEAD (editor/vcs_diff.h).
+    // Asked for again whenever the file is read or written here.
+    VcsDiff diff;
     // How many times the text has changed, and where each of the latest
     // DOCUMENT_CHANGES_KEPT changes began (change n at n % the count): for
     // whoever keeps what it worked out of the text, to tell whether a
     // change has reached it since (document_unchanged_before).
     u64 changes;
+    u64 loaded_changes; // `changes` as it was when the file was last read in
     isize change_from[DOCUMENT_CHANGES_KEPT];
+    // Behind a pointer, in `columns_arena`, so that it can be brought up to
+    // date for a document that is only read.
+    DocumentColumns *columns;
     // The changes a language server has not been told of yet, composed
     // into one against `untold_base`, the text it was last told of.
     // Gathered only while `untold_tracking` is on (document_track_changes).
@@ -131,6 +234,7 @@ typedef struct Document {
     ChangeSet untold;
     Rope untold_base;
     Arena untold_arena[2];
+    Arena untold_text_arena; // the text `untold` inserts (changeset_compose)
     i32 untold_slot;
 
     // Edits since the last commit, composed into one change.
@@ -145,17 +249,22 @@ typedef struct Document {
     Arena meta;           // path
     Arena history_arena;  // grows until full, then starts again (document_commit)
     Arena selection_arena[2];
-    Arena pending_arena[2];
-    Arena pending_before_arena;
+    Arena pending_arena[2]; // the steps of `pending`
+    // What lasts as long as the undo step being gathered: `pending_before`,
+    // then the text `pending` inserts, which each edit's text is added to
+    // and is not copied again (changeset_compose).
+    Arena pending_step_arena;
+    Arena columns_arena;
     i32 selection_slot;
     i32 pending_slot;
 } Document;
 
-// What the undo history of an editor's document may take up.
+// What the undo history of a document may take up where no setting decides:
+// the editor has its `history-size`.
 #define DOCUMENT_HISTORY_SIZE GB(1)
 
 // An empty document with no path, whose undo history may take up
-// `history_size` bytes (DOCUMENT_HISTORY_SIZE but in tests). `now_ms` stamps
+// `history_size` bytes (the editor's `history-size`; DOCUMENT_HISTORY_SIZE in tests). `now_ms` stamps
 // the initial revision.
 MUST_CHECK Status document_init(Document *d, RopePool *ropes, usize history_size, i64 now_ms);
 // Releases the text and all memory. Safe on a zeroed Document.
@@ -163,10 +272,32 @@ void document_destroy(Document *d);
 
 // Replaces the content of a freshly initialised document with a file's, and
 // judges the file's unit of indentation (`indent`, `indent_known`) and its
-// `line_ending`; reloading judges them again. The path is remembered either
+// `line_ending`; reloading judges them again. The file's `encoding` is
+// judged too (encoding_detect) and the text converted from it to UTF-8; a
+// byte order mark at the start of the file is taken out of the text and
+// kept in `bom`, which document_save writes back. The path is remembered either
 // way; if the file does not exist the result is CX_ERR_NOT_FOUND and the
 // document stays empty, ready to be saved as a new file.
 MUST_CHECK Status document_load(Document *d, Arena *scratch, Str path, i64 now_ms, Err *err);
+
+// The pieces of document_load for a file read in the background
+// (editor/file_load). document_load_begin makes the freshly initialised
+// document that of the file at `path`, whose text `load` brings: the path is
+// remembered, the text is empty and `partial`, and nothing is known of the
+// file on disk yet.
+MUST_CHECK Status document_load_begin(Document *d, Str path, FileLoad *load, Err *err);
+// Adds `*piece`, the next of the file's text, which the document takes over:
+// `*piece` is empty afterwards, whatever happens. With `again` the text so far
+// is dropped first (the file is being read again from its start), and every
+// selection and parked span goes back to the start.
+MUST_CHECK Status document_load_piece(Document *d, Rope *piece, bool again);
+// The reading has ended. With `whole`, all of the text has come, from a file
+// in `encoding`, after a byte order mark if `bom`, which was as `disk` says
+// when the reading began: the document then stands as document_load leaves it,
+// but for its selections. Without, the text stays partial. Either way `load`
+// is NULL afterwards. On failure the text stays partial.
+MUST_CHECK Status document_load_end(Document *d, bool whole, Encoding encoding, bool bom,
+                                    const FileStat *disk, i64 now_ms);
 
 // Reads the document's file again and makes its text the document's, as one
 // undo step (edits not yet recorded become a step of their own first, so
@@ -176,10 +307,21 @@ MUST_CHECK Status document_load(Document *d, Arena *scratch, Str path, i64 now_m
 // is moved to the nearest place that exists otherwise; other selections are
 // dropped. The syntax tree, diagnostics and language-server changes follow
 // the edit like any other. If the file reads the same as the text, nothing
-// is changed but the record of the file.
+// is changed but the record of the file. The file is read in the document's
+// encoding if `encoding_chosen`, and its encoding judged anew if not;
+// CX_ERR_ENCODING if it is not in the chosen one.
 // CX_ERR_INVALID_ARG if the document has no path; CX_ERR_NOT_FOUND and the
-// other errors of reading a file. On failure the document is unchanged.
+// other errors of reading a file; CX_ERR_BUSY if the file's size or time
+// changed while it was read (another program is writing it), so that what
+// was read may be half of it, or if the file is still being read in the
+// background. A partial document is whole afterwards. On failure the
+// document is unchanged.
 MUST_CHECK Status document_reload(Document *d, Arena *scratch, i64 now_ms, Err *err);
+
+// What the user has been told about the file changing on disk, if that
+// still holds: DOCUMENT_DISK_SAME once the document has been saved or
+// reloaded since.
+DocumentDiskState document_disk_state(const Document *d);
 
 // Says what language the text is in; NULL for none. If that is a change,
 // the syntax tree is dropped and will be made again when next wanted.
@@ -217,17 +359,42 @@ MUST_CHECK Status document_respell_path(Document *d, Str path);
 MUST_CHECK Status document_uri(Document *d, Arena *scratch, Str *out);
 
 // Applies an edit. On failure the document is unchanged; CX_ERR_READ_ONLY
-// if it is a read-only document and the edit changes the text.
+// if it is a read-only document and the edit changes the text, CX_ERR_BUSY
+// if it is a partial one.
 MUST_CHECK Status document_apply(Document *d, const Transaction *t);
 
 // How much of the text, from its start, is as it was when `changes` was
-// `since`: the first byte any change since then touched; the text's length
-// if there has been none; 0 if that is more changes ago than are kept.
+// `since`, inlay hints and all: the first byte any change since then touched
+// or dropped a hint at; the text's length if there has been none; 0 if that
+// is more changes ago than are kept.
 isize document_unchanged_before(const Document *d, u64 since);
+
+// text_column_at for the document's text, from what the document has found
+// of the line's columns (core/column_index) before: in proportion to the
+// distance from a point a few kilobytes back, once the line has been walked
+// that far, and not from the line's start.
+isize document_column(const Document *d, isize pos, TextColumns cols);
+
+// The virtual text to draw among the lines of `d`: its inlay hints, the text
+// of its diagnostics and the titles of its code lenses
+// (editor/diagnostic_text.h). The one list the view works from.
+VirtualTexts document_virtual(const Document *d);
 
 // Moves the cursors without changing the text. The selection must fit the
 // text; CX_ERR_INVALID_ARG otherwise.
 MUST_CHECK Status document_set_selection(Document *d, const Selection *selection);
+
+// Sets the selection to `grown`, one that covers more, and keeps the one it
+// replaces for document_retrace_selection. What was kept before is kept too
+// if the selection is still what the last grow or retrace left; if anything
+// else has changed it since, or changed the text, that is forgotten first.
+// Nothing happens if `grown` is the selection already. On failure nothing
+// changes. The selection must fit the text, as for document_set_selection.
+MUST_CHECK Status document_grow_selection(Document *d, const Selection *grown);
+// Puts back the selection the current one was grown from, if it was grown
+// (document_grow_selection) and nothing has changed it or the text since.
+// `*out_done` says whether it did. On failure nothing changes.
+MUST_CHECK Status document_retrace_selection(Document *d, bool *out_done);
 
 // Puts a copy of the document's selection in `s`, which must not be parked
 // anywhere, and carries `s` through every change from now on (document_apply,
@@ -268,9 +435,23 @@ MUST_CHECK Status document_history_move(Document *d, Arena *scratch, i64 now_ms,
 // True if the text differs from what was last loaded or saved.
 bool document_is_modified(const Document *d);
 
+// Tidies the text for saving, as one undo step of its own (edits not yet
+// recorded become a step first), with the selections carried through: with
+// `trim`, spaces and tabs at the ends of lines are taken out; with
+// `final_newline`, a line break in the document's line ending is added to a
+// text that lacks one (text_tidy_changes). Does nothing to a read-only or
+// partial document, or when there is nothing to change.
+MUST_CHECK Status document_tidy(Document *d, Arena *scratch, i64 now_ms, bool trim,
+                                bool final_newline);
+
 // Writes the text to the document's path, replacing the file in one step so
 // that a failure part-way cannot damage what was there, and keeping the
-// file's permissions.
+// file's permissions. A partial document is never written, even with `force`:
+// CX_ERR_BUSY. The text is written in `encoding`, after its byte
+// order mark if `bom` is set. A path that is a symbolic link is followed:
+// the file it leads to is written, and the link is left as it is.
+// CX_ERR_ENCODING, even with `force`, if the encoding cannot hold a character
+// of the text; the message names its line, and nothing is written.
 // CX_ERR_INVALID_ARG if the document has no path. CX_ERR_CHANGED, unless
 // `force`, if another program has written the file since the document read
 // or last wrote it, or has made one where there was none; then nothing is
@@ -282,5 +463,12 @@ bool document_is_modified(const Document *d);
 // written, the text is written into the file: that is not atomic, and
 // `saved_in_place` says so. A failure of the write itself never leads to that.
 MUST_CHECK Status document_save(Document *d, Arena *scratch, i64 now_ms, bool force, Err *err);
+
+// The refusals of document_save, without writing or changing anything, so
+// that a caller can ask them before touching the text (tidying it for the
+// save): CX_ERR_BUSY for a partial document, CX_ERR_INVALID_ARG for one with
+// no path, CX_ERR_ENCODING, CX_ERR_CHANGED, CX_ERR_READ_ONLY and the errors
+// of looking at the file. Only the first three if `force`.
+MUST_CHECK Status document_save_check(const Document *d, Arena *scratch, bool force, Err *err);
 
 #endif

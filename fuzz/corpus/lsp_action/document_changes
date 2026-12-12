@@ -1,0 +1,1 @@
+{"edit":{"documentChanges":[{"textDocument":{"uri":"file:///a.c","version":1},"edits":[]},{"kind":"rename","oldUri":"a","newUri":"b"}]}}

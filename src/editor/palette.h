@@ -12,8 +12,11 @@ typedef struct Editor Editor;
 // up to three. Choosing one runs it as its key would. Left out are the
 // commands one key of this mode runs (a list is no quicker), those that
 // have keys only in another mode or keymap (typing, the command line, a
-// picker, a menu: they have nothing to act on once the palette has closed),
-// and the placeholders `no_op` and `not_implemented`.
+// picker, a menu, a dialog: they have nothing to act on once the palette has
+// closed), and the placeholders `no_op` and `not_implemented`. The one
+// exception is the explorer's keymap: while its panel is shown its commands
+// act on the tree whether or not it has the focus, so they are listed, with
+// the explorer's keys.
 MUST_CHECK Status palette_open(Editor *ed);
 
 #endif

@@ -3,12 +3,17 @@
 //
 // A language's highlight query labels parts of the syntax tree with names
 // such as "keyword" or "function.builtin". Names are dotted, most general
-// part first, and query authors are free to invent finer ones. The editor
-// knows the fixed set below; a name it does not know falls back to the
-// longest leading part that it does ("function.method.call" is drawn as
-// "function"), and a name with no known leading part is not drawn specially.
+// part first, and query authors are free to invent finer ones. The queries
+// celix comes with are nvim-treesitter's and use its names
+// ("keyword.return", "variable.member"). The editor knows the fixed set
+// below, each by one name and by what queries written to other conventions
+// call it ("conditional" is "keyword", "field" is "property"); a name it
+// does not know falls back to the longest leading part that it does
+// ("function.method.call" is "function").
 //
-// A theme gives one style per scope.
+// A theme may style finer names than these (editor/theme.h): this set is
+// what it is drawn with where it does not, and what the other names of a
+// scope are taken to mean.
 #ifndef CELIX_SYNTAX_SCOPE_H
 #define CELIX_SYNTAX_SCOPE_H
 

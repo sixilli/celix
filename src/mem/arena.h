@@ -33,6 +33,9 @@ void *arena_push_array(Arena *a, usize elem_size, usize count, usize align);
 // the caller then allocates a new block and copies.
 bool arena_try_extend(Arena *a, const void *ptr, usize old_size, usize new_size);
 
+// True if `ptr` points into memory `a` has handed out and not taken back.
+bool arena_holds(const Arena *a, const void *ptr);
+
 void arena_reset(Arena *a);
 ArenaMark arena_mark(Arena *a);
 void arena_rewind(ArenaMark mark);

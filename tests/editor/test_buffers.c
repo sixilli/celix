@@ -121,19 +121,22 @@ static void test_close_and_quit(void) {
     press(&f, "g a i 1 esc g a");
     CHECK(showing(&f, FILE_B, 2) && editor_modified_count(&f.ed) == 1);
 
-    // Quitting looks at every buffer, not just the one on screen.
+    // Quitting looks at every buffer, not just the one on screen, and asks.
     command(&f, "q");
-    CHECK(!f.ed.quit && f.ed.message_is_error);
-    CHECK(message_text(&f, "Unsaved changes in 1 buffer (" FILE_A ")"));
+    CHECK(!f.ed.quit && asking(&f, "Unsaved changes in 1 buffer (" FILE_A ")"));
+    press(&f, "esc");
     command(&f, "qa");
-    CHECK(!f.ed.quit);
+    CHECK(!f.ed.quit && asking(&f, "Unsaved"));
+    press(&f, "esc");
 
     // Closing: refused with unsaved changes, unless forced. The buffer
     // shown before takes over.
     command(&f, "bc");
     CHECK(showing(&f, FILE_A, 1) && text_is(&f, "1alpha\n"));
     command(&f, "bc");
-    CHECK(showing(&f, FILE_A, 1) && message_text(&f, "Unsaved changes"));
+    CHECK(showing(&f, FILE_A, 1) && asking(&f, "Unsaved changes"));
+    press(&f, "n");
+    CHECK(showing(&f, FILE_A, 1));
     command(&f, "o " FILE_B);
     press(&f, "g a");
     command(&f, "bc!");
@@ -172,7 +175,8 @@ static void test_close_and_quit(void) {
     CHECK(message_text(&f, "Wrote 1 buffer; 1 with no file name was not saved"));
     CHECK(on_disk(&f, FILE_B, "34beta\n") && editor_modified_count(&f.ed) == 1);
     command(&f, "q");
-    CHECK(!f.ed.quit && message_text(&f, "([scratch])"));
+    CHECK(!f.ed.quit && asking(&f, "([scratch])"));
+    press(&f, "esc");
     command(&f, "w " FILE_NEW);
     CHECK(showing(&f, FILE_NEW, 3) && on_disk(&f, FILE_NEW, "x"));
     command(&f, "wqa");
@@ -190,9 +194,8 @@ static void test_close_and_quit(void) {
     press(&f, "i z esc");
     CHECK(editor_show_buffer(&f.ed, f.ed.buffers[2]) == CX_OK);
     command(&f, "bco");
-    CHECK(f.ed.buffer_count == 3 && f.ed.message_is_error);
-    CHECK(message_text(&f, "Unsaved changes in 1 buffer (" FILE_B "): add ! to close them anyway"));
-    command(&f, "bco!");
+    CHECK(f.ed.buffer_count == 3 && asking(&f, "Unsaved changes in 1 buffer (" FILE_B ")."));
+    press(&f, "y");
     CHECK(showing(&f, FILE_NEW, 1));
     command(&f, "o " FILE_A);
     command(&f, "buffer-close-others");
@@ -228,7 +231,8 @@ static void test_write_guards(void) {
     command(&f, "o " FILE_B);
     press(&f, "i 2 esc");
     command(&f, "wq");
-    CHECK(!f.ed.quit && message_text(&f, FILE_A));
+    CHECK(!f.ed.quit && asking(&f, FILE_A));
+    press(&f, "esc");
     CHECK(on_disk(&f, FILE_B, "2beta\n") && on_disk(&f, FILE_A, "alpha\n"));
     command(&f, "bn");
     command(&f, "x");
@@ -258,8 +262,9 @@ static void test_write_guards(void) {
 
     // A name that is a file already, or another buffer's, is not taken.
     command(&f, "w " FILE_B);
-    CHECK(f.ed.message_is_error && message_text(&f, "exists") && f.ed.doc->path.len == 0);
-    CHECK(on_disk(&f, FILE_B, "2beta\n"));
+    CHECK(asking(&f, "exists"));
+    press(&f, "n");
+    CHECK(f.ed.doc->path.len == 0 && on_disk(&f, FILE_B, "2beta\n"));
     command(&f, "o " FILE_NEW);
     command(&f, "new");
     press(&f, "i y esc");
@@ -270,17 +275,30 @@ static void test_write_guards(void) {
     command(&f, "w " FILE_B);
     CHECK(!f.ed.message_is_error);
 
-    // Nor is a file that another program has written since; "!" overrides
-    // both refusals.
+    // Nor is a file that another program has written since; answering yes,
+    // or "!", overrides both refusals.
     CHECK(test_write_file(&f.check, S(FILE_B), S("written elsewhere\n")));
     press(&f, "i 4 esc");
     command(&f, "w");
-    CHECK(f.ed.message_is_error && message_text(&f, "changed on disk"));
+    CHECK(asking(&f, "changed on disk"));
     CHECK(on_disk(&f, FILE_B, "written elsewhere\n") && document_is_modified(f.ed.doc));
-    command(&f, "w!");
+    press(&f, "y");
     CHECK(!f.ed.message_is_error && on_disk(&f, FILE_B, "42beta\n"));
     command(&f, "w! " FILE_A);
     CHECK(!f.ed.message_is_error && on_disk(&f, FILE_A, "42beta\n"));
+
+    // ":wq" refused asks too; its answer writes over the file, then quits as :q does.
+    CHECK(test_write_file(&f.check, S(FILE_A), S("again elsewhere\n")));
+    press(&f, "i 5 esc");
+    command(&f, "wq");
+    CHECK(!f.ed.quit && asking(&f, "changed on disk"));
+    press(&f, "n");
+    CHECK(!f.ed.quit && on_disk(&f, FILE_A, "again elsewhere\n"));
+    command(&f, "wq");
+    press(&f, "y");
+    CHECK(!document_is_modified(f.ed.doc) && !on_disk(&f, FILE_A, "again elsewhere\n"));
+    CHECK(!f.ed.quit && asking(&f, "Unsaved changes")); // another buffer has some
+    press(&f, "esc");
 
     remove_files(&f);
     fixture_end(&f);
@@ -306,15 +324,15 @@ static void test_update_reload_read_only(void) {
     CHECK(test_write_file(&f.check, S(FILE_A), S("elsewhere\n")));
     press(&f, "i Y esc");
     command(&f, "u");
-    CHECK(f.ed.message_is_error && message_text(&f, "changed on disk"));
+    CHECK(asking(&f, "changed on disk"));
+    press(&f, "n");
     CHECK(on_disk(&f, FILE_A, "elsewhere\n"));
 
-    // Unsaved changes are not thrown away without "!", and can be got back
-    // after it.
+    // Unsaved changes are not thrown away without being asked, and can be
+    // got back after.
     command(&f, "reload");
-    CHECK(f.ed.message_is_error && message_text(&f, "unsaved changes (add ! to discard them)"));
-    CHECK(text_is(&f, "XYone\ntwo\nthree\n"));
-    command(&f, "rl!");
+    CHECK(asking(&f, "unsaved changes") && text_is(&f, "XYone\ntwo\nthree\n"));
+    press(&f, "enter");
     CHECK(!f.ed.message_is_error && message_text(&f, "Reloaded") && text_is(&f, "elsewhere\n"));
     CHECK(!document_is_modified(f.ed.doc));
     press(&f, "u");
@@ -350,10 +368,12 @@ static void test_update_reload_read_only(void) {
     if (test_set_writable(&f.check, S(FILE_B), false) &&
         file_stat(&f.check, S(FILE_B), &stat) == CX_OK && !stat.writable) {
         command(&f, "w");
-        CHECK(f.ed.message_is_error && message_text(&f, "is read-only (add ! to write anyway)"));
+        CHECK(asking(&f, "is read-only"));
+        press(&f, "n");
         CHECK(on_disk(&f, FILE_B, "beta\n") && document_is_modified(f.ed.doc));
         command(&f, "u");
-        CHECK(f.ed.message_is_error && message_text(&f, "is read-only"));
+        CHECK(asking(&f, "is read-only"));
+        press(&f, "n");
         command(&f, "wa");
         CHECK(f.ed.message_is_error && message_text(&f, "1 failed"));
         CHECK(message_text(&f, "read-only"));
@@ -518,6 +538,37 @@ static void test_bufferline(void) {
     fixture_end(&f);
 }
 
+// `g m` goes to the buffer, other than this one, that was changed last.
+static void test_goto_last_modified(void) {
+    static Fixture f; // too big for the stack
+    if (!fixture_start(&f)) return;
+    remove_files(&f);
+    CHECK(test_write_file(&f.check, S(FILE_A), S("alpha\n")));
+    CHECK(test_write_file(&f.check, S(FILE_B), S("beta\n")));
+
+    press(&f, "g m");
+    CHECK(f.ed.message_is_error && message_text(&f, "No other buffer has been modified"));
+    command(&f, "open " FILE_A);
+    command(&f, "o " FILE_B);
+    press(&f, "g m");
+    CHECK(f.ed.message_is_error && message_text(&f, "No other buffer has been modified"));
+    CHECK(showing(&f, FILE_B, 2));
+
+    press(&f, "g n i X esc g n");
+    CHECK(showing(&f, FILE_B, 2));
+    press(&f, "g m");
+    CHECK(showing(&f, FILE_A, 2) && text_is(&f, "Xalpha\n"));
+    press(&f, "g m");
+    CHECK(f.ed.message_is_error && showing(&f, FILE_A, 2));
+    press(&f, "g n i Y esc g m");
+    CHECK(showing(&f, FILE_A, 2) && text_is(&f, "Xalpha\n"));
+    press(&f, "g m");
+    CHECK(showing(&f, FILE_B, 2) && text_is(&f, "Ybeta\n"));
+
+    remove_files(&f);
+    fixture_end(&f);
+}
+
 // Closing a buffer by the name the buffer line gives it, or its path.
 static void test_close_by_name(void) {
     static Fixture f; // too big for the stack
@@ -536,10 +587,9 @@ static void test_close_by_name(void) {
     press(&f, "i x esc");
     command(&f, "o " FILE_B);
     command(&f, "bc " FILE_A);
-    CHECK(f.ed.message_is_error && message_text(&f, "Unsaved changes in " FILE_A));
-    CHECK(f.ed.buffer_count == 2);
-    command(&f, "bc! ./" FILE_A);
-    CHECK(f.ed.buffer_count == 1 && showing(&f, FILE_B, 1));
+    CHECK(asking(&f, "Unsaved changes in " FILE_A) && f.ed.buffer_count == 2);
+    press(&f, "y");
+    CHECK(f.ed.buffer_count == 1 && showing(&f, FILE_B, 1) && !f.ed.dialog.box.shown);
 
     command(&f, "o " FILE_A);
     command(&f, "bc " FILE_B);
@@ -618,9 +668,64 @@ static void test_change_directory(void) {
     fixture_end(&f);
 }
 
+// The keys of the buffer group do what the typed commands do.
+static void test_buffer_group_keys(void) {
+    static Fixture f;
+    if (!fixture_start(&f)) return;
+    remove_files(&f);
+    CHECK(test_write_file(&f.check, S(FILE_A), S("alpha\n")));
+    CHECK(test_write_file(&f.check, S(FILE_B), S("beta\n")));
+    command(&f, "o " FILE_A);
+    command(&f, "o " FILE_B);
+    press(&f, "i 1 esc g a i 2 esc space b d");
+    CHECK(showing(&f, FILE_A, 2) && asking(&f, "Unsaved changes"));
+    press(&f, "esc space b o");
+    CHECK(showing(&f, FILE_A, 2) && asking(&f, "Unsaved changes"));
+    press(&f, "esc space b w g a space b w g a");
+    CHECK(on_disk(&f, FILE_A, "2alpha\n") && on_disk(&f, FILE_B, "1beta\n"));
+    press(&f, "space b o");
+    CHECK(showing(&f, FILE_A, 1));
+    press(&f, "space b d");
+    CHECK(showing(&f, "", 1));
+
+    press(&f, "space f c");
+    CHECK(f.ed.doc->path.len > 0 && path_is_absolute(f.ed.doc->path));
+    remove_files(&f);
+    fixture_end(&f);
+}
+
+// ":move" renames the file on disk and points the buffer at the new name,
+// unsaved changes and all; a name that is taken is refused.
+static void test_move(void) {
+    static Fixture f; // too big for the stack
+    if (!fixture_start(&f)) return;
+    remove_files(&f);
+    CHECK(test_write_file(&f.check, S(FILE_A), S("alpha\n")));
+    CHECK(test_write_file(&f.check, S(FILE_B), S("beta\n")));
+
+    command(&f, "move " FILE_NEW);
+    CHECK(f.ed.message_is_error && message_text(&f, "no file"));
+    command(&f, "o " FILE_A);
+    press(&f, "i x esc");
+    command(&f, "move " FILE_B);
+    CHECK(f.ed.message_is_error && message_text(&f, "already exists"));
+    CHECK(on_disk(&f, FILE_A, "alpha\n") && on_disk(&f, FILE_B, "beta\n"));
+    command(&f, "move " FILE_NEW);
+    CHECK(!f.ed.message_is_error && str_eq(f.ed.doc->path, S(FILE_NEW)));
+    CHECK(!file_exists(f.ed.scratch, S(FILE_A)) && on_disk(&f, FILE_NEW, "alpha\n"));
+    CHECK(document_is_modified(f.ed.doc));
+    command(&f, "w");
+    CHECK(!f.ed.message_is_error && on_disk(&f, FILE_NEW, "xalpha\n"));
+
+    remove_files(&f);
+    fixture_end(&f);
+}
+
 void test_buffers(void) {
+    test_buffer_group_keys();
     test_change_directory();
     test_open_and_switch();
+    test_goto_last_modified();
     test_close_and_quit();
     test_write_guards();
     test_update_reload_read_only();
@@ -631,4 +736,5 @@ void test_buffers(void) {
     test_close_by_name();
     test_open_problems();
     test_open_at_and_text();
+    test_move();
 }
