@@ -171,6 +171,7 @@ static void load_done(void *user, bool cancelled) {
             editor_message_at(ed, MESSAGE_WARNING, "Binary file: %.*s", (int)d->path.len,
                               (const char *)d->path.ptr);
         }
+        if (st == CX_OK) undo_log_attach(ed, d);
     } else {
         Status ended = document_load_end(d, false, load->encoding, load->bom_len > 0,
                                          &load->disk, ed->now_ms);

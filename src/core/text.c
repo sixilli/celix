@@ -3,6 +3,7 @@
 #include <utf8proc.h>
 
 #include "core/grapheme.h"
+#include "core/hash.h"
 #include "core/num.h"
 #include "core/strbuf.h"
 
@@ -257,6 +258,16 @@ bool text_is_utf8(Rope r) {
         if (!utf8_is_valid(chunk)) return false;
     }
     return true;
+}
+
+u64 text_hash(Rope r) {
+    Hash h = hash_start();
+    RopeIter it;
+    Str chunk;
+    isize start;
+    rope_iter_init(&it, r, 0);
+    while (rope_iter_next(&it, &chunk, &start)) hash_add(&h, chunk);
+    return hash_end(&h);
 }
 
 TextLineEnding text_detect_line_ending(Rope r, TextLineEnding none) {

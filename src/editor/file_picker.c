@@ -2,6 +2,7 @@
 
 #include "core/path.h"
 #include "core/str.h"
+#include "editor/command.h"
 #include "editor/editor.h"
 #include "editor/workspace.h"
 #include "platform/os.h"
@@ -248,7 +249,8 @@ Status file_picker_open(Editor *ed, Str from, bool from_workspace_root) {
     return editor_open_picker(ed, "No files here");
 }
 
-Status file_picker_toggle_hidden(Editor *ed) {
+Status file_picker_toggle_hidden(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     FilePicker *fp = &ed->file_picker;
     Str root = fp->root.len > 0 ? fp->root : ed->cwd, query;
 

@@ -253,6 +253,7 @@ static Status reset_config(Editor *ed, Err *err) {
     ed->escape_delay_ms = DEFAULT_ESCAPE_DELAY_MS;
     ed->scrolloff = DEFAULT_SCROLLOFF;
     ed->history_size_mb = DEFAULT_HISTORY_SIZE_MB;
+    ed->undo_file = true;
     ed->language_server_timeout_s = DEFAULT_LANGUAGE_SERVER_TIMEOUT_S;
     ed->notification_timeout_ms = DEFAULT_NOTIFICATION_TIMEOUT_MS;
     ed->panel.width = PANEL_WIDTH_DEFAULT;
@@ -512,6 +513,12 @@ static void buffer_destroy(Editor *ed, Buffer *b) {
         if (w->last_buffer == b) w->last_buffer = NULL;
     }
     language_servers_closing(ed, b);
+    if (b->doc.undo_log.path.len > 0 && document_commit(&b->doc, ed->now_ms) == CX_OK) {
+        Status logged = undo_log_flush(&b->doc.undo_log, ed->scratch, &b->doc.history,
+                                       b->doc.history_drops, ed->now_ms);
+        (void)logged; // the buffer goes either way; what was not written is lost with it
+        if (b->doc.undo_log.started) ed->undo_logs_written = true;
+    }
     document_destroy(&b->doc);
     pool_free(&ed->buffer_pool, b);
 }
@@ -612,6 +619,7 @@ void editor_destroy(Editor *ed) {
     vcs_diffs_stop(&ed->vcs_diffs);
     disk_watch_destroy(ed);
     while (ed->buffer_count > 0) buffer_destroy(ed, ed->buffers[ed->buffer_count - 1]);
+    undo_log_clean(ed);
     ed->buffer = NULL;
     ed->doc = NULL;
     ed->view = NULL;
@@ -871,6 +879,7 @@ Status editor_open(Editor *ed, Str path, Err *err) {
         }
         arena_rewind(mark);
     }
+    undo_log_attach(ed, &b->doc);
     TRY(show_new_buffer(ed, b, replaced, last_before));
     if (found == CX_OK) note_recent_file(ed, path);
     return CX_OK;
@@ -1373,7 +1382,7 @@ static Status run_action(Editor *ed, const Action *action) {
             return editor_replay_keys(ed, step->keys, step->key_count, 1);
         }
         if (step->command >= 0) {
-            TRY(command_at(step->command)->fn(ed));
+            TRY(command_run(ed, step->command));
         } else {
             TRY(typed_command_run(ed, step->typed));
         }
@@ -1386,7 +1395,8 @@ static Status run_action(Editor *ed, const Action *action) {
 // After a command: the count and the register that were given for it have
 // been used. A command still waiting for its argument key keeps both, and a
 // register chosen by this very key is for the command to come, and so is the
-// count given before it.
+// count given before it. The one place they are cleared after a command
+// (editor/command.h).
 static void forget_arguments(Editor *ed) {
     if (ed->next_key) return;
     if (ed->register_fresh) {
@@ -1409,7 +1419,7 @@ static void run_command(Editor *ed, isize index) {
     if (is_action) {
         st = run_action(ed, &ed->actions.items[index - command_count()]);
     } else {
-        st = command_at(index)->fn(ed);
+        st = command_run(ed, index);
     }
     // Leaving insert mode ends the undo step that the typing built up.
     if (st == CX_OK && mode_before == MODE_INSERT && ed->mode != MODE_INSERT) {
@@ -1487,10 +1497,12 @@ static bool dialog_key(Editor *ed, Key key) {
 // A command waiting for a key as its argument takes the next one.
 static bool argument_key(Editor *ed, Key key) {
     NextKeyFn fn = ed->next_key;
+    CommandContext cc;
     if (!fn) return false;
     ed->next_key = NULL;
     ed->vertical_move = false;
-    settle(ed, fn(ed, key), "command");
+    cc = command_context(ed);
+    settle(ed, fn(&cc, key), "command");
     ed->goals_live = false;
     forget_arguments(ed);
     return true;
@@ -2149,6 +2161,7 @@ bool editor_handle_mouse(Editor *ed, const InputEvent *e) {
         ed->mouse_down = false;
         return false;
     }
+    if (explorer_mouse(ed, e)) return true;
     editor_place_windows(ed, rects);
     node = layout_window_at(&ed->layout, rects, e->column, e->row);
     under = node >= 0 ? ed->windows[node] : NULL;
@@ -2374,6 +2387,7 @@ void editor_attach_loop(Editor *ed, Loop *loop, EditorWakeFn wake, void *user) {
     }
     if (ed->notification_count > 0) arm_notifications(ed);
     file_load_resume(ed);
+    undo_log_attach_waiting(ed);
 }
 
 Status editor_probe_health(Editor *ed) {
@@ -2387,6 +2401,7 @@ void editor_focus_gained(Editor *ed) {
     Status st;
     ed->focus_events_seen = true;
     disk_watch_check_all(ed);
+    explorer_focus_gained(ed);
     st = vcs_refresh_branch(ed);
     if (st != CX_OK) editor_message(ed, true, "Branch not read: %s", status_name(st));
 }

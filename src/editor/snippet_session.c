@@ -2,6 +2,7 @@
 
 #include "core/changeset.h"
 #include "core/selection.h"
+#include "editor/command.h"
 #include "editor/editor.h"
 
 // The selection of stop `k`: each of its places, the primary the first of
@@ -122,19 +123,19 @@ Status snippet_session_replace(Editor *ed) {
     return document_apply(ed->doc, &t);
 }
 
-Status snippet_session_next(Editor *ed) {
-    if (!ed->snippet.active) {
-        editor_message(ed, false, "No snippet is being filled in");
+Status snippet_session_next(const CommandContext *cc) {
+    if (!cc->ed->snippet.active) {
+        editor_message(cc->ed, false, "No snippet is being filled in");
         return CX_OK;
     }
-    return move_to(ed, ed->snippet.current + 1);
+    return move_to(cc->ed, cc->ed->snippet.current + 1);
 }
 
-Status snippet_session_previous(Editor *ed) {
-    const SnippetSession *s = &ed->snippet;
+Status snippet_session_previous(const CommandContext *cc) {
+    const SnippetSession *s = &cc->ed->snippet;
     if (!s->active) {
-        editor_message(ed, false, "No snippet is being filled in");
+        editor_message(cc->ed, false, "No snippet is being filled in");
         return CX_OK;
     }
-    return move_to(ed, s->current > 0 ? s->current - 1 : 0);
+    return move_to(cc->ed, s->current > 0 ? s->current - 1 : 0);
 }

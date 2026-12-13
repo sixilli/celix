@@ -51,7 +51,9 @@ int main(void) {
     test_selection();
     test_changeset();
     test_transaction();
+    test_hash();
     test_history();
+    test_history_log();
     test_text();
     test_color();
     test_column_index();
@@ -121,6 +123,7 @@ int main(void) {
     test_jumps();
     test_marks();
     test_recent_files();
+    test_undo_log();
     test_auto_save();
     test_picker_commands();
     test_macros();

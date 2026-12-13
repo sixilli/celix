@@ -103,3 +103,82 @@ Status file_write_replacing(Arena *scratch, Str path, Str bytes, Err *err) {
     arena_rewind(mark);
     return st;
 }
+
+// What dir_count_all and dir_remove_all carry down a tree.
+typedef struct TreeWalk {
+    bool remove;
+    isize count;
+    isize limit;
+    bool capped;
+} TreeWalk;
+
+// Goes through the directory at `dir`, `depth` levels below the first: counts
+// its entries, or removes them and then the directory. A link met here, where
+// the listing of its parent said otherwise (it was replaced meanwhile), is
+// taken as a link and not entered.
+static Status tree_visit(Arena *scratch, Str dir, i32 depth, TreeWalk *w, Err *err) {
+    ArenaMark mark = arena_mark(scratch);
+    DirList list = {0};
+    isize i;
+    Status st = CX_OK;
+
+    if (file_is_link(scratch, dir)) {
+        if (!w->remove) return CX_OK;
+        st = file_remove(scratch, dir);
+        if (st != CX_OK) st = dir_remove(scratch, dir);
+        return st == CX_OK ? st
+                           : ERR(err, st, "cannot delete '%.*s': %s", (int)dir.len,
+                                 (const char *)dir.ptr, status_name(st));
+    }
+    if (depth > DIR_TREE_DEPTH_MAX) {
+        return ERR(err, CX_ERR_OVERFLOW, "'%.*s' is nested too deeply", (int)dir.len,
+                   (const char *)dir.ptr);
+    }
+    st = dir_read(scratch, dir, &list, err);
+    if (st == CX_OK && !w->remove) {
+        w->count += list.len;
+        w->capped = w->count > w->limit;
+    }
+    for (i = 0; st == CX_OK && i < list.len && !w->capped; i++) {
+        Str child;
+        st = path_join(scratch, dir, list.items[i].name, &child);
+        if (st != CX_OK) break;
+        if (list.items[i].is_dir) {
+            st = tree_visit(scratch, child, depth + 1, w, err);
+        } else if (w->remove) {
+            st = file_remove(scratch, child);
+            if (st != CX_OK && list.items[i].is_link) st = dir_remove(scratch, child);
+            if (st != CX_OK) {
+                st = ERR(err, st, "cannot delete '%.*s': %s", (int)child.len,
+                         (const char *)child.ptr, status_name(st));
+            }
+        }
+    }
+    if (st == CX_OK && w->remove) {
+        st = dir_remove(scratch, dir);
+        if (st != CX_OK) {
+            st = ERR(err, st, "cannot delete '%.*s': %s", (int)dir.len, (const char *)dir.ptr,
+                     status_name(st));
+        }
+    }
+    arena_rewind(mark);
+    if (st != CX_OK && err && err->msg[0] == 0) {
+        return ERR(err, st, "cannot go through '%.*s': %s", (int)dir.len, (const char *)dir.ptr,
+                   status_name(st));
+    }
+    return st;
+}
+
+Status dir_count_all(Arena *scratch, Str path, isize limit, isize *out_count, bool *out_capped,
+                     Err *err) {
+    TreeWalk w = {false, 0, limit, false};
+    Status st = tree_visit(scratch, path, 0, &w, err);
+    *out_count = st == CX_OK ? w.count : 0;
+    *out_capped = st == CX_OK && w.capped;
+    return st;
+}
+
+Status dir_remove_all(Arena *scratch, Str path, Err *err) {
+    TreeWalk w = {true, 0, 0, false};
+    return tree_visit(scratch, path, 0, &w, err);
+}

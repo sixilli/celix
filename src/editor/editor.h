@@ -79,14 +79,16 @@ enum {
 
 typedef struct Editor Editor;
 typedef struct InputEvent InputEvent;
+typedef struct CommandContext CommandContext;
 
 // See `wake` below.
 typedef void (*EditorWakeFn)(void *user);
 
 // A command that needs one more key as its argument (the character to find,
 // the character to replace with) sets one of these; the next key pressed
-// goes to it instead of to the keymap.
-typedef Status (*NextKeyFn)(Editor *ed, Key key);
+// goes to it instead of to the keymap, with a context made then
+// (editor/command.h), whose count and register are the command's.
+typedef Status (*NextKeyFn)(const CommandContext *cc, Key key);
 
 #define EDITOR_PROMPT_MAX 512
 
@@ -368,7 +370,8 @@ struct Editor {
     // The open buffers, in the order they were opened. There is always at
     // least one, and one of them is being edited: `buffer`, the one shown
     // in `window`, the window being edited. `doc` is its document and `view`
-    // the window's view, so that commands can say `ed->doc`; only
+    // the window's view, so that code can say `ed->doc` (a command finds
+    // them in its context, editor/command.h); only
     // editor_show_buffer and the functions for windows below change
     // `window`, `buffer`, `doc` and `view`.
     Pool buffer_pool;
@@ -419,6 +422,13 @@ struct Editor {
     i32 escape_delay_ms;
     bool auto_pairs;          // brackets and quotes are typed in pairs (core/autopair)
     i32 history_size_mb;      // what the undo history of a document opened from now on may take up
+    // Undo logs (editor/undo_log): the `undo-file` setting, for files opened
+    // from now on; where the logs are kept, empty for nowhere (only the
+    // application points it at the state directory, with undo_log_keep);
+    // and whether a log was written this session.
+    bool undo_file;
+    Str undo_dir;
+    bool undo_logs_written;
     i32 scrolloff;           // lines kept between the cursor and the view's edges
     // Seconds a language server has to answer, for a language that does not
     // say (Language.server_timeout_s). Read when a server is started.
@@ -517,7 +527,7 @@ struct Editor {
     Key sticky_keys[KEYMAP_MAX_SEQUENCE];
     i32 sticky_count;
     u64 edit_clock; // counts the buffers' changes, to tell which was changed last
-    isize count;        // number typed before a command, 0 if none
+    isize count;        // number typed before a command, 0 if none (CommandContext.count)
     bool goals_live;    // the ranges' goals were set by the command just run (Range)
     bool vertical_move; // set by a command whose goals are to stay live after it
     NextKeyFn next_key; // set by a command waiting for its argument key

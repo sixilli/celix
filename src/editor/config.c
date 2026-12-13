@@ -182,6 +182,14 @@ static i64 get_history_size(const Editor *ed) {
     return ed->history_size_mb;
 }
 
+static void set_undo_file(Editor *ed, i64 value) {
+    ed->undo_file = value != 0;
+}
+
+static i64 get_undo_file(const Editor *ed) {
+    return ed->undo_file ? 1 : 0;
+}
+
 static void set_scrolloff(Editor *ed, i64 value) {
     ed->scrolloff = (i32)value;
 }
@@ -583,6 +591,8 @@ static const Setting SETTINGS[] = {
     {"history-size", 1, 65536, set_history_size, get_history_size, false, NULL, 0, NULL, NULL,
      NULL, NULL,
      "Most memory one buffer's undo history may take, in megabytes; for buffers opened afterwards."},
+    {"undo-file", 0, 1, set_undo_file, get_undo_file, true, NULL, 0, NULL, NULL, NULL, NULL,
+     "Keep each file's undo history on disk, for later sessions; for files opened afterwards."},
     {"language-server-timeout", 1, LANGUAGE_SERVER_TIMEOUT_MAX_S, set_language_server_timeout,
      get_language_server_timeout, false, NULL, 0, NULL, NULL, NULL, NULL,
      "Wait for a language server's answer before giving up, in seconds."},

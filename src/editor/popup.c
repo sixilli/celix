@@ -278,21 +278,21 @@ Status popup_render_dialog(Editor *ed, Grid *g, LayerFrame *f) {
     return render(ed, g, (ViewCursor){0, 0, false}, &ed->dialog.box);
 }
 
-Status popup_scroll_down(Editor *ed) {
-    Popup *p = &ed->popup;
+Status popup_scroll_down(const CommandContext *cc) {
+    Popup *p = &cc->ed->popup;
     p->scroll = num_min(p->scroll + num_max(1, p->rows_shown / 2),
                         num_max(0, p->rows_total - p->rows_shown));
     return CX_OK;
 }
 
-Status popup_scroll_up(Editor *ed) {
-    Popup *p = &ed->popup;
+Status popup_scroll_up(const CommandContext *cc) {
+    Popup *p = &cc->ed->popup;
     p->scroll = num_max(0, p->scroll - num_max(1, p->rows_shown / 2));
     return CX_OK;
 }
 
-Status popup_close(Editor *ed) {
-    popup_hide(ed);
+Status popup_close(const CommandContext *cc) {
+    popup_hide(cc->ed);
     return CX_OK;
 }
 
@@ -309,26 +309,26 @@ static Status answer(Editor *ed, i32 index) {
     return typed_command_run(ed, line);
 }
 
-Status popup_dialog_yes(Editor *ed) {
-    return answer(ed, 0);
+Status popup_dialog_yes(const CommandContext *cc) {
+    return answer(cc->ed, 0);
 }
 
-Status popup_dialog_no(Editor *ed) {
-    return answer(ed, ed->dialog.count - 1);
+Status popup_dialog_no(const CommandContext *cc) {
+    return answer(cc->ed, cc->ed->dialog.count - 1);
 }
 
-Status popup_dialog_accept(Editor *ed) {
-    return answer(ed, ed->dialog.chosen);
+Status popup_dialog_accept(const CommandContext *cc) {
+    return answer(cc->ed, cc->ed->dialog.chosen);
 }
 
-Status popup_dialog_next(Editor *ed) {
-    PopupDialog *d = &ed->dialog;
+Status popup_dialog_next(const CommandContext *cc) {
+    PopupDialog *d = &cc->ed->dialog;
     if (d->count > 0) d->chosen = (d->chosen + 1) % d->count;
     return CX_OK;
 }
 
-Status popup_dialog_previous(Editor *ed) {
-    PopupDialog *d = &ed->dialog;
+Status popup_dialog_previous(const CommandContext *cc) {
+    PopupDialog *d = &cc->ed->dialog;
     if (d->count > 0) d->chosen = (d->chosen + d->count - 1) % d->count;
     return CX_OK;
 }

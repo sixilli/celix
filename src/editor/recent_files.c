@@ -3,6 +3,7 @@
 #include "core/path.h"
 #include "core/str.h"
 #include "core/strbuf.h"
+#include "editor/command.h"
 #include "editor/editor.h"
 #include "platform/file.h"
 #include "port/std_dir.h"
@@ -119,7 +120,8 @@ static Status open_recent(Editor *ed, const PickerItem *item) {
     return editor_go_to_file(ed, item->text);
 }
 
-Status recent_files_picker_open(Editor *ed) {
+Status recent_files_picker_open(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     Err err = {0};
     isize i;
     Status st = recent_load(ed, &err);

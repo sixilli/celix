@@ -43,6 +43,7 @@
 #include "editor/view.h"
 
 typedef struct Editor Editor;
+typedef struct CommandContext CommandContext;
 
 // The widest a box is drawn, frame included.
 #define POPUP_WIDTH_MAX 80
@@ -148,16 +149,16 @@ MUST_CHECK Status popup_render_dialog(Editor *ed, Grid *g, LayerFrame *f);
 
 // Commands, for the text popup. Each scrolls by half of the rows shown, and no
 // further than the text goes.
-MUST_CHECK Status popup_scroll_down(Editor *ed);
-MUST_CHECK Status popup_scroll_up(Editor *ed);
-MUST_CHECK Status popup_close(Editor *ed);
+MUST_CHECK Status popup_scroll_down(const CommandContext *cc);
+MUST_CHECK Status popup_scroll_up(const CommandContext *cc);
+MUST_CHECK Status popup_close(const CommandContext *cc);
 
 // Commands, for the dialog: choose the first answer, Cancel, the answer
 // chosen; and move the choice along the buttons, going round the ends.
-MUST_CHECK Status popup_dialog_yes(Editor *ed);
-MUST_CHECK Status popup_dialog_no(Editor *ed);
-MUST_CHECK Status popup_dialog_accept(Editor *ed);
-MUST_CHECK Status popup_dialog_next(Editor *ed);
-MUST_CHECK Status popup_dialog_previous(Editor *ed);
+MUST_CHECK Status popup_dialog_yes(const CommandContext *cc);
+MUST_CHECK Status popup_dialog_no(const CommandContext *cc);
+MUST_CHECK Status popup_dialog_accept(const CommandContext *cc);
+MUST_CHECK Status popup_dialog_next(const CommandContext *cc);
+MUST_CHECK Status popup_dialog_previous(const CommandContext *cc);
 
 #endif

@@ -15,10 +15,59 @@
 #include "core/text.h"
 #include "editor/editor.h"
 
+// --- The command context ---------------------------------------------------------
+//
+// A command is a function over a CommandContext: the editor, the window,
+// buffer, view and document it acts on, and the count and register typed for
+// it. (A plugin call's context, agents/PLUGINS.md, is another thing: what a
+// call into Lua may spend.)
+//
+// Made by command_context, on the stack, just before a command runs, and
+// gone when it returns; nothing keeps one. The dispatchers make it: editor.c
+// for a key bound to a command (so also for macros and `.`, which press keys
+// again, and for the mouse wheel), for each step of a binding of several
+// steps, and for an argument key (NextKeyFn); the palette for the command
+// chosen; the explorer for a second click on a row (explorer_open);
+// typed_command_run for a typed command, which gets its argument beside it.
+//
+// A command reads its context and never writes it. `window`, `buffer`, `view`
+// and `doc` are the focus as the command found it: a command that moves the
+// focus (shows another buffer, opens a file, splits, closes or goes to a
+// window, jumps) reads the new focus from `ed` afterwards, and to run another
+// command's work there makes a new context with command_context. The next
+// command's context is made again by the dispatcher.
+//
+// The count and the register are taken from the editor (Editor.count,
+// Editor.register_name) and are cleared there by the dispatcher after the
+// command, in one place (editor.c), not by the command (a key that runs no
+// command, such as one typed as text, drops the count too); they stay for the
+// argument key of a command that waits for one, and a register chosen by
+// `"` stays for the command that follows. Only `normal_mode` and
+// command_goto_line use the count up at once, so that a later step of the
+// same binding has none.
+//
+// Helpers that a command shares with code outside commands (typing in insert
+// mode, a picker's choice, the work of a typed command) take the Editor and
+// read the focus from it, as it is when they run.
+typedef struct CommandContext {
+    Editor *ed;
+    Window *window;    // the window being edited
+    Buffer *buffer;    // the buffer it shows
+    View *view;        // the window's view (&window->view)
+    Document *doc;     // the buffer's document (&buffer->doc)
+    isize count;       // the number typed before the command; 0 if none was
+    u32 register_name; // the register chosen with `"` for the command; 0 if none was
+    Arena *scratch;    // the editor's scratch arena, reset before every key
+} CommandContext;
+
+// The context for a command run now: the editor's focus as it stands, and
+// the count and register given.
+CommandContext command_context(Editor *ed);
+
 // A command changes the editor and reports failure as a Status. It need not
 // produce an error message: the caller shows one built from the Status if
 // the command set none.
-typedef Status (*CommandFn)(Editor *ed);
+typedef Status (*CommandFn)(const CommandContext *cc);
 
 typedef struct Command {
     const char *name;
@@ -30,6 +79,8 @@ isize command_count(void);
 const Command *command_at(isize index);
 // The index of the command called `name`, or -1.
 isize command_find(Str name);
+// Runs the command at `index` with a context made for it now.
+MUST_CHECK Status command_run(Editor *ed, isize index);
 
 // --- The default key bindings ----------------------------------------------------
 
@@ -55,7 +106,7 @@ const DefaultGroup *default_group_at(isize index);
 
 // --- Typed commands ----------------------------------------------------------------
 
-typedef Status (*TypedCommandFn)(Editor *ed, Str argument);
+typedef Status (*TypedCommandFn)(const CommandContext *cc, Str argument);
 
 typedef struct TypedCommand {
     const char *name;
@@ -73,22 +124,23 @@ isize typed_command_find(Str name);
 bool typed_command_takes_path(isize index);
 
 // Runs a line as typed after the ":" : a command name, optionally followed
-// by an argument. An empty line does nothing. An unknown name is reported
-// in the message line and returns CX_ERR_NOT_FOUND.
+// by an argument, with a context made for it now. An empty line does
+// nothing. An unknown name is reported in the message line and returns
+// CX_ERR_NOT_FOUND.
 MUST_CHECK Status typed_command_run(Editor *ed, Str line);
 
 // What `:write`, `:buffer-close`, `:buffer-close-others` and `:config-open`
 // do with no argument, as registered commands (typed.c).
-MUST_CHECK Status command_save_buffer(Editor *ed);
+MUST_CHECK Status command_save_buffer(const CommandContext *cc);
 // Writes buffer `b` as `:write` does the one being edited, without the
 // dialog and the message: the file must have a name, not be still read in the
 // background (CX_ERR_BUSY), not have changed on disk (CX_ERR_CHANGED) nor be
 // read-only unless `force`; the text is tidied for saving first. `err`, which
 // may be NULL, says what failed.
 MUST_CHECK Status command_write_buffer(Editor *ed, Buffer *b, bool force, Err *err);
-MUST_CHECK Status command_close_buffer(Editor *ed);
-MUST_CHECK Status command_close_other_buffers(Editor *ed);
-MUST_CHECK Status command_open_config(Editor *ed);
+MUST_CHECK Status command_close_buffer(const CommandContext *cc);
+MUST_CHECK Status command_close_other_buffers(const CommandContext *cc);
+MUST_CHECK Status command_open_config(const CommandContext *cc);
 // Yanks the messages of the diagnostics under the primary cursor, one value
 // each, into the register `register_name` (one character), or the
 // clipboard's if it is empty. CX_ERR_NOT_FOUND, with a message, if there are
@@ -105,7 +157,8 @@ MUST_CHECK Status command_relist_buffer_picker(Editor *ed);
 
 // What `G` does with a count of `line` (1-based; 0 for the last line): the
 // cursors go to the start of that line, clamped to the last, and where they
-// left from is recorded as a jump.
+// left from is recorded as a jump. The count typed, if any, is used up
+// (Editor.count), so that a later step of the same binding has none.
 MUST_CHECK Status command_goto_line(Editor *ed, isize line);
 
 // What undo, redo, earlier and later do: `n` is how many times for undo and
@@ -165,10 +218,11 @@ typedef enum CommandRegisterOp {
     COMMAND_OP_PASTE_REPLACE
 } CommandRegisterOp;
 
-// Does `op` with the register `which`, as the keys do. `separator` goes
-// between the selections of a join; empty means the document's line break.
-MUST_CHECK Status command_register_op(Editor *ed, CommandRegister which, CommandRegisterOp op,
-                                      Str separator);
+// Does `op` with the register `which`, as the keys do, a paste as many times
+// as the context's count. `separator` goes between the selections of a join;
+// empty means the document's line break.
+MUST_CHECK Status command_register_op(const CommandContext *cc, CommandRegister which,
+                                      CommandRegisterOp op, Str separator);
 
 // Types one character at every cursor: what insert mode does with any key
 // that is a character and is not bound to something else. With the

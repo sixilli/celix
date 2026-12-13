@@ -31,6 +31,7 @@
 #include "platform/process.h"
 
 typedef struct Editor Editor;
+typedef struct CommandContext CommandContext;
 
 // What is done with the command's output.
 typedef enum ShellAction {
@@ -95,7 +96,7 @@ MUST_CHECK Status shell_run(Editor *ed, ShellAction action, Str line);
 bool shell_running(const Editor *ed);
 
 // Command: kills the commands running and drops their result.
-MUST_CHECK Status shell_cancel(Editor *ed);
+MUST_CHECK Status shell_cancel(const CommandContext *cc);
 
 // Kills the commands running, if any, so that they make no further call,
 // and gives back the memory: for the editor going away.

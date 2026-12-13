@@ -2156,6 +2156,7 @@ static void test_language_servers_signature(void) {
 static void test_language_servers_signature_with_menu(void) {
     static Fixture f;
     Waiting w = {0};
+    CommandContext cc;
 
     if (!open_formatting(&f, &w, "complete", "")) return;
     press(&f, "3 j o");
@@ -2167,7 +2168,8 @@ static void test_language_servers_signature_with_menu(void) {
     wanted_popup = "int docs\n\nresolved docs";
     CHECK(await(&f, &w, popup_is_wanted));
     // A new signature leaves what is said of the item.
-    CHECK(language_servers_signature_help(&f.ed) == CX_OK && !no_signature_waits(&f));
+    cc = command_context(&f.ed);
+    CHECK(language_servers_signature_help(&cc) == CX_OK && !no_signature_waits(&f));
     CHECK(await(&f, &w, no_signature_waits) && signature_up(&f) && popup_is(&f, wanted_popup));
     // Another item selected leaves the signature.
     press(&f, "C-n");

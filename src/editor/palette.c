@@ -8,7 +8,7 @@
 #include "editor/keymap.h"
 
 static Status run_chosen(Editor *ed, const PickerItem *item) {
-    return command_at(item->data)->fn(ed);
+    return command_run(ed, item->data);
 }
 
 // The doc of a command is padded to this many columns, so that the keys line up.
@@ -16,7 +16,8 @@ static Status run_chosen(Editor *ed, const PickerItem *item) {
 // More single keys in a keymap than this are not looked at.
 #define PALETTE_SINGLE_KEYS_MAX 256
 
-Status palette_open(Editor *ed) {
+Status palette_open(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     const Keymap *keymap = &ed->keymaps[ed->mode];
     const KeymapNode *single[PALETTE_SINGLE_KEYS_MAX];
     isize singles = num_min(keymap_children(keymap, 0, single, PALETTE_SINGLE_KEYS_MAX),

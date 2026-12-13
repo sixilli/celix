@@ -23,6 +23,7 @@
 #include "mem/arena.h"
 
 typedef struct Editor Editor;
+typedef struct CommandContext CommandContext;
 
 typedef struct SnippetSession {
     bool active;
@@ -62,7 +63,7 @@ void snippet_session_follow(Editor *ed);
 MUST_CHECK Status snippet_session_replace(Editor *ed);
 
 // Commands.
-MUST_CHECK Status snippet_session_next(Editor *ed);
-MUST_CHECK Status snippet_session_previous(Editor *ed);
+MUST_CHECK Status snippet_session_next(const CommandContext *cc);
+MUST_CHECK Status snippet_session_previous(const CommandContext *cc);
 
 #endif

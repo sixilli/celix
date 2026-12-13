@@ -78,6 +78,7 @@ static void test_popup_centred(void) {
                                      {S_INIT("Line five"), S_INIT("5")}};
     Grid g;
     ViewCursor cursor = {0, 0, false};
+    CommandContext cc;
     i32 left, right, y = 0;
 
     if (!start_with(&f, "one\ntwo\nthree\nfour\nfive\nsix\n")) return;
@@ -116,7 +117,8 @@ static void test_popup_centred(void) {
     press(&f, "n");
     CHECK(!f.ed.dialog.box.shown && sel_is(&f, "8-9"));
     // With no dialog up its commands do nothing.
-    CHECK(popup_dialog_yes(&f.ed) == CX_OK && popup_dialog_next(&f.ed) == CX_OK);
+    cc = command_context(&f.ed);
+    CHECK(popup_dialog_yes(&cc) == CX_OK && popup_dialog_next(&cc) == CX_OK);
 
     // Its keys are bound like any others'.
     CHECK(load_config(&f, "[keys.dialog]\nj = \"dialog_next\"\n"));

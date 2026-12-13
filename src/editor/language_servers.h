@@ -35,6 +35,7 @@
 #include "syntax/language.h"
 
 typedef struct Editor Editor;
+typedef struct CommandContext CommandContext;
 typedef struct Buffer Buffer;
 typedef struct TokensDecode TokensDecode; // semantic tokens being decoded on a worker
 
@@ -497,7 +498,7 @@ bool language_servers_can_highlight(const Editor *ed);
 // Goes to the place the diagnostic under the cursor has related information
 // about, straight there if it is one, or through a picker of them if several.
 // Says in the message line if there are none.
-MUST_CHECK Status language_servers_related(Editor *ed);
+MUST_CHECK Status language_servers_related(const CommandContext *cc);
 
 // Asks the server to format the document being edited, and applies its
 // edits when it answers, as one undo step; dropped as language_servers_goto's
@@ -511,7 +512,7 @@ MUST_CHECK Status language_servers_format(Editor *ed);
 // language_servers_goto's answer is. Says in the message line why not, if it
 // cannot ask (the server cannot format a stretch of a document, or there are
 // more selections than questions that may wait).
-MUST_CHECK Status language_servers_format_selections(Editor *ed);
+MUST_CHECK Status language_servers_format_selections(const CommandContext *cc);
 
 // The `select_references_to_symbol_under_cursor` command: asks the server
 // where in the document the thing under the primary cursor is named, and
@@ -525,7 +526,7 @@ MUST_CHECK Status language_servers_highlight(Editor *ed);
 // it is, if it can say beforehand, otherwise the word under the cursor. If
 // the server says there is nothing there to rename, that is said instead.
 // The server's answer is dropped as language_servers_hover's is.
-MUST_CHECK Status language_servers_rename_symbol(Editor *ed);
+MUST_CHECK Status language_servers_rename_symbol(const CommandContext *cc);
 // Asks the server to rename the thing under the cursor to `name`, and makes
 // its edits when it answers, across files, all or none, each file's as one
 // undo step; a file not open is read into a buffer no window shows, and
@@ -541,14 +542,14 @@ MUST_CHECK Status language_servers_rename(Editor *ed, Str name);
 // if another question has been asked, the text has changed, or the mode is
 // not normal or select; and also if the window that asked is no longer the
 // one being edited, or its primary cursor has moved.
-MUST_CHECK Status language_servers_hover(Editor *ed);
+MUST_CHECK Status language_servers_hover(const CommandContext *cc);
 
 // The `symbol_picker` command: asks the server for the symbols of the
 // document being edited, and offers them in a picker, each as its kind, its
 // name (with what holds it) and its line; choosing one goes to it, as a jump,
 // and the preview shows it. The answer is dropped as for language_servers_goto's;
 // a server that answers none says so in the message line.
-MUST_CHECK Status language_servers_document_symbols(Editor *ed);
+MUST_CHECK Status language_servers_document_symbols(const CommandContext *cc);
 
 // The `workspace_symbol_picker` command: opens a picker of the symbols of
 // the project the server of the document being edited knows. What is typed
@@ -557,7 +558,7 @@ MUST_CHECK Status language_servers_document_symbols(Editor *ed);
 // in the list is still matched against what is typed. An answer is dropped if
 // another question has been asked since, or the picker is closed. Choosing a
 // symbol opens its file there.
-MUST_CHECK Status language_servers_workspace_symbols(Editor *ed);
+MUST_CHECK Status language_servers_workspace_symbols(const CommandContext *cc);
 // For the picker of every diagnostic, being made with `accept` to choose an
 // item (workspace_diagnostics_picker): adds what each server has said is wrong
 // with files that are not open in it, each item "path:line:column severity
@@ -600,7 +601,7 @@ void language_servers_save_done(Editor *ed, Status st);
 // line, the parameter being written marked. Dropped if by then another
 // signature has been asked for, the cursor has left the call, or the mode is
 // no longer insert. Says in the message line why not, if it cannot ask.
-MUST_CHECK Status language_servers_signature_help(Editor *ed);
+MUST_CHECK Status language_servers_signature_help(const CommandContext *cc);
 // The `completion` command, in insert mode: asks the server what the word
 // being typed at the primary cursor could be completed with, and offers its
 // answer in the menu (editor/menu.h), sorted as the server says. Accepting an
@@ -610,7 +611,7 @@ MUST_CHECK Status language_servers_signature_help(Editor *ed);
 // answer is dropped if another
 // question has been asked, insert mode or the window has been left, or more
 // than that word has been typed on.
-MUST_CHECK Status language_servers_complete(Editor *ed);
+MUST_CHECK Status language_servers_complete(const CommandContext *cc);
 // `codepoint` has just been typed in insert mode: if it is a character the
 // server asked to be asked about the call after (a trigger character of its
 // signature help), the signature is asked for as the command asks; and if the
@@ -632,7 +633,7 @@ void language_servers_settle_signature(Editor *ed);
 // (codeAction/resolve) if the server can say more. The answer is dropped as
 // language_servers_hover's is; the menu goes when the text changes. Says in
 // the message line why not, if it cannot ask, and if there are no actions.
-MUST_CHECK Status language_servers_code_actions(Editor *ed);
+MUST_CHECK Status language_servers_code_actions(const CommandContext *cc);
 
 // The `incoming_calls` and `outgoing_calls` commands: asks the server what
 // function or method the cursor is in (the first it names, if several), then
@@ -650,11 +651,11 @@ MUST_CHECK Status language_servers_calls(Editor *ed, bool incoming);
 // command asked for first if the server left it out; with several there, offers
 // them as language_servers_code_lens_picker does. Says in the message line if
 // there is none, or why it cannot be run.
-MUST_CHECK Status language_servers_code_lens(Editor *ed);
+MUST_CHECK Status language_servers_code_lens(const CommandContext *cc);
 // The `code_lens_picker` command: offers the code lenses of the document being
 // edited in a picker of two columns, the line and the title; the preview shows
 // the line, and choosing one runs it as language_servers_code_lens does.
-MUST_CHECK Status language_servers_code_lens_picker(Editor *ed);
+MUST_CHECK Status language_servers_code_lens_picker(const CommandContext *cc);
 
 // For the status line: the name of the first server of `b`'s document that
 // is not ready, and how it is doing ("clangd: starting"), or else of the

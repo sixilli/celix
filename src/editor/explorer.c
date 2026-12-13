@@ -1,6 +1,7 @@
 #include "editor/explorer.h"
 
 #include "core/array.h"
+#include "core/input.h"
 #include "core/num.h"
 #include "core/path.h"
 #include "core/sort.h"
@@ -11,6 +12,11 @@
 #include "editor/file_walk.h"
 #include "editor/panel.h"
 #include "platform/file.h"
+#include "platform/file_watch.h"
+#include "platform/job.h"
+#include "platform/loop.h"
+
+static void sync_watches(Editor *ed);
 
 // The rows of the tree as drawn, by node, top to bottom.
 typedef ARRAY_OF(i32) Rows;
@@ -21,7 +27,38 @@ typedef struct Pair {
     i32 after;
 } Pair;
 
+// What a job listing one directory has: arenas of its own and copies of what
+// it needs, so that the worker touches nothing the main thread does. `list`,
+// `status` and `err` are the worker's until `done` has run.
+struct ExplorerListing {
+    Editor *ed;
+    ExplorerListing *next;
+    Job *job;
+    u64 generation; // of the tree the directory is in
+    i32 node;
+    bool show_hidden;
+    Arena arena;   // the listing
+    Arena scratch; // working memory, and the paths below
+    Str root, rel, dir;
+    DirList list;
+    Status status;
+    Err err;
+};
+
+// The working memory of a job's listing.
+#define EXPLORER_JOB_SCRATCH_BYTES MB(16)
+
 void explorer_destroy(Explorer *x) {
+    ExplorerListing *l;
+    isize i;
+    if (x->settle) loop_timer_cancel(x->settle);
+    for (i = 0; i < EXPLORER_WATCH_MAX; i++) {
+        if (x->watches[i].watch) file_watch_stop(x->watches[i].watch);
+    }
+    for (l = x->listings; l; l = l->next) job_cancel(l->job);
+    while (x->loop && x->jobs_running > 0) loop_turn(x->loop);
+    arena_destroy(&x->watch_names[0]);
+    arena_destroy(&x->watch_names[1]);
     arena_destroy(&x->arenas[0]);
     arena_destroy(&x->arenas[1]);
     arena_destroy(&x->listing);
@@ -72,12 +109,169 @@ static int by_kind_and_name(const void *a, const void *b, void *ctx) {
     return str_compare(x->name, y->name);
 }
 
-// Reads directory `node` into the tree, its entries going at the end of
-// `nodes`. On failure the tree is as it was and `err` says why.
-static Status read_dir(Editor *ed, i32 node, Err *err) {
-    Explorer *x = &ed->explorer;
+// The entries of directory `dir`, which is `rel` below `root`, as the explorer
+// shows them: file_walk_dir's, a link to a directory made a directory, and
+// sorted. The list is in `a`; `scratch` is left as found. CX_ERR_OOM if `a`
+// has no room for them all.
+static Status list_dir(Arena *a, Arena *scratch, Str root, Str rel, Str dir, bool show_hidden,
+                       DirList *out, Err *err) {
+    isize i;
+    Status st = file_walk_dir(a, scratch, root, rel, show_hidden, out, err);
+    for (i = 0; st == CX_OK && i < out->len; i++) {
+        DirEntry *e = &out->items[i];
+        ArenaMark mark = arena_mark(scratch);
+        FileStat stat;
+        Str path;
+        if (!e->is_link) continue;
+        st = path_join(scratch, dir, e->name, &path);
+        if (st == CX_OK) e->is_dir = file_stat(scratch, path, &stat) == CX_OK && stat.is_dir;
+        arena_rewind(mark);
+    }
+    if (st != CX_OK) {
+        *out = (DirList){0};
+        return st;
+    }
+    sort_array(out->items, out->len, sizeof out->items[0], by_kind_and_name, NULL);
+    return CX_OK;
+}
+
+// Puts the entries of `list` into the tree as those of directory `node`, at
+// the end of `nodes`. On failure the tree is as it was and `err` says why;
+// `shown` is the directory's name for the message.
+static Status attach_listing(Explorer *x, i32 node, const DirList *list, Str shown, Err *err) {
     Arena *a = &x->arenas[x->slot];
     isize first = x->nodes.len, i;
+    Status st = ARRAY_RESERVE(a, &x->nodes, first + list->len);
+
+    for (i = 0; st == CX_OK && i < list->len; i++) {
+        ExplorerNode n = {0};
+        n.parent = node;
+        n.depth = x->nodes.items[node].depth + 1;
+        n.is_dir = list->items[i].is_dir;
+        st = str_copy(a, list->items[i].name, &n.name);
+        if (st == CX_OK) x->nodes.items[x->nodes.len++] = n;
+    }
+    if (st != CX_OK) {
+        x->nodes.len = first;
+        return ERR(err, st, "cannot list %.*s: %s", (int)shown.len, (const char *)shown.ptr,
+                   status_name(st));
+    }
+    x->nodes.items[node].first = (i32)first;
+    x->nodes.items[node].count = (i32)list->len;
+    x->nodes.items[node].read = true;
+    return CX_OK;
+}
+
+// Frees a listing record and what it holds.
+static void listing_free(Explorer *x, ExplorerListing *l) {
+    arena_destroy(&l->arena);
+    arena_destroy(&l->scratch);
+    pool_free(&x->listing_pool, l);
+}
+
+// On a worker thread: lists the directory into the record's arenas.
+static void listing_work(Job *job, void *user) {
+    ExplorerListing *l = user;
+    if (job_is_cancelled(job)) {
+        l->status = CX_ERR_CANCELLED;
+        return;
+    }
+    l->status = list_dir(&l->arena, &l->scratch, l->root, l->rel, l->dir, l->show_hidden, &l->list,
+                         &l->err);
+}
+
+// Back on the main thread: the entries go into the tree if it is the one the
+// directory was asked in, else they are dropped. What the worker left in the
+// record is read here, after which the record is let go.
+static void listing_done(void *user, bool cancelled) {
+    ExplorerListing *l = user;
+    Editor *ed = l->ed;
+    Explorer *x = &ed->explorer;
+    ExplorerListing **link;
+    Status st = l->status;
+    Err err = l->err;
+
+    for (link = &x->listings; *link != l; link = &(*link)->next) {
+    }
+    *link = l->next;
+    x->jobs_running--;
+    if (!cancelled && l->generation == x->generation) {
+        ArenaMark mark = arena_mark(ed->scratch);
+        Str shown = editor_display_path(ed, l->dir);
+        ExplorerNode *n = &x->nodes.items[l->node];
+        if (st == CX_OK) {
+            st = attach_listing(x, l->node, &l->list, shown, &err);
+        } else if (st == CX_ERR_OOM) {
+            st = ERR(&err, CX_ERR_OVERFLOW, "%.*s has more entries than the explorer lists",
+                     (int)shown.len, (const char *)shown.ptr);
+        }
+        n->loading = false;
+        if (st != CX_OK) {
+            n->open = false;
+            editor_message(ed, true, "%s", err.msg[0] ? err.msg : status_name(st));
+        } else {
+            sync_watches(ed);
+        }
+        arena_rewind(mark);
+    }
+    editor_wake(ed);
+    listing_free(x, l);
+}
+
+// Lists directory `node` (`rel` below the root, `dir` in full, `shown` for a
+// message) on a job, and marks it as being read. The tree is not changed until
+// the job's answer is taken in.
+static Status start_listing(Editor *ed, i32 node, Str rel, Str dir, Str shown, Err *err) {
+    Explorer *x = &ed->explorer;
+    ExplorerListing *l;
+    Status st;
+
+    if (!ed->loop) {
+        return ERR(err, CX_ERR_OVERFLOW, "%.*s has more entries than the explorer lists",
+                   (int)shown.len, (const char *)shown.ptr);
+    }
+    if (!x->listing_pool_ready) {
+        pool_init(&x->listing_pool, ed->perm, sizeof *l, _Alignof(ExplorerListing));
+        x->listing_pool_ready = true;
+    }
+    l = pool_alloc_zero(&x->listing_pool);
+    if (!l) {
+        return ERR(err, CX_ERR_OOM, "cannot list %.*s: %s", (int)shown.len,
+                   (const char *)shown.ptr, status_name(CX_ERR_OOM));
+    }
+    l->ed = ed;
+    l->generation = x->generation;
+    l->node = node;
+    l->show_hidden = x->show_hidden;
+    st = arena_init(&l->arena, (usize)x->job_bytes);
+    if (st == CX_OK) st = arena_init(&l->scratch, EXPLORER_JOB_SCRATCH_BYTES);
+    if (st == CX_OK) st = str_copy(&l->scratch, x->root, &l->root);
+    if (st == CX_OK) st = str_copy(&l->scratch, rel, &l->rel);
+    if (st == CX_OK) st = str_copy(&l->scratch, dir, &l->dir);
+    if (st != CX_OK) {
+        listing_free(x, l);
+        return ERR(err, st, "cannot list %.*s: %s", (int)shown.len, (const char *)shown.ptr,
+                   status_name(st));
+    }
+    st = job_start(ed->loop, listing_work, listing_done, l, &l->job, err);
+    if (st != CX_OK) {
+        listing_free(x, l);
+        return st;
+    }
+    x->loop = ed->loop;
+    l->next = x->listings;
+    x->listings = l;
+    x->jobs_running++;
+    x->nodes.items[node].loading = true;
+    return CX_OK;
+}
+
+// Reads directory `node` into the tree, its entries going at the end of
+// `nodes`; or, where it has more entries than fit the room the main thread
+// lists in, starts a job for it (the node is then `loading`, and `read` once
+// the job has answered). On failure the tree is as it was and `err` says why.
+static Status read_dir(Editor *ed, i32 node, Err *err) {
+    Explorer *x = &ed->explorer;
     Str rel, dir, shown;
     DirList list = {0};
     Err listing = {0};
@@ -87,43 +281,15 @@ static Status read_dir(Editor *ed, i32 node, Err *err) {
     TRY(node_path(x, ed->scratch, node, true, &dir));
     shown = editor_display_path(ed, dir);
     arena_reset(&x->listing);
-    st = file_walk_dir(&x->listing, ed->scratch, x->root, rel, x->show_hidden, &list, &listing);
-    if (st == CX_ERR_OOM) {
-        return ERR(err, CX_ERR_OVERFLOW, "%.*s has more entries than the explorer lists",
-                   (int)shown.len, (const char *)shown.ptr);
-    }
+    st = list_dir(&x->listing, ed->scratch, x->root, rel, dir, x->show_hidden, &list, &listing);
+    if (st == CX_ERR_OOM) return start_listing(ed, node, rel, dir, shown, err);
     if (st != CX_OK) {
         if (err) *err = listing;
         return st;
     }
-    for (i = 0; i < list.len; i++) {
-        DirEntry *e = &list.items[i];
-        FileStat stat;
-        Str path;
-        if (!e->is_link) continue;
-        TRY(path_join(ed->scratch, dir, e->name, &path));
-        e->is_dir = file_stat(ed->scratch, path, &stat) == CX_OK && stat.is_dir;
-    }
-    sort_array(list.items, list.len, sizeof list.items[0], by_kind_and_name, NULL);
-    st = ARRAY_RESERVE(a, &x->nodes, first + list.len);
-    for (i = 0; st == CX_OK && i < list.len; i++) {
-        ExplorerNode n = {0};
-        n.parent = node;
-        n.depth = x->nodes.items[node].depth + 1;
-        n.is_dir = list.items[i].is_dir;
-        st = str_copy(a, list.items[i].name, &n.name);
-        if (st == CX_OK) x->nodes.items[x->nodes.len++] = n;
-    }
+    st = attach_listing(x, node, &list, shown, err);
     arena_reset(&x->listing);
-    if (st != CX_OK) {
-        x->nodes.len = first;
-        return ERR(err, st, "cannot list %.*s: %s", (int)shown.len, (const char *)shown.ptr,
-                   status_name(st));
-    }
-    x->nodes.items[node].first = (i32)first;
-    x->nodes.items[node].count = (i32)list.len;
-    x->nodes.items[node].read = true;
-    return CX_OK;
+    return st;
 }
 
 // The entry of directory `dir` called `name`, or -1.
@@ -143,7 +309,7 @@ static Status open_dir(Editor *ed, i32 node, Err *err) {
         return ERR(err, CX_ERR_OVERFLOW, "directories more than %d deep are not opened",
                    EXPLORER_DEPTH_MAX);
     }
-    if (!x->nodes.items[node].read) TRY(read_dir(ed, node, err));
+    if (!x->nodes.items[node].read && !x->nodes.items[node].loading) TRY(read_dir(ed, node, err));
     x->nodes.items[node].open = true;
     return CX_OK;
 }
@@ -161,6 +327,7 @@ static Status rebuild(Editor *ed, Str root, Err *err) {
     bool same = x->root.len > 0 && str_eq(root, x->root);
     ExplorerNode top = {0};
     ARRAY_OF(Pair) pairs = {0};
+    ExplorerListing *listing;
     Pair pair = {0, 0};
     isize q;
     Status st = CX_OK;
@@ -168,17 +335,20 @@ static Status rebuild(Editor *ed, Str root, Err *err) {
     if (!x->arenas[0].base) {
         st = arena_init(&x->arenas[0], EXPLORER_TREE_BYTES);
         if (st == CX_OK) st = arena_init(&x->arenas[1], EXPLORER_TREE_BYTES);
-        if (st == CX_OK) st = arena_init(&x->listing, EXPLORER_LIST_BYTES);
+        if (st == CX_OK) st = arena_init(&x->listing, EXPLORER_SYNC_BYTES);
         if (st != CX_OK) {
             arena_destroy(&x->arenas[0]);
             arena_destroy(&x->arenas[1]);
             arena_destroy(&x->listing);
             return ERR(err, st, "cannot reserve memory for the explorer");
         }
+        x->job_bytes = EXPLORER_LIST_BYTES;
+        x->clicked = -1;
     }
     for (i = same ? chosen : 0; i > 0; i = before.items[i].parent) way[way_len++] = i;
 
     x->slot = 1 - x->slot;
+    x->generation++;
     arena_reset(&x->arenas[x->slot]);
     x->nodes = (ExplorerNodes){0};
     x->selected = 0;
@@ -190,6 +360,7 @@ static Status rebuild(Editor *ed, Str root, Err *err) {
     if (st == CX_OK) st = read_dir(ed, 0, err);
     if (st != CX_OK) {
         x->slot = slot_before;
+        x->generation--;
         x->nodes = before;
         x->root = root_before;
         x->selected = chosen;
@@ -220,6 +391,11 @@ static Status rebuild(Editor *ed, Str root, Err *err) {
     }
     if (x->selected == 0 && x->nodes.items[0].count > 0) x->selected = x->nodes.items[0].first;
     arena_reset(&x->arenas[slot_before]);
+    x->clicked = x->clicked == chosen && same ? x->selected : -1;
+    for (listing = x->listings; listing; listing = listing->next) {
+        if (listing->generation != x->generation) job_cancel(listing->job);
+    }
+    if (ed->panel.shown) sync_watches(ed);
     return st;
 }
 
@@ -291,20 +467,150 @@ static Status choose_path(Editor *ed, Str path, Err *err) {
     return CX_OK;
 }
 
+// Reads the tree again, if it is shown; says what failed itself. The work of
+// explorer_refresh, also done by the watch timer and on focus, where there is
+// no command.
+static Status refresh(Editor *ed) {
+    Err err = {0};
+    if (!ed->panel.shown) return CX_OK;
+    return said(ed, rebuild(ed, ed->explorer.root, &err), &err);
+}
+
+// --- Watching the disk ---------------------------------------------------------
+
+// The settling time after the first change in a watched directory is over:
+// reads the tree again. A failure is said by refresh itself.
+static void watch_settled(void *user) {
+    Editor *ed = user;
+    Explorer *x = &ed->explorer;
+    ArenaMark mark = arena_mark(ed->scratch);
+    Status refreshed;
+    if (x->settle) {
+        loop_timer_cancel(x->settle);
+        x->settle = NULL;
+    }
+    ed->now_ms = (i64)loop_now_ms(ed->loop);
+    refreshed = refresh(ed);
+    (void)refreshed;
+    arena_rewind(mark);
+    editor_wake(ed);
+}
+
+// A watched directory reports a change, or that its watch has failed: then
+// the watch is stopped and the tree is left to be read again on focus. Either
+// way the tree is read again EXPLORER_SETTLE_MS after the first change, or at
+// once if the timer cannot be had.
+static void watch_changed(void *user, Status st) {
+    ExplorerWatch *w = user;
+    Editor *ed = w->ed;
+    Explorer *x = &ed->explorer;
+    if (st != CX_OK) {
+        log_write(&ed->log, LOG_WARN, "watching %.*s failed: %s", (int)w->dir.len,
+                  (const char *)w->dir.ptr, status_name(st));
+        file_watch_stop(w->watch);
+        w->watch = NULL;
+    }
+    if (x->settle) return;
+    if (loop_timer_start(ed->loop, EXPLORER_SETTLE_MS, 0, watch_settled, ed, &x->settle, NULL) !=
+        CX_OK) {
+        watch_settled(ed);
+    }
+}
+
+// Brings the watches into line with the tree: one on each open directory that
+// is shown (all the way up from it to the root), and none while the panel is
+// hidden. A watch already there is kept, so that no change is missed meanwhile.
+// One that cannot be made is logged and left to the refresh on focus, as is any
+// directory past EXPLORER_WATCH_MAX. Does nothing before the editor has a loop.
+static void sync_watches(Editor *ed) {
+    Explorer *x = &ed->explorer;
+    ArenaMark mark = arena_mark(ed->scratch);
+    bool changed = false;
+    isize n, i;
+
+    if (!ed->loop) return;
+    for (i = 0; i < EXPLORER_WATCH_MAX; i++) x->watches[i].used = false;
+    for (n = 0; ed->panel.shown && n < x->nodes.len; n++) {
+        const ExplorerNode *d = &x->nodes.items[n];
+        ExplorerWatch *slot = NULL, *free_slot = NULL;
+        Str dir = {0};
+        Err err = {0};
+        i32 up;
+        if (!d->is_dir || !d->read || !d->open) continue;
+        for (up = d->parent; up >= 0 && x->nodes.items[up].open; up = x->nodes.items[up].parent) {
+        }
+        if (up >= 0 || node_path(x, ed->scratch, (i32)n, true, &dir) != CX_OK) continue;
+        for (i = 0; i < EXPLORER_WATCH_MAX; i++) {
+            ExplorerWatch *w = &x->watches[i];
+            if (w->dir.len > 0 && str_eq(w->dir, dir)) slot = w;
+            if (w->dir.len == 0 && !free_slot) free_slot = w;
+        }
+        if (slot) {
+            slot->used = true;
+            continue;
+        }
+        if (!free_slot) continue;
+        if (!x->watch_names[0].base) {
+            if (arena_init(&x->watch_names[0], MB(1)) != CX_OK) continue;
+            if (arena_init(&x->watch_names[1], MB(1)) != CX_OK) {
+                arena_destroy(&x->watch_names[0]);
+                continue;
+            }
+        }
+        if (str_copy(&x->watch_names[x->watch_names_slot], dir, &free_slot->dir) != CX_OK) continue;
+        free_slot->ed = ed;
+        free_slot->used = true;
+        changed = true;
+        x->loop = ed->loop;
+        if (file_watch_start(ed->loop, ed->scratch, dir, watch_changed, free_slot, &free_slot->watch,
+                             &err) != CX_OK) {
+            log_write(&ed->log, LOG_INFO, "%.*s: %s; reading it again on focus instead", (int)dir.len,
+                      (const char *)dir.ptr, err.msg);
+        }
+    }
+    for (i = 0; i < EXPLORER_WATCH_MAX; i++) {
+        ExplorerWatch *w = &x->watches[i];
+        if (w->dir.len == 0 || w->used) continue;
+        if (w->watch) file_watch_stop(w->watch);
+        *w = (ExplorerWatch){0};
+        changed = true;
+    }
+    if (changed && x->watch_names[0].base) {
+        Arena *to = &x->watch_names[1 - x->watch_names_slot];
+        Str moved[EXPLORER_WATCH_MAX];
+        Status st = CX_OK;
+        for (i = 0; i < EXPLORER_WATCH_MAX && st == CX_OK; i++) {
+            moved[i] = (Str){0};
+            if (x->watches[i].dir.len > 0) st = str_copy(to, x->watches[i].dir, &moved[i]);
+        }
+        if (st == CX_OK) {
+            for (i = 0; i < EXPLORER_WATCH_MAX; i++) x->watches[i].dir = moved[i];
+            arena_reset(&x->watch_names[x->watch_names_slot]);
+            x->watch_names_slot = 1 - x->watch_names_slot;
+        } else {
+            arena_reset(to);
+        }
+    }
+    arena_rewind(mark);
+}
+
 // Shows the explorer, reading its tree: from the working directory if that
 // is not its root, else again from its root.
 static Status show(Editor *ed, Err *err) {
     if (ed->cwd.len == 0) return ERR(err, CX_ERR_NOT_FOUND, "the working directory is not known");
     TRY(rebuild(ed, ed->cwd, err));
     ed->panel.shown = true;
+    sync_watches(ed);
     return CX_OK;
 }
 
-Status explorer_toggle(Editor *ed) {
+Status explorer_toggle(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     Err err = {0};
     if (ed->panel.shown) {
         ed->panel.shown = false;
         ed->panel.focused = false;
+        sync_watches(ed);
         return CX_OK;
     }
     TRY(said(ed, show(ed, &err), &err));
@@ -312,84 +618,95 @@ Status explorer_toggle(Editor *ed) {
     return CX_OK;
 }
 
-Status explorer_focus(Editor *ed) {
+Status explorer_focus(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     Err err = {0};
     if (!ed->panel.shown) TRY(said(ed, show(ed, &err), &err));
     ed->panel.focused = true;
     return CX_OK;
 }
 
-Status explorer_reveal(Editor *ed) {
+Status explorer_reveal(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     Err err = {0};
-    if (ed->doc->path.len == 0) {
+    Status st;
+    if (cc->doc->path.len == 0) {
         editor_message(ed, true, "This buffer has no file");
         return CX_ERR_NOT_FOUND;
     }
-    TRY(explorer_focus(ed));
-    return said(ed, choose_path(ed, ed->doc->path, &err), &err);
+    TRY(explorer_focus(cc));
+    st = said(ed, choose_path(ed, cc->doc->path, &err), &err);
+    sync_watches(ed);
+    return st;
 }
 
-Status explorer_leave(Editor *ed) {
-    ed->panel.focused = false;
+Status explorer_leave(const CommandContext *cc) {
+    cc->ed->panel.focused = false;
     return CX_OK;
 }
 
 // Chooses the row `by` rows below the one chosen (above for a negative
 // `by`), or the first or last there is.
-static Status move(Editor *ed, isize by) {
-    Explorer *x = &ed->explorer;
+static Status move(const CommandContext *cc, isize by) {
+    Explorer *x = &cc->ed->explorer;
     Rows rows;
     isize at;
-    TRY(list_rows(x, ed->scratch, &rows));
+    TRY(list_rows(x, cc->scratch, &rows));
     if (rows.len == 0) return CX_OK;
     at = num_clamp(num_max(chosen_row(x, &rows), 0) + by, 0, rows.len - 1);
     x->selected = rows.items[at];
     return CX_OK;
 }
 
-Status explorer_next(Editor *ed) {
-    return move(ed, 1);
+Status explorer_next(const CommandContext *cc) {
+    return move(cc, 1);
 }
 
-Status explorer_previous(Editor *ed) {
-    return move(ed, -1);
+Status explorer_previous(const CommandContext *cc) {
+    return move(cc, -1);
 }
 
-Status explorer_page_down(Editor *ed) {
-    return move(ed, num_max(ed->explorer.rows_shown, 1));
+Status explorer_page_down(const CommandContext *cc) {
+    return move(cc, num_max(cc->ed->explorer.rows_shown, 1));
 }
 
-Status explorer_page_up(Editor *ed) {
-    return move(ed, -num_max(ed->explorer.rows_shown, 1));
+Status explorer_page_up(const CommandContext *cc) {
+    return move(cc, -num_max(cc->ed->explorer.rows_shown, 1));
 }
 
-Status explorer_first(Editor *ed) {
-    return move(ed, -ed->explorer.nodes.len);
+Status explorer_first(const CommandContext *cc) {
+    return move(cc, -cc->ed->explorer.nodes.len);
 }
 
-Status explorer_last(Editor *ed) {
-    return move(ed, ed->explorer.nodes.len);
+Status explorer_last(const CommandContext *cc) {
+    return move(cc, cc->ed->explorer.nodes.len);
 }
 
-Status explorer_open(Editor *ed) {
+Status explorer_open(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     Explorer *x = &ed->explorer;
     Err err = {0};
     Str path;
+    Status st;
     if (x->selected <= 0) return CX_OK;
     if (x->nodes.items[x->selected].is_dir) {
         if (x->nodes.items[x->selected].open) {
             x->nodes.items[x->selected].open = false;
+            sync_watches(ed);
             return CX_OK;
         }
-        return said(ed, open_dir(ed, x->selected, &err), &err);
+        st = said(ed, open_dir(ed, x->selected, &err), &err);
+        sync_watches(ed);
+        return st;
     }
-    TRY(node_path(x, ed->scratch, x->selected, true, &path));
+    TRY(node_path(x, cc->scratch, x->selected, true, &path));
     TRY(editor_go_to_file(ed, path));
     ed->panel.focused = false;
     return CX_OK;
 }
 
-Status explorer_close_dir(Editor *ed) {
+Status explorer_close_dir(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     Explorer *x = &ed->explorer;
     i32 node = x->selected;
     if (node <= 0) return CX_OK;
@@ -397,6 +714,7 @@ Status explorer_close_dir(Editor *ed) {
     if (node <= 0) return CX_OK;
     x->nodes.items[node].open = false;
     x->selected = node;
+    sync_watches(ed);
     return CX_OK;
 }
 
@@ -416,32 +734,31 @@ static Status prompt_for(Editor *ed, const char *command, i32 node, bool as_dir)
     return command_open_prompt(ed, PROMPT_COMMAND, strbuf_str(&line));
 }
 
-Status explorer_new(Editor *ed) {
-    Explorer *x = &ed->explorer;
+Status explorer_new(const CommandContext *cc) {
+    Explorer *x = &cc->ed->explorer;
     i32 dir = x->selected;
     if (dir > 0 && !x->nodes.items[dir].is_dir) dir = x->nodes.items[dir].parent;
-    return prompt_for(ed, "explorer-new", dir, true);
+    return prompt_for(cc->ed, "explorer-new", dir, true);
 }
 
-Status explorer_rename(Editor *ed) {
-    if (ed->explorer.selected <= 0) return CX_OK;
-    return prompt_for(ed, "explorer-rename", ed->explorer.selected, false);
+Status explorer_rename(const CommandContext *cc) {
+    if (cc->ed->explorer.selected <= 0) return CX_OK;
+    return prompt_for(cc->ed, "explorer-rename", cc->ed->explorer.selected, false);
 }
 
-Status explorer_delete(Editor *ed) {
-    return explorer_typed_delete(ed, (Str){0});
+Status explorer_delete(const CommandContext *cc) {
+    return explorer_typed_delete(cc, (Str){0});
 }
 
-Status explorer_refresh(Editor *ed) {
-    Err err = {0};
-    if (!ed->panel.shown) return CX_OK;
-    return said(ed, rebuild(ed, ed->explorer.root, &err), &err);
+Status explorer_refresh(const CommandContext *cc) {
+    return refresh(cc->ed);
 }
 
-Status explorer_toggle_hidden(Editor *ed) {
+Status explorer_toggle_hidden(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     ed->explorer.show_hidden = !ed->explorer.show_hidden;
     editor_message(ed, false, "Hidden files %s", ed->explorer.show_hidden ? "shown" : "left out");
-    return explorer_refresh(ed);
+    return refresh(ed);
 }
 
 // --- Changes to the disk -------------------------------------------------------
@@ -483,6 +800,7 @@ static Status after_change(Editor *ed, Status st, const Err *err, Str chosen) {
         // Not listed (hidden or ignored): the row chosen stays as rebuild left it.
         Status ignored = choose_path(ed, chosen, NULL);
         (void)ignored;
+        sync_watches(ed);
     }
     return st;
 }
@@ -523,12 +841,12 @@ static Status create(Editor *ed, Str argument, bool force) {
     return after_change(ed, st, &err, path);
 }
 
-Status explorer_typed_new(Editor *ed, Str argument) {
-    return create(ed, argument, false);
+Status explorer_typed_new(const CommandContext *cc, Str argument) {
+    return create(cc->ed, argument, false);
 }
 
-Status explorer_typed_new_force(Editor *ed, Str argument) {
-    return create(ed, argument, true);
+Status explorer_typed_new_force(const CommandContext *cc, Str argument) {
+    return create(cc->ed, argument, true);
 }
 
 // Renames the entry chosen to `argument`. The buffers of the files that move
@@ -605,23 +923,26 @@ static Status rename_entry(Editor *ed, Str argument, bool force) {
     return after_change(ed, st, &err, to);
 }
 
-Status explorer_typed_rename(Editor *ed, Str argument) {
-    return rename_entry(ed, argument, false);
+Status explorer_typed_rename(const CommandContext *cc, Str argument) {
+    return rename_entry(cc->ed, argument, false);
 }
 
-Status explorer_typed_rename_force(Editor *ed, Str argument) {
-    return rename_entry(ed, argument, true);
+Status explorer_typed_rename_force(const CommandContext *cc, Str argument) {
+    return rename_entry(cc->ed, argument, true);
 }
 
-// Deletes `argument`, or the entry chosen. A directory must be empty. A link
-// is deleted, not what it leads to; one to a directory that the system will
-// not delete as a file (Windows) is deleted as a directory.
+// Deletes `argument`, or the entry chosen. A directory goes with everything in
+// it (dir_remove_all), and the dialog says how many entries that is; the
+// working directory and the root, and those above them, are refused. A link is
+// deleted, not what it leads to; one to a directory that the system will not
+// delete as a file (Windows) is deleted as a directory.
 static Status delete_entry(Editor *ed, Str argument, bool force) {
     Explorer *x = &ed->explorer;
     Err err = {0};
     StrBuf question;
-    Str path, shown, target, rel = {0};
-    bool is_dir, is_link;
+    Str path, shown, rel = {0}, within;
+    isize inside = 0;
+    bool is_dir, is_link, capped = false;
     Status st;
 
     if (argument.len > 0) {
@@ -634,50 +955,114 @@ static Status delete_entry(Editor *ed, Str argument, bool force) {
     }
     shown = editor_display_path(ed, path);
     is_dir = dir_exists(ed->scratch, path);
-    is_link = file_follow_links(ed->scratch, path, &target) == CX_OK && !str_eq(target, path);
+    is_link = file_is_link(ed->scratch, path);
     if (!is_dir && !is_link && !file_exists(ed->scratch, path)) {
         editor_message(ed, true, "%.*s does not exist", (int)shown.len, (const char *)shown.ptr);
         return CX_ERR_NOT_FOUND;
     }
-    if (is_dir && !is_link) {
-        ArenaMark mark = arena_mark(ed->scratch);
-        DirList inside;
-        bool empty;
-        st = dir_read(ed->scratch, path, &inside, &err);
-        empty = inside.len == 0;
-        arena_rewind(mark);
-        if (st != CX_OK) return said(ed, st, &err);
-        if (!empty) {
-            editor_message(ed, true, "%.*s is not empty: only empty directories are deleted",
-                           (int)shown.len, (const char *)shown.ptr);
-            return CX_ERR_UNSUPPORTED;
-        }
+    if (is_dir && !is_link && (path_relative(ed->cwd, path, &within) ||
+                               (x->root.len > 0 && path_relative(x->root, path, &within)))) {
+        editor_message(ed, true, "%.*s holds the working directory or the explorer's root",
+                       (int)shown.len, (const char *)shown.ptr);
+        return CX_ERR_UNSUPPORTED;
     }
     if (!force) {
+        if (is_dir && !is_link) {
+            st = dir_count_all(ed->scratch, path, EXPLORER_DELETE_COUNT_MAX, &inside, &capped, &err);
+            if (st != CX_OK) return said(ed, st, &err);
+        }
         if (argument.len == 0 && !path_relative(path, x->root, &rel)) rel = path;
         strbuf_init(&question, ed->scratch);
-        TRY(strbuf_appendf(&question, "Delete the %s %.*s?", is_dir && !is_link ? "directory" : "file",
+        TRY(strbuf_appendf(&question, "Delete the %s %.*s", is_dir && !is_link ? "directory" : "file",
                            (int)shown.len, (const char *)shown.ptr));
+        if (inside > 0 && capped) {
+            TRY(strbuf_appendf(&question, " and more than %d entries in it", EXPLORER_DELETE_COUNT_MAX));
+        } else if (inside > 0) {
+            TRY(strbuf_appendf(&question, " and the %d %s in it", (int)inside,
+                               inside == 1 ? "entry" : "entries"));
+        }
+        TRY(strbuf_append_byte(&question, '?'));
         return ask(ed, strbuf_str(&question), "explorer-delete!", argument.len > 0 ? argument : rel,
                    S("Delete"));
     }
-    st = is_dir && !is_link ? dir_remove(ed->scratch, path) : file_remove(ed->scratch, path);
-    if (st != CX_OK && is_dir && is_link) st = dir_remove(ed->scratch, path);
-    if (st != CX_OK) {
-        st = ERR(&err, st, "cannot delete %.*s: %s", (int)shown.len, (const char *)shown.ptr,
-                 status_name(st));
+    if (is_dir && !is_link) {
+        st = dir_remove_all(ed->scratch, path, &err);
     } else {
+        st = file_remove(ed->scratch, path);
+        if (st != CX_OK && is_dir && is_link) st = dir_remove(ed->scratch, path);
+        if (st != CX_OK) {
+            st = ERR(&err, st, "cannot delete %.*s: %s", (int)shown.len, (const char *)shown.ptr,
+                     status_name(st));
+        }
+    }
+    if (st == CX_OK) {
         editor_message(ed, false, "Deleted %.*s", (int)shown.len, (const char *)shown.ptr);
     }
     return after_change(ed, st, &err, (Str){0});
 }
 
-Status explorer_typed_delete(Editor *ed, Str argument) {
-    return delete_entry(ed, argument, false);
+Status explorer_typed_delete(const CommandContext *cc, Str argument) {
+    return delete_entry(cc->ed, argument, false);
 }
 
-Status explorer_typed_delete_force(Editor *ed, Str argument) {
-    return delete_entry(ed, argument, true);
+Status explorer_typed_delete_force(const CommandContext *cc, Str argument) {
+    return delete_entry(cc->ed, argument, true);
+}
+
+// --- Mouse and focus -----------------------------------------------------------
+
+void explorer_focus_gained(Editor *ed) {
+    ArenaMark mark = arena_mark(ed->scratch);
+    Status refreshed = refresh(ed); // says what failed itself
+    (void)refreshed;
+    arena_rewind(mark);
+}
+
+bool explorer_mouse(Editor *ed, const InputEvent *e) {
+    Explorer *x = &ed->explorer;
+    bool wheel = e->button == MOUSE_WHEEL_UP || e->button == MOUSE_WHEEL_DOWN;
+    LayoutRect panel;
+    Rows rows;
+    isize row;
+    i32 node;
+    bool again;
+    Status st;
+
+    if (!ed->panel.shown || (!wheel && (e->button != MOUSE_LEFT || e->action != MOUSE_PRESS))) {
+        return false;
+    }
+    panel_place(ed, &panel);
+    if (panel.width == 0 || e->column < panel.x || e->column >= panel.x + panel.width ||
+        e->row < panel.y || e->row >= panel.y + panel.height) {
+        return false;
+    }
+    ed->message[0] = 0;
+    st = list_rows(x, ed->scratch, &rows);
+    if (st != CX_OK) {
+        editor_message(ed, true, "explorer: %s", status_name(st));
+        return true;
+    }
+    if (wheel) {
+        isize by = e->button == MOUSE_WHEEL_UP ? -EXPLORER_WHEEL_ROWS : EXPLORER_WHEEL_ROWS;
+        x->scroll = (i32)num_clamp(x->scroll + by, 0, num_max(rows.len - x->rows_shown, 0));
+        x->wheeled = true;
+        return true;
+    }
+    ed->panel.focused = true;
+    row = x->scroll + (e->row - panel.y - 1);
+    if (e->row == panel.y || row >= rows.len) return true;
+    node = rows.items[row];
+    again = node == x->selected && node == x->clicked;
+    x->selected = node;
+    x->clicked = node;
+    if (again) {
+        CommandContext cc = command_context(ed);
+        st = explorer_open(&cc);
+    } else {
+        st = CX_OK;
+    }
+    if (st != CX_OK && ed->message[0] == 0) editor_message(ed, true, "explorer: %s", status_name(st));
+    return true;
 }
 
 // --- Drawing -------------------------------------------------------------------
@@ -704,8 +1089,12 @@ Status explorer_render(Editor *ed, Grid *g, LayerFrame *f) {
     x->rows_shown = height;
     TRY(list_rows(x, ed->scratch, &rows));
     at = chosen_row(x, &rows);
-    if (at >= 0 && at < x->scroll) x->scroll = (i32)at;
-    if (at >= 0 && at >= x->scroll + height) x->scroll = (i32)(at - height + 1);
+    if (x->selected != x->followed) x->wheeled = false;
+    if (at >= 0 && !x->wheeled) {
+        if (at < x->scroll) x->scroll = (i32)at;
+        if (at >= x->scroll + height) x->scroll = (i32)(at - height + 1);
+    }
+    x->followed = x->selected;
     x->scroll = (i32)num_clamp(x->scroll, 0, num_max(rows.len - height, 0));
     for (i = 0; i < height && x->scroll + i < rows.len; i++) {
         i32 node = rows.items[x->scroll + i], y = in.y + 1 + (i32)i;
@@ -715,6 +1104,7 @@ Status explorer_render(Editor *ed, Grid *g, LayerFrame *f) {
                       : focused           ? ed->theme.picker_selected
                                           : ed->theme.selection;
         Str marker = !n->is_dir             ? S(" ")
+                     : n->loading           ? S("~")
                      : g->ambiguous_wide    ? (n->open ? S("-") : S("+"))
                      : n->open              ? S("\xE2\x96\xBE")
                                             : S("\xE2\x96\xB8");

@@ -26,6 +26,7 @@
 #include "editor/file_load.h"
 #include "editor/inlay_hints.h"
 #include "editor/semantic_tokens.h"
+#include "editor/undo_log.h"
 #include "editor/vcs_diff.h"
 #include "mem/arena.h"
 #include "platform/file.h"
@@ -113,6 +114,11 @@ typedef struct Document {
     // step (document_commit). A revision index taken before a drop means
     // nothing after it, so whoever keeps one keeps this count beside it.
     isize history_drops;
+    // The history kept in a file (editor/undo_log), once
+    // document_open_undo_log has given it one. A full history spills its
+    // oldest revisions there rather than dropping them, while the log holds
+    // them, and moving back to them reads them from there.
+    UndoLog undo_log;
     // The text is only to be read (a log): document_apply refuses changes
     // to it with CX_ERR_READ_ONLY. Set by whoever makes the document.
     bool read_only;
@@ -299,6 +305,16 @@ MUST_CHECK Status document_load_piece(Document *d, Rope *piece, bool again);
 MUST_CHECK Status document_load_end(Document *d, bool whole, Encoding encoding, bool bom,
                                     const FileStat *disk, i64 now_ms);
 
+// Gives a document whose file was just read, and whose history is still as
+// reading left it, its undo log in `dir` (undo_log_open): the history of an
+// earlier session comes back if the log may be trusted, with the file's
+// text as its current and saved revision; a log that may not is put aside,
+// and `*out_aside` set. Does nothing to a document with no file on disk, a
+// partial or read-only one, or one changed since it was read. On failure,
+// with `err` filled, the document has no log and is otherwise as it was.
+MUST_CHECK Status document_open_undo_log(Document *d, Arena *scratch, Str dir, i64 now_ms,
+                                         bool *out_aside, Err *err);
+
 // Reads the document's file again and makes its text the document's, as one
 // undo step (edits not yet recorded become a step of their own first, so
 // even unsaved changes can be got back by undoing). The document then
@@ -418,8 +434,10 @@ void document_park_spans(Document *d, DocumentSpans *s);
 void document_forget_spans(Document *d, DocumentSpans *s);
 
 // Ends the current undo step. Does nothing if there are no edits to record.
-// When the history is full, the steps before this one are dropped to make
-// room (counted in `history_drops`); running out of room is not a failure.
+// When the history is full, its oldest revisions that the undo log holds are
+// spilled to make room (history_spill); if that is not enough, the steps
+// before this one are dropped (counted in `history_drops`). Running out of
+// room is not a failure.
 MUST_CHECK Status document_commit(Document *d, i64 now_ms);
 
 // The ways of choosing a revision to move to: one step back or forward along the current

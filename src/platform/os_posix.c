@@ -240,6 +240,7 @@ Status std_dir_get(Arena *a, StdDir which, Str *out) {
         [STD_DIR_DATA] = {S_INIT("XDG_DATA_HOME"), S_INIT(".local/share")},
         [STD_DIR_CACHE] = {S_INIT("XDG_CACHE_HOME"), S_INIT(".cache")},
         [STD_DIR_LOG] = {S_INIT("XDG_STATE_HOME"), S_INIT(".local/state")},
+        [STD_DIR_STATE] = {S_INIT("XDG_STATE_HOME"), S_INIT(".local/state")},
     };
     Str base;
     *out = (Str){0};

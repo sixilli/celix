@@ -59,6 +59,7 @@ typedef struct App {
     LoopTimer *escape_timer;
     LoopTimer *disk_timer; // looks at unwatched files while the terminal does not report focus
     LoopTimer *deferred_timer; // the work put off until start-up is over
+    LoopTimer *undo_timer;     // writes what the undo logs lack (editor/undo_log)
     u64 last_input_ms;
     // Ending well, from the first frame on: a request to end from outside,
     // a failed assertion (the recovery files, beside each file or in
@@ -501,6 +502,12 @@ static void on_disk_timer(void *user) {
     if (disk_watch_poll(&app->editor)) after_input(app, true);
 }
 
+static void on_undo_timer(void *user) {
+    App *app = user;
+    app->editor.now_ms = (i64)loop_now_ms(app->loop);
+    if (undo_log_flush_all(&app->editor)) after_input(app, true);
+}
+
 // What start-up put off, so that the first frames did not wait for it: the
 // probe of external tools, which global search would otherwise make on its
 // first use. Nothing is lost if it fails; the search probes again.
@@ -683,6 +690,9 @@ static Status start_editor(App *app, Err *err) {
     if (recent_files_keep(&app->editor) != CX_OK) {
         log_write(&app->editor.log, LOG_WARN, "the recent files are not kept: no data directory");
     }
+    if (undo_log_keep(&app->editor) != CX_OK) {
+        log_write(&app->editor.log, LOG_WARN, "undo history is not kept: no state directory");
+    }
     prof_mark("editor ready");
     TRY(editor_load_config(&app->editor, app->opt.config, err));
     prof_mark("configuration loaded");
@@ -732,6 +742,8 @@ static Status run_editor(App *app, Err *err) {
                          &app->disk_timer, err));
     TRY(loop_timer_start(app->loop, DEFERRED_WORK_MS, 0, on_deferred_work, app,
                          &app->deferred_timer, err));
+    TRY(loop_timer_start(app->loop, UNDO_LOG_FLUSH_MS, UNDO_LOG_FLUSH_MS, on_undo_timer, app,
+                         &app->undo_timer, err));
     // With the frames up and input being read, ask what the terminal can
     // do. Its answers come in as input, whenever they come.
     st = screen_query(&app->screen);

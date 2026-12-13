@@ -337,7 +337,9 @@ set(CELIX_CORE_SOURCES
   src/core/glob.c
   src/core/grapheme.c
   src/core/grid.c
+  src/core/hash.c
   src/core/history.c
+  src/core/history_log.c
   src/core/ignore.c
   src/core/input.c
   src/core/key.c
@@ -408,6 +410,7 @@ set(CELIX_CORE_SOURCES
   src/editor/mark_picker.c
   src/editor/marks.c
   src/editor/recent_files.c
+  src/editor/undo_log.c
   src/editor/palette.c
   src/editor/keymap.c
   src/editor/key_reference.c
@@ -533,7 +536,9 @@ add_executable(celix_tests
   tests/core/test_glob.c
   tests/core/test_grapheme.c
   tests/core/test_grid.c
+  tests/core/test_hash.c
   tests/core/test_history.c
+  tests/core/test_history_log.c
   tests/core/test_ignore.c
   tests/core/test_input.c
   tests/core/test_key.c
@@ -603,6 +608,7 @@ add_executable(celix_tests
   tests/editor/test_jumps.c
   tests/editor/test_marks.c
   tests/editor/test_recent_files.c
+  tests/editor/test_undo_log.c
   tests/editor/test_picker_commands.c
   tests/editor/test_keymap.c
   tests/editor/test_key_reference.c
@@ -645,7 +651,7 @@ target_include_directories(celix_tests PRIVATE tests tests/editor .)
 
 # The fuzz targets (see fuzz/fuzz.h). Here each is an object library whose
 # entry point is renamed, so that one test can call them all.
-set(CELIX_FUZZ_TARGETS key input config lsp_frame lsp_action utf8 snippet encoding)
+set(CELIX_FUZZ_TARGETS key input config lsp_frame lsp_action utf8 snippet encoding history_log)
 foreach(name IN LISTS CELIX_FUZZ_TARGETS)
   add_library(fuzz_obj_${name} OBJECT fuzz/${name}.c)
   target_include_directories(fuzz_obj_${name} PRIVATE . src)

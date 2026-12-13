@@ -284,10 +284,10 @@ bool shell_running(const Editor *ed) {
     return ed->shell.run_count > 0;
 }
 
-Status shell_cancel(Editor *ed) {
-    if (!shell_running(ed)) return CX_OK;
-    stop_all(&ed->shell);
-    editor_message(ed, false, "Shell command cancelled");
+Status shell_cancel(const CommandContext *cc) {
+    if (!shell_running(cc->ed)) return CX_OK;
+    stop_all(&cc->ed->shell);
+    editor_message(cc->ed, false, "Shell command cancelled");
     return CX_OK;
 }
 

@@ -28,6 +28,7 @@
 #include "mem/arena.h"
 
 typedef struct Editor Editor;
+typedef struct CommandContext CommandContext;
 
 // The most rows shown at once, and the widest a row is drawn.
 #define MENU_ROWS_MAX 10
@@ -114,9 +115,9 @@ const MenuItem *menu_selected_item(const Menu *m);
 MUST_CHECK Status menu_render(Editor *ed, Grid *g, LayerFrame *f);
 
 // Commands.
-MUST_CHECK Status menu_next(Editor *ed);
-MUST_CHECK Status menu_previous(Editor *ed);
-MUST_CHECK Status menu_accept(Editor *ed);
-MUST_CHECK Status menu_close(Editor *ed);
+MUST_CHECK Status menu_next(const CommandContext *cc);
+MUST_CHECK Status menu_previous(const CommandContext *cc);
+MUST_CHECK Status menu_accept(const CommandContext *cc);
+MUST_CHECK Status menu_close(const CommandContext *cc);
 
 #endif

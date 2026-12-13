@@ -7,6 +7,7 @@
 #include "core/path.h"
 #include "core/str.h"
 #include "core/strbuf.h"
+#include "editor/command.h"
 #include "editor/cursor.h"
 #include "editor/editor.h"
 #include "editor/vcs_diff.h"
@@ -241,7 +242,8 @@ void vcs_destroy(Editor *ed) {
     arena_destroy(&ed->vcs.arena);
 }
 
-Status vcs_open_changed_files(Editor *ed) {
+Status vcs_open_changed_files(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     Vcs *v = &ed->vcs;
     static const Str ARGS[] = {S_INIT("status"), S_INIT("--porcelain=v1"), S_INIT("-z"),
                                S_INIT("--untracked-files=all")};
@@ -304,8 +306,9 @@ static void on_blame(void *user, Status st, Str out, Str error) {
     editor_wake(ed);
 }
 
-Status vcs_blame_line(Editor *ed) {
-    Document *d = ed->doc;
+Status vcs_blame_line(const CommandContext *cc) {
+    Editor *ed = cc->ed;
+    Document *d = cc->doc;
     const DiffHunk *hunks;
     Str full, args[7] = {S_INIT("blame"), S_INIT("--porcelain"), S_INIT("-L"), {0}, S_INIT("HEAD"),
                          S_INIT("--"), {0}};

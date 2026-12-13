@@ -5,16 +5,16 @@
 
 #include "base/base.h"
 
-typedef struct Editor Editor;
+typedef struct CommandContext CommandContext;
 
 // Wait for a key naming a mark, then set it to the primary selection (and
 // say so), or go to it. Going records where the editor was as a jump. A key
 // that is not a mark name, or a mark not set, is said in the message line.
-MUST_CHECK Status mark_picker_set(Editor *ed);
-MUST_CHECK Status mark_picker_go(Editor *ed);
+MUST_CHECK Status mark_picker_set(const CommandContext *cc);
+MUST_CHECK Status mark_picker_go(const CommandContext *cc);
 
 // Opens the picker on the marks that are set, each shown as "name file:line
 // text of the line", in the order of their names. Choosing one goes to it.
-MUST_CHECK Status mark_picker_open(Editor *ed);
+MUST_CHECK Status mark_picker_open(const CommandContext *cc);
 
 #endif

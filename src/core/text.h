@@ -87,6 +87,9 @@ bool text_is_binary(Rope r);
 // own: a rope of valid text never has a leaf that starts inside a code point.
 bool text_is_utf8(Rope r);
 
+// The hash of the whole text's bytes (core/hash), whatever its leaves.
+u64 text_hash(Rope r);
+
 // --- Line endings ---------------------------------------------------------------
 
 // How a text ends its lines. A lone carriage return in a text is not a line

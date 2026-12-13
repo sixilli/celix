@@ -103,6 +103,11 @@ Status file_write(File *f, Str bytes) {
     return CX_OK;
 }
 
+Status file_seek(File *f, i64 offset) {
+    ASSERT(f->open && offset >= 0);
+    return lseek((int)f->handle, (off_t)offset, SEEK_SET) >= 0 ? CX_OK : errno_status(errno);
+}
+
 Status file_flush(File *f) {
     ASSERT(f->open);
     return fsync((int)f->handle) == 0 ? CX_OK : errno_status(errno);
@@ -249,6 +254,16 @@ bool dir_exists(Arena *scratch, Str path) {
 
 bool file_exists(Arena *scratch, Str path) {
     return exists_as(scratch, path, false);
+}
+
+bool file_is_link(Arena *scratch, Str path) {
+    ArenaMark mark = arena_mark(scratch);
+    char *cpath;
+    struct stat sb;
+    bool link = str_to_cstr(scratch, path, &cpath) == CX_OK && lstat(cpath, &sb) == 0 &&
+                S_ISLNK(sb.st_mode);
+    arena_rewind(mark);
+    return link;
 }
 
 Status file_id(Arena *scratch, Str path, FileId *out) {

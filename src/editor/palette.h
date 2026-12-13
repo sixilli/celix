@@ -5,7 +5,7 @@
 
 #include "base/base.h"
 
-typedef struct Editor Editor;
+typedef struct CommandContext CommandContext;
 
 // Opens the picker on the commands worth choosing from a list, each shown
 // as what it does and then the keys the current mode's keymap binds to it,
@@ -17,6 +17,6 @@ typedef struct Editor Editor;
 // exception is the explorer's keymap: while its panel is shown its commands
 // act on the tree whether or not it has the focus, so they are listed, with
 // the explorer's keys.
-MUST_CHECK Status palette_open(Editor *ed);
+MUST_CHECK Status palette_open(const CommandContext *cc);
 
 #endif

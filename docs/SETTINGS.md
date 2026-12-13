@@ -14,6 +14,7 @@ Each is set under `[editor]` in the configuration file, or for the session with 
 | `mouse` | `true` or `false` | `true` | Let the mouse place the cursor, select and scroll. |
 | `scrolloff` | 0 to 1000 | `5` | Lines to keep in view above and below the cursor. |
 | `history-size` | 1 to 65536 | `1024` | Most memory one buffer's undo history may take, in megabytes; for buffers opened afterwards. |
+| `undo-file` | `true` or `false` | `true` | Keep each file's undo history on disk, for later sessions; for files opened afterwards. |
 | `language-server-timeout` | 1 to 3600 | `20` | Wait for a language server's answer before giving up, in seconds. |
 | `line-number` | `"absolute"`, `"relative"`, `"both"` | `absolute` | What the line number column counts from: the top of the file, the cursor, or both. |
 | `bufferline` | `"multiple"`, `"always"`, `"never"` | `multiple` | When to show the line of open buffers at the top. |

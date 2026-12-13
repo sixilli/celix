@@ -14,7 +14,8 @@ static Status select_picked_register(Editor *ed, const PickerItem *item) {
     return CX_OK;
 }
 
-Status register_picker_open(Editor *ed) {
+Status register_picker_open(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     InfoRow rows[REGISTERS_MAX];
     isize count, i;
 
@@ -34,7 +35,8 @@ static Status paste_picked_yank(Editor *ed, const PickerItem *item) {
     return command_paste_history(ed, (isize)item->data);
 }
 
-Status yank_picker_open(Editor *ed) {
+Status yank_picker_open(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     const Str *values;
     isize count, i;
 

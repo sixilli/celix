@@ -112,8 +112,11 @@ graphemes). This is the heart of the editor and everything else depends on it.
 - [x] A memory limit on the history (1 GB a document); the oldest revisions
       are dropped past it
 - [x] Configurable memory limit
-- [ ] Spill old revisions to an append-only log on disk; the same log gives
-      persistent undo and crash recovery *(later)*
+- [x] Spill old revisions to an append-only log on disk; the same log gives
+      persistent undo (`undo-file`, done 2026-12-12)
+- [ ] Crash recovery from the undo log: a prompt to replay what was
+      flushed after the last save, `fsync`, a lock against two sessions
+      on one file *(later)*
 
 **Motions and text objects** (pure functions: text and range in, range out)
 - [x] Character, line (with a sticky goal column), word and WORD motions
@@ -153,7 +156,7 @@ Package: `editor/`. Needs: Text core. Turns key presses into transactions.
 
 **Commands**
 - [x] Command registry: name, function, doc string, one table
-- [ ] Command context (editor, view, document, count, register, scratch)
+- [x] Command context (editor, view, document, count, register, scratch)
 - [x] Command line and typed commands: `:write [file]`, `:quit`, `:quit!`,
       `:write-quit`, with their short forms
 - [x] Typed commands: `:<number>`, `:goto`, `:buffer-close-others`,
@@ -370,7 +373,9 @@ about the editor: it turns bytes into input events and a cell grid into bytes.
 - [ ] Emulator check: feed emitted bytes to a terminal emulator library
       (candidate: libghostty-vt, test-only) and compare its screen with the
       intended cell grid
-- [ ] Tests against real pseudo-terminals, including ConPTY *(later)*
+- [x] Tests against real pseudo-terminals, including ConPTY (exact bytes
+      and terminal modes on POSIX; under ConPTY what appears, the exit
+      status and the files left)
 
 **Output**
 - [x] Cell grid: grapheme, foreground, background, attributes
@@ -556,7 +561,7 @@ Package: `syntax/` (vendors tree-sitter). Needs: Text core, Jobs.
         query kept somewhere other than the grammar's repository
   - [x] a grammar built somewhere else: `path = "/my/grammar"` with no
         `source`, for one being written
-  - [ ] say so when a user's query file hides the one celix comes with
+  - [x] say so when a user's query file hides the one celix comes with
         and the grammar has moved on since
 - [x] Highlight colours from the configuration file's `[theme]`
 - [x] Highlights of the visible lines kept between frames when neither the
@@ -626,8 +631,7 @@ Documents, UI components (popup, menu, picker).
 - [x] Inlay hints
 - [x] Snippets: parsed, put in with the cursor at the first tab stop
 - [x] Snippets: moving between tab stops
-- [ ] Code lens, call hierarchy, semantic tokens *(later)*
-      (semantic tokens and call hierarchy done 2026-12-12; code lens not)
+- [x] Code lens, call hierarchy, semantic tokens
 
 **Debugging**
 - [ ] Debug adapter protocol client *(later)*

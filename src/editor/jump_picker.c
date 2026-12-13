@@ -2,6 +2,7 @@
 
 #include "core/strbuf.h"
 #include "core/text.h"
+#include "editor/command.h"
 #include "editor/cursor.h"
 #include "editor/editor.h"
 
@@ -39,8 +40,9 @@ static Status place_of_jump(Editor *ed, const PickerItem *item, PickerPlace *out
     return CX_OK;
 }
 
-Status jump_picker_open(Editor *ed) {
-    const Jumps *jumps = &ed->window->jumps;
+Status jump_picker_open(const CommandContext *cc) {
+    Editor *ed = cc->ed;
+    const Jumps *jumps = &cc->window->jumps;
     isize i, k;
 
     TRY(picker_begin(&ed->picker, "Jumps", go_to_jump));

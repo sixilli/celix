@@ -8,16 +8,16 @@
 // How much of a line is shown.
 #define MARK_TEXT_MAX 200
 
-static Status set_mark_key(Editor *ed, Key key) {
+static Status set_mark_key(const CommandContext *cc, Key key) {
     u32 name = command_key_char(key);
-    Selection *sel = &ed->doc->selection;
+    const Selection *sel = &cc->doc->selection;
     if (name == 0) return CX_OK; // cancelled
     if (!marks_name_ok(name)) {
-        editor_message(ed, true, "A mark is named by one printable ASCII character");
+        editor_message(cc->ed, true, "A mark is named by one printable ASCII character");
         return CX_OK;
     }
-    marks_set(&ed->marks, name, ed->doc, ed->buffer->id, sel->items[sel->primary]);
-    editor_message(ed, false, "Mark %c set", (int)name);
+    marks_set(&cc->ed->marks, name, cc->doc, cc->buffer->id, sel->items[sel->primary]);
+    editor_message(cc->ed, false, "Mark %c set", (int)name);
     return CX_OK;
 }
 
@@ -38,27 +38,28 @@ static Status go_to_mark(Editor *ed, u32 name) {
     return editor_select(ed, &where, 1, 0);
 }
 
-static Status go_to_mark_key(Editor *ed, Key key) {
+static Status go_to_mark_key(const CommandContext *cc, Key key) {
     u32 name = command_key_char(key);
     if (name == 0) return CX_OK; // cancelled
-    return go_to_mark(ed, name);
+    return go_to_mark(cc->ed, name);
 }
 
 static Status go_to_picked_mark(Editor *ed, const PickerItem *item) {
     return go_to_mark(ed, (u32)item->data);
 }
 
-Status mark_picker_set(Editor *ed) {
-    ed->next_key = set_mark_key;
+Status mark_picker_set(const CommandContext *cc) {
+    cc->ed->next_key = set_mark_key;
     return CX_OK;
 }
 
-Status mark_picker_go(Editor *ed) {
-    ed->next_key = go_to_mark_key;
+Status mark_picker_go(const CommandContext *cc) {
+    cc->ed->next_key = go_to_mark_key;
     return CX_OK;
 }
 
-Status mark_picker_open(Editor *ed) {
+Status mark_picker_open(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     u32 name;
     isize k;
 

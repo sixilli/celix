@@ -20,6 +20,7 @@
 #include "platform/job.h"
 
 typedef struct Editor Editor;
+typedef struct CommandContext CommandContext;
 
 // In the background there is no limit on the files, only on memory: a
 // walk keeps what it needs in an arena that reserves FILE_PICKER_WALK_BYTES,
@@ -74,7 +75,7 @@ MUST_CHECK Status file_picker_open(Editor *ed, Str from, bool from_workspace_roo
 // With the file picker open: flips whether hidden files are listed and
 // lists again from the same root, keeping what was typed. With another
 // picker open it says so and does nothing.
-MUST_CHECK Status file_picker_toggle_hidden(Editor *ed);
+MUST_CHECK Status file_picker_toggle_hidden(const CommandContext *cc);
 
 // Loses interest in a walk still going on, if there is one.
 void file_picker_stop(Editor *ed);

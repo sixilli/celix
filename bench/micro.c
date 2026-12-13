@@ -16,6 +16,7 @@
 #include "core/fuzzy.h"
 #include "core/grapheme.h"
 #include "core/hashmap.h"
+#include "core/history_log.h"
 #include "core/jump_label.h"
 #include "core/key.h"
 #include "core/layout.h"
@@ -1923,6 +1924,69 @@ static double bench_line_edit(BenchCtx *ctx) {
     return (double)(end - start) / (double)N;
 }
 
+// Hashing 16 MiB of text in the rope, as a save does for the undo log: per
+// byte.
+static double bench_text_hash(BenchCtx *ctx) {
+    enum { N = 16 * 1024 * 1024 };
+    Rope text = rope_empty(&ctx->ropes);
+    u8 *bytes;
+    u64 start, end;
+    isize i;
+    arena_reset(&ctx->scratch);
+    bytes = arena_push(&ctx->scratch, N, 1);
+    if (!bytes) return -1.0;
+    for (i = 0; i < N; i++) bytes[i] = (u8)('a' + i % 23);
+    if (rope_from_str(&ctx->ropes, (Str){bytes, N}, &text) != CX_OK) return -1.0;
+    start = clock_now_ns();
+    g_sink = (usize)text_hash(text);
+    end = clock_now_ns();
+    rope_release(&text);
+    return (double)(end - start) / (double)N;
+}
+
+// Encoding and decoding an undo log record of a revision with 1000 edits
+// (a change at 1000 cursors, its inverse and both selections): per record.
+static double bench_history_log_record(BenchCtx *ctx) {
+    enum { CURSORS = 1000, N = 200 };
+    HistoryLogRecord rec = {.kind = HISTORY_LOG_REVISION, .index = 1, .parent = 0};
+    HistoryLogRecord back;
+    TextEdit *edits;
+    Range *ranges;
+    StrBuf out;
+    ArenaMark mark;
+    u64 start, end;
+    isize i, len = 0;
+    arena_reset(&ctx->scratch);
+    edits = ARENA_ARRAY(&ctx->scratch, TextEdit, CURSORS);
+    ranges = ARENA_ARRAY(&ctx->scratch, Range, CURSORS);
+    if (!edits || !ranges) return -1.0;
+    for (i = 0; i < CURSORS; i++) {
+        edits[i] = (TextEdit){i * 40, i * 40 + 2, S("abc")};
+        ranges[i] = range_new(i * 40, i * 40 + 2);
+    }
+    // An inverse of the right lengths is all the decoder checks of it.
+    if (changeset_from_edits(&ctx->scratch, CURSORS * 40, edits, CURSORS, &rec.forward) != CX_OK ||
+        changeset_retain(&ctx->scratch, &rec.inverse, CURSORS * 40) != CX_OK ||
+        changeset_delete(&ctx->scratch, &rec.inverse, CURSORS) != CX_OK ||
+        selection_from_ranges(&ctx->scratch, ranges, CURSORS, 0, &rec.before) != CX_OK) {
+        return -1.0;
+    }
+    rec.after = rec.before;
+    mark = arena_mark(&ctx->scratch);
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        strbuf_init(&out, &ctx->scratch);
+        if (history_log_encode(&out, &rec) != CX_OK ||
+            history_log_decode(&ctx->scratch, strbuf_str(&out), &back, &len) != CX_OK) {
+            return -1.0;
+        }
+        g_sink += (usize)len;
+        arena_rewind(mark);
+    }
+    end = clock_now_ns();
+    return (double)(end - start) / (double)N;
+}
+
 // Adding a line to a full history, which drops the oldest, and reading one back.
 static double bench_line_history(BenchCtx *ctx) {
     enum { N = 100000 };
@@ -3405,6 +3469,8 @@ static const struct {
     {"comment toggle, 50 lines, both", bench_comment_toggle},
     {"line edit insert/move/delete", bench_line_edit},
     {"line history add + get", bench_line_history},
+    {"text hash 16MiB (per byte)", bench_text_hash},
+    {"history log encode+decode, 1000-cursor revision", bench_history_log_record},
     {"reflow to 72 columns (per byte)", bench_reflow},
     {"markdown_to_text, hover answer (per byte)", bench_markdown},
     {"snippet_parse, completion snippet (per byte)", bench_snippet},

@@ -148,6 +148,16 @@ Status file_write(File *f, Str bytes) {
     return CX_OK;
 }
 
+Status file_seek(File *f, i64 offset) {
+    LARGE_INTEGER to;
+    ASSERT(f->open && offset >= 0);
+    to.QuadPart = offset;
+    if (!SetFilePointerEx((HANDLE)(intptr_t)f->handle, to, NULL, FILE_BEGIN)) {
+        return win32_status(GetLastError());
+    }
+    return CX_OK;
+}
+
 Status file_flush(File *f) {
     ASSERT(f->open);
     return FlushFileBuffers((HANDLE)(intptr_t)f->handle) ? CX_OK : win32_status(GetLastError());
@@ -326,6 +336,18 @@ bool dir_exists(Arena *scratch, Str path) {
 
 bool file_exists(Arena *scratch, Str path) {
     return exists_as(scratch, path, false);
+}
+
+bool file_is_link(Arena *scratch, Str path) {
+    ArenaMark mark = arena_mark(scratch);
+    wchar_t *wide;
+    bool link = false;
+    if (win32_wide_path(scratch, path, &wide) == CX_OK) {
+        DWORD attr = GetFileAttributesW(wide);
+        link = attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    }
+    arena_rewind(mark);
+    return link;
 }
 
 Status file_id(Arena *scratch, Str path, FileId *out) {

@@ -1,7 +1,10 @@
 // The file explorer: the working directory as a tree in the side panel.
 #include "editor/explorer.h"
 
+#include "core/input.h"
 #include "core/path.h"
+#include "platform/file_watch.h"
+#include "platform/job.h"
 #include "platform/os.h"
 
 #include "editor_fixture.h"
@@ -201,8 +204,10 @@ static void test_explorer_rename(void) {
     end_in_tree(&f, home);
 }
 
-// Deleting asks first; a buffer of the file stays open; a directory that is
-// not empty is refused without asking.
+// Deleting asks first; a buffer of the file stays open. A directory goes with
+// everything in it, after a question that says how many entries that is, and a
+// buffer of a file in it stays open with its text; the working directory is
+// refused.
 static void test_explorer_delete(void) {
     Fixture f;
     Str home;
@@ -210,6 +215,7 @@ static void test_explorer_delete(void) {
     isize buffers;
     if (!start_in_tree(&f, &home)) return;
     CHECK(editor_open(&f.ed, S("a.txt"), &err) == CX_OK);
+    CHECK(editor_open(&f.ed, S("src/main.c"), &err) == CX_OK);
     buffers = f.ed.buffer_count;
     press(&f, "space e e j j d");
     CHECK(asking(&f, "Delete the file"));
@@ -217,36 +223,208 @@ static void test_explorer_delete(void) {
     CHECK(!file_exists(&f.check, S("a.txt")) && f.ed.buffer_count == buffers &&
           message_text(&f, "Deleted") && chosen_is(&f, "empty"));
     press(&f, "g g j d");
-    CHECK(chosen_is(&f, "src") && message_text(&f, "not empty") && !f.ed.dialog.box.shown);
-    press(&f, "k d");
-    CHECK(asking(&f, "Delete the directory"));
+    CHECK(chosen_is(&f, "src") && asking(&f, "Delete the directory") &&
+          asking(&f, "and the 3 entries in it"));
+    press(&f, "esc");
+    CHECK(dir_exists(&f.check, S("src/deep")) && !f.ed.dialog.box.shown);
+    press(&f, "d y");
+    CHECK(!dir_exists(&f.check, S("src")) && f.ed.buffer_count == buffers &&
+          message_text(&f, "Deleted") && chosen_is(&f, "empty"));
+    CHECK(text_is(&f, "int main;\n"));
+    press(&f, "d");
+    CHECK(asking(&f, "Delete the directory empty?"));
     press(&f, "y");
-    CHECK(!dir_exists(&f.check, S("empty")) && chosen_is(&f, "src"));
+    CHECK(!dir_exists(&f.check, S("empty")));
+    command(&f, "explorer-delete! .");
+    CHECK(message_text(&f, "working directory") && dir_exists(&f.check, S(".")));
     end_in_tree(&f, home);
 }
 
-// A directory with more entries than the listing has room for is not
-// listed, and says so.
-static void test_explorer_huge(void) {
-    Fixture f;
-    Str home;
+// The longest a test waits for the editor to ask for a frame.
+#define WAKE_WAIT_MS 5000
+// How long a test waits to be sure that nothing more happens.
+#define QUIET_WAIT_MS 300
+
+static void stop_on_wake(void *user) {
+    Fixture *f = user;
+    f->wakes++;
+    loop_stop(f->loop);
+}
+
+// Runs the loop until the editor asks for a frame or `ms` have passed.
+// Whether it asked.
+static bool run_until_wake(Fixture *f, u64 ms) {
+    TestTimeout timeout;
+    int before = f->wakes;
+    if (!test_timeout_start(&timeout, f->loop, ms)) return false;
+    while (f->wakes == before && !timeout.expired) CHECK(loop_run(f->loop) == CX_OK);
+    test_timeout_cancel(&timeout);
+    return f->wakes > before;
+}
+
+// Runs the loop until no directory is being listed on a job. A change the
+// watches hear may read the tree again meanwhile and start the job over.
+static bool wait_for_listings(Fixture *f) {
+    int i;
+    for (i = 0; i < 20 && f->ed.explorer.jobs_running > 0; i++) {
+        bool woke = run_until_wake(f, WAKE_WAIT_MS);
+        (void)woke;
+    }
+    return f->ed.explorer.jobs_running == 0;
+}
+
+// Makes `many/`, below the root, hold 2100 files, and shrinks the room a
+// listing has on the main thread so that they do not fit.
+static void make_many(Fixture *f) {
     char name[64];
     int i;
-    if (!start_in_tree(&f, &home)) return;
-    press(&f, "space e e");
-    arena_destroy(&f.ed.explorer.listing);
-    CHECK(arena_init(&f.ed.explorer.listing, KB(64)) == CX_OK);
-    CHECK(dir_create(&f.check, S("many")) == CX_OK);
+    arena_destroy(&f->ed.explorer.listing);
+    CHECK(arena_init(&f->ed.explorer.listing, KB(64)) == CX_OK);
+    CHECK(dir_create(&f->check, S("many")) == CX_OK);
     for (i = 0; i < 2100; i++) {
         snprintf(name, sizeof name, "many/f%04d", i);
-        CHECK(test_write_file(&f.check, str_from_cstr(name), S("")));
+        CHECK(test_write_file(&f->check, str_from_cstr(name), S("")));
     }
+}
+
+// A directory with more entries than a listing on the main thread has room for
+// is listed on a job: marked as being read until the entries arrive, and not
+// listed again if the tree is read again meanwhile. One with more than the job's
+// room is not listed, and says so. The editor ends with a job still going.
+static void test_explorer_huge(void) {
+    static Fixture f;
+    Str home;
+    isize nodes;
+    if (!start_in_tree(&f, &home) || !fixture_attach_loop(&f, stop_on_wake, &f)) return;
+    press(&f, "space e e");
+    make_many(&f);
     press(&f, "R j");
     CHECK(chosen_is(&f, "many"));
     press(&f, "l");
+    CHECK(f.ed.explorer.jobs_running == 1 && f.ed.explorer.nodes.items[f.ed.explorer.selected].loading &&
+          !f.ed.explorer.nodes.items[f.ed.explorer.selected].read && !f.ed.message[0]);
+    CHECK(wait_for_listings(&f));
+    CHECK(f.ed.explorer.nodes.items[f.ed.explorer.selected].read &&
+          f.ed.explorer.nodes.items[f.ed.explorer.selected].count == 2100 && screen_has(&f, "f0000"));
+
+    nodes = f.ed.explorer.nodes.len;
+    press(&f, "R");
+    CHECK(f.ed.explorer.jobs_running == 1);
+    press(&f, "R");
+    CHECK(wait_for_listings(&f));
+    CHECK(f.ed.explorer.nodes.len == nodes && chosen_is(&f, "many") && screen_has(&f, "f0000"));
+
+    f.ed.explorer.job_bytes = KB(16);
+    press(&f, "R");
+    CHECK(wait_for_listings(&f));
     CHECK(message_text(&f, "more entries than the explorer lists") &&
           !f.ed.explorer.nodes.items[f.ed.explorer.selected].open);
+    press(&f, "l");
     end_in_tree(&f, home);
+}
+
+// A click chooses a row and gives the panel the focus; a second opens it; the
+// wheel scrolls the rows and leaves the row chosen alone. The panel has room
+// for two rows of a tree of three.
+static void test_explorer_mouse(void) {
+    static Fixture f;
+    Str home;
+    LayoutRect panel;
+    Grid g;
+    ViewCursor cursor;
+    InputEvent e = {0};
+    if (!start_in_tree(&f, &home)) return;
+    editor_resize(&f.ed, 60, 4);
+    press(&f, "space e e");
+    CHECK(draw(&f, &g, &cursor) && f.ed.explorer.rows_shown == 2);
+    f.ed.panel.focused = false;
+    panel_place(&f.ed, &panel);
+    e.kind = INPUT_MOUSE;
+    e.action = MOUSE_PRESS;
+    e.column = 3;
+
+    e.button = MOUSE_WHEEL_DOWN;
+    e.row = panel.y + 1;
+    CHECK(editor_handle_mouse(&f.ed, &e) && !explorer_focused(&f.ed));
+    CHECK(draw(&f, &g, &cursor) && f.ed.explorer.scroll == 1 && chosen_is(&f, "empty") &&
+          row_has(&g, panel.y + 1, "src") && row_has(&g, panel.y + 2, "a.txt"));
+    e.button = MOUSE_LEFT;
+    e.row = panel.y + 2;
+    CHECK(editor_handle_mouse(&f.ed, &e) && explorer_focused(&f.ed) && chosen_is(&f, "a.txt"));
+    CHECK(text_is(&f, ""));
+    CHECK(editor_handle_mouse(&f.ed, &e) && !explorer_focused(&f.ed) && text_is(&f, "a\n"));
+
+    press(&f, "space e f");
+    CHECK(draw(&f, &g, &cursor));
+    e.button = MOUSE_WHEEL_UP;
+    CHECK(editor_handle_mouse(&f.ed, &e));
+    CHECK(draw(&f, &g, &cursor) && f.ed.explorer.scroll == 0 && chosen_is(&f, "a.txt"));
+    e.button = MOUSE_LEFT;
+    e.row = panel.y + 2;
+    CHECK(editor_handle_mouse(&f.ed, &e) && chosen_is(&f, "src"));
+    CHECK(editor_handle_mouse(&f.ed, &e) && f.ed.explorer.nodes.items[f.ed.explorer.selected].open);
+    e.row = panel.y;
+    CHECK(editor_handle_mouse(&f.ed, &e) && chosen_is(&f, "src"));
+    e.column = 40;
+    CHECK(editor_handle_mouse(&f.ed, &e) && !explorer_focused(&f.ed));
+    end_in_tree(&f, home);
+}
+
+// The directories the explorer holds a working watch on.
+static isize watched(Fixture *f) {
+    isize i, n = 0;
+    for (i = 0; i < EXPLORER_WATCH_MAX; i++) {
+        if (f->ed.explorer.watches[i].dir.len > 0 && f->ed.explorer.watches[i].watch) n++;
+    }
+    return n;
+}
+
+// A change made behind the editor's back shows in the tree: heard through the
+// watches of the open directories, which exist only while they are shown, and
+// where nothing is heard, when the terminal gets the focus back. The row chosen
+// stays chosen.
+static void test_explorer_watch(void) {
+    static Fixture f;
+    Str home, dir;
+    Err err = {0};
+    if (!fixture_start(&f)) return;
+    editor_resize(&f.ed, 60, 10);
+    CHECK(os_cwd(f.ed.perm, &home) == CX_OK);
+    CHECK(test_watch_dir(&f.perm, "celix_test_explorer_watch", &dir));
+    CHECK(test_remove_all(&f.check, dir) && dir_create_all(&f.check, dir) == CX_OK);
+    CHECK(os_chdir(&f.check, dir, &err) == CX_OK && editor_refresh_cwd(&f.ed) == CX_OK);
+    CHECK(dir_create(&f.check, S("sub")) == CX_OK && test_write_file(&f.check, S("b.txt"), S("b")));
+    CHECK(test_write_file(&f.check, S("sub/s.txt"), S("s")));
+    if (!fixture_attach_loop(&f, stop_on_wake, &f)) return;
+    CHECK(file_watch_live_count(f.loop) == 0);
+    press(&f, "space e e");
+    CHECK(watched(&f) == 1);
+    press(&f, "j");
+    CHECK(chosen_is(&f, "b.txt"));
+
+    CHECK(test_write_file(&f.check, S("a.txt"), S("a")));
+    CHECK(run_until_wake(&f, WAKE_WAIT_MS) && screen_has(&f, "a.txt") && chosen_is(&f, "b.txt"));
+    CHECK(!run_until_wake(&f, QUIET_WAIT_MS));
+
+    press(&f, "g g l");
+    CHECK(chosen_is(&f, "sub") && watched(&f) == 2);
+    CHECK(test_write_file(&f.check, S("sub/t.txt"), S("t")));
+    CHECK(run_until_wake(&f, WAKE_WAIT_MS) && screen_has(&f, "t.txt") && chosen_is(&f, "sub"));
+    press(&f, "h");
+    CHECK(watched(&f) == 1);
+    press(&f, "l");
+    CHECK(watched(&f) == 2);
+    press(&f, "q");
+    CHECK(!f.ed.panel.shown && watched(&f) == 0);
+
+    press(&f, "space e e");
+    CHECK(watched(&f) == 2);
+    CHECK(test_write_file(&f.check, S("c.txt"), S("c")));
+    editor_focus_gained(&f.ed);
+    CHECK(screen_has(&f, "c.txt"));
+    CHECK(os_chdir(&f.check, home, &err) == CX_OK);
+    CHECK(test_remove_all(&f.check, dir));
+    fixture_end(&f);
 }
 
 void test_explorer(void) {
@@ -257,4 +435,6 @@ void test_explorer(void) {
     test_explorer_rename();
     test_explorer_delete();
     test_explorer_huge();
+    test_explorer_mouse();
+    test_explorer_watch();
 }

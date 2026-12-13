@@ -5,6 +5,7 @@
 #include "core/sort.h"
 #include "core/str.h"
 #include "core/text.h"
+#include "editor/command.h"
 #include "editor/editor.h"
 
 Status menu_begin(Menu *m, MenuFn accept, MenuFn selected) {
@@ -193,21 +194,22 @@ Status menu_render(Editor *ed, Grid *g, LayerFrame *f) {
     return CX_OK;
 }
 
-Status menu_next(Editor *ed) {
-    Menu *m = &ed->menu;
+Status menu_next(const CommandContext *cc) {
+    Menu *m = &cc->ed->menu;
     if (!m->shown) return CX_OK;
     m->chosen = (m->chosen + 1) % m->match_count;
-    return tell_selected(ed);
+    return tell_selected(cc->ed);
 }
 
-Status menu_previous(Editor *ed) {
-    Menu *m = &ed->menu;
+Status menu_previous(const CommandContext *cc) {
+    Menu *m = &cc->ed->menu;
     if (!m->shown) return CX_OK;
     m->chosen = (m->chosen + m->match_count - 1) % m->match_count;
-    return tell_selected(ed);
+    return tell_selected(cc->ed);
 }
 
-Status menu_accept(Editor *ed) {
+Status menu_accept(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     const MenuItem *selected = menu_selected_item(&ed->menu);
     MenuItem item;
     if (!selected) return CX_OK;
@@ -216,7 +218,7 @@ Status menu_accept(Editor *ed) {
     return ed->menu.accept(ed, &item);
 }
 
-Status menu_close(Editor *ed) {
-    menu_hide(ed);
+Status menu_close(const CommandContext *cc) {
+    menu_hide(cc->ed);
     return CX_OK;
 }

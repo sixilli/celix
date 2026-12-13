@@ -60,6 +60,7 @@ void document_destroy(Document *d) {
     if (d->untold_arena[0].base) arena_destroy(&d->untold_arena[0]);
     if (d->untold_arena[1].base) arena_destroy(&d->untold_arena[1]);
     if (d->untold_text_arena.base) arena_destroy(&d->untold_text_arena);
+    undo_log_destroy(&d->undo_log);
     arena_destroy(&d->meta);
     arena_destroy(&d->history_arena);
     arena_destroy(&d->selection_arena[0]);
@@ -270,7 +271,23 @@ Status document_set_path(Document *d, Str path) {
     }
     d->saved_revision = -1; // no revision is known to match the new file
     d->disk_known = false;
+    // The log is of the old file: it is still read, never written again.
+    undo_log_freeze(&d->undo_log, true);
     vcs_diff_refetch(&d->diff);
+    return CX_OK;
+}
+
+Status document_open_undo_log(Document *d, Arena *scratch, Str dir, i64 now_ms, bool *out_aside,
+                              Err *err) {
+    bool restored = false;
+    *out_aside = false;
+    if (d->path.len == 0 || d->partial || d->read_only || !d->disk_known || !d->disk_exists ||
+        d->has_pending || d->history.len > 1 || d->saved_revision != 0) {
+        return CX_OK;
+    }
+    TRY(undo_log_open(&d->undo_log, scratch, dir, d->path, &d->history, d->text, &d->disk,
+                      d->history_drops, now_ms, &restored, out_aside, err));
+    if (restored) d->saved_revision = d->history.current;
     return CX_OK;
 }
 
@@ -291,10 +308,11 @@ Status document_uri(Document *d, Arena *scratch, Str *out) {
 
 Status document_respell_path(Document *d, Str path) {
     isize saved = d->saved_revision;
-    bool known = d->disk_known;
+    bool known = d->disk_known, frozen = d->undo_log.frozen;
     TRY(document_set_path(d, path));
     d->saved_revision = saved;
     d->disk_known = known;
+    undo_log_freeze(&d->undo_log, frozen);
     return CX_OK;
 }
 
@@ -574,19 +592,34 @@ void document_forget_spans(Document *d, DocumentSpans *s) {
     s->next_parked = NULL;
 }
 
-// A history with no room left for the step is dropped and started again
-// from the text before the step, with the step as its one revision; if even
-// that does not fit, from the text as it is now. So the step is never lost
-// for want of room, and each drop is counted in `history_drops`. Starting
-// again cannot fail: resetting the arena keeps its memory committed, and the
-// first revision fitted before. The saved revision survives only where it
-// is the new first one. On any other failure the edits stay pending, to be
-// recorded by a later commit.
+// A history with no room left for the step first spills what the undo log
+// holds of it (history_spill, into a new arena that then takes the place of
+// the old, which is given back); failing that, it is dropped and started
+// again from the text before the step, with the step as its one revision;
+// if even that does not fit, from the text as it is now. So the step is
+// never lost for want of room, and each drop is counted in `history_drops`.
+// Starting again cannot fail: resetting the arena keeps its memory
+// committed, and the first revision fitted before. The saved revision
+// survives only where it is the new first one, and the undo log is told so.
+// On any other failure the edits stay pending, to be recorded by a later
+// commit.
 Status document_commit(Document *d, i64 now_ms) {
+    isize stored = undo_log_stored(&d->undo_log, d->history_drops), spilled = 0;
     Status st;
     if (!d->has_pending) return CX_OK;
     st = history_commit(&d->history, &d->pending, d->pending_base, &d->pending_before,
                         &d->selection, now_ms);
+    if (st == CX_ERR_OOM && stored > 1) {
+        Arena temp;
+        if (arena_init(&temp, d->history_arena.reserved) == CX_OK) {
+            if (history_spill(&d->history, &temp, stored, &spilled) != CX_OK) spilled = 0;
+            arena_destroy(&temp);
+        }
+        if (spilled > 0) {
+            st = history_commit(&d->history, &d->pending, d->pending_base, &d->pending_before,
+                                &d->selection, now_ms);
+        }
+    }
     if (st == CX_ERR_OOM) {
         bool saved_before = d->saved_revision == d->history.current;
         d->history_drops++;
@@ -601,6 +634,9 @@ Status document_commit(Document *d, i64 now_ms) {
             d->saved_revision = -1;
             st = CX_OK;
         }
+        if (st == CX_OK && d->saved_revision == 0) {
+            undo_log_saw(&d->undo_log, 0, d->history_drops, &d->disk, d->undo_log.seen_hash);
+        }
     }
     TRY(st);
     rope_release(&d->pending_base);
@@ -610,15 +646,21 @@ Status document_commit(Document *d, i64 now_ms) {
     return CX_OK;
 }
 
-// Moves the document to revision `target` of its history.
+// Moves the document to revision `target` of its history, reading what it
+// passes of the spilled revisions back from the undo log.
 static Status move_to(Document *d, Arena *scratch, isize target) {
     ArenaMark mark = arena_mark(scratch);
-    ChangeSet changes;
+    HistoryFetch fetch;
+    ChangeSet changes = {0};
     const Selection *recorded = NULL;
     Selection selection = {0};
     Rope next = rope_empty(d->ropes);
-    Status st = history_changes_to(&d->history, target, scratch, &changes, &recorded);
+    Status st = history_fetch_wanted(&d->history, target, scratch, &fetch);
 
+    if (st == CX_OK && fetch.count > 0) st = undo_log_fetch(&d->undo_log, scratch, &fetch, NULL);
+    if (st == CX_OK) {
+        st = history_changes_to(&d->history, target, &fetch, scratch, &changes, &recorded);
+    }
     if (st == CX_OK) st = changeset_apply(&changes, d->text, &next);
     if (st == CX_OK) {
         // The selection recorded with the change, or failing that the
@@ -776,6 +818,10 @@ Status document_reload(Document *d, Arena *scratch, i64 now_ms, Err *err) {
     d->disk_exists = found == CX_OK;
     d->disk = disk;
     vcs_diff_refetch(&d->diff);
+    if (d->undo_log.path.len > 0 && found == CX_OK) {
+        undo_log_saw(&d->undo_log, d->history.current, d->history_drops, &disk,
+                     text_hash(d->text));
+    }
     return CX_OK;
 }
 
@@ -1058,5 +1104,12 @@ Status document_save(Document *d, Arena *scratch, i64 now_ms, bool force, Err *e
     d->disk_exists = true;
     d->disk = disk;
     vcs_diff_refetch(&d->diff);
+    if (d->undo_log.path.len > 0) {
+        Status logged;
+        undo_log_saw(&d->undo_log, d->history.current, d->history_drops, &disk,
+                     text_hash(d->text));
+        logged = undo_log_flush(&d->undo_log, scratch, &d->history, d->history_drops, now_ms);
+        (void)logged; // the save stands; a failure is kept with the log, which the editor tells of
+    }
     return CX_OK;
 }

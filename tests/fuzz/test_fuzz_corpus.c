@@ -17,6 +17,7 @@ int fuzz_lsp_action(const uint8_t *data, size_t size);
 int fuzz_utf8(const uint8_t *data, size_t size);
 int fuzz_snippet(const uint8_t *data, size_t size);
 int fuzz_encoding(const uint8_t *data, size_t size);
+int fuzz_history_log(const uint8_t *data, size_t size);
 
 typedef struct FuzzTarget {
     const char *name; // the corpus directory under FUZZ_CORPUS_DIR
@@ -70,6 +71,7 @@ void test_fuzz_corpus(void) {
         {"config", fuzz_config, 300},    {"lsp_frame", fuzz_lsp_frame, 4000},
         {"lsp_action", fuzz_lsp_action, 4000}, {"utf8", fuzz_utf8, 4000},
         {"snippet", fuzz_snippet, 4000}, {"encoding", fuzz_encoding, 4000},
+        {"history_log", fuzz_history_log, 4000},
     };
     Arena a;
     CHECK(arena_init(&a, MB(8)) == CX_OK);

@@ -19,6 +19,7 @@
 #include "platform/loop.h"
 
 typedef struct Editor Editor;
+typedef struct CommandContext CommandContext;
 typedef struct VcsRun VcsRun;
 
 // The longest branch name kept for the status line, in bytes.
@@ -85,7 +86,7 @@ MUST_CHECK Status vcs_refresh_branch(Editor *ed);
 // current directory is in, filled when git answers. Whatever stops it from
 // opening (no event loop, no git, no work tree) is said in the message line
 // and is not a failure.
-MUST_CHECK Status vcs_open_changed_files(Editor *ed);
+MUST_CHECK Status vcs_open_changed_files(const CommandContext *cc);
 
 // Says in the message line who last changed the line under the primary
 // cursor, from `git blame` of HEAD run in the background: the commit's
@@ -94,7 +95,7 @@ MUST_CHECK Status vcs_open_changed_files(Editor *ed);
 // diff, so the text may have changed since; a line that is not at HEAD, or a
 // document with no base, is said at once with no git run. A blame asked for
 // while one runs replaces it. git's own complaint is said as an error.
-MUST_CHECK Status vcs_blame_line(Editor *ed);
+MUST_CHECK Status vcs_blame_line(const CommandContext *cc);
 
 // Ends the run of git for the picker if there is one.
 void vcs_stop(Editor *ed);

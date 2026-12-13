@@ -40,6 +40,10 @@ void file_close(File *f);
 // pipe, when the other end is closed).
 MUST_CHECK Status file_read(File *f, u8 *buf, isize cap, isize *out_len);
 
+// Makes the next read or write of `f` start `offset` bytes from its start
+// (0 <= offset): for reading a record from the middle of a file.
+MUST_CHECK Status file_seek(File *f, i64 offset);
+
 // Standard input as a file to read from. Closing it closes standard input.
 void file_stdin(File *out);
 
@@ -176,5 +180,28 @@ MUST_CHECK Status dir_create(Arena *scratch, Str path);
 MUST_CHECK Status dir_create_all(Arena *scratch, Str path);
 // Removes the directory at `path`, which must be empty (CX_ERR_IO if not).
 MUST_CHECK Status dir_remove(Arena *scratch, Str path);
+
+// True if `path` itself is a symbolic link (on Windows, any reparse point:
+// a junction too), whatever it leads to; false if it is not one or is missing.
+bool file_is_link(Arena *scratch, Str path);
+
+// Counts the entries below the directory at `path`, in all the directories
+// within it, without following any link: a link is one entry, and nothing it
+// leads to is counted. The count stops once it passes `limit`: `*out_count`
+// is then `limit + 1` or more and `*out_capped` is true, and the directories
+// not yet read are left unread, so what this costs is bounded by `limit` (and
+// by the one directory being read when it is passed). Working memory is left
+// in `scratch`, about a directory's listing for each level. The errors of
+// dir_read; CX_ERR_OVERFLOW for a tree deeper than DIR_TREE_DEPTH_MAX.
+MUST_CHECK Status dir_count_all(Arena *scratch, Str path, isize limit, isize *out_count,
+                                bool *out_capped, Err *err);
+// Removes `path` and everything below it. A link met on the way, or `path`
+// itself if it is one, is removed as a link and what it leads to is left
+// alone. Stops at the first entry that cannot be removed, leaving what had not
+// been reached; what had been removed stays removed. Working memory as for
+// dir_count_all, which has no limit here.
+MUST_CHECK Status dir_remove_all(Arena *scratch, Str path, Err *err);
+// The deepest directory dir_count_all and dir_remove_all descend into.
+#define DIR_TREE_DEPTH_MAX 256
 
 #endif

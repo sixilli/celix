@@ -1287,8 +1287,14 @@ it, soft wrap counts its width, and selections draw around it.
 - **Semantic tokens** from the first server that offers them are drawn
   over the tree's colours, asked for 100 ms after the last change for the
   documents on screen; an edit drops the tokens it touches until the next
-  answer. A full answer of 300,000 tokens takes about 110 ms on the main
-  thread. `space c C` lists incoming and outgoing calls.
+  answer. An answer of 4096 tokens or more is decoded on a worker
+  against a snapshot of the text, and dropped if the text has moved on.
+  `space c C` lists incoming and outgoing calls.
+- **Code lenses** (`code-lens`, on by default) are drawn after the end
+  of their line in the inlay-hint style, asked for 250 ms after a change
+  for the documents on screen and resolved for the lines in view.
+  `space c L l` runs the one on the cursor's line; `space c L p` picks
+  among the document's.
 - In a snippet, a tab stop
   written twice starts empty at its second place, and a variable
   (`$TM_FILENAME`) is put in as its name or its default, not its value.
@@ -1376,9 +1382,27 @@ it, soft wrap counts its width, and selections draw around it.
   in a panel at the left, outside the windows. Nothing is read before it
   is first shown, and each directory once, when opened. New, rename and
   delete ask first; rename never writes over a file and open buffers
-  follow it; a directory that is not empty is not deleted. It does not
-  notice changes made outside the editor (`R` reads again), and a
-  directory too large for its 8 MB listing is not opened.
+  follow it. Deleting a directory that is not empty says how many
+  entries go with it (counted up to 10,000), never follows a link out of
+  the tree, and is refused for a directory that holds the working
+  directory or the explorer's root; the delete itself runs on the main
+  thread. Open directories are watched while the panel is shown (at most
+  32) and read again 100 ms after a change, and whenever the terminal
+  gets the focus back. A listing larger than 512 KB is made on a worker,
+  and one larger than 8 MB is not shown. A click selects, a second click
+  on the same row opens, the wheel scrolls.
+- **Persistent undo** (`undo-file`, on by default): a file's revisions
+  are appended to a log in the state directory (`undo/`, named by a hash
+  of the path) once a second, at save and at close, never on the path of
+  a key. Opening the file brings its history back if the file is as the
+  log last saw it (size, time and a hash of the text); otherwise the log
+  is renamed aside and a message says so. Past the history's memory
+  limit, old revisions leave memory and are read back from the log when
+  undo reaches them. A log holds at most 64 MB of revisions; at exit,
+  logs older than 30 days and all but the newest 256 go. Text that was
+  deleted stays in the log. Not kept: the cursor, and anything two
+  sessions on one file write over each other. The format is in
+  `core/history_log.h`.
 - Several files on the command line are all opened; the first is shown.
 - A file changed by another program is noticed as it happens: the
   directories of the open files are watched (after the first frame, at

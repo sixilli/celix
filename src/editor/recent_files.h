@@ -16,6 +16,7 @@
 #include "base/base.h"
 
 typedef struct Editor Editor;
+typedef struct CommandContext CommandContext;
 
 // How many files are remembered, and the longest path that is (a longer one
 // is not noted).
@@ -49,6 +50,6 @@ MUST_CHECK Status recent_files_save(Editor *ed, Err *err);
 
 // Opens a picker on the recent files that still exist, newest first;
 // choosing one opens it.
-MUST_CHECK Status recent_files_picker_open(Editor *ed);
+MUST_CHECK Status recent_files_picker_open(const CommandContext *cc);
 
 #endif

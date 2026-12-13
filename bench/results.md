@@ -6,6 +6,52 @@ Appended after each milestone. Newest first. Produced by
 Startup rows are wall-clock milliseconds from process creation to exit, over
 200 runs. "Added" is the celix median minus the floor median.
 
+## 2026-12-12: tenth round
+
+Windows 11 Pro, development desktop, MinGW GCC 13.2, release. One run;
+"before" is the entry below, taken earlier the same day on a machine
+that had just built everything, so differences under about 30% mean
+nothing. The 1 GB rows were run by their agent only.
+
+| Run (median of 200) | ms | Before |
+|---|---|---|
+| Empty program (floor) | 3.45 | 3.90 |
+| First frame, no file | 10.71 | 11.30 |
+| First frame, typical config, README.md | 10.68 | 12.24 |
+| `--health` | 94.9 | 107.7 |
+
+Time inside `main` before the first frame: 1.8 ms.
+
+| Micro-benchmark | Now | Before |
+|---|---|---|
+| 100000 cursors, type + frame, per key | 6.6 ms | 9.4 ms |
+| transaction, 100 MB, 10000 edits (apply) | 7.7 ms | 9.5 ms |
+| undo, 100 MB, 10000 edits | 6.2 ms | 7.7 ms |
+| rope line -> byte lookup | 91 ns | 169 ns (agent) |
+| changeset apply, cursor per 8 lines, 4 MiB | 1.03 ms | 1.41 ms (agent) |
+| semantic tokens, full answer, per token | 218 ns | 263 ns |
+| semantic tokens, full answer, main thread, per token (new) | 3.4 ns | |
+| view frame, 300000 semantic tokens | 11.3 us | 11.6 us |
+| history log encode + decode, 1000-cursor revision (new) | 68 us | |
+| language load, C (foreground) | 25.9 ms | 29.4 ms |
+| first frame, C file, C not loaded | 2.5 ms | 3.0 ms |
+| view frame, ordinary lines, 10 MB file | 37 us | 54 us |
+| editor frame, 10 MB line, typing at end (steady) | 15 us | 16 us |
+| picker filter, 50000 paths (one pass) | 5.2 ms | 5.7 ms |
+| 1 GB log, search typed, whole (agent) | 244 ms | 1113 ms |
+
+- **Faster:** applying a change set with many small stretches (the rope
+  builder keeps its last descent), line lookups inside a leaf, a search
+  typed over a large file (a literal pattern that extends the last one
+  starts at the last match), and the main thread's share of a large
+  semantic-token answer (about 1 ms for 300,000 tokens; the decode is on
+  a worker).
+- **Nothing slower** beyond the noise of one run. The undo log's timer
+  and hooks do not show in start-up or in the per-key rows.
+- **Still slow:** one key of a 1 GB search whose match is 900 MB on
+  (about 220 ms); 100,000 cursors at 6.6 ms a key, now in the change-set
+  and selection code.
+
 ## 2026-12-12: eighth and ninth rounds
 
 Windows 11 Pro, development desktop, MinGW GCC 13.2, release. One run, on

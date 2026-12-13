@@ -199,6 +199,42 @@ void test_file(void) {
         CHECK(file_remove(&a, S(TEST_FILE)) == CX_OK);
     }
 
+    // A tree is counted, to a limit, and removed whole; a link inside it is
+    // taken as a link: what it leads to, outside the tree, stays.
+    {
+        static const char *const tree[] = {
+            "celix_test_tree/", "celix_test_tree/a=1", "celix_test_tree/d/", "celix_test_tree/d/b=2",
+            "celix_test_tree/d/e/", "celix_test_tree/d/e/c=3", "celix_test_outside/",
+            "celix_test_outside/keep=k"};
+        isize count;
+        bool capped;
+        Status made;
+        CHECK(test_remove_all(&a, S("celix_test_tree")) && test_remove_all(&a, S("celix_test_outside")));
+        CHECK(test_make_tree(&a, tree, ARRAY_COUNT(tree)));
+        CHECK(dir_count_all(&a, S("celix_test_tree"), 100, &count, &capped, &err) == CX_OK &&
+              count == 5 && !capped);
+        CHECK(dir_count_all(&a, S("celix_test_tree"), 3, &count, &capped, &err) == CX_OK && capped &&
+              count > 3 && count <= 5);
+        CHECK(dir_count_all(&a, S("celix_test_none"), 3, &count, &capped, &err) == CX_ERR_NOT_FOUND &&
+              count == 0 && !capped && err.msg[0]);
+        made = file_symlink(&a, S("../../../celix_test_outside"), S("celix_test_tree/d/e/out"));
+        if (made == CX_ERR_ACCESS) {
+            fprintf(stderr, "  (this user may not make symbolic links: removing a tree with one "
+                            "is not tested)\n");
+        } else {
+            CHECK(made == CX_OK);
+            CHECK(file_is_link(&a, S("celix_test_tree/d/e/out")) &&
+                  !file_is_link(&a, S("celix_test_tree/d")));
+            CHECK(dir_count_all(&a, S("celix_test_tree"), 100, &count, &capped, &err) == CX_OK &&
+                  count == 6);
+        }
+        CHECK(dir_remove_all(&a, S("celix_test_tree"), &err) == CX_OK);
+        CHECK(!dir_exists(&a, S("celix_test_tree")) &&
+              file_exists(&a, S("celix_test_outside/keep")));
+        CHECK(dir_remove_all(&a, S("celix_test_tree"), &err) == CX_ERR_NOT_FOUND && err.msg[0]);
+        CHECK(test_remove_all(&a, S("celix_test_outside")));
+    }
+
     // Names outside ASCII.
     CHECK(test_write_file(&a, S(TEST_FILE_UNICODE), S("unicode name")));
     CHECK(file_exists(&a, S(TEST_FILE_UNICODE)));

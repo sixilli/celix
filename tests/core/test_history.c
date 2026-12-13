@@ -38,14 +38,23 @@ static Status doc_edit(HistoryDoc *d, isize from, isize to, Str text, i64 time_m
     return st;
 }
 
-// Moves the document to `target`. Returns the head of the restored
-// selection through `out_cursor` (-1 if none was recorded).
-static Status doc_jump(HistoryDoc *d, isize target, isize *out_cursor) {
+// Moves the document to `target`, fetching the spilled revisions on the way
+// from `store` (each revision as it was, by index; NULL if none is spilled).
+// Returns the head of the restored selection through `out_cursor` (-1 if
+// none was recorded).
+static Status doc_jump_from(HistoryDoc *d, const Revision *store, isize target,
+                            isize *out_cursor) {
     ArenaMark mark = arena_mark(d->scratch);
+    HistoryFetch fetch;
     ChangeSet cs;
     const Selection *sel = NULL;
     Rope next = rope_empty(d->pool);
-    Status st = history_changes_to(&d->history, target, d->scratch, &cs, &sel);
+    isize i;
+    Status st = history_fetch_wanted(&d->history, target, d->scratch, &fetch);
+    for (i = 0; st == CX_OK && i < fetch.count; i++) {
+        fetch.revisions[i] = store[fetch.indexes[i]];
+    }
+    if (st == CX_OK) st = history_changes_to(&d->history, target, &fetch, d->scratch, &cs, &sel);
     if (out_cursor) *out_cursor = -1;
     if (st == CX_OK) st = changeset_apply(&cs, d->text, &next);
     if (st == CX_OK) {
@@ -56,6 +65,10 @@ static Status doc_jump(HistoryDoc *d, isize target, isize *out_cursor) {
     }
     arena_rewind(mark);
     return st;
+}
+
+static Status doc_jump(HistoryDoc *d, isize target, isize *out_cursor) {
+    return doc_jump_from(d, NULL, target, out_cursor);
 }
 
 static void test_history_linear(Arena *scratch, Arena *hist, RopePool *pool) {
@@ -234,6 +247,105 @@ static void test_history_random(Arena *scratch, Arena *hist, RopePool *pool) {
     rope_release(&d.text);
 }
 
+// True if the document's text is that saved for its current revision.
+static bool doc_at_saved(HistoryDoc *d, const Rope *saved) {
+    ArenaMark mark = arena_mark(d->scratch);
+    Str want;
+    bool ok = rope_to_str(d->scratch, saved[d->history.current], &want) == CX_OK && doc_is(d, want);
+    arena_rewind(mark);
+    return ok;
+}
+
+// Spilling: the oldest revisions leave the history, which keeps where they
+// stand in the tree, and every move gives the right text with them fetched
+// back. So does a history made again from that alone (history_add_spilled).
+static void test_history_spill(Arena *scratch, Arena *hist, RopePool *pool) {
+    enum { EDITS = 150, JUMPS = 300 };
+    static Rope saved[EDITS + 1];
+    static isize parents[EDITS + 1];
+    static i64 times[EDITS + 1];
+    HistoryDoc d = {scratch, pool, {0}, rope_empty(pool)};
+    Arena store_arena, temp, again;
+    Revision *store;
+    u64 seed = 77;
+    isize i, len, spilled = 0;
+    bool same = true;
+    int bad = 0;
+
+    CHECK(arena_init(&store_arena, MB(16)) == CX_OK);
+    CHECK(rope_from_str(pool, S("abc"), &d.text) == CX_OK);
+    CHECK(history_init(&d.history, hist, d.text.len, 0) == CX_OK);
+    saved[0] = rope_retain(d.text);
+    for (i = 1; i <= EDITS && !bad; i++) {
+        u8 letter = (u8)('a' + test_rand(&seed) % 26);
+        isize at;
+        if (i % 7 == 0) bad = doc_jump(&d, (isize)(test_rand(&seed) % (u64)d.history.len), NULL);
+        at = (isize)(test_rand(&seed) % (u64)(d.text.len + 1));
+        if (!bad) bad = doc_edit(&d, at, at, (Str){&letter, 1}, i * 10);
+        if (!bad) saved[d.history.current] = rope_retain(d.text);
+    }
+    CHECK(!bad);
+    len = d.history.len;
+    store = ARENA_ARRAY(&store_arena, Revision, len);
+    CHECK(store != NULL && len == EDITS + 1);
+    for (i = 0; store && i < len; i++) {
+        const Revision *r = &d.history.items[i];
+        store[i] = (Revision){0};
+        parents[i] = r->parent;
+        times[i] = r->time_ms;
+        CHECK(changeset_copy(&store_arena, &r->forward, &store[i].forward) == CX_OK);
+        CHECK(changeset_copy(&store_arena, &r->inverse, &store[i].inverse) == CX_OK);
+        if (r->before.len > 0) CHECK(selection_copy(&store_arena, &r->before, &store[i].before) == CX_OK);
+        if (r->after.len > 0) CHECK(selection_copy(&store_arena, &r->after, &store[i].after) == CX_OK);
+    }
+
+    // Only what the caller stores can go, never the root.
+    CHECK(arena_init(&temp, MB(64)) == CX_OK);
+    CHECK(history_spill(&d.history, &temp, 1, &spilled) == CX_OK && spilled == 0);
+    CHECK(history_spill(&d.history, &temp, len - 10, &spilled) == CX_OK && spilled > 0 &&
+          spilled < len - 10);
+    arena_destroy(&temp);
+    CHECK(d.history.len == len && !d.history.items[0].spilled && d.history.items[1].spilled &&
+          !d.history.items[len - 1].spilled);
+    for (i = 0; i < len; i++) {
+        if (d.history.items[i].parent != parents[i] || d.history.items[i].time_ms != times[i]) {
+            same = false;
+        }
+    }
+    CHECK(same);
+    for (i = 0; i < JUMPS && !bad; i++) {
+        isize target = (isize)(test_rand(&seed) % (u64)len);
+        bad = doc_jump_from(&d, store, target, NULL);
+        if (!bad && !doc_at_saved(&d, saved)) bad = -1;
+    }
+    CHECK(!bad);
+
+    // From where each revision stands alone, every one spilled.
+    CHECK(arena_init(&again, MB(16)) == CX_OK);
+    {
+        History h;
+        isize current = d.history.current;
+        CHECK(history_init(&h, &again, d.history.items[0].doc_len, times[0]) == CX_OK);
+        for (i = 1; i < len; i++) {
+            CHECK(history_add_spilled(&h, parents[i], d.history.items[i].doc_len, times[i]) ==
+                  CX_OK);
+        }
+        history_move_to(&h, current);
+        d.history = h;
+    }
+    for (i = 0; i < JUMPS && !bad; i++) {
+        isize target = (isize)(test_rand(&seed) % (u64)len);
+        bad = doc_jump_from(&d, store, target, NULL);
+        if (!bad && !doc_at_saved(&d, saved)) bad = -1;
+    }
+    CHECK(!bad);
+
+    for (i = 0; i < len; i++) rope_release(&saved[i]);
+    rope_release(&d.text);
+    arena_destroy(&again);
+    arena_destroy(&store_arena);
+}
+
 void test_history(void) {
     Arena scratch, hist, nodes;
     RopePool pool;
@@ -248,6 +360,8 @@ void test_history(void) {
     test_history_branches(&scratch, &hist, &pool);
     arena_reset(&hist);
     test_history_random(&scratch, &hist, &pool);
+    arena_reset(&hist);
+    test_history_spill(&scratch, &hist, &pool);
 
     CHECK(rope_pool_live_nodes(&pool) == 0);
     rope_pool_destroy(&pool);

@@ -249,6 +249,7 @@ Status std_dir_get(Arena *a, StdDir which, Str *out) {
         [STD_DIR_DATA] = S_INIT("data"),
         [STD_DIR_CACHE] = S_INIT("cache"),
         [STD_DIR_LOG] = S_INIT("log"),
+        [STD_DIR_STATE] = S_INIT("state"),
     };
     Str base, ours;
     *out = (Str){0};

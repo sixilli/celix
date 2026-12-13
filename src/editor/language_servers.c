@@ -2219,9 +2219,10 @@ bool language_servers_can_highlight(const Editor *ed) {
     return able_server(&ed->buffer->server, CAN(can_highlight)) != NULL;
 }
 
-Status language_servers_related(Editor *ed) {
+Status language_servers_related(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     LanguageServers *all = &ed->language_servers;
-    const Document *d = ed->doc;
+    const Document *d = cc->doc;
     const Diagnostic *said = diagnostics_at(
         &d->diagnostics, cursor_pos(d->text, selection_primary(&d->selection)));
     isize i;
@@ -2344,7 +2345,8 @@ static void on_document_symbols(void *user, Status st, const LspSymbol *items, i
     editor_wake(ed);
 }
 
-Status language_servers_document_symbols(Editor *ed) {
+Status language_servers_document_symbols(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     LanguageServer *s = current_server(ed, CAN(can_document_symbols));
     LanguageServers *all = &ed->language_servers;
     ServerQuestion *q = NULL;
@@ -2552,7 +2554,8 @@ static void on_workspace_symbols(void *user, Status st, const LspSymbol *items, 
     editor_wake(ed);
 }
 
-Status language_servers_workspace_symbols(Editor *ed) {
+Status language_servers_workspace_symbols(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     LanguageServer *s = current_server(ed, CAN(can_workspace_symbols));
     LanguageServers *all = &ed->language_servers;
 
@@ -2810,7 +2813,8 @@ static void on_hover(void *user, Status st, Str text, bool markdown, Str error) 
     editor_wake(ed);
 }
 
-Status language_servers_hover(Editor *ed) {
+Status language_servers_hover(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     LanguageServer *s = current_server(ed, CAN(can_hover));
     LanguageServers *all = &ed->language_servers;
     ServerQuestion *q = NULL;
@@ -3184,7 +3188,8 @@ static Status ask_completion(Editor *ed, LanguageServer *s, Str trigger, bool in
     return CX_OK;
 }
 
-Status language_servers_complete(Editor *ed) {
+Status language_servers_complete(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     LanguageServer *s;
     Status st;
     if (ed->mode != MODE_INSERT) {
@@ -3521,10 +3526,11 @@ static void on_selection_formatted(void *user, Status st, const LspEdit *items, 
     if (reason[0]) editor_message(ed, true, "Cannot format: %s", reason);
 }
 
-Status language_servers_format_selections(Editor *ed) {
+Status language_servers_format_selections(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     LanguageServer *s = current_server(ed, CAN(can_format_range));
     LanguageServers *all = &ed->language_servers;
-    const Selection *selection = &ed->doc->selection;
+    const Selection *selection = &cc->doc->selection;
     Buffer *b = ed->buffer;
     Rope text = ed->doc->text;
     isize i;
@@ -4024,7 +4030,8 @@ static void on_prepared(void *user, Status st, const LspRange *range, Str placeh
     if (done != CX_OK) editor_message(ed, true, "Rename: %s", status_name(done));
 }
 
-Status language_servers_rename_symbol(Editor *ed) {
+Status language_servers_rename_symbol(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     LanguageServer *s = current_server(ed, CAN(can_rename));
     LanguageServers *all = &ed->language_servers;
     ServerQuestion *q = NULL;
@@ -4111,7 +4118,8 @@ Status language_servers_rename(Editor *ed, Str name) {
     return CX_OK;
 }
 
-Status language_servers_signature_help(Editor *ed) {
+Status language_servers_signature_help(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     LanguageServer *s = current_server(ed, CAN(can_signature));
     if (!s) return CX_OK;
     if (ed->mode != MODE_INSERT) {
@@ -4340,7 +4348,8 @@ static void on_code_actions(void *user, Status st, const LspCodeAction *items, i
     }
 }
 
-Status language_servers_code_actions(Editor *ed) {
+Status language_servers_code_actions(const CommandContext *cc) {
+    Editor *ed = cc->ed;
     LanguageServer *s = current_server(ed, CAN(can_code_action));
     LanguageServers *all = &ed->language_servers;
     ServerQuestion *q = NULL;
@@ -4480,8 +4489,9 @@ static bool lenses_on(Editor *ed) {
     return true;
 }
 
-Status language_servers_code_lens(Editor *ed) {
-    const Document *d = ed->doc;
+Status language_servers_code_lens(const CommandContext *cc) {
+    Editor *ed = cc->ed;
+    const Document *d = cc->doc;
     const CodeLenses *l = &d->code_lenses;
     isize line = rope_byte_to_line(d->text, cursor_pos(d->text, selection_primary(&d->selection)));
     CodeLens *found = NULL;
@@ -4499,9 +4509,9 @@ Status language_servers_code_lens(Editor *ed) {
     return n == 1 ? run_lens(ed, ed->buffer, found) : open_lens_picker(ed, line);
 }
 
-Status language_servers_code_lens_picker(Editor *ed) {
-    if (!lenses_on(ed)) return CX_OK;
-    return open_lens_picker(ed, -1);
+Status language_servers_code_lens_picker(const CommandContext *cc) {
+    if (!lenses_on(cc->ed)) return CX_OK;
+    return open_lens_picker(cc->ed, -1);
 }
 
 // How a server is doing, in a word; NULL if it is ready, which is the
