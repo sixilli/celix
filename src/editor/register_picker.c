@@ -9,8 +9,7 @@
 
 // The item's number is the register's name.
 static Status select_picked_register(Editor *ed, const PickerItem *item) {
-    ed->register_name = (u32)item->data;
-    ed->register_fresh = true;
+    editor_choose_register(ed, (u32)item->data);
     return CX_OK;
 }
 

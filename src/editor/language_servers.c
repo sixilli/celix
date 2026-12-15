@@ -418,7 +418,7 @@ static void find_servers(Editor *ed, Buffer *b) {
     BufferServer *bs = &b->server;
     Language *language = buffer_language(ed, b);
     ArenaMark mark = arena_mark(ed->scratch);
-    ServerLink links[LANGUAGE_SERVERS_NAMED_MAX];
+    ServerLink links[LANGUAGE_SERVERS_NAMED_MAX] = {0};
     Str full, root;
     isize i, k, n = 0;
 
@@ -864,7 +864,8 @@ static void on_pull_due(void *user) {
             for (j = 0; j < LANGUAGE_SERVERS_PULLS_MAX && !slot; j++) {
                 if (!all->pulls[j].ed) slot = &all->pulls[j];
             }
-            if (slot && (st = document_uri(&b->doc, ed->scratch, &uri)) == CX_OK) {
+            if (slot) st = document_uri(&b->doc, ed->scratch, &uri);
+            if (st == CX_OK) {
                 st = lsp_diagnostic(&s->client, uri, (Str){link->pull_id, link->pull_id_len},
                                     on_pulled_document, slot);
             }
@@ -1001,7 +1002,7 @@ static Status tokens_to_spans(Arena *a, Rope text, LspEncoding encoding, const u
     spans = ARENA_ARRAY(a, SemanticSpan, n > 0 ? n : 1);
     if (!spans) return CX_ERR_OOM;
     for (i = 0; i < n; i++) {
-        bool builtin = library >= 0 && (tokens[i].modifiers >> library & 1u) != 0;
+        bool builtin = library >= 0 && (tokens[i].modifiers >> library & 1U) != 0;
         spans[i] = (SemanticSpan){tokens[i].from, tokens[i].to,
                                   scopes[2 * (isize)tokens[i].type + (builtin ? 1 : 0)]};
     }
@@ -1201,7 +1202,7 @@ static void on_tokens(void *user, Status st, const LspTokensAnswer *answer, Str 
         }
         st = token_scopes(ed, c, &scopes);
         // A worker that cannot be had leaves it to be done here.
-        if (st == CX_OK && count >= LANGUAGE_SERVERS_TOKENS_JOB_MIN * LSP_TOKEN_NUMBERS &&
+        if (st == CX_OK && count >= (isize)LANGUAGE_SERVERS_TOKENS_JOB_MIN * LSP_TOKEN_NUMBERS &&
             decode_soon(ed, b, c, told, data, count, scopes, library) == CX_OK) {
             arena_rewind(mark);
             return;
@@ -1243,7 +1244,8 @@ static void on_tokens_due(void *user) {
         for (k = 0; k < LANGUAGE_SERVERS_TOKENS_MAX && !slot; k++) {
             if (!all->tokens[k].ed) slot = &all->tokens[k];
         }
-        if (slot && (st = document_uri(&b->doc, ed->scratch, &uri)) == CX_OK) {
+        if (slot) st = document_uri(&b->doc, ed->scratch, &uri);
+        if (st == CX_OK) {
             st = lsp_semantic_tokens(&s->client, uri, (Str){t->answer_id, t->answer_id_len},
                                      on_tokens, slot);
         }
@@ -1351,7 +1353,9 @@ static void call_off_lenses(LanguageServers *all, i32 id, CodeLenses *lenses) {
 // of it, their places brought up to date; otherwise they are dropped, and the
 // next answer, which is due since the text has changed, says what they are. An
 // answer that is an error, or does not come, is logged, and the lenses are as
-// they were.
+// they were. A lens given without a command is unresolved, in the protocol's
+// word: its command is to be had by codeLens/resolve. From a server that does
+// not offer that, it can never have one, to show or to run, and is not kept.
 static void on_lenses(void *user, Status st, const LspCodeLens *items, isize count, Str error) {
     LensQuestion *slot = user, q = *slot;
     Editor *ed = q.ed;
@@ -1361,7 +1365,7 @@ static void on_lenses(void *user, Status st, const LspCodeLens *items, isize cou
     ServerLink *link;
     Buffer *b;
     Rope told;
-    isize i;
+    isize i, kept = 0;
     slot->ed = NULL;
     if (st == CX_ERR_CANCELLED || ed->language_servers.quitting || !ed->code_lens) return;
     b = editor_buffer_by_id(ed, q.buffer);
@@ -1372,11 +1376,12 @@ static void on_lenses(void *user, Status st, const LspCodeLens *items, isize cou
     lenses = st == CX_OK ? ARENA_ARRAY(ed->scratch, CodeLens, count > 0 ? count : 1) : NULL;
     if (st == CX_OK && !lenses) st = CX_ERR_OOM;
     for (i = 0; lenses && i < count; i++) {
-        lenses[i] = (CodeLens){offset_now(&b->doc, items[i].range.start, s->client.encoding,
-                                          ASSOC_AFTER),
-                               0, items[i].title, items[i].json, false, false};
+        if (!items[i].has_command && !s->client.can_resolve_code_lens) continue;
+        lenses[kept++] = (CodeLens){offset_now(&b->doc, items[i].range.start, s->client.encoding,
+                                               ASSOC_AFTER),
+                                    0, items[i].title, items[i].json, false, false};
     }
-    if (st == CX_OK) st = code_lens_set(&b->doc.code_lenses, ed->scratch, lenses, count);
+    if (st == CX_OK) st = code_lens_set(&b->doc.code_lenses, ed->scratch, lenses, kept);
     if (st != CX_OK) {
         log_write(&ed->log, LOG_WARN, "%s: the code lenses of %.*s were not used: %s%s%.*s",
                   s->client.name, (int)b->doc.path.len, (const char *)b->doc.path.ptr,
@@ -1409,9 +1414,8 @@ static void on_lenses_due(void *user) {
         if (!link) continue;
         call_off_lenses(all, b->id, &b->doc.code_lenses);
         slot = free_lens_slot(all);
-        if (slot && (st = document_uri(&b->doc, ed->scratch, &uri)) == CX_OK) {
-            st = lsp_code_lenses(&s->client, uri, on_lenses, slot);
-        }
+        if (slot) st = document_uri(&b->doc, ed->scratch, &uri);
+        if (st == CX_OK) st = lsp_code_lenses(&s->client, uri, on_lenses, slot);
         if (st == CX_OK) *slot = (LensQuestion){ed, s, b->id, link->version, 0, false};
         bs->lens_server = s;
         bs->lens_generation = s->generation;
@@ -1561,9 +1565,11 @@ static void sync_lenses(Editor *ed) {
         LayoutRect area;
         isize from, to;
         if (!s || l->count == 0 || !s->client.can_resolve_code_lens ||
-            s->client.state != LSP_READY || !(link = open_link(&b->server, s))) {
+            s->client.state != LSP_READY) {
             continue;
         }
+        link = open_link(&b->server, s);
+        if (!link) continue;
         area = editor_window_area(ed, w);
         view_visible_range(&w->view, &b->doc, area.width, area.height, editor_columns(ed),
                            ed->soft_wrap, &from, &to);
@@ -1573,7 +1579,8 @@ static void sync_lenses(Editor *ed) {
             LensQuestion *slot;
             Status st;
             if (lens->pos < from || lens->title.len > 0 || lens->resolving || lens->failed) continue;
-            if (!(slot = free_lens_slot(all))) return;
+            slot = free_lens_slot(all);
+            if (!slot) return;
             st = lsp_code_lens_resolve(&s->client, lens->json, on_lens_resolved, slot);
             if (st == CX_ERR_BUSY) return;
             if (st == CX_OK) {
@@ -2029,7 +2036,7 @@ static Status place_of_item(Editor *ed, const PickerItem *item, PickerPlace *out
     *out = (PickerPlace){0, {0}, -1};
     if (item->data < 0 || item->data >= all->place_count) return CX_OK;
     out->path = all->places[item->data].path;
-    out->line = (isize)all->places[item->data].position.line;
+    out->line = all->places[item->data].position.line;
     return CX_OK;
 }
 
@@ -2778,7 +2785,7 @@ Status language_servers_closed_place(Editor *ed, const PickerItem *item, PickerP
     *out = (PickerPlace){0, {0}, -1};
     if (at >= all->place_count) return CX_OK;
     out->path = all->places[at].path;
-    out->line = (isize)all->places[at].position.line;
+    out->line = all->places[at].position.line;
     return CX_OK;
 }
 
@@ -4457,12 +4464,12 @@ static Status place_of_lens(Editor *ed, const PickerItem *item, PickerPlace *out
 // line `line` only if it is 0 or more: its line and its title, or that it has
 // none yet. Choosing one runs it.
 static Status open_lens_picker(Editor *ed, isize line) {
-    static const PickerColumn columns[] = {{"line", false, false}, {"lens", true, false}};
+    static const PickerColumn COLUMNS[] = {{"line", false, false}, {"lens", true, false}};
     const Buffer *b = ed->buffer;
     const CodeLenses *l = &b->doc.code_lenses;
     isize i;
     TRY(picker_begin(&ed->picker, "Code lenses", accept_lens));
-    picker_set_columns(&ed->picker, columns, (isize)ARRAY_COUNT(columns));
+    picker_set_columns(&ed->picker, COLUMNS, (isize)ARRAY_COUNT(COLUMNS));
     ed->picker.place = place_of_lens;
     ed->picker.no_place = true;
     for (i = 0; i < l->count; i++) {

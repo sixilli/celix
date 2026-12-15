@@ -213,7 +213,7 @@ static void test_rope_slice_concat(Arena *scratch, RopePool *pool) {
     CHECK(rope_from_str(pool, text, &r) == CX_OK);
     for (i = 0; i < 300 && !bad; i++) {
         isize from = (isize)(test_rand(&seed) % (u64)(text.len + 1));
-        isize to = from + (isize)(test_rand(&seed) % (u64)(i % 3 ? 5000 : text.len - from + 1));
+        isize to = from + (isize)(test_rand(&seed) % (u64)((i % 3) ? 5000 : text.len - from + 1));
         if (to > text.len) to = text.len;
         if (rope_slice(r, 0, from, &left) != CX_OK) bad = 1;
         if (!bad && rope_slice(r, from, to, &right) != CX_OK) bad = 2;
@@ -309,6 +309,7 @@ static void test_rope_builder_stretches(Arena *scratch, RopePool *pool) {
 // a version someone holds never changes.
 static void test_rope_in_place(Arena *scratch, RopePool *pool) {
     Str text = make_text(scratch, 50000, 3);
+    Str put = S("a\nb");
     u8 *model = arena_push(scratch, 60000, 1);
     Rope r, snapshot, next;
     isize live;
@@ -326,9 +327,9 @@ static void test_rope_in_place(Arena *scratch, RopePool *pool) {
     CHECK(!rope_can_replace_in_place(r, 100, 5000, 0));   // more than one leaf
 
     live = rope_pool_live_nodes(pool);
-    rope_replace_in_place(&r, 100, 105, S("a\nb"));
+    rope_replace_in_place(&r, 100, 105, put);
     memmove(model + 103, model + 105, (usize)(text.len - 105));
-    memcpy(model + 100, "a\nb", 3);
+    memcpy(model + 100, put.ptr, (usize)put.len);
     CHECK(rope_pool_live_nodes(pool) == live);
     CHECK(rope_validate(r) && rope_equals(scratch, r, (Str){model, text.len - 2}));
     CHECK(lines_agree(r, (Str){model, text.len - 2}));

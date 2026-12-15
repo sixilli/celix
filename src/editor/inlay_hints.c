@@ -53,7 +53,7 @@ Status inlay_hints_set(InlayHints *h, Arena *scratch, const InlayHint *hints, is
         if (hint->pad_right) st = strbuf_append(&out, S(" "));
         columns += (hint->pad_left ? 1 : 0) + (hint->pad_right ? 1 : 0);
         h->items[kept++] =
-            (VirtualText){order[i].pos, (i32)columns, (u8)hint->kind, strbuf_str(&out)};
+            (VirtualText){order[i].pos, columns,(u8)hint->kind, strbuf_str(&out)};
     }
     arena_rewind(mark);
     if (st != CX_OK) {

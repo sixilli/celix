@@ -25,6 +25,7 @@ isize column_index_column(ColumnIndex *ci, Rope r, isize at, TextColumns cols) {
         ci->column[0] = 0;
     }
     k = num_min((at - start) / ci->step, ci->count - 1);
+    ASSERT(k >= 0);
     pos = ci->pos[k];
     column = ci->column[k];
     while (k == ci->count - 1 && start + (k + 1) * ci->step <= at) {

@@ -161,6 +161,7 @@ static Range move_range(const CommandContext *cc, Rope text, Range r, const void
 
 static Status move_cursors(const CommandContext *cc, TargetFn target) {
     MoveArg move = {target};
+    editor_forget_insert_selection(cc->ed);
     return map_ranges(cc, move_range, &move);
 }
 
@@ -200,7 +201,7 @@ static isize target_file_start(const CommandContext *cc, Rope text, isize c) {
 static isize target_last_line(const CommandContext *cc, Rope text, isize c) {
     (void)cc;
     (void)c;
-    return rope_line_to_byte(text, text.newlines);
+    return text_last_line_start(text);
 }
 
 // With a count, that line; otherwise the last line.
@@ -298,6 +299,9 @@ typedef struct LinesArg {
     i32 width;
 } LinesArg;
 
+// Moves a cursor by lines or rows, keeping its goal column. Outside insert
+// mode a cursor does not go down onto the empty line that a final line break
+// leaves, where there is nothing to act on: it stops on the line before.
 static Range lines_range(const CommandContext *cc, Rope text, Range r, const void *arg) {
     const LinesArg *by = arg;
     const Editor *ed = cc->ed;
@@ -308,7 +312,13 @@ static Range lines_range(const CommandContext *cc, Rope text, Range r, const voi
                                              &goal)
                    : by->lines >= 0 ? motion_down(text, c, by->lines, cols, &goal)
                                     : motion_up(text, c, -by->lines, cols, &goal);
-    Range moved = ed->mode == MODE_INSERT ? range_point(target)
+    Range moved;
+    if (ed->mode != MODE_INSERT && target == text.len && c < text.len &&
+        text_last_line_start(text) < rope_line_to_byte(text, text.newlines)) {
+        target = by->rows ? view_wrap_move(cc->view, cc->doc, target, -1, by->width, cols, &goal)
+                          : motion_up(text, target, 1, cols, &goal);
+    }
+    moved = ed->mode == MODE_INSERT ? range_point(target)
                                           : cursor_move(text, r, target, extending(ed));
     moved.goal = goal;
     return moved;
@@ -326,6 +336,7 @@ static LinesArg screen_rows(const CommandContext *cc, isize lines) {
 // after the command.
 static Status move_vertically(const CommandContext *cc, LinesArg by) {
     cc->ed->vertical_move = true;
+    editor_forget_insert_selection(cc->ed);
     return map_ranges(cc, lines_range, &by);
 }
 
@@ -743,6 +754,7 @@ static Status scroll_view(const CommandContext *cc, isize lines) {
         by.lines = height - 1 - margin - row;
     }
     if (by.lines == 0) return CX_OK;
+    editor_forget_insert_selection(cc->ed);
     return map_ranges(cc, lines_range, &by);
 }
 
@@ -1094,8 +1106,16 @@ static Range insert_point_range(const CommandContext *cc, Rope text, Range r, co
     return range_point(at);
 }
 
-// Places a bar cursor for each range, at the place `at` names, and enters insert mode.
+// Places a bar cursor for each range, at the place `at` names, and enters insert mode. Before
+// or after the selection, the selection is kept for leaving insert mode (cmd_normal_mode).
 static Status enter_insert(const CommandContext *cc, InsertAt at) {
+    Editor *ed = cc->ed;
+    editor_forget_insert_selection(ed);
+    if (at == INSERT_BEFORE || at == INSERT_AFTER) {
+        TRY(document_park_selection(cc->doc, &ed->insert_kept));
+        ed->insert_kept_doc = cc->doc;
+        ed->insert_kept_after = at == INSERT_AFTER;
+    }
     TRY(map_ranges(cc, insert_point_range, &at));
     set_mode(cc->ed, MODE_INSERT);
     return CX_OK;
@@ -1114,13 +1134,34 @@ static Status cmd_append_at_line_end(const CommandContext *cc) {
 // normal mode, where there is no mode left to leave, it drops the
 // selection (each one shrinks to its cursor) and hides the search matches
 // until the next search. The count typed is used up at once, so that a later
-// step of the same binding has none.
+// step of the same binding has none. Leaving a stay in insert mode that `i`
+// or `a` began puts back the selection it began from, if it is still kept
+// (Editor.insert_kept): after `i` with the cursor at its start, after `a`
+// grown by what was typed, so that the cursor is on the last character
+// typed and another `a` goes on from there.
 static Status cmd_normal_mode(const CommandContext *cc) {
-    bool already_normal = cc->ed->mode == MODE_NORMAL;
-    set_mode(cc->ed, MODE_NORMAL);
-    cc->ed->count = 0;
-    if (already_normal) cc->ed->search_hidden = true;
-    return already_normal ? map_ranges(cc, range_collapse, NULL) : CX_OK;
+    Editor *ed = cc->ed;
+    const Selection *sel = &cc->doc->selection, *kept = &ed->insert_kept.selection;
+    Mode left = ed->mode;
+    Status st = CX_OK;
+    set_mode(ed, MODE_NORMAL);
+    ed->count = 0;
+    if (left == MODE_NORMAL) {
+        ed->search_hidden = true;
+        return map_ranges(cc, range_collapse, NULL);
+    }
+    if (left == MODE_INSERT && ed->insert_kept_doc == cc->doc && kept->len == sel->len) {
+        Range *ranges = ARENA_ARRAY(cc->scratch, Range, sel->len);
+        isize i;
+        for (i = 0; ranges && i < sel->len; i++) {
+            Range k = kept->items[i];
+            ranges[i] = range_new(ed->insert_kept_after ? range_from(k) : range_to(k),
+                                  sel->items[i].head);
+        }
+        st = ranges ? editor_select(ed, ranges, sel->len, sel->primary) : CX_ERR_OOM;
+    }
+    editor_forget_insert_selection(ed);
+    return st;
 }
 
 // --- The command line -----------------------------------------------------------
@@ -1462,9 +1503,12 @@ static Status find_completions(Editor *ed) {
         }
         if (words > 0 && command == typed_command_find(S("bind")) &&
             (str_eq(previous, S("->")) || str_eq(previous, S(";")))) {
-            for (i = 0; i < command_count(); i++) {
-                Str name = str_from_cstr(command_at(i)->name);
-                if (str_starts_with(name, typed)) TRY(ARRAY_PUSH(a, &found, &name));
+            for (i = 0; i < command_id_count(ed); i++) {
+                CommandInfo info = command_info(ed, i);
+                Str name = str_from_cstr(info.name);
+                if (info.available && str_starts_with(name, typed)) {
+                    TRY(ARRAY_PUSH(a, &found, &name));
+                }
             }
         }
     } else if (command >= 0 && command == typed_command_find(S("theme"))) {
@@ -1488,9 +1532,8 @@ static Status find_completions(Editor *ed) {
                 if (list.items[k].is_dir || !str_ends_with(name, S(".toml"))) continue;
                 name.len -= 5;
                 if (name.len == 0 || !str_starts_with(name, typed)) continue;
-                for (seen = 0; seen < found.len && !str_eq(found.items[seen], name); seen++) {
-                    continue;
-                }
+                seen = 0;
+                while (seen < found.len && !str_eq(found.items[seen], name)) seen++;
                 if (seen == found.len) TRY(ARRAY_PUSH(a, &found, &name));
             }
         }
@@ -2013,8 +2056,7 @@ static Status cmd_replace_selections_with_clipboard(const CommandContext *cc) {
 static Status select_register_next_key(const CommandContext *cc, Key key) {
     u32 ch = command_key_char(key);
     if (ch == 0) return CX_OK; // cancelled
-    cc->ed->register_name = ch;
-    cc->ed->register_fresh = true;
+    editor_choose_register(cc->ed, ch);
     return CX_OK;
 }
 
@@ -2065,6 +2107,10 @@ bool command_awaits_register(const Editor *ed) {
 
 Status command_insert_text(Editor *ed, Str text) {
     return put_values(ed, &text, 1, PUT_AT_HEAD, 1);
+}
+
+Status command_paste_text(Editor *ed, Str text) {
+    return put_values(ed, &text, 1, ed->mode == MODE_INSERT ? PUT_AT_HEAD : PUT_BEFORE, 1);
 }
 
 // The pairs typed together in the document: those its language names, or
@@ -2922,7 +2968,9 @@ Status command_history_move(Editor *ed, HistoryMove move, isize n) {
     }
     if (!moved) {
         editor_message(ed, false,
-                       back ? "Already at the oldest change" : "Already at the newest change");
+                       move == HISTORY_REVISION ? "Already there, or no such revision"
+                       : back                   ? "Already at the oldest change"
+                                                : "Already at the newest change");
     }
     return CX_OK;
 }
@@ -3678,16 +3726,16 @@ static Status place_of_any_diagnostic(Editor *ed, const PickerItem *item, Picker
 // language servers have of files that are not open (language_servers.c adds
 // those in the same columns).
 static Status open_diagnostics_picker(Editor *ed, bool every) {
-    static const PickerColumn columns[] = {
+    static const PickerColumn COLUMNS[] = {
         {"line", false, false}, {"severity", true, false}, {"message", true, false}};
-    static const PickerColumn every_columns[] = {
+    static const PickerColumn EVERY_COLUMNS[] = {
         {"path", true, true}, {"severity", true, false}, {"message", true, false}};
     StrBuf line;
     bool asked = false;
     isize n, i;
     TRY(picker_begin(&ed->picker, every ? "Workspace diagnostics" : "Diagnostics",
                      every ? accept_any_diagnostic : accept_diagnostic));
-    picker_set_columns(&ed->picker, every ? every_columns : columns, (isize)ARRAY_COUNT(columns));
+    picker_set_columns(&ed->picker, every ? EVERY_COLUMNS : COLUMNS, (isize)ARRAY_COUNT(COLUMNS));
     ed->picker.place = every ? place_of_any_diagnostic : place_of_diagnostic;
     strbuf_init(&line, ed->scratch);
     for (n = 0; n < ed->buffer_count; n++) {
@@ -3926,11 +3974,11 @@ static Status place_of_buffer(Editor *ed, const PickerItem *item, PickerPlace *o
 // often wanted, then the rest in order, and the current one last. Each has
 // its flags ("*" the buffer being edited, "+" unsaved changes) and its path.
 static Status cmd_buffer_picker(const CommandContext *cc) {
-    static const PickerColumn columns[] = {{"flags", false, false}, {"path", true, true}};
+    static const PickerColumn COLUMNS[] = {{"flags", false, false}, {"path", true, true}};
     Editor *ed = cc->ed;
     isize pass, i;
     TRY(picker_begin(&ed->picker, "Buffers", show_picked_buffer));
-    picker_set_columns(&ed->picker, columns, (isize)ARRAY_COUNT(columns));
+    picker_set_columns(&ed->picker, COLUMNS, (isize)ARRAY_COUNT(COLUMNS));
     ed->picker.place = place_of_buffer;
     for (pass = 0; pass < 3; pass++) {
         for (i = 0; i < ed->buffer_count; i++) {
@@ -4598,9 +4646,113 @@ isize command_find(Str name) {
     return -1;
 }
 
-Status command_run(Editor *ed, isize index) {
+// The place in `added` of the command called `name`, removed or not, or -1.
+static isize added_find(const CommandRegistry *r, Str name) {
+    isize i;
+    for (i = 0; i < r->added.len; i++) {
+        if (str_eq(str_from_cstr(r->added.items[i].name), name)) return i;
+    }
+    return -1;
+}
+
+Status command_register(Editor *ed, Arena *a, Str name, Str doc, CommandUserFn fn, void *user) {
+    CommandRegistry *r = &ed->commands;
+    RegisteredCommand c = {NULL, NULL, fn, user, command_find(name)};
+    isize at = added_find(r, name), i;
+    char *text;
+
+    ASSERT(name.len > 0 && fn);
+    if (at >= 0 && r->added.items[at].fn) return CX_ERR_EXISTS;
+    for (i = 0; i < r->replaced.len; i++) {
+        if (r->replaced.items[i].builtin == c.builtin) return CX_ERR_EXISTS;
+    }
+    TRY(str_to_cstr(a, doc, &text));
+    c.doc = text;
+    if (c.builtin >= 0) {
+        c.name = COMMANDS[c.builtin].name;
+        return ARRAY_PUSH(a, &r->replaced, &c);
+    }
+    if (at >= 0) {
+        c.name = r->added.items[at].name;
+        r->added.items[at] = c;
+    } else {
+        TRY(str_to_cstr(a, name, &text));
+        c.name = text;
+        TRY(ARRAY_PUSH(a, &r->added, &c));
+    }
+    return config_command_arrived(ed);
+}
+
+Status command_unregister(Editor *ed, Str name) {
+    CommandRegistry *r = &ed->commands;
+    isize at = added_find(r, name), builtin = command_find(name), i;
+
+    if (at >= 0 && r->added.items[at].fn) {
+        r->added.items[at].fn = NULL;
+        r->added.items[at].user = NULL;
+        r->added.items[at].doc = "";
+        return CX_OK;
+    }
+    for (i = 0; builtin >= 0 && i < r->replaced.len; i++) {
+        if (r->replaced.items[i].builtin != builtin) continue;
+        r->replaced.items[i] = r->replaced.items[--r->replaced.len];
+        return CX_OK;
+    }
+    return CX_ERR_NOT_FOUND;
+}
+
+isize command_lookup(const Editor *ed, Str name) {
+    isize found = command_find(name), at;
+    if (found >= 0) return found;
+    at = added_find(&ed->commands, name);
+    return at >= 0 && ed->commands.added.items[at].fn ? command_count() + at : -1;
+}
+
+isize command_id_count(const Editor *ed) {
+    return command_count() + ed->commands.added.len;
+}
+
+// The registered command that id `id` runs, removed or not; NULL for a
+// built-in command that stands as it is.
+static const RegisteredCommand *registered(const Editor *ed, isize id) {
+    const CommandRegistry *r = &ed->commands;
+    isize i;
+    if (id >= command_count()) return &r->added.items[id - command_count()];
+    for (i = 0; i < r->replaced.len; i++) {
+        if (r->replaced.items[i].builtin == id) return &r->replaced.items[i];
+    }
+    return NULL;
+}
+
+CommandInfo command_info(const Editor *ed, isize id) {
+    const RegisteredCommand *c = registered(ed, id);
+    if (!c) return (CommandInfo){COMMANDS[id].name, COMMANDS[id].doc, true, false};
+    return (CommandInfo){c->name, c->doc, c->fn != NULL, c->builtin >= 0};
+}
+
+// Runs the command with id `id` in the context given.
+static Status run_in(const CommandContext *cc, isize id) {
+    const RegisteredCommand *c = registered(cc->ed, id);
+
+    ASSERT(c || (id >= 0 && id < command_count()));
+    if (!c) return COMMANDS[id].fn(cc);
+    if (!c->fn) {
+        editor_message(cc->ed, true, "There is no command called '%s'", c->name);
+        return CX_ERR_NOT_FOUND;
+    }
+    return c->fn(cc, c->user);
+}
+
+Status command_run_counted(Editor *ed, isize id, isize count) {
     CommandContext cc = command_context(ed);
-    return COMMANDS[index].fn(&cc);
+    cc.count = count;
+    cc.register_name = 0;
+    return run_in(&cc, id);
+}
+
+Status command_run(Editor *ed, isize id) {
+    CommandContext cc = command_context(ed);
+    return run_in(&cc, id);
 }
 
 // ---------------------------------------------------------------------------

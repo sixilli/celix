@@ -77,7 +77,8 @@ MUST_CHECK Status vcs_head(Arena *scratch, Str dir, VcsHead *out);
 // `ed->vcs.branch`, and has the base of every open document whose HEAD has
 // moved since it was fetched fetched again (vcs_diff_check_heads). Does
 // nothing until the editor has an event loop, which it gets after the first
-// frame. A directory outside a work tree, or a `HEAD` that cannot be read,
+// frame, and nothing with `use_version_control` off: there is then no
+// branch. A directory outside a work tree, or a `HEAD` that cannot be read,
 // is no branch and not a failure. Called when the terminal regains focus
 // and after a save, a shell command or `:cd`.
 MUST_CHECK Status vcs_refresh_branch(Editor *ed);

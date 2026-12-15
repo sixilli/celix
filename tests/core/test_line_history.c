@@ -29,7 +29,7 @@ void test_line_history(void) {
 
     // Out of entries, with bytes to spare.
     line_history_init(&h, big, (isize)sizeof big);
-    for (i = 0; i < LINE_HISTORY_MAX + 1; i++) line_history_add(&h, i % 2 ? S("a") : S("b"));
+    for (i = 0; i < LINE_HISTORY_MAX + 1; i++) line_history_add(&h, (i % 2) ? S("a") : S("b"));
     CHECK(h.count == LINE_HISTORY_MAX && str_eq(line_history_get(&h, 0), S("a")) &&
           str_eq(line_history_get(&h, LINE_HISTORY_MAX - 1), S("b")));
 }

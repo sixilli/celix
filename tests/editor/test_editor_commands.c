@@ -316,13 +316,13 @@ static void test_goto_and_scrolling(void) {
     press(&f, "i");
     for (i = 0; i < 40; i++) type(&f, "line of text\n");
     press(&f, "esc g g");
-    // 41 lines (the last empty), 13 bytes each; the screen shows 6.
+    // 40 lines, 13 bytes each, and the empty one after them; the screen shows 6.
 
     // Lines by number.
     press(&f, "5 G");
     CHECK(sel_is(&f, "52-53"));
     press(&f, "G");
-    CHECK(sel_is(&f, "520-520")); // the last line, which is empty
+    CHECK(sel_is(&f, "507-508")); // the last line that holds anything
     press(&f, "2 g g");
     CHECK(sel_is(&f, "13-14"));
     press(&f, "4 g |");
@@ -504,6 +504,38 @@ static void test_brackets(void) {
     if (!start_with(&f, "(((\n")) return;
     press(&f, "m m");
     CHECK(sel_is(&f, "0-1"));
+    fixture_end(&f);
+}
+
+// `i` and `a` keep the selection through the stay in insert mode: it is back
+// on leaving, with what `a` typed taken into it, unless the cursor was moved.
+static void test_insert_keeps_selection(void) {
+    static Fixture f; // too big for the stack
+    if (!start_with(&f, "hello")) return;
+    press(&f, "a");
+    type(&f, "X");
+    press(&f, "esc");
+    CHECK(text_is(&f, "hXello") && sel_is(&f, "0-2"));
+    press(&f, "a");
+    type(&f, "Y");
+    press(&f, "esc a esc");
+    CHECK(text_is(&f, "hXYello") && sel_is(&f, "0-3"));
+    press(&f, "i");
+    type(&f, "-");
+    press(&f, "esc");
+    CHECK(text_is(&f, "-hXYello") && sel_is(&f, "4-1"));
+    press(&f, "i left esc");
+    CHECK(sel_is(&f, "0-1"));
+    fixture_end(&f);
+
+    // Each of several selections, through what the others typed.
+    if (!start_with(&f, "ab\ncd\n")) return;
+    press(&f, "C a");
+    type(&f, "!");
+    press(&f, "esc a");
+    type(&f, "?");
+    press(&f, "esc d");
+    CHECK(text_is(&f, "b\nd\n"));
     fixture_end(&f);
 }
 
@@ -740,6 +772,20 @@ static void test_history_keys(void) {
     command(&f, "earlier");
     CHECK(text_is(&f, ""));
     command(&f, "earlier 0");
+    CHECK(f.ed.message_is_error);
+    // A revision by its number, on whichever branch it is; redo then goes
+    // the way that was come.
+    command(&f, "revision 2");
+    CHECK(text_is(&f, "ab"));
+    command(&f, "revision 0");
+    CHECK(text_is(&f, ""));
+    press(&f, "2 U");
+    CHECK(text_is(&f, "ab"));
+    command(&f, "revision 3");
+    CHECK(text_is(&f, "ac"));
+    command(&f, "revision 4");
+    CHECK(text_is(&f, "ac") && message_text(&f, "no such revision"));
+    command(&f, "revision");
     CHECK(f.ed.message_is_error);
     fixture_end(&f);
 }
@@ -1135,6 +1181,10 @@ static void test_escape(void) {
     CHECK(f.ed.key_state != 0);
     press(&f, "esc");
     CHECK(f.ed.key_state == 0 && f.ed.pending_count == 0 && sel_is(&f, "0-4"));
+    // A key bound to nothing uses up the count and the register typed
+    // before it, as a command would.
+    press(&f, "\" a 5 f12");
+    CHECK(f.ed.count == 0 && f.ed.register_name == 0);
 
     // Dropping a selection is not an edit: nothing to undo, nothing unsaved
     // that was not already.
@@ -1292,7 +1342,116 @@ static void test_goto_word(void) {
     fixture_end(&f);
 }
 
+// A command registered at run time: adds what the context's count says to
+// the number `user` points at.
+static Status add_count(const CommandContext *cc, void *user) {
+    isize *sum = user;
+    *sum += cc->count > 0 ? cc->count : 1;
+    return CX_OK;
+}
+
+// Commands registered while the editor runs are bound, run, completed and
+// described as the built-in ones are; a binding of the configuration may
+// name one before it is there; one may take a built-in command's place.
+static void test_registered_commands(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    isize sum = 0, other = 0;
+    isize yank = command_find(S("yank"));
+    const char *config =
+        "[keys.normal]\n"
+        "w = \"todo_list\"\n"
+        "\"C-k\" = { a = [\"todo_list\", \"move_right\"], "
+        "b = { \"+run\" = \"todo_list\", \"+desc\" = \"Mine\" } }\n"
+        "\"C-l\" = [\"todo_list\", \"never_there\"]\n";
+
+    if (!start_with(&f, "ab cd\n")) return;
+    editor_resize(&f.ed, 100, 30);
+
+    // Named by the configuration before it is registered: a problem, as any
+    // unknown name is, and the keys are left as they were.
+    CHECK(load_config(&f, config));
+    CHECK(f.ed.config.total == 5 && f.ed.config.len == 5 && f.ed.config.items[0].line == 2 &&
+          str_eq(f.ed.config.items[0].text, S("there is no command called 'todo_list'")));
+    CHECK(command_lookup(&f.ed, S("todo_list")) == -1);
+    press(&f, "w");
+    CHECK(sel_is(&f, "0-3"));
+    command(&f, "bind normal Z -> todo_list");
+    CHECK(f.ed.message_is_error && message_text(&f, "no command called 'todo_list'"));
+
+    // Registered: the bindings that named nothing else unknown are made,
+    // their problems withdrawn, and the keys run it with the count, alone or
+    // as a step, under the description the file gave.
+    CHECK(command_register(&f.ed, &f.perm, S("todo_list"), S("List TODO comments"), add_count,
+                           &sum) == CX_OK);
+    CHECK(f.ed.config.total == 2 && f.ed.config.items[0].line == 4 &&
+          command_lookup(&f.ed, S("todo_list")) >= command_count());
+    press(&f, "g g 3 w");
+    CHECK(sum == 3 && f.ed.count == 0 && sel_is(&f, "0-1"));
+    press(&f, "C-k a");
+    CHECK(sum == 4 && sel_is(&f, "1-2"));
+    press(&f, "C-k");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, editor_view_height(&f.ed) - 2, "b  Mine") &&
+          row_has(&g, editor_view_height(&f.ed) - 3, "a  todo_list, move_right"));
+    press(&f, "esc C-l");
+    CHECK(sum == 4);
+    // A second of the same name is refused.
+    CHECK(command_register(&f.ed, &f.perm, S("todo_list"), S("Another"), add_count, &other) ==
+          CX_ERR_EXISTS);
+
+    // :bind takes it, completing its name, and which-key shows its doc
+    // string in the last row of the box.
+    press(&f, ":");
+    type(&f, "bind normal C-o t -> todo_l");
+    press(&f, "tab enter");
+    CHECK(f.ed.message[0] == 0);
+    press(&f, "C-o");
+    CHECK(draw(&f, &g, &cursor) &&
+          row_has(&g, editor_view_height(&f.ed) - 2, "t  List TODO comments"));
+    press(&f, "t");
+    CHECK(sum == 5);
+
+    // The configuration read again finds it there.
+    CHECK(load_config(&f, config));
+    CHECK(f.ed.config.total == 1);
+    press(&f, "w");
+    CHECK(sum == 6);
+
+    // Removed: its keys say that it is gone; a file read then reports the
+    // name again, and its bindings wait again.
+    CHECK(command_unregister(&f.ed, S("todo_list")) == CX_OK);
+    CHECK(command_unregister(&f.ed, S("todo_list")) == CX_ERR_NOT_FOUND);
+    press(&f, "w");
+    CHECK(sum == 6 && message_text(&f, "no command called 'todo_list'"));
+    CHECK(load_config(&f, config));
+    CHECK(f.ed.config.total == 5);
+    press(&f, "g g w");
+    CHECK(sum == 6 && sel_is(&f, "0-3"));
+    CHECK(command_register(&f.ed, &f.perm, S("todo_list"), S("List them"), add_count, &sum) ==
+          CX_OK);
+    press(&f, "w");
+    CHECK(sum == 7 && f.ed.config.total == 2);
+
+    // A built-in command's name takes its place: its keys run the new one,
+    // which says it is a replacement, until it is removed.
+    CHECK(!command_info(&f.ed, yank).replaced);
+    CHECK(command_register(&f.ed, &f.perm, S("yank"), S("Count yanks"), add_count, &other) ==
+          CX_OK);
+    CHECK(command_lookup(&f.ed, S("yank")) == yank && command_info(&f.ed, yank).replaced &&
+          strcmp(command_info(&f.ed, yank).doc, "Count yanks") == 0);
+    CHECK(command_register(&f.ed, &f.perm, S("yank"), S("Again"), add_count, &other) ==
+          CX_ERR_EXISTS);
+    press(&f, "y");
+    CHECK(other == 1 && f.ed.message[0] == 0);
+    CHECK(command_unregister(&f.ed, S("yank")) == CX_OK && !command_info(&f.ed, yank).replaced);
+    press(&f, "y");
+    CHECK(other == 1 && message_text(&f, "Yanked"));
+    fixture_end(&f);
+}
+
 void test_editor_commands(void) {
+    test_registered_commands();
     test_sort_and_reflow();
     test_escape();
     test_yank_and_paste();
@@ -1302,6 +1461,7 @@ void test_editor_commands(void) {
     test_goto_and_scrolling();
     test_soft_wrap_moves();
     test_brackets();
+    test_insert_keeps_selection();
     test_insert_mode_keys();
     test_new_line_indentation();
     test_indent_unit();

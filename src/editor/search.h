@@ -10,6 +10,13 @@
 // starting point afresh after every key; leaving the line without accepting
 // puts both back.
 //
+// Over a text of more than a megabyte, with an event loop, a search typed
+// (`/`, `?`) is shown a little after the key and not by the time it returns:
+// it runs on a worker, and what was shown stays until its answer is there.
+// Accepting the line never waits: the match is selected when
+// search_prompt_accept returns, searched for on the main thread if the
+// worker's answer has not come.
+//
 // The pattern syntax and its fixed options are described in core/regex.h.
 // Letter case is "smart": ignored unless the pattern contains a capital.
 #ifndef CELIX_EDITOR_SEARCH_H
@@ -29,6 +36,10 @@ MUST_CHECK Status search_prompt_preview(Editor *ed);
 MUST_CHECK Status search_prompt_accept(Editor *ed);
 // Back to the starting point.
 MUST_CHECK Status search_prompt_cancel(Editor *ed);
+// Abandons the search a worker is making for the line, if any: its answer
+// will change nothing. The editor's end calls this, then waits until
+// `ed->search_background.running` is 0, since a worker reads the text.
+void search_background_stop(Editor *ed);
 
 // Moves to the next (or previous) match of the last pattern searched for,
 // `count` times, going round the ends of the document. When `extend`, each

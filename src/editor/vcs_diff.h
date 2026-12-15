@@ -70,7 +70,8 @@ typedef struct VcsDiffs {
 // Before a frame: settles the gutter column of every document shown, asks
 // for the bases not yet asked for, and asks for a diff of every text changed
 // since it was last diffed. Nothing is started without an event loop, nor
-// for a document whose file is still being read.
+// with `use_version_control` off, nor for a document whose file is still
+// being read.
 void vcs_diff_sync(Editor *ed);
 
 // The file has been written or read again: its base is asked for again at

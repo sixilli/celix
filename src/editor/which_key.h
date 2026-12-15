@@ -11,6 +11,7 @@
 #include "base/base.h"
 #include "core/grid.h"
 #include "editor/info_box.h"
+#include "editor/keymap.h"
 #include "editor/view.h"
 #include "mem/arena.h"
 #include "platform/loop.h"
@@ -38,6 +39,16 @@ void which_key_after_key(Editor *ed);
 // its first value; `:reg` shows the same list until the next key. `f` is not
 // read.
 MUST_CHECK Status which_key_render(Editor *ed, Grid *g, LayerFrame *f);
+
+// Appends what the key of `node`, a node of `km`, does: the description its
+// binding was given (the node's name), or else its command's, or for a
+// command that was removed its name; for a binding of the configuration that
+// runs several steps, the steps (a command's name, ":" and a typed line, "@"
+// and a macro's keys), with ", " between them; for a key that leads to more
+// keys, "+" and the name of the group they are (the node's name), or how many
+// there are if it has none. Right for every id a node can hold.
+MUST_CHECK Status which_key_describe(const Editor *ed, const Keymap *km, const KeymapNode *node,
+                                     StrBuf *out);
 
 // One line standing for a register's `count` values (at least one): the
 // start of the first with control characters written out (\n, \t, ^X), and

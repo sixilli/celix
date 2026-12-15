@@ -22,7 +22,7 @@
 // of REGISTERS_HISTORY_MAX entries; an entry is a register's whole list of
 // values. The newest entries are kept while their text comes to no more than
 // REGISTERS_HISTORY_BYTES; one larger than that is not kept at all.
-#define REGISTERS_HISTORY_BASE 0x110000u
+#define REGISTERS_HISTORY_BASE 0x110000U
 #define REGISTERS_HISTORY_MAX 16
 #define REGISTERS_HISTORY_BYTES MB(1)
 

@@ -39,7 +39,8 @@ static Status doc_edit(HistoryDoc *d, isize from, isize to, Str text, i64 time_m
 }
 
 // Moves the document to `target`, fetching the spilled revisions on the way
-// from `store` (each revision as it was, by index; NULL if none is spilled).
+// from `store` (each revision as it was, by index; NULL if none is spilled,
+// when a move that wants one fails with CX_ERR_NOT_FOUND).
 // Returns the head of the restored selection through `out_cursor` (-1 if
 // none was recorded).
 static Status doc_jump_from(HistoryDoc *d, const Revision *store, isize target,
@@ -51,6 +52,7 @@ static Status doc_jump_from(HistoryDoc *d, const Revision *store, isize target,
     Rope next = rope_empty(d->pool);
     isize i;
     Status st = history_fetch_wanted(&d->history, target, d->scratch, &fetch);
+    if (st == CX_OK && fetch.count > 0 && !store) st = CX_ERR_NOT_FOUND;
     for (i = 0; st == CX_OK && i < fetch.count; i++) {
         fetch.revisions[i] = store[fetch.indexes[i]];
     }
@@ -270,7 +272,7 @@ static void test_history_spill(Arena *scratch, Arena *hist, RopePool *pool) {
     u64 seed = 77;
     isize i, len, spilled = 0;
     bool same = true;
-    int bad = 0;
+    bool bad = false;
 
     CHECK(arena_init(&store_arena, MB(16)) == CX_OK);
     CHECK(rope_from_str(pool, S("abc"), &d.text) == CX_OK);
@@ -279,9 +281,11 @@ static void test_history_spill(Arena *scratch, Arena *hist, RopePool *pool) {
     for (i = 1; i <= EDITS && !bad; i++) {
         u8 letter = (u8)('a' + test_rand(&seed) % 26);
         isize at;
-        if (i % 7 == 0) bad = doc_jump(&d, (isize)(test_rand(&seed) % (u64)d.history.len), NULL);
+        if (i % 7 == 0) {
+            bad = doc_jump(&d, (isize)(test_rand(&seed) % (u64)d.history.len), NULL) != CX_OK;
+        }
         at = (isize)(test_rand(&seed) % (u64)(d.text.len + 1));
-        if (!bad) bad = doc_edit(&d, at, at, (Str){&letter, 1}, i * 10);
+        if (!bad) bad = doc_edit(&d, at, at, (Str){&letter, 1}, i * 10) != CX_OK;
         if (!bad) saved[d.history.current] = rope_retain(d.text);
     }
     CHECK(!bad);
@@ -315,8 +319,7 @@ static void test_history_spill(Arena *scratch, Arena *hist, RopePool *pool) {
     CHECK(same);
     for (i = 0; i < JUMPS && !bad; i++) {
         isize target = (isize)(test_rand(&seed) % (u64)len);
-        bad = doc_jump_from(&d, store, target, NULL);
-        if (!bad && !doc_at_saved(&d, saved)) bad = -1;
+        bad = doc_jump_from(&d, store, target, NULL) != CX_OK || !doc_at_saved(&d, saved);
     }
     CHECK(!bad);
 
@@ -335,8 +338,7 @@ static void test_history_spill(Arena *scratch, Arena *hist, RopePool *pool) {
     }
     for (i = 0; i < JUMPS && !bad; i++) {
         isize target = (isize)(test_rand(&seed) % (u64)len);
-        bad = doc_jump_from(&d, store, target, NULL);
-        if (!bad && !doc_at_saved(&d, saved)) bad = -1;
+        bad = doc_jump_from(&d, store, target, NULL) != CX_OK || !doc_at_saved(&d, saved);
     }
     CHECK(!bad);
 

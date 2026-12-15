@@ -45,6 +45,7 @@ static const struct {
 // takes effect when the handler returns, gives it its usual effect; a
 // second crash inside the handler does the same.
 static void on_fatal_signal(int signal_number) {
+    static const char HEAD[] = "ended by signal ";
     u8 message[96], line[LOG_LINE_MAX], digits[NUMBER_FORMAT_MAX];
     const char *name = "?";
     isize len = 0, n;
@@ -59,8 +60,8 @@ static void on_fatal_signal(int signal_number) {
         for (i = 0; i < ARRAY_COUNT(FATAL_SIGNALS); i++) {
             if (FATAL_SIGNALS[i].number == signal_number) name = FATAL_SIGNALS[i].name;
         }
-        memcpy(message, "ended by signal ", 16);
-        len = 16;
+        memcpy(message, HEAD, sizeof HEAD - 1);
+        len = (isize)sizeof HEAD - 1;
         n = number_format_i64(signal_number, digits);
         memcpy(message + len, digits, (usize)n);
         len += n;

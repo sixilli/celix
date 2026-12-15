@@ -62,6 +62,7 @@ static bool open_shown(Fixture *f, const char *path) {
     ViewCursor cursor;
     Err err = {0};
     if (!fixture_start(f) || !fixture_attach_loop(f, NULL, NULL)) return false;
+    f->ed.use_version_control = true;
     editor_resize(&f->ed, 40, 12);
     CHECK(editor_open(&f->ed, str_from_cstr(path), &err) == CX_OK);
     // The first frame does not wait for git.
@@ -284,6 +285,7 @@ static void test_no_base(void) {
         fixture_end(&f);
     }
     if (!fixture_start(&f) || !fixture_attach_loop(&f, NULL, NULL)) return;
+    f.ed.use_version_control = true;
     CHECK(settle_and_draw(&f, &g));
     CHECK(!f.ed.doc->diff.has_base);
     press(&f, "] g");

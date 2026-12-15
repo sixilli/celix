@@ -185,6 +185,7 @@ static Status render(Editor *ed, Grid *g, ViewCursor at, Popup *p) {
         } while (more && st == CX_OK);
     }
     if (st != CX_OK) goto done;
+    ASSERT(rows.items);
 
     wanted = (i32)num_min(rows.len, POPUP_ROWS_MAX) + 2 + extra;
     below = bottom - at.y - 1;

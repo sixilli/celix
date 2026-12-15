@@ -99,7 +99,7 @@ static Status add_ignore_file(Walker *w, Str rel, Str name) {
 // no `.git` is found above the root. A rule that ignores the root itself
 // is not applied.
 static Status add_outer_rules(Walker *w) {
-    static const Str names[] = {S_INIT(".gitignore"), S_INIT(".ignore")};
+    static const Str NAMES[] = {S_INIT(".gitignore"), S_INIT(".ignore")};
     Str dir = w->root, top = {0}, rel, path, base;
     Str home = {0}, config_home = {0}, excludes = {0};
     Str parts[2];
@@ -175,9 +175,9 @@ static Status add_outer_rules(Walker *w) {
         parts[0] = top;
         parts[1] = base;
         TRY(i > 0 ? str_join(w->scratch, parts, 2, S("/"), &path) : str_copy(w->scratch, top, &path));
-        for (j = 0; j < (isize)ARRAY_COUNT(names); j++) {
+        for (j = 0; j < (isize)ARRAY_COUNT(NAMES); j++) {
             Str file;
-            TRY(path_join(w->scratch, path, names[j], &file));
+            TRY(path_join(w->scratch, path, NAMES[j], &file));
             TRY(add_rules_from(w, file, base));
         }
     }

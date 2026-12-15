@@ -152,7 +152,7 @@ static void test_jump_commands(void) {
     press(&f, "5 G");
     CHECK(sel_is(&f, "20-21"));
     press(&f, "j g e");
-    CHECK(sel_is(&f, "52-52"));
+    CHECK(sel_is(&f, "45-46"));
     press(&f, "g g /");
     type(&f, "needle");
     CHECK(f.ed.window->jumps.len == 3); // previewing a search records nothing
@@ -162,7 +162,7 @@ static void test_jump_commands(void) {
     press(&f, "C-o");
     CHECK(sel_is(&f, "0-1"));
     press(&f, "C-o");
-    CHECK(sel_is(&f, "52-52"));
+    CHECK(sel_is(&f, "45-46"));
     press(&f, "C-o");
     CHECK(sel_is(&f, "25-26")); // where "g e" was pressed, not where "5 G" landed
     press(&f, "C-o");
@@ -174,7 +174,7 @@ static void test_jump_commands(void) {
     press(&f, "C-i");
     CHECK(sel_is(&f, "25-26"));
     press(&f, "tab");
-    CHECK(sel_is(&f, "52-52"));
+    CHECK(sel_is(&f, "45-46"));
     press(&f, "9 C-i");
     CHECK(sel_is(&f, "45-51"));
     press(&f, "C-i");

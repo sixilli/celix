@@ -61,6 +61,14 @@ static inline bool range_eq(Range a, Range b) {
     return a.anchor == b.anchor && a.head == b.head;
 }
 
+// True if `b` can follow `a` in a normalised selection: it starts after `a`
+// ends, or where `a` ends with neither of them empty (selection_normalize
+// would otherwise merge the two, or put `b` first).
+static inline bool range_apart(Range a, Range b) {
+    isize a_to = range_to(a), b_from = range_from(b);
+    return b_from > a_to || (b_from == a_to && !range_is_empty(a) && !range_is_empty(b));
+}
+
 // Always holds at least one range once built.
 typedef struct Selection {
     Range *items;

@@ -67,6 +67,7 @@ const char *status_name(Status st) {
     case CX_ERR_TIMEOUT: return "timed out";
     case CX_ERR_ENCODING: return "not in the encoding";
     case CX_ERR_RETRY: return "asked again later";
+    case CX_ERR_PLUGIN: return "plugin error";
     case CX_STATUS_COUNT: break;
     }
     return "unknown status";

@@ -73,6 +73,7 @@ static bool prompt_is(Fixture *f, const char *command, const char *path) {
     Str have = line_edit_text(&f->ed.prompt);
     isize i, n = snprintf(want, sizeof want, "%s %s", command, path);
     bool ok;
+    if (n < 0 || n >= (isize)sizeof want) return false;
     for (i = (isize)strlen(command); i < n; i++) {
         if (want[i] == '/') want[i] = CX_DIR_SEP;
     }
@@ -85,7 +86,7 @@ static bool prompt_is(Fixture *f, const char *command, const char *path) {
 // directories first, without hidden or ignored entries, in a panel left of
 // the windows, and each directory is read when it is first opened.
 static void test_explorer_tree(void) {
-    Fixture f;
+    static Fixture f; // too big for the stack
     Str home;
     Grid g;
     ViewCursor cursor;
@@ -121,7 +122,7 @@ static void test_explorer_tree(void) {
 // A file opens in the window, which takes the focus back; so does any key
 // the explorer does not bind, which then does what it always does.
 static void test_explorer_focus(void) {
-    Fixture f;
+    static Fixture f; // too big for the stack
     Str home;
     if (!start_in_tree(&f, &home)) return;
     press(&f, "space e e j j");
@@ -139,7 +140,7 @@ static void test_explorer_focus(void) {
 
 // Reveal opens the directories down to the file being edited and chooses it.
 static void test_explorer_reveal(void) {
-    Fixture f;
+    static Fixture f; // too big for the stack
     Str home;
     Err err = {0};
     if (!start_in_tree(&f, &home)) return;
@@ -152,7 +153,7 @@ static void test_explorer_reveal(void) {
 // A new file or directory is asked about, made, and chosen in the tree read
 // again; a name that is taken is refused without asking.
 static void test_explorer_new(void) {
-    Fixture f;
+    static Fixture f; // too big for the stack
     Str home;
     if (!start_in_tree(&f, &home)) return;
     press(&f, "space e e j a");
@@ -174,7 +175,7 @@ static void test_explorer_new(void) {
 // Renaming asks first; a buffer of the file, or of a file in the directory,
 // follows it to its new name.
 static void test_explorer_rename(void) {
-    Fixture f;
+    static Fixture f; // too big for the stack
     Str home;
     Err err = {0};
     Buffer *b;
@@ -209,7 +210,7 @@ static void test_explorer_rename(void) {
 // buffer of a file in it stays open with its text; the working directory is
 // refused.
 static void test_explorer_delete(void) {
-    Fixture f;
+    static Fixture f; // too big for the stack
     Str home;
     Err err = {0};
     isize buffers;
@@ -273,16 +274,17 @@ static bool wait_for_listings(Fixture *f) {
     return f->ed.explorer.jobs_running == 0;
 }
 
-// Makes `many/`, below the root, hold 2100 files, and shrinks the room a
-// listing has on the main thread so that they do not fit.
-static void make_many(Fixture *f) {
+// Makes `dir` ("many/", below the root, which is made; or "" for the root
+// itself) hold 2100 files, and shrinks the room a listing has on the main
+// thread so that they do not fit.
+static void make_many(Fixture *f, const char *dir) {
     char name[64];
     int i;
     arena_destroy(&f->ed.explorer.listing);
     CHECK(arena_init(&f->ed.explorer.listing, KB(64)) == CX_OK);
-    CHECK(dir_create(&f->check, S("many")) == CX_OK);
+    if (dir[0]) CHECK(dir_create(&f->check, S("many")) == CX_OK);
     for (i = 0; i < 2100; i++) {
-        snprintf(name, sizeof name, "many/f%04d", i);
+        snprintf(name, sizeof name, "%sf%04d", dir, i);
         CHECK(test_write_file(&f->check, str_from_cstr(name), S("")));
     }
 }
@@ -297,7 +299,7 @@ static void test_explorer_huge(void) {
     isize nodes;
     if (!start_in_tree(&f, &home) || !fixture_attach_loop(&f, stop_on_wake, &f)) return;
     press(&f, "space e e");
-    make_many(&f);
+    make_many(&f, "many/");
     press(&f, "R j");
     CHECK(chosen_is(&f, "many"));
     press(&f, "l");
@@ -320,6 +322,59 @@ static void test_explorer_huge(void) {
     CHECK(message_text(&f, "more entries than the explorer lists") &&
           !f.ed.explorer.nodes.items[f.ed.explorer.selected].open);
     press(&f, "l");
+    end_in_tree(&f, home);
+}
+
+// A root with more entries than a listing on the main thread has room for
+// says that it is being listed until the entries arrive, and then has its
+// first row chosen.
+static void test_explorer_huge_root(void) {
+    static Fixture f;
+    Str home;
+    if (!start_in_tree(&f, &home) || !fixture_attach_loop(&f, stop_on_wake, &f)) return;
+    press(&f, "space e e");
+    make_many(&f, "");
+    press(&f, "R");
+    CHECK(f.ed.explorer.jobs_running == 1 && f.ed.explorer.nodes.items[0].loading);
+    CHECK(screen_has(&f, "Listing..."));
+    CHECK(wait_for_listings(&f));
+    CHECK(screen_has(&f, "f0000") && !screen_has(&f, "Listing...") && chosen_is(&f, "empty"));
+    end_in_tree(&f, home);
+}
+
+// With a loop, a directory is deleted on a job: the panel and the message
+// line say that it is under way, the editor takes commands meanwhile (one to
+// delete what is already going is refused), and the tree is read again when
+// it is done. One that ends after the panel was put away says so in the
+// message line and reads no tree.
+static void test_explorer_delete_job(void) {
+    static Fixture f;
+    Str home;
+    Grid g;
+    ViewCursor cursor;
+    u64 generation;
+    if (!start_in_tree(&f, &home) || !fixture_attach_loop(&f, stop_on_wake, &f)) return;
+    press(&f, "space e e j");
+    CHECK(chosen_is(&f, "src"));
+    press(&f, "d y");
+    CHECK(f.ed.explorer.jobs_running == 1 && message_text(&f, "Deleting src"));
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "Deleting src..."));
+    command(&f, "explorer-delete! src/deep");
+    CHECK(message_text(&f, "is being deleted"));
+    press(&f, "space e f k");
+    CHECK(chosen_is(&f, "empty") && f.ed.explorer.jobs_running == 1);
+    CHECK(wait_for_listings(&f));
+    CHECK(!dir_exists(&f.check, S("src")) && message_text(&f, "Deleted src"));
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, ROOT) && chosen_is(&f, "empty"));
+
+    command(&f, "explorer-new! gone/sub/");
+    command(&f, "explorer-delete! gone");
+    press(&f, "space e e");
+    CHECK(!f.ed.panel.shown && f.ed.explorer.jobs_running == 1);
+    generation = f.ed.explorer.generation;
+    CHECK(wait_for_listings(&f));
+    CHECK(!dir_exists(&f.check, S("gone")) && message_text(&f, "Deleted gone"));
+    CHECK(!f.ed.panel.shown && f.ed.explorer.generation == generation);
     end_in_tree(&f, home);
 }
 
@@ -435,6 +490,8 @@ void test_explorer(void) {
     test_explorer_rename();
     test_explorer_delete();
     test_explorer_huge();
+    test_explorer_huge_root();
+    test_explorer_delete_job();
     test_explorer_mouse();
     test_explorer_watch();
 }

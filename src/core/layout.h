@@ -14,7 +14,7 @@
 #define LAYOUT_WINDOWS_MAX 64
 // Every node that is not a window has two children or more, so the tree
 // never needs more than this.
-#define LAYOUT_NODES_MAX (2 * LAYOUT_WINDOWS_MAX)
+enum { LAYOUT_NODES_MAX = 2 * LAYOUT_WINDOWS_MAX };
 
 typedef enum LayoutKind {
     LAYOUT_FREE,   // not in the tree

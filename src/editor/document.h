@@ -14,6 +14,7 @@
 
 #include "base/base.h"
 #include "core/column_index.h"
+#include "core/decoration.h"
 #include "core/encoding.h"
 #include "core/history.h"
 #include "core/rope.h"
@@ -119,6 +120,12 @@ typedef struct Document {
     // oldest revisions there rather than dropping them, while the log holds
     // them, and moving back to them reads them from there.
     UndoLog undo_log;
+    // Where the document's undo log goes when it has a file: the log is
+    // opened there (document_open_undo_log) and, at a save under a name it
+    // is not of, begun there (undo_log_follow). Empty for a document whose
+    // history is not kept. A view, set by whoever makes the document
+    // (undo_log_attach, undo_log_keep).
+    Str undo_dir;
     // The text is only to be read (a log): document_apply refuses changes
     // to it with CX_ERR_READ_ONLY. Set by whoever makes the document.
     bool read_only;
@@ -210,6 +217,11 @@ typedef struct Document {
     // (editor/code_lens.h), drawn after their lines. Every change carries them
     // along, but for the lenses on the lines it touched.
     CodeLenses code_lenses;
+    // What other code has put on the text to be drawn with it
+    // (core/decoration.h): added and cleared there by whoever owns a
+    // namespace of them, for a text `text.len` bytes long. Every change
+    // carries them along; a text that no change leads to has none.
+    Decorations decorations;
     // The hints merged with the text of the diagnostics and the lenses (document_virtual),
     // as many severities of them as `inline_diagnostics` says, none if 0.
     // The cache is behind a pointer so that it can be brought up to date
@@ -306,14 +318,23 @@ MUST_CHECK Status document_load_end(Document *d, bool whole, Encoding encoding, 
                                     const FileStat *disk, i64 now_ms);
 
 // Gives a document whose file was just read, and whose history is still as
-// reading left it, its undo log in `dir` (undo_log_open): the history of an
-// earlier session comes back if the log may be trusted, with the file's
-// text as its current and saved revision; a log that may not is put aside,
-// and `*out_aside` set. Does nothing to a document with no file on disk, a
-// partial or read-only one, or one changed since it was read. On failure,
-// with `err` filled, the document has no log and is otherwise as it was.
-MUST_CHECK Status document_open_undo_log(Document *d, Arena *scratch, Str dir, i64 now_ms,
-                                         bool *out_aside, Err *err);
+// reading left it, its undo log in `undo_dir` (undo_log_open, which says
+// what `*out` is): the history of an earlier session comes back if the log
+// may be trusted, with the file's text as its current and saved revision,
+// and the selection goes where the change that made that text left it, if
+// it is still at the start of the text and that can be read back. Does
+// nothing to a document with no `undo_dir`, no file on disk, a partial or
+// read-only one, or one changed since it was read. On failure, with `err`
+// filled, the document has no log and is otherwise as it was.
+MUST_CHECK Status document_open_undo_log(Document *d, Arena *scratch, i64 now_ms,
+                                         UndoLogFound *out, Err *err);
+
+// Starts the history again from the text as it is, edits not yet recorded
+// included: nothing is left to undo. The document stays saved if it was,
+// and its undo log is told what the file is, as after a drop of the history
+// (`history_drops` counts this as one). On failure nothing has changed but
+// that pending edits may have been recorded.
+MUST_CHECK Status document_forget_history(Document *d, i64 now_ms);
 
 // Reads the document's file again and makes its text the document's, as one
 // undo step (edits not yet recorded become a step of their own first, so
@@ -361,13 +382,23 @@ void document_untrack_changes(Document *d);
 // Changes the file the document belongs to. Nothing is written; the
 // document counts as modified until it is saved there, and nothing is known
 // of the file at the new path until then. An empty path makes it a scratch
-// document again.
+// document again. The undo log stays that of the old file until the save
+// (document_save), which is when the document becomes the new file's; a
+// file that was itself renamed is document_file_moved's.
 MUST_CHECK Status document_set_path(Document *d, Str path);
 
 // Spells the name of the document's file another way (a full path in place
 // of a relative one) without changing which file it is: what is known of
 // the file on disk, and which revision is saved, are kept.
 MUST_CHECK Status document_respell_path(Document *d, Str path);
+
+// The document's file has been given the name `path` (or, never written,
+// is to be written there): the document is of that name from now on, as
+// document_respell_path leaves it, and its undo log, if it has one, becomes
+// that of the new name at once (undo_log_follow). A log that cannot follow
+// is frozen and the failure kept with it, which the editor tells of; the
+// document has its new name all the same.
+MUST_CHECK Status document_file_moved(Document *d, Arena *scratch, Str path);
 
 // The name language servers know the document's file by: its full path as
 // a file: URI. Built on first use, kept until the path changes; `scratch`
@@ -441,12 +472,19 @@ void document_forget_spans(Document *d, DocumentSpans *s);
 MUST_CHECK Status document_commit(Document *d, i64 now_ms);
 
 // The ways of choosing a revision to move to: one step back or forward along the current
-// branch, or `steps` revisions earlier or later in the order changes were made, across
-// branches.
-typedef enum HistoryMove { HISTORY_UNDO, HISTORY_REDO, HISTORY_EARLIER, HISTORY_LATER } HistoryMove;
+// branch, `steps` revisions earlier or later in the order changes were made, across
+// branches, or to one revision by its number, wherever in the tree it is.
+typedef enum HistoryMove {
+    HISTORY_UNDO,
+    HISTORY_REDO,
+    HISTORY_EARLIER,
+    HISTORY_LATER,
+    HISTORY_REVISION
+} HistoryMove;
 
-// `steps` is used by HISTORY_EARLIER and HISTORY_LATER only. `*out_moved` is false if there
-// was nowhere to go.
+// `steps` is used by HISTORY_EARLIER and HISTORY_LATER, and is the revision's number (0 or
+// more) for HISTORY_REVISION. `*out_moved` is false if there was nowhere to go: no such
+// revision, or the document is at it.
 MUST_CHECK Status document_history_move(Document *d, Arena *scratch, i64 now_ms, HistoryMove move,
                                         isize steps, bool *out_moved);
 

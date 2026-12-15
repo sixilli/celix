@@ -126,11 +126,30 @@ The status line, the gutter and the cursor shape are settings too:
 
 ```toml
 [editor]
-gutters = ["diagnostics", "line-numbers", "spacer"]   # no diff column
+gutters = ["diagnostics", "line-numbers", "spacer"]   # no diff column, no signs
 statusline-left = ["mode", "file-name", "file-modification-indicator"]
 statusline-right = ["diagnostics", "position"]
 cursor-shape-insert = "bar"
 ```
+
+`gutters` lists the columns left of the text, in the order they are drawn.
+A column left out is not drawn, and one named twice is drawn twice.
+
+| Column | Shows |
+|---|---|
+| `"diagnostics"` | A mark on each line with a diagnostic, for the worst one on it. |
+| `"signs"` | A one-column sign that something attached to the line: a plugin's marker, for example. |
+| `"diff"` | A mark on each line that differs from the last commit. |
+| `"line-numbers"` | The line's number. |
+| `"spacer"` | One blank column. |
+
+`"signs"` and `"diff"` take room only while there is something to show: the
+signs column appears when the document holds its first sign and goes with
+its last, and the diff column is there for a file that git has a committed
+version of. So the default, `["diagnostics", "signs", "diff", "line-numbers",
+"spacer"]`, costs nothing where neither applies. Nothing that comes with
+celix makes signs yet; the column is there for plugins. A list without
+`"signs"` hides them.
 
 ### Settings for one project
 
@@ -287,6 +306,21 @@ space = { "+name" = "Leader", x = ":write", w = { "+name" = "Window", v = "vspli
 This adds `space x` and `space w v` to the space menu. Everything else
 under `space` stays as it was.
 
+### Describing a binding
+
+The hint box shows what each key does in the words of its command. To give
+a binding words of your own, write it as a table with two entries: `"+run"`,
+which is what the key runs (a name or a list, as any binding), and
+`"+desc"`, the description:
+
+```toml
+[keys.normal]
+space = { x = { "+run" = ":write", "+desc" = "Save this file" } }
+```
+
+Such a table holds nothing else. The description belongs to the binding:
+bind the key again and it is gone.
+
 ### Keymaps
 
 The name after `keys.` is the keymap the keys belong to:
@@ -317,13 +351,15 @@ C-k = "picker_previous"
 ```
 :bind normal space z a -> :write ; close_buffer
 :bind normal space z +name -> Mine
+:bind normal space z a +desc -> Save and close
 :unbind normal space z a
 ```
 
 `:bind` takes a mode, keys, then `->` and the steps, separated by a `;`
 standing on its own. A step is a command name, a typed command that starts
 with `:`, or a macro that starts with `@`. Naming a group (`+name`) works
-once something is bound under it. A binding lasts until the configuration
+once something is bound under it, and describing a binding (`+desc`) once
+the keys are bound. A binding lasts until the configuration
 is reloaded. To keep it, put it in `config.toml`.
 
 ## Languages

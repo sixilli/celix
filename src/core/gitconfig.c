@@ -39,8 +39,6 @@ Status gitconfig_excludes_file(Arena *a, Str text, Str *out, bool *out_found) {
         u8 c = text.ptr[i];
         if (is_blank(c) || c == '\n' || c == '\r') {
             i++;
-        } else if (c == '#' || c == ';') {
-            i = line_end(text, i);
         } else if (c == '[') {
             isize from = ++i;
             bool plain;
@@ -115,6 +113,7 @@ Status gitconfig_excludes_file(Arena *a, Str text, Str *out, bool *out_found) {
                 }
             }
         } else {
+            // A comment, from '#' or ';', or a line that begins with nothing known.
             i = line_end(text, i);
         }
     }

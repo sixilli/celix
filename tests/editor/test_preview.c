@@ -98,7 +98,8 @@ static void test_preview_files(void) {
     CHECK(draw(&f, &g, &cursor) && row_has(&g, 2, "just one line"));
     // Off, by the key or the setting: the list has the whole width.
     press(&f, "C-t");
-    CHECK(!f.ed.preview.enabled && draw(&f, &g, &cursor) && row_with(&g, "just one") < 0);
+    CHECK(!f.ed.preview.enabled);
+    CHECK(draw(&f, &g, &cursor) && row_with(&g, "just one") < 0);
     press(&f, "C-t esc");
     command(&f, "set picker-preview false");
     CHECK(!f.ed.preview.enabled);

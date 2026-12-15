@@ -214,8 +214,8 @@ static Status scan(Syntax *s, Arena *a, Rope text, isize lo, isize hi, isize ref
                                     sizeof ref);
             } else {
                 Def def = {from, to, named, kind, REACH_OWN, -1};
-                if (pattern->parent & (1u << kind)) def.reach = REACH_PARENT;
-                if (pattern->global & (1u << kind)) def.reach = REACH_GLOBAL;
+                if (pattern->parent & (1U << kind)) def.reach = REACH_PARENT;
+                if (pattern->global & (1U << kind)) def.reach = REACH_GLOBAL;
                 st = array_push_raw(a, &out->defs, &out->def_count, &out->def_cap, &def,
                                     sizeof def);
             }

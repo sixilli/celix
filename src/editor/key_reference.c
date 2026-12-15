@@ -5,11 +5,13 @@
 #include "editor/command.h"
 #include "editor/config.h"
 #include "editor/keymap.h"
+#include "editor/which_key.h"
 
 // More keys than this after one prefix cannot be listed.
 #define KEY_REFERENCE_ROWS_MAX 256
 
 typedef struct Walk {
+    const Editor *ed;
     const Keymap *km;
     Arena *scratch;
     StrBuf *out;
@@ -19,7 +21,10 @@ typedef struct Walk {
 
 // Writes a row for each key that follows `state`, in the order they were
 // bound, each group's rows after its own. `depth` keys of `w->path` lead to
-// `state`.
+// `state`. A key bound to a command, built in or registered, has its name and
+// description (command_info); one the configuration bound to several steps
+// has no one command, and is described as the hints describe it
+// (which_key_describe).
 static Status walk(Walk *w, i32 state, isize depth) {
     const KeymapNode *children[KEY_REFERENCE_ROWS_MAX];
     isize count = keymap_children(w->km, state, children, KEY_REFERENCE_ROWS_MAX), i;
@@ -47,10 +52,19 @@ static Status walk(Walk *w, i32 state, isize depth) {
                 TRY(strbuf_append(w->out, S(": ")));
                 TRY(markdown_append_cell(w->out, node->name));
             }
+        } else if (node->command >= 0) {
+            CommandInfo command = command_info(w->ed, node->command);
+            TRY(strbuf_appendf(w->out, "` | `%s` | ", command.name));
+            TRY(markdown_append_cell(w->out, str_from_cstr(command.doc)));
         } else {
-            const Command *command = command_at(node->command);
-            TRY(strbuf_appendf(w->out, "` | `%s` | ", command->name));
-            TRY(markdown_append_cell(w->out, str_from_cstr(command->doc)));
+            StrBuf steps;
+            TRY(strbuf_append(w->out, S("` | | ")));
+            mark = arena_mark(w->scratch);
+            strbuf_init(&steps, w->scratch);
+            st = which_key_describe(w->ed, w->km, node, &steps);
+            if (st == CX_OK) st = markdown_append_cell(w->out, strbuf_str(&steps));
+            arena_rewind(mark);
+            TRY(st);
         }
         TRY(strbuf_append(w->out, S(" |\n")));
         if (node->first_child != 0) TRY(walk(w, (i32)(node - w->km->items), depth + 1));
@@ -59,7 +73,7 @@ static Status walk(Walk *w, i32 state, isize depth) {
 }
 
 Status key_reference(const Editor *ed, Arena *scratch, StrBuf *out) {
-    Walk w = {NULL, scratch, out, command_find(S("not_implemented")), {{0, 0}}};
+    Walk w = {ed, NULL, scratch, out, command_find(S("not_implemented")), {{0, 0}}};
     isize mode;
 
     TRY(strbuf_append(out, S("# Keys\n\n"

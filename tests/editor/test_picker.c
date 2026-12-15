@@ -317,12 +317,12 @@ static bool cell_is(const Grid *g, i32 x, i32 y, char want) {
 // A column is as wide as its widest field however the terminal counts
 // ambiguous-width characters.
 static void test_picker_column_widths(void) {
-    static const PickerColumn columns[] = {{"line", false, false}, {"text", true, false}};
+    static const PickerColumn COLUMNS[] = {{"line", false, false}, {"text", true, false}};
     static Picker p;
     Str fields[2] = {S("1"), S("\xC2\xA7\xC2\xA7\xC2\xA7\xC2\xA7\xC2\xA7\xC2\xA7")};
 
     CHECK(picker_begin(&p, "Widths", never_called) == CX_OK);
-    picker_set_columns(&p, columns, 2);
+    picker_set_columns(&p, COLUMNS, 2);
     CHECK(picker_add_fields(&p, fields, 0) == CX_OK);
     CHECK(p.column_width[0][1] == 6 && p.column_width[1][1] == 12);
     CHECK(p.column_width[0][0] == 4 && p.column_width[1][0] == 4);
@@ -330,7 +330,7 @@ static void test_picker_column_widths(void) {
 }
 
 static void test_picker_columns(void) {
-    static const PickerColumn columns[] = {
+    static const PickerColumn COLUMNS[] = {
         {"line", false, false}, {"severity", true, false}, {"message", true, false}};
     static const char *const ROWS[][3] = {
         {"1:1", "error", "unused variable x"},
@@ -347,7 +347,7 @@ static void test_picker_columns(void) {
 
     CHECK(arena_init(&a, MB(8)) == CX_OK);
     CHECK(picker_begin(&p, "Columns", never_called) == CX_OK);
-    picker_set_columns(&p, columns, 3);
+    picker_set_columns(&p, COLUMNS, 3);
     for (i = 0; i < ARRAY_COUNT(ROWS); i++) {
         Str fields[3] = {str_from_cstr(ROWS[i][0]), str_from_cstr(ROWS[i][1]),
                          str_from_cstr(ROWS[i][2])};
@@ -577,7 +577,8 @@ static void test_buffer_picker(void) {
     press(&f, "backspace backspace backspace backspace");
     CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.query.len == 0);
     editor_handle_paste(&f.ed, S("alpha\nbeta"));
-    CHECK(f.ed.picker.query.len == 5 && draw(&f, &g, &cursor));
+    CHECK(f.ed.picker.query.len == 5);
+    CHECK(draw(&f, &g, &cursor));
     CHECK(selected_is(&f.ed.picker, "celix_pick_alpha.txt"));
     press(&f, "esc");
 
@@ -586,7 +587,8 @@ static void test_buffer_picker(void) {
     type(&f, "alha");
     press(&f, "left left");
     type(&f, "p");
-    CHECK(str_eq(line_edit_text(&f.ed.picker.query), S("alpha")) && draw(&f, &g, &cursor));
+    CHECK(str_eq(line_edit_text(&f.ed.picker.query), S("alpha")));
+    CHECK(draw(&f, &g, &cursor));
     CHECK(selected_is(&f.ed.picker, "celix_pick_alpha.txt"));
     {
         i32 x = cursor.x;

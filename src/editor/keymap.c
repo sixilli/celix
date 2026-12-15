@@ -47,11 +47,13 @@ Status keymap_bind(Keymap *km, Arena *a, const Key *keys, isize count, i32 comma
         if (i + 1 < count && km->items[child].command != KEYMAP_NO_COMMAND) {
             lost.prefix = i + 1;
             km->items[child].command = KEYMAP_NO_COMMAND;
+            km->items[child].name = (Str){0};
         }
         node = child;
     }
     lost.below = count_bound(km, km->items[node].first_child);
     km->items[node].command = command;
+    km->items[node].name = (Str){0};
     // A key that runs a command leads nowhere further. The nodes cut loose
     // stay in the arena, unreachable.
     km->items[node].first_child = 0;
@@ -70,7 +72,10 @@ Status keymap_bind_text(Keymap *km, Arena *a, Str keys, i32 command) {
     return keymap_bind(km, a, sequence, count, command, NULL);
 }
 
-Status keymap_set_name(Keymap *km, Arena *a, const Key *keys, isize count, Str name) {
+// Sets the name of the node the sequence leads to, which must lead further
+// if `group` and run a command if not: keymap_set_name and
+// keymap_set_description.
+static Status set_label(Keymap *km, Arena *a, const Key *keys, isize count, Str text, bool group) {
     i32 node = 0;
     isize i;
     if (count < 1 || count > KEYMAP_MAX_SEQUENCE) return CX_ERR_INVALID_ARG;
@@ -78,8 +83,18 @@ Status keymap_set_name(Keymap *km, Arena *a, const Key *keys, isize count, Str n
         node = find_child(km, node, key_normalize(keys[i]));
         if (node == 0) return CX_ERR_NOT_FOUND;
     }
-    if (km->items[node].first_child == 0) return CX_ERR_NOT_FOUND;
-    return str_copy(a, name, &km->items[node].name);
+    if (group ? km->items[node].first_child == 0 : km->items[node].command == KEYMAP_NO_COMMAND) {
+        return CX_ERR_NOT_FOUND;
+    }
+    return str_copy(a, text, &km->items[node].name);
+}
+
+Status keymap_set_name(Keymap *km, Arena *a, const Key *keys, isize count, Str name) {
+    return set_label(km, a, keys, count, name, true);
+}
+
+Status keymap_set_description(Keymap *km, Arena *a, const Key *keys, isize count, Str text) {
+    return set_label(km, a, keys, count, text, false);
 }
 
 Status keymap_set_name_text(Keymap *km, Arena *a, Str keys, Str name) {

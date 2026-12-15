@@ -1457,7 +1457,8 @@ static void answer_diagnostic(LspClient *c, LspPending p, yyjson_val *result) {
         if (!documents) st = CX_ERR_OOM;
     }
     iter = yyjson_obj_iter_with(related);
-    while (st == CX_OK && yyjson_is_obj(related) && (key = yyjson_obj_iter_next(&iter))) {
+    for (key = documents ? yyjson_obj_iter_next(&iter) : NULL; st == CX_OK && key;
+         key = yyjson_obj_iter_next(&iter)) {
         LspDiagnostic *listed;
         report = yyjson_obj_iter_get_val(key);
         if (!str_eq(json_str(report, "kind"), S("full"))) continue;
@@ -1489,7 +1490,7 @@ static Status token_numbers(LspClient *c, yyjson_val *list, const u32 **out, isi
     if (!yyjson_is_arr(list)) return CX_ERR_INVALID_ARG;
     if (!numbers) return CX_ERR_OOM;
     yyjson_arr_foreach(list, index, max, number) {
-        if (!yyjson_is_uint(number) || yyjson_get_uint(number) > 0xFFFFFFFFu) {
+        if (!yyjson_is_uint(number) || yyjson_get_uint(number) > 0xFFFFFFFFU) {
             return CX_ERR_INVALID_ARG;
         }
         numbers[n++] = (u32)yyjson_get_uint(number);
@@ -1521,7 +1522,7 @@ static void answer_tokens(LspClient *c, LspPending p, yyjson_val *result) {
             LspTokenEdit *e = items ? &items[answer.edit_count] : NULL;
             if (st != CX_OK) break;
             if (!yyjson_is_uint(start) || !yyjson_is_uint(deleted) ||
-                yyjson_get_uint(start) > 0xFFFFFFFFu || yyjson_get_uint(deleted) > 0xFFFFFFFFu) {
+                yyjson_get_uint(start) > 0xFFFFFFFFU || yyjson_get_uint(deleted) > 0xFFFFFFFFU) {
                 st = CX_ERR_INVALID_ARG;
                 break;
             }

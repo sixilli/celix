@@ -47,7 +47,7 @@ void test_hashmap(void) {
     CHECK(hashmap_get(&ints, hashkey_int(UINT64_MAX), &v) && v == 7);
 
     // A table that cannot grow fails with the map as it was.
-    CHECK(arena_init(&small, 64 * 1024) == CX_OK);
+    CHECK(arena_init(&small, KB(64)) == CX_OK);
     hashmap_init(&tiny, HASHMAP_INT);
     for (i = 0; st == CX_OK && i < 100000; i++) {
         st = hashmap_put(&small, &tiny, hashkey_int((u64)i), i);

@@ -48,6 +48,12 @@ static const Tool GET_PRIMARY[] = {{NULL, NULL, {NULL}, {NULL}, 0}};
 // are what a copy and a paste use.
 #define WSL_ENV "WSL_DISTRO_NAME"
 #define WSL_POWERSHELL_MS 8000
+static const char WSL_SET_SCRIPT[] =
+    "[Console]::InputEncoding = New-Object Text.UTF8Encoding $false; "
+    "Set-Clipboard -Value ([Console]::In.ReadToEnd())";
+static const char WSL_GET_SCRIPT[] =
+    "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; "
+    "[Console]::Out.Write((Get-Clipboard -Raw))";
 static const Tool SET_SYSTEM[] = {
     {"wl-copy", "WAYLAND_DISPLAY", {"--type", "text/plain", NULL}, {"--clear", NULL}, 0},
     {"xclip", "DISPLAY", {"-selection", "clipboard", "-in", NULL}, {NULL}, 0},
@@ -55,10 +61,7 @@ static const Tool SET_SYSTEM[] = {
     {"win32yank.exe", WSL_ENV, {"-i", NULL}, {NULL}, 0},
     {"powershell.exe",
      WSL_ENV,
-     {"-NoProfile", "-NonInteractive", "-Command",
-      "[Console]::InputEncoding = New-Object Text.UTF8Encoding $false; "
-      "Set-Clipboard -Value ([Console]::In.ReadToEnd())",
-      NULL},
+     {"-NoProfile", "-NonInteractive", "-Command", WSL_SET_SCRIPT, NULL},
      {"-NoProfile", "-NonInteractive", "-Command", "Set-Clipboard -Value $null", NULL},
      WSL_POWERSHELL_MS},
 };
@@ -69,10 +72,7 @@ static const Tool GET_SYSTEM[] = {
     {"win32yank.exe", WSL_ENV, {"-o", "--lf", NULL}, {NULL}, 0},
     {"powershell.exe",
      WSL_ENV,
-     {"-NoProfile", "-NonInteractive", "-Command",
-      "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; "
-      "[Console]::Out.Write((Get-Clipboard -Raw))",
-      NULL},
+     {"-NoProfile", "-NonInteractive", "-Command", WSL_GET_SCRIPT, NULL},
      {NULL},
      WSL_POWERSHELL_MS},
 };

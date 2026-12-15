@@ -605,12 +605,10 @@ static void copy_queries(GrammarInstall *g) {
             st = path_join(&g->arena, from, entry, &path);
             if (st == CX_OK) st = file_read_all(&g->arena, path, QUERY_MAX_BYTES, &text, &err);
             if (st != CX_OK) break;
-            if (extra && highlights.len == 0) {
-                highlights = text;
-            } else if (extra) {
+            if (extra && highlights.len > 0) {
                 Str parts[3] = {highlights, S("\n"), text};
                 st = str_join(&g->arena, parts, 3, S(""), &highlights);
-            } else if (str_eq(entry, S("highlights.scm"))) {
+            } else if (extra || str_eq(entry, S("highlights.scm"))) {
                 highlights = text;
             } else {
                 st = put_query(g, dir, entry, text, &err);

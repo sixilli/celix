@@ -107,6 +107,7 @@ typedef enum Status {
     CX_ERR_TIMEOUT,   // no answer came in the time allowed
     CX_ERR_ENCODING,  // bytes not in the encoding, or a character it cannot hold
     CX_ERR_RETRY,     // the other side could not answer now and asks to be asked again
+    CX_ERR_PLUGIN,    // a plugin's code raised an error
     CX_STATUS_COUNT
 } Status;
 
@@ -133,9 +134,15 @@ typedef struct Err {
 
 // Records the failure in `err` (which may be NULL) and returns `code`, so the
 // failing site reads: return ERR(err, CX_ERR_IO, "cannot open %s", path);
+// `code` is a failure, never CX_OK: err_failed_ says so where the compilers'
+// analyzers can see it, which they cannot inside err_set_.
 Status err_set_(Err *err, Status code, const char *file, int line, const char *fmt, ...)
     PRINTF_LIKE(5, 6);
-#define ERR(err, code, ...) err_set_((err), (code), __FILE__, __LINE__, __VA_ARGS__)
+static inline Status err_failed_(Status code) {
+    ASSERT(code != CX_OK);
+    return code;
+}
+#define ERR(err, code, ...) err_failed_(err_set_((err), (code), __FILE__, __LINE__, __VA_ARGS__))
 
 // ---------------------------------------------------------------------------
 // Str: non-owning UTF-8 slice. Not NUL-terminated.

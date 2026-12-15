@@ -15,11 +15,11 @@ void test_marks(void) {
     press(&f, "esc space m g a");
     CHECK(sel_is(&f, "10-11"));
     press(&f, "C-o");
-    CHECK(sel_is(&f, "2-3"));
+    CHECK(sel_is(&f, "3-2"));
 
     // A name not set, and a key that is not a name, change nothing and say so.
     press(&f, "space m g z");
-    CHECK(sel_is(&f, "2-3") && f.ed.message_is_error && message_text(&f, "Mark z is not set"));
+    CHECK(sel_is(&f, "3-2") && f.ed.message_is_error && message_text(&f, "Mark z is not set"));
     press(&f, "space m m esc");
     CHECK(!f.ed.next_key);
     press(&f, "space m m enter");

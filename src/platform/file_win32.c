@@ -317,6 +317,51 @@ Status file_remove(Arena *scratch, Str path) {
     return st != CX_OK ? st : win32_status(error);
 }
 
+// Opened with nothing shared, the file cannot be opened by another taker
+// while this handle lives, and the system closes the handle when the process
+// ends. The right to delete is asked for so that file_lock_release can remove
+// the file through the handle.
+Status file_lock_take(Arena *scratch, Str path, File *out, bool *out_left, Err *err) {
+    ArenaMark mark = arena_mark(scratch);
+    wchar_t *wide;
+    HANDLE h;
+    DWORD error;
+    Status st;
+
+    *out = (File){0};
+    *out_left = false;
+    st = win32_wide_path(scratch, path, &wide);
+    if (st != CX_OK) {
+        arena_rewind(mark);
+        return ERR(err, st, "cannot lock '%.*s': the path is not usable", (int)path.len,
+                   (const char *)path.ptr);
+    }
+    h = CreateFileW(wide, GENERIC_WRITE | DELETE, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                    NULL);
+    error = GetLastError();
+    arena_rewind(mark);
+    if (h == INVALID_HANDLE_VALUE) return fail(err, error, "lock", path);
+    out->handle = (i64)(intptr_t)h;
+    out->open = true;
+    *out_left = error == ERROR_ALREADY_EXISTS;
+    return CX_OK;
+}
+
+// The file is marked to go when its last handle closes, which is this one:
+// no taker can come between the removal and the release. A taker that tries
+// in that instant is refused with CX_ERR_ACCESS, which is what the system
+// says of a file on its way out.
+void file_lock_release(Arena *scratch, Str path, File *f) {
+    FILE_DISPOSITION_INFO gone = {TRUE};
+    (void)scratch;
+    (void)path;
+    if (!f->open) return;
+    // A file that stays is found left by the next taker, as the header says.
+    (void)SetFileInformationByHandle((HANDLE)(intptr_t)f->handle, FileDispositionInfo, &gone,
+                                     sizeof gone);
+    file_close(f);
+}
+
 // Whether `path` exists and is a directory (`want_dir`) or something else.
 static bool exists_as(Arena *scratch, Str path, bool want_dir) {
     ArenaMark mark = arena_mark(scratch);

@@ -112,5 +112,26 @@ void test_keymap(void) {
     CHECK(keymap_bind(&km, &a, keys, KEYMAP_MAX_SEQUENCE + 1, 1, NULL) == CX_ERR_INVALID_ARG);
     CHECK(feed(&km, &state, "C-w v", &command) == KEYMAP_MATCHED && command == 30);
 
+    // A description goes on keys that run a command, a name on keys that
+    // lead further, and neither outlasts what the keys were bound to.
+    keys[0] = key_new('w', KEY_MOD_CTRL);
+    keys[1] = key_new('v', 0);
+    CHECK(keymap_set_description(&km, &a, keys, 2, S("Split")) == CX_OK);
+    CHECK(keymap_set_description(&km, &a, keys, 1, S("Split")) == CX_ERR_NOT_FOUND);
+    CHECK(keymap_set_name(&km, &a, keys, 2, S("Windows")) == CX_ERR_NOT_FOUND);
+    CHECK(keymap_set_name(&km, &a, keys, 1, S("Windows")) == CX_OK);
+    CHECK(feed(&km, &state, "C-w", &command) == KEYMAP_PENDING);
+    CHECK(str_eq(km.items[state].name, S("Windows")));
+    CHECK(keymap_children(&km, state, children, 8) == 1 && str_eq(children[0]->name, S("Split")));
+    state = 0;
+    CHECK(keymap_bind(&km, &a, keys, 2, 31, NULL) == CX_OK);
+    CHECK(feed(&km, &state, "C-w", &command) == KEYMAP_PENDING);
+    CHECK(keymap_children(&km, state, children, 8) == 1 && children[0]->name.len == 0);
+    state = 0;
+    CHECK(keymap_bind(&km, &a, keys, 1, 32, NULL) == CX_OK);
+    CHECK(keymap_set_description(&km, &a, keys, 1, S("All of it")) == CX_OK);
+    CHECK(keymap_bind(&km, &a, keys, 2, 31, NULL) == CX_OK);
+    CHECK(feed(&km, &state, "C-w", &command) == KEYMAP_PENDING && km.items[state].name.len == 0);
+
     arena_destroy(&a);
 }

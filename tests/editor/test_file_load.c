@@ -83,7 +83,8 @@ static void test_file_load_progress(void) {
     if (!fixture_attach_loop(&f, NULL, NULL)) return;
     while (f.ed.doc->load && f.ed.doc->text.len == 0) loop_turn(f.loop);
     CHECK(f.ed.doc->load && f.ed.doc->text.len > 0 && f.ed.doc->text.len < text.len);
-    CHECK(f.wakes >= 1 && draw(&f, &g, &cursor) && row_has(&g, 0, "line 0000000 caf"));
+    CHECK(f.wakes >= 1);
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "line 0000000 caf"));
     CHECK(row_text(&g, 8, row) && strstr(row, "loading 4") && !strstr(row, "CRLF"));
     // It can be read, but not changed or written.
     press(&f, "j x");

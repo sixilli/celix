@@ -524,6 +524,7 @@ static Status builder_append_node(RopeBuilder *b, RopeNode *n, usize base, i32 d
         usize part = to - from, total = (usize)b->pending_len + part, cut;
         u8 buf[2 * ROPE_LEAF_CAP];
         RopeNode *leaf;
+        ASSERT(to <= ROPE_LEAF_CAP);
         if (b->pending_len == 0 || total <= ROPE_LEAF_CAP) {
             return rope_builder_append(b, (Str){n->u.text + from, (isize)part});
         }
@@ -551,10 +552,15 @@ static Status builder_append_node(RopeBuilder *b, RopeNode *n, usize base, i32 d
     return CX_OK;
 }
 
+// A stretch that is part of the leaf the last descent ended in, and fits
+// with what is pending, is copied there and then, as builder_append_node
+// would copy it: many short stretches of one leaf, which a change at very
+// many cursors makes, cost no descent each.
 Status rope_builder_append_rope(RopeBuilder *b, Rope r, isize from, isize to) {
     i32 d;
     ASSERT(r.pool == b->pool && 0 <= from && from <= to && to <= r.len);
     if (b->status != CX_OK || from == to) return b->status;
+    ASSERT(r.root);
     if (b->source != r.root) {
         node_release(b->pool, b->source);
         b->source = node_retain(r.root);
@@ -567,7 +573,12 @@ Status rope_builder_append_rope(RopeBuilder *b, Rope r, isize from, isize to) {
             break;
         }
     }
-    if (d <= 0) {
+    if (d > 0 && b->path[d]->height == 0 && to - from < (isize)b->path[d]->bytes &&
+        b->pending_len + (to - from) <= (isize)ROPE_LEAF_CAP) {
+        memcpy(b->pending + b->pending_len, b->path[d]->u.text + ((usize)from - b->path_start[d]),
+               (usize)(to - from));
+        b->pending_len += to - from;
+    } else if (d <= 0) {
         b->status = builder_append_node(b, r.root, 0, 0, (usize)from, (usize)to);
     } else {
         b->status = builder_append_node(b, b->path[d], b->path_start[d], d,
@@ -721,6 +732,7 @@ void rope_replace_in_place(Rope *r, isize from, isize to, Str text) {
 
     ASSERT(rope_can_replace_in_place(*r, from, to, text.len));
     leaf = unshared_leaf(*r, from, path, index, &depth, &at);
+    ASSERT(leaf);
     lost = count_newlines(leaf->u.text + at, removed);
     gained = count_newlines(text.ptr, added);
     if (added > 0) memcpy(incoming, text.ptr, added);

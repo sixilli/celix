@@ -6,6 +6,158 @@ Appended after each milestone. Newest first. Produced by
 Startup rows are wall-clock milliseconds from process creation to exit, over
 200 runs. "Added" is the celix median minus the floor median.
 
+## 2026-12-14: the Lua interpreter (PL2)
+
+Windows 11 Pro, development desktop, MSVC 19.44, release, with other
+builds running on the machine. Only what the interpreter could have moved
+was measured; the whole table was not run again.
+
+| Run | Without a `plugins/` directory | With one, holding one trivial file |
+|---|---|---|
+| First frame, `--exit-when-ready` (median of 200, three runs) | 10.3 to 12.0 ms | 10.4 to 12.4 ms |
+| "first frame" in the startup trace of a session (three runs) | 2.1 to 2.4 ms | 2.1 to 2.7 ms |
+| After the first frame: looking for the directory / reading it | 0.2 to 0.3 ms | 0.8 to 1.3 ms |
+
+| Micro-benchmark (new) | |
+|---|---|
+| heap alloc+free 64B | 0.8 ns |
+| lua: create interpreter, close | 53 to 73 us |
+| plugins: start, one trivial file | 253 to 296 us |
+| plugins: command, empty Lua fn | 277 to 331 ns |
+
+- The first frame is the same with and without plugins: nothing of them
+  runs before it. A session with no `plugins/` directory never creates the
+  interpreter and reserves nothing for it.
+- A bare interpreter with the standard library holds 25 KiB.
+- `celix.exe` imports the same DLLs at load time as before.
+
+## 2026-12-14: fifteenth round (speed and leftovers)
+
+Windows 11 Pro, development desktop, MinGW GCC 13.2, release. One run,
+with four other builds starting on the machine; "before" is the entry
+below.
+
+| Run (median of 200) | ms | Before |
+|---|---|---|
+| Empty program (floor) | 4.22 | 3.92 |
+| First frame, no file | 12.67 | 11.69 |
+| First frame, typical config, README.md | 13.13 | 11.65 |
+
+Time inside `main` before the first frame: 1.7 ms.
+
+| Micro-benchmark | Now | Before |
+|---|---|---|
+| 100000 cursors, type + frame, per key | 4.6 ms | 8.3 ms |
+| 100000 cursors after i, type + frame, per key (new) | 5.0 ms | |
+| 100 MB log, search typed, match far on, slowest key (new) | 50 us | 22 to 24 ms (agent, old code) |
+| 100 MB log, search typed backward, slowest key (new) | 41 us | 156 to 237 ms (agent) |
+| 100 MB log, search typed, a pattern, slowest key (new) | 42 us | 28 to 32 ms (agent) |
+| 1 GB log, the same three (agent, CELIX_BENCH_HUGE) | under 0.3 ms | 208 ms to 1.5 s |
+| document typing, one cursor, per key | 141 ns | 185 ns |
+| transaction, 100 MB, 10000 edits (apply) | 10.5 ms | 9.3 ms |
+| undo, 100 MB, 10000 edits | 11.3 ms | 7.3 ms |
+| view frame, ordinary lines, 10 MB file | 40 us | 44 us |
+| picker filter, 50000 paths (one pass) | 5.4 ms | 5.6 ms |
+
+- **Faster:** a key with 100,000 cursors (the change set's steps and
+  its inserted text no longer share an arena, so the step array is not
+  copied as it grows), and a key typed into a search over a large file,
+  which no longer searches on the main thread: the slowest key is what
+  it costs to start the job. On the 1 GB log the match shows about
+  280 ms after the last key.
+- **Not slower:** typing with one cursor, which read 185 ns in the last
+  entry, reads 141; that entry's figure was the run.
+- **To measure again on a quiet machine:** the two 100 MB rows and
+  start-up read slower here. The same rows gave 8.0 to 9.2 ms and 8.4 to
+  9.2 ms in the agent's runs of this code beside the old (8.3 to 9.7 and
+  8.9 to 12.0), and they have swung by half between runs before; the
+  floor itself is 0.3 ms up.
+
+## 2026-12-13: fourteenth round (the groundwork for plugins)
+
+Windows 11 Pro, development desktop, MinGW GCC 13.2, release. One run,
+with other builds starting on the machine; "before" is the entry below.
+
+| Run (median of 200) | ms | Before |
+|---|---|---|
+| Empty program (floor) | 3.92 | 3.65 |
+| First frame, no file | 11.69 | 12.21 |
+| First frame, typical config, README.md | 11.65 | 11.37 |
+| `--health` | 109.2 | 106.1 |
+
+Time inside `main` before the first frame: 2.0 ms.
+
+| Micro-benchmark | Now | Before |
+|---|---|---|
+| undo log flush, one typed character, on the main thread (new) | 2.1 ms | |
+| the same, flushed by a job: the main thread's part (new) | 0.14 ms | |
+| view frame, 120000 decorations (new) | 19 us | |
+| document typing, 120000 decorations, per key (new) | 390 ns | |
+| the same, far ends by turns, per key (new) | 52 us | |
+| document typing, one cursor, per key | 185 ns | 152 ns |
+| editor_init (keymaps, document) | 328 us | 404 us |
+| config load, typical file | 265 us | 301 us |
+| view frame, ordinary lines, 10 MB file | 44 us | 41 us |
+| picker filter, 50000 paths (one pass) | 5.6 ms | 5.4 ms |
+| 100000 cursors, type + frame, per key | 8.3 ms | 7.2 to 8.3 ms |
+| transaction, 100 MB, 10000 edits (apply) | 9.3 ms | 8.7 to 13.9 ms |
+| undo, 100 MB, 10000 edits | 7.3 ms | 7.8 to 13.1 ms |
+
+- **Faster:** the undo log's flush while typing costs the main thread a
+  fifteenth of what it did; the drive is waited for on a worker.
+- **New costs, small:** a document's marks are looked up each frame and
+  carried through each change. With 120,000 of them a frame is within
+  the noise of one without and a key costs about 0.2 us more; the worst
+  case, edits by turns at the two ends of the file, is 52 us a key.
+- **To watch:** typing with one cursor reads 185 ns against 152. The
+  marks' share of that is a call that finds no namespace; the rest may
+  be this run. Start-up is where it was, with the command registry, the
+  segments and the awaited bindings added to `editor_init` and the
+  configuration.
+
+## 2026-12-13: twelfth and thirteenth rounds
+
+Windows 11 Pro, development desktop, MinGW GCC 13.2, release. One run,
+straight after the sanitizer builds; "before" is the entry below.
+
+| Run (median of 200) | ms | Before |
+|---|---|---|
+| Empty program (floor) | 3.65 | 3.45 |
+| First frame, no file | 12.21 | 10.71 |
+| First frame, typical config, README.md | 11.37 | 10.68 |
+| `--health` | 106.1 | 94.9 |
+
+Time inside `main` before the first frame: 2.1 ms.
+
+| Micro-benchmark | Now | Before |
+|---|---|---|
+| soft wrap, row of a position in a 10 MB line (new) | 49 us | 29.3 ms (agent, old code) |
+| editor frame, 10 MB line, typing at end, wrap, first frame (agent) | 12.7 to 13.2 ms | 55 to 83 ms |
+| soft wrap, 64 KB line, 80 cols, per row | 563 ns | 450 to 545 ns (agent) |
+| j/k under soft wrap, 1 MB line, per move | 22.4 us | 20 to 21.5 us (agent) |
+| 100000 cursors, type + frame, per key | 7.2 to 8.3 ms | 6.6 ms |
+| transaction, 100 MB, 10000 edits (apply) | 8.7 to 13.9 ms | 7.7 ms |
+| undo, 100 MB, 10000 edits | 7.8 to 13.1 ms | 6.2 ms |
+| rope line -> byte lookup | 100 ns | 91 ns |
+| view frame, ordinary lines, 10 MB file | 41 us | 37 us |
+| editor frame, 10 MB line, typing at end (steady) | 17 us | 15 us |
+| picker filter, 50000 paths (one pass) | 5.4 ms | 5.2 ms |
+
+- **Faster:** under soft wrap, the first frame of a very long line and
+  finding the row of a position far into it: a line over 32 KB has a row
+  forced to start every 32 KB, so nothing walks it from its start.
+- **Slower, by design:** a wrapped row costs about 100 ns more (each call
+  looks the line's start up to find its forced starts).
+- **Not slower, though the rows read so:** the transaction, undo and
+  100,000-cursor rows vary by half from run to run on this machine today.
+  The build from before these rounds, run three times beside this one,
+  gave 8.6 to 10.7 ms, 7.8 to 9.9 ms and 7.4 to 10.5 ms for the same rows.
+  Start-up is within the floor's own drift.
+- **Still slow:** the first frame on a 10 MB line is 6 to 13 ms with or
+  without wrap: the status line's column number walks the line once.
+- **Not measured:** typing after `i` or `a` with very many cursors, which
+  now carries the kept selection through each change as well.
+
 ## 2026-12-12: tenth round
 
 Windows 11 Pro, development desktop, MinGW GCC 13.2, release. One run;

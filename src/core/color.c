@@ -3,7 +3,7 @@
 #include "core/str.h"
 
 Status color_parse_xterm(Str text, Color *out) {
-    u8 channel[3];
+    u8 channel[3] = {0};
     isize at = 4, c;
 
     *out = COLOR_DEFAULT;

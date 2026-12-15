@@ -23,6 +23,7 @@ int main(void) {
     test_base();
     test_arena();
     test_pool();
+    test_heap();
     test_sync_pool();
     test_array();
     test_bitset();
@@ -66,6 +67,7 @@ int main(void) {
     test_motion();
     test_jump_label();
     test_virtual_text();
+    test_decoration();
     test_wrap();
     test_key();
     test_byte_ring();
@@ -132,6 +134,7 @@ int main(void) {
     test_registers();
     test_recovery();
     test_search();
+    test_segments();
     test_disk_watch();
     test_shell();
     test_view();
@@ -153,6 +156,8 @@ int main(void) {
     test_inlay_hints();
     test_code_lens();
     test_semantic_tokens();
+    test_interp();
+    test_plugins();
     test_fuzz_corpus();
     test_pty();
     printf("%d checks, %d failures\n", g_test_checks, g_test_failures);

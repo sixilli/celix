@@ -60,8 +60,8 @@ void test_tokens(void) {
     {
         // What a server can get wrong is a status, and leaves nothing.
         static const u32 BAD_TYPE[] = {0, 0, 3, 4, 0};
-        static const u32 HUGE[] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0, 0,
-                                   0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0, 0};
+        static const u32 HUGE[] = {0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU, 0, 0,
+                                   0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU, 0, 0};
         CHECK(lsp_tokens_decode(&a, r, LSP_ENCODING_UTF16, BAD_TYPE, 4, 4, &tokens, &n) ==
               CX_ERR_INVALID_ARG);
         CHECK(tokens == NULL && n == 0);

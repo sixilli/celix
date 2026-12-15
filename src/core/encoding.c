@@ -138,7 +138,7 @@ static bool encode_into(Encoding e, Str text, u8 *buf, isize *out_len, isize *ou
             n++;
         } else {
             u32 units[2] = {cp, 0};
-            i32 count = 1, k;
+            isize count = 1, k;
             if (cp >= 0x10000) {
                 units[0] = 0xD800 + ((cp - 0x10000) >> 10);
                 units[1] = 0xDC00 + ((cp - 0x10000) & 0x3FF);

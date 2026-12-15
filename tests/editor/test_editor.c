@@ -101,12 +101,18 @@ static void test_movement(void) {
     CHECK(sel_is(&f, "3-4"));
     press(&f, "g l");
     CHECK(sel_is(&f, "10-11")); // the last character, not the line break
-    press(&f, "j j k k");       // down to the empty last line and back
+    press(&f, "j j");           // not onto the empty line after the final line break
+    CHECK(sel_is(&f, "22-23"));
+    command(&f, "set soft-wrap true"); // nor by rows
+    press(&f, "j");
+    CHECK(sel_is(&f, "22-23"));
+    command(&f, "set soft-wrap false");
+    press(&f, "k");
     CHECK(sel_is(&f, "10-11"));
     press(&f, "g h");
     CHECK(sel_is(&f, "0-1"));
     press(&f, "g e");
-    CHECK(sel_is(&f, "24-24"));
+    CHECK(sel_is(&f, "12-13")); // the last line that holds anything
     press(&f, "2 g g");
     CHECK(sel_is(&f, "12-13")); // line 2
     press(&f, "home end");
@@ -249,7 +255,7 @@ static void test_paste(void) {
 
     // A paste comes in pieces, cut wherever the reads were, here through
     // the middle of an "é". It is still one edit, in order, and one undo
-    // step.
+    // step. Outside insert mode it goes before the selection.
     press(&f, "i");
     type(&f, "xy");
     press(&f, "esc g h");
@@ -258,7 +264,7 @@ static void test_paste(void) {
     editor_paste_piece(&f.ed, S("CD"), false);
     CHECK(text_is(&f, "xy"));
     editor_paste_piece(&f.ed, (Str){0}, true);
-    CHECK(text_is(&f, "xA\xC3\xA9" "BCDy"));
+    CHECK(text_is(&f, "A\xC3\xA9" "BCDxy") && sel_is(&f, "0-6"));
     press(&f, "u");
     CHECK(text_is(&f, "xy"));
 
@@ -288,7 +294,7 @@ static void test_paste(void) {
     }
     // And the next is taken in as usual.
     editor_paste_piece(&f.ed, S("q"), true);
-    CHECK(text_is(&f, "xqy"));
+    CHECK(text_is(&f, "qxy"));
 
     fixture_end(&f);
 }
@@ -743,7 +749,7 @@ static void test_files_and_quit(void) {
     CHECK(test_file_is(&f.check, S(EDITOR_FILE), S("saved text\n")));
 
     // :q asks while there are unsaved changes; :q! does not.
-    press(&f, "g e i");
+    press(&f, "g e i down");
     type(&f, "more");
     press(&f, "esc");
     command(&f, "q");
@@ -776,9 +782,10 @@ static void test_files_and_quit(void) {
     // A save that fails leaves the editor running, even for :wq.
     command(&f, "wq no_such_directory_celix/file.txt");
     CHECK(!f.ed.quit && f.ed.message_is_error);
-    // ... unless leaving regardless was asked for.
+    // ... and for :wq!, which forces the write, not the leaving.
+    f.ed.message_is_error = false;
     command(&f, "wq! no_such_directory_celix/other.txt");
-    CHECK(f.ed.quit);
+    CHECK(!f.ed.quit && f.ed.message_is_error);
     fixture_end(&f);
 
     // Opening the file that was written.

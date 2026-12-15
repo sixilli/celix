@@ -9,7 +9,11 @@ InheritParentConfig: true
 # (a terminal emulator, a language server) are long by nature; splitting
 # them would hide what is checked in what order. src/ is still held to
 # both.
+# optin.taint.GenericTaint: the pseudo-terminal host (tests/pty_host.c)
+# runs the program its command line names; that is its job, as it is the
+# startup benchmark's (bench/.clang-tidy).
 Checks: >
+  -clang-analyzer-optin.taint.GenericTaint,
   -bugprone-command-processor,
   -cert-env33-c,
   -readability-function-cognitive-complexity,

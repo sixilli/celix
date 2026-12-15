@@ -267,6 +267,13 @@ static bool scan_agrees(Regex *re, RegexScan *scan, Str flat, Str pattern, isize
 // random patterns over random texts, in windows down to a byte (so that
 // nearly every match crosses one), walking every match as search does and
 // jumping back as a backward search does.
+// A RegexScanStopFn: counts the times it is asked in `*user`, and says stop
+// the third time.
+static bool stop_at_third(void *user) {
+    int *asked = user;
+    return ++*asked == 3;
+}
+
 static void test_regex_scan_agrees(Arena *a) {
     Arena nodes;
     RopePool pool;
@@ -292,7 +299,8 @@ static void test_regex_scan_agrees(Arena *a) {
         }
         flat = strbuf_str(&t);
         CHECK(random_pattern(a, &rng, &pattern) == CX_OK);
-        if (regex_compile(pattern, test_rand(&rng) % 4 ? 0 : REGEX_CASELESS, &re, NULL) != CX_OK) {
+        if (regex_compile(pattern, (test_rand(&rng) % 4) ? 0 : REGEX_CASELESS, &re, NULL) !=
+            CX_OK) {
             continue;
         }
         if (rope_from_str(&pool, flat, &text) != CX_OK) {
@@ -300,9 +308,9 @@ static void test_regex_scan_agrees(Arena *a) {
             regex_destroy(&re);
             break;
         }
-        lo = test_rand(&rng) % 2 ? 0 : (isize)(test_rand(&rng) % (u64)(flat.len + 1));
-        hi = test_rand(&rng) % 2 ? flat.len
-                                 : lo + (isize)(test_rand(&rng) % (u64)(flat.len - lo + 1));
+        lo = (test_rand(&rng) % 2) ? 0 : (isize)(test_rand(&rng) % (u64)(flat.len + 1));
+        hi = (test_rand(&rng) % 2) ? flat.len
+                                   : lo + (isize)(test_rand(&rng) % (u64)(flat.len - lo + 1));
         window = 1 + (isize)(test_rand(&rng) % (long_text ? 512 : 8));
         regex_scan_init(&scan, &re, a, text, window);
         for (at = lo; at <= hi; at = to) {
@@ -333,6 +341,7 @@ static void test_regex_scan_agrees(Arena *a) {
         Rope text;
         bool found = true;
         isize from = 0, to = 0, i;
+        int asked = 0;
         arena_reset(a);
         strbuf_init(&t, a);
         for (i = 0; i < (isize)KB(256); i++) CHECK(strbuf_append(&t, S("abc\n")) == CX_OK);
@@ -344,6 +353,17 @@ static void test_regex_scan_agrees(Arena *a) {
         CHECK(found && from == text.len - 3 && to == text.len);
         CHECK(regex_scan_find(&scan, 0, text.len - 1, 0, &found, &from, &to) == CX_OK && !found);
         CHECK(scan.cap < 3 * REGEX_SCAN_WINDOW);
+
+        // A search told to stop does, at the next window, with nothing found;
+        // one that is asked and not told to finds what it would have.
+        regex_scan_init(&scan, &re, a, text, REGEX_SCAN_WINDOW);
+        regex_scan_stop_when(&scan, stop_at_third, &asked);
+        found = true;
+        CHECK(regex_scan_find(&scan, 0, text.len, 0, &found, &from, &to) == CX_ERR_CANCELLED);
+        CHECK(!found && asked == 3);
+        asked = -1000;
+        CHECK(regex_scan_find(&scan, 0, text.len, 0, &found, &from, &to) == CX_OK);
+        CHECK(found && from == text.len - 3 && asked > -1000 + 3);
         regex_destroy(&re);
         rope_release(&text);
     }

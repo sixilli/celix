@@ -3,7 +3,7 @@
 // bytes out; bytes in, records out. Reading and writing the file is the
 // caller's (editor/undo_log).
 //
-// The format, version 1. Every number is little-endian whatever the
+// The format, version 2. Every number is little-endian whatever the
 // platform; "i64" is two's complement.
 //
 //   file    = header record*
@@ -25,7 +25,22 @@
 //   kind 3, seen:      i64:revision i64:size i64:mtime_ns u64:hash
 //       The file on disk was `size` bytes, last written at `mtime_ns`, and
 //       its text, which hashes (text_hash) to `hash`, was that of
-//       `revision`. The last one tells whether the log may be trusted.
+//       `revision`. The last one tells whether the log may be trusted. It
+//       stands where it falls in time: the revision records after it were
+//       made after the file was seen so, and so were never saved.
+//   kind 4, current:   i64:revision
+//       The history stood at `revision` when this was written. Every
+//       revision record says as much of its own revision, which was current
+//       once made, and every seen record of the one it names; this one is
+//       written when the history has been moved since (undo, redo) and
+//       nothing else says where to.
+//
+// Version 1 is version 2 without the current record: its logs are read as
+// they are, and one is given the header of version 2 when a current record
+// is first written to it. A reader of version 1 only (celix before version
+// 2 existed) does not take a version-2 header for its own, so it reads
+// nothing of such a log and never appends to it; a current record in a log
+// it did read would have been the log's end to it, and what followed lost.
 //
 //   changes   = u32:count op*   op = u8:kind i64:len (kind 2: len bytes)
 //               kind 0 retains, 1 deletes, 2 inserts the bytes that follow
@@ -47,22 +62,26 @@
 #include "core/strbuf.h"
 #include "mem/arena.h"
 
-#define HISTORY_LOG_VERSION 1
+#define HISTORY_LOG_VERSION 2
 #define HISTORY_LOG_HEADER_LEN 8
 // The bytes of a record around its body: its length before, its check after.
 #define HISTORY_LOG_FRAME_LEN 8
 
+// The byte a record's body begins with. HISTORY_LOG_NONE is never written:
+// it is the kind of a HistoryLogRecord that holds no record.
 typedef enum HistoryLogKind {
+    HISTORY_LOG_NONE = 0,
     HISTORY_LOG_ROOT = 1,
     HISTORY_LOG_REVISION = 2,
-    HISTORY_LOG_SEEN = 3
+    HISTORY_LOG_SEEN = 3,
+    HISTORY_LOG_CURRENT = 4
 } HistoryLogKind;
 
 // One record. Which fields mean something depends on `kind` (see the top):
 // root uses `path`, `time_ms` and `doc_len`; revision `index`, `parent`,
 // `time_ms`, the changes and the selections, and decoding gives it the
 // `doc_len` its forward change leaves; seen `index` (the revision), `size`,
-// `mtime_ns` and `hash`.
+// `mtime_ns` and `hash`; current `index` (the revision).
 typedef struct HistoryLogRecord {
     HistoryLogKind kind;
     Str path;
@@ -81,8 +100,9 @@ typedef struct HistoryLogRecord {
 
 // The header of a log of this version.
 void history_log_header(u8 out[HISTORY_LOG_HEADER_LEN]);
-// True if `bytes` begins with the header of a log of this version.
-bool history_log_has_header(Str bytes);
+// The version of the log `bytes` begins with the header of, if it is one
+// that is read here (1 to HISTORY_LOG_VERSION); 0 if not.
+i32 history_log_version(Str bytes);
 
 // Appends the bytes of `r` to `out`.
 MUST_CHECK Status history_log_encode(StrBuf *out, const HistoryLogRecord *r);

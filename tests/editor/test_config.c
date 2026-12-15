@@ -80,9 +80,9 @@ static void test_config_bindings(void) {
     // A sequence replaces what the same sequence did, and leaves its
     // neighbours under the same first key alone.
     press(&f, "g g");
-    CHECK(sel_is(&f, "14-14")); // now "goto_last_line"
+    CHECK(sel_is(&f, "8-9")); // now "goto_last_line"
     press(&f, "g h g e");
-    CHECK(sel_is(&f, "14-14")); // "g e" is still the default
+    CHECK(sel_is(&f, "8-9")); // "g e" is still the default
 
     // A list of commands runs in order, as one key.
     press(&f, "2 G A-j");
@@ -166,7 +166,7 @@ static void test_config_sticky_prefix(void) {
     press(&f, "Y");
     CHECK(f.ed.key_state != 0 && f.ed.sticky_state == f.ed.key_state);
     press(&f, "e");
-    CHECK(f.ed.key_state != 0 && sel_is(&f, "6-6"));
+    CHECK(f.ed.key_state != 0 && sel_is(&f, "4-5"));
     press(&f, "g");
     CHECK(f.ed.key_state != 0 && sel_is(&f, "0-1"));
     press(&f, "esc");
@@ -604,6 +604,7 @@ static void test_config_theme_files(void) {
     // A mistake in a file: its line, in that file; the rest applies.
     CHECK(load_config(&f, "\n\ntheme = \"wrong\"\n") && f.ed.config.total == 1);
     CHECK(problem_is(&f, 0, 2, "'redd' is not a colour"));
+    CHECK(problem_is(&f, 0, 2, "a name from [palette]"));
     CHECK(str_eq(path_base(f.ed.config.items[0].file), S("wrong.toml")));
     CHECK(str_eq(f.ed.theme_name, S("wrong")) && scope_style(t, "string").fg == color_indexed(1));
     CHECK(t->text.bg == paper.text.bg);
@@ -707,7 +708,7 @@ static void test_config_view(void) {
     CHECK(problem_is(&f, 0, 2, "rulers must be a list of at most 8 whole numbers from 1 to 1000"));
     // A list of words: one that is none of them is reported on its own line.
     CHECK(load_config(&f, "[editor]\ngutters = [\n  \"spacer\",\n  \"numbers\",\n]\n"));
-    CHECK(f.ed.config.total == 1 && f.ed.gutters.count == 4);
+    CHECK(f.ed.config.total == 1 && f.ed.gutters.count == 5);
     CHECK(problem_is(&f, 0, 4, "gutters has no 'numbers': the choices are diagnostics"));
     CHECK(load_config(&f, "[editor]\nstatusline-right = [1]\n") && f.ed.status_right.count == 10);
     CHECK(problem_is(&f, 0, 2, "statusline-right must be a list of at most 16 of these, in quotes"));
@@ -813,7 +814,7 @@ static void test_config_bind_command(void) {
     command(&f, "bind normal Q -> goto_last_line ; :set tab-width 3 ; @i x esc");
     CHECK(f.ed.message[0] == 0);
     press(&f, "g g Q");
-    CHECK(f.ed.tab_width == 3 && text_is(&f, "one two\nx"));
+    CHECK(f.ed.tab_width == 3 && text_is(&f, "xone two\n"));
 
     command(&f, "bind normal space w x -> wonly");
     press(&f, "space w");
@@ -823,7 +824,7 @@ static void test_config_bind_command(void) {
     command(&f, "unbind normal Q");
     CHECK(f.ed.message[0] == 0);
     press(&f, "Q");
-    CHECK(f.ed.key_state == 0 && text_is(&f, "one two\nx"));
+    CHECK(f.ed.key_state == 0 && text_is(&f, "xone two\n"));
     command(&f, "unbind normal Q");
     CHECK(f.ed.message_is_error && message_text(&f, "not bound"));
 
@@ -861,11 +862,13 @@ static void test_config_bind_command(void) {
 // laid over it without being trusted.
 static void test_config_workspace(void) {
     static Fixture f; // too big for the stack
+    static const char WORKSPACE_CONFIG[] =
+        "celix_test_workspace/.celix/config.toml=[editor]\ntab-width = 2\nshell = [\"evil\"]\n"
+        "[keys.normal]\nZ = \":quit!\"\nX = \"@j\"\nY = \"undo\"\n";
     static const char *const TREE[] = {
         "celix_test_workspace/",
         "celix_test_workspace/.celix/",
-        "celix_test_workspace/.celix/config.toml=[editor]\ntab-width = 2\nshell = [\"evil\"]\n"
-        "[keys.normal]\nZ = \":quit!\"\nX = \"@j\"\nY = \"undo\"\n",
+        WORKSPACE_CONFIG,
         "celix_test_workspace/user.toml=[editor]\nworkspace-config = true\n",
         "celix_test_workspace/off.toml=[editor]\ntab-width = 6\n",
     };

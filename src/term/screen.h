@@ -81,7 +81,14 @@ MUST_CHECK Status screen_query(Screen *s);
 // colour (OSC 11) that reads as a colour is kept in `caps.reported_background`;
 // one that does not changes nothing. Any other reply changes nothing. An
 // answer may come at any time, more than once.
-MUST_CHECK Status screen_take_reply(Screen *s, const InputEvent *reply);
+//
+// `*out_stale` is set when the answer makes what the terminal is showing
+// wrong: a frame is up that was sent for a terminal without styled
+// underlines, where its curls, dots, dashes and underline colours went out
+// as plain lines. The caller then presents a frame at once; nothing else
+// would until the next key, and a diagnostic's underline would stay a plain
+// line that long. It is not set when no frame is up yet.
+MUST_CHECK Status screen_take_reply(Screen *s, const InputEvent *reply, bool *out_stale);
 
 // Says what colour lies behind everything the frames draw, so that the
 // parts of the window no frame can reach (the terminal's margin, a strip

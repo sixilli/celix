@@ -21,12 +21,15 @@ typedef struct Regex Regex;
 // ViewGutters lists them: the mark of the worst diagnostic on a line; its
 // number, right-aligned in as many columns as the last line's number needs
 // (three at least); the diff's mark, which takes a column only while the
-// document has one (VcsDiff.column); a blank column.
+// document has one (VcsDiff.column); a blank column; the sign of the
+// decoration (core/decoration.h) drawn over the others that start on a line,
+// which takes a column only while the document holds a sign.
 typedef enum ViewGutter {
     VIEW_GUTTER_DIAGNOSTICS,
     VIEW_GUTTER_LINE_NUMBERS,
     VIEW_GUTTER_DIFF,
-    VIEW_GUTTER_SPACER
+    VIEW_GUTTER_SPACER,
+    VIEW_GUTTER_SIGNS
 } ViewGutter;
 
 // The most columns a gutter can be made of.
@@ -278,6 +281,19 @@ void view_visible_range(const View *v, Document *d, i32 width, i32 height, TextC
 // `scratch` and leaves it as it found it. If the colours cannot be worked out
 // (there is not the memory), the text is drawn without them and
 // `*out_highlight` says why; otherwise it is CX_OK.
+//
+// The document's decorations (core/decoration.h) are drawn with it, each
+// kind's `style` an index into the theme's styles of source text laid over
+// what is beneath with style_over. A styled stretch goes over the text's own
+// colours and what is said of it, but not over a cursor, and over selected
+// text only as a syntax style does; where several cover a byte, only the one
+// drawn over the others styles it. A sign goes in the gutter's
+// VIEW_GUTTER_SIGNS column on the row its line starts in. A text after the
+// line follows the line's diagnostic and lenses, cut where the row ends. An
+// overlay's text is drawn over the cells from that of the character it
+// starts at, as far as the text area's edge, after everything but the jump
+// labels; one whose character is not on screen is not drawn. None of them
+// changes where anything else is.
 MUST_CHECK Status view_render(const View *v, Document *d, const Selection *selection,
                               const Theme *theme, Arena *scratch, ViewOptions options, Grid *g,
                               i32 x, i32 y, i32 width, i32 height, ViewCursor *out_cursor,

@@ -29,6 +29,10 @@ void selection_normalize(Selection *s) {
     isize i, last = 0;
     bool sorted = true;
 
+    for (i = 1; i < s->len && range_apart(s->items[i - 1], s->items[i]); i++) {
+    }
+    if (i >= s->len) return;
+
     for (i = 1; i < s->len && sorted; i++) {
         if (range_less(s->items[i], s->items[i - 1])) sorted = false;
     }
@@ -105,10 +109,7 @@ bool selection_is_valid(const Selection *s, isize doc_len) {
     if (s->len < 1 || s->primary < 0 || s->primary >= s->len) return false;
     for (i = 0; i < s->len; i++) {
         if (range_from(s->items[i]) < 0 || range_to(s->items[i]) > doc_len) return false;
-        if (i > 0) {
-            if (range_less(s->items[i], s->items[i - 1])) return false;
-            if (ranges_merge(s->items[i - 1], s->items[i])) return false;
-        }
+        if (i > 0 && !range_apart(s->items[i - 1], s->items[i])) return false;
     }
     return true;
 }

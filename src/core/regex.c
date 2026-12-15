@@ -154,6 +154,11 @@ void regex_scan_init(RegexScan *s, Regex *re, Arena *a, Rope text, isize window)
     *s = (RegexScan){.re = re, .arena = a, .text = text, .first_window = window};
 }
 
+void regex_scan_stop_when(RegexScan *s, RegexScanStopFn stop, void *user) {
+    s->stop = stop;
+    s->stop_user = user;
+}
+
 Status regex_scan_find(RegexScan *s, isize lo, isize hi, isize from, bool *out_found,
                        isize *out_from, isize *out_to) {
     Regex *re = s->re;
@@ -181,6 +186,7 @@ Status regex_scan_find(RegexScan *s, isize lo, isize hi, isize from, bool *out_f
         if (!s->held || (s->begin > lo && s->begin > begin - 3) ||
             (start >= s->end && s->end < hi) || reach > s->end) {
             isize end = re->restartable ? num_min(hi, num_max(start + s->first_window, reach)) : hi;
+            if (s->stop && s->stop(s->stop_user)) return CX_ERR_CANCELLED;
             for (k = 0; k < 3 && begin > lo && utf8_is_continuation(rope_byte_at(text, begin));
                  k++) {
                 begin--;

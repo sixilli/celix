@@ -25,7 +25,7 @@ static void problem(Editor *ed, int line, const char *fmt, ...) PRINTF_LIKE(3, 4
 
 static void problem(Editor *ed, int line, const char *fmt, ...) {
     ConfigReport *report = &ed->config;
-    ConfigProblem p = {(i32)line, {0}, report->reading};
+    ConfigProblem p = {(i32)line, {0}, report->reading, 0};
     char text[240];
     va_list ap;
     int len;
@@ -41,6 +41,7 @@ static void problem(Editor *ed, int line, const char *fmt, ...) {
     if (str_copy(&ed->config_arena, (Str){(const u8 *)text, len}, &p.text) != CX_OK) return;
     if (ARRAY_PUSH(&ed->config_arena, report, &p) != CX_OK) return;
 }
+
 
 static const char *type_name(toml_type_t type) {
     switch (type) {
@@ -94,6 +95,17 @@ typedef struct SettingText {
     Str (*get)(const Editor *ed);
 } SettingText;
 
+// A list of choices that takes other words as well (`other`): `place` gives
+// the number that stands for a word that is none of the choices, above the
+// places of them all, or fails with the reason in `err`; `word` is the word
+// such a number stands for, and empty for the place of a choice; `what`
+// says what else may be written, for the messages and the reference.
+typedef struct SettingOther {
+    Status (*place)(Editor *ed, Str word, i64 *out, Err *err);
+    Str (*word)(const Editor *ed, i64 value);
+    const char *what;
+} SettingOther;
+
 typedef struct Setting {
     const char *name;
     i64 min;
@@ -108,6 +120,7 @@ typedef struct Setting {
     const SettingWords *words;
     const SettingText *text;
     const char *doc; // one sentence: what it does, and its unit; the settings reference prints it
+    const SettingOther *other;
 } Setting;
 
 static void set_tab_width(Editor *ed, i64 value) {
@@ -215,6 +228,35 @@ static void set_notification_timeout(Editor *ed, i64 value) {
 
 static i64 get_notification_timeout(const Editor *ed) {
     return ed->notification_timeout_ms;
+}
+
+// The longest a call into a plugin can be allowed: ten minutes. The most
+// memory plugins can be given: 4 GiB.
+#define PLUGIN_LIMIT_MAX_MS 600000
+#define PLUGIN_MEMORY_MAX_MB 4096
+
+static void set_plugin_soft_limit(Editor *ed, i64 value) {
+    ed->plugin_soft_ms = (i32)value;
+}
+
+static i64 get_plugin_soft_limit(const Editor *ed) {
+    return ed->plugin_soft_ms;
+}
+
+static void set_plugin_hard_limit(Editor *ed, i64 value) {
+    ed->plugin_hard_ms = (i32)value;
+}
+
+static i64 get_plugin_hard_limit(const Editor *ed) {
+    return ed->plugin_hard_ms;
+}
+
+static void set_plugin_memory_limit(Editor *ed, i64 value) {
+    ed->plugin_memory_mb = (i32)value;
+}
+
+static i64 get_plugin_memory_limit(const Editor *ed) {
+    return ed->plugin_memory_mb;
 }
 
 // The longest wait before a buffer is auto-saved: an hour.
@@ -486,11 +528,17 @@ static isize get_gutters(const Editor *ed, i64 out[SETTING_LIST_MAX]) {
 
 _Static_assert(EDITOR_STATUS_SEGMENTS_MAX <= SETTING_LIST_MAX, "status lines are list settings");
 
-static void set_status_list(EditorStatusList *list, const i64 *values, isize count) {
+// Gives one of the status line's parts its segments, and lets go of the
+// names of segments set by code that no part holds any more.
+static void set_status_list(Editor *ed, EditorStatusList *list, const i64 *values, isize count) {
     isize i;
     for (i = 0; i < count; i++) list->items[i] = (EditorStatusSegment)values[i];
     list->count = (i32)count;
+    segments_sweep(ed);
 }
+
+static const SettingOther STATUS_OTHER = {segments_place, segments_placed_name,
+                                          "the name of a segment set at run time"};
 
 static isize get_status_list(const EditorStatusList *list, i64 out[SETTING_LIST_MAX]) {
     i32 i;
@@ -499,7 +547,7 @@ static isize get_status_list(const EditorStatusList *list, i64 out[SETTING_LIST_
 }
 
 static void set_status_left(Editor *ed, const i64 *values, isize count) {
-    set_status_list(&ed->status_left, values, count);
+    set_status_list(ed, &ed->status_left, values, count);
 }
 
 static isize get_status_left(const Editor *ed, i64 out[SETTING_LIST_MAX]) {
@@ -507,7 +555,7 @@ static isize get_status_left(const Editor *ed, i64 out[SETTING_LIST_MAX]) {
 }
 
 static void set_status_center(Editor *ed, const i64 *values, isize count) {
-    set_status_list(&ed->status_center, values, count);
+    set_status_list(ed, &ed->status_center, values, count);
 }
 
 static isize get_status_center(const Editor *ed, i64 out[SETTING_LIST_MAX]) {
@@ -515,7 +563,7 @@ static isize get_status_center(const Editor *ed, i64 out[SETTING_LIST_MAX]) {
 }
 
 static void set_status_right(Editor *ed, const i64 *values, isize count) {
-    set_status_list(&ed->status_right, values, count);
+    set_status_list(ed, &ed->status_right, values, count);
 }
 
 static isize get_status_right(const Editor *ed, i64 out[SETTING_LIST_MAX]) {
@@ -524,7 +572,7 @@ static isize get_status_right(const Editor *ed, i64 out[SETTING_LIST_MAX]) {
 
 // The words of "gutters", in the order of ViewGutter, and of the status
 // line's segments, in the order of EditorStatusSegment.
-#define GUTTER_WORDS "diagnostics line-numbers diff spacer"
+#define GUTTER_WORDS "diagnostics line-numbers diff spacer signs"
 #define STATUS_WORDS                                                                               \
     "mode recording file-name file-modification-indicator file-disk-state buffer-index parsing "  \
     "language-server version-control pending-keys register diagnostics selections file-type "     \
@@ -575,122 +623,140 @@ static i64 get_workspace_config(const Editor *ed) {
 // and the words that go before the line.
 static const Setting SETTINGS[] = {
     {"tab-width", 1, 16, set_tab_width, get_tab_width, false, NULL, 0, NULL, NULL, NULL, NULL,
-     "Width of a tab character, in columns."},
+     "Width of a tab character, in columns.", NULL},
     {"indent", 0, EDITOR_INDENT_MAX, set_indent, get_indent, false, NULL, 0, NULL, NULL, NULL,
-     NULL, "One level of indentation: a tab if 0, otherwise that many spaces."},
+     NULL, "One level of indentation: a tab if 0, otherwise that many spaces.", NULL},
     {"auto-pairs", 0, 1, set_auto_pairs, get_auto_pairs, true, NULL, 0, NULL, NULL, NULL, NULL,
-     "Type the closing bracket or quote together with the opening one."},
+     "Type the closing bracket or quote together with the opening one.", NULL},
     {"which-key", 0, 1, set_which_key, get_which_key, true, NULL, 0, NULL, NULL, NULL, NULL,
-     "Show the keys that can follow a half-typed key sequence."},
+     "Show the keys that can follow a half-typed key sequence.", NULL},
     {"which-key-delay", 0, WHICH_KEY_DELAY_MAX_MS, set_which_key_delay, get_which_key_delay, false,
-     NULL, 0, NULL, NULL, NULL, NULL, "Wait before showing those keys, in milliseconds."},
+     NULL, 0, NULL, NULL, NULL, NULL, "Wait before showing those keys, in milliseconds.", NULL},
     {"mouse", 0, 1, set_mouse, get_mouse, true, NULL, 0, NULL, NULL, NULL, NULL,
-     "Let the mouse place the cursor, select and scroll."},
+     "Let the mouse place the cursor, select and scroll.", NULL},
     {"scrolloff", 0, 1000, set_scrolloff, get_scrolloff, false, NULL, 0, NULL, NULL, NULL, NULL,
-     "Lines to keep in view above and below the cursor."},
+     "Lines to keep in view above and below the cursor.", NULL},
     {"history-size", 1, 65536, set_history_size, get_history_size, false, NULL, 0, NULL, NULL,
      NULL, NULL,
-     "Most memory one buffer's undo history may take, in megabytes; for buffers opened afterwards."},
+     "Most memory one buffer's undo history may take, in megabytes; for buffers opened afterwards.",
+     NULL},
     {"undo-file", 0, 1, set_undo_file, get_undo_file, true, NULL, 0, NULL, NULL, NULL, NULL,
-     "Keep each file's undo history on disk, for later sessions; for files opened afterwards."},
+     "Keep each file's undo history on disk, for later sessions; for files opened afterwards.",
+     NULL},
     {"language-server-timeout", 1, LANGUAGE_SERVER_TIMEOUT_MAX_S, set_language_server_timeout,
      get_language_server_timeout, false, NULL, 0, NULL, NULL, NULL, NULL,
-     "Wait for a language server's answer before giving up, in seconds."},
+     "Wait for a language server's answer before giving up, in seconds.", NULL},
     {"line-number", 0, 0, set_line_number, get_line_number, false, "absolute relative both", 0,
      NULL, NULL, NULL, NULL,
-     "What the line number column counts from: the top of the file, the cursor, or both."},
+     "What the line number column counts from: the top of the file, the cursor, or both.", NULL},
     {"bufferline", 0, 0, set_bufferline, get_bufferline, false, "multiple always never", 0, NULL,
-     NULL, NULL, NULL, "When to show the line of open buffers at the top."},
+     NULL, NULL, NULL, "When to show the line of open buffers at the top.", NULL},
     {"true-color", 0, 1, set_true_color, get_true_color, true, NULL, 0, NULL, NULL, NULL, NULL,
-     "Use 24-bit colour even where the terminal does not say it can."},
+     "Use 24-bit colour even where the terminal does not say it can.", NULL},
     {"escape-delay", 0, EDITOR_ESCAPE_DELAY_MAX_MS, set_escape_delay, get_escape_delay, false, NULL,
      0, NULL, NULL, NULL, NULL,
-     "Wait for more of a key sequence after a lone Escape, in milliseconds."},
+     "Wait for more of a key sequence after a lone Escape, in milliseconds.", NULL},
     {"cursor-shape-normal", 0, 0, set_cursor_shape_normal, get_cursor_shape_normal, false,
-     "block underline bar", 0, NULL, NULL, NULL, NULL, "The cursor's shape in normal mode."},
+     "block underline bar", 0, NULL, NULL, NULL, NULL, "The cursor's shape in normal mode.", NULL},
     {"cursor-shape-insert", 0, 0, set_cursor_shape_insert, get_cursor_shape_insert, false,
-     "block underline bar", 0, NULL, NULL, NULL, NULL, "The cursor's shape in insert mode."},
+     "block underline bar", 0, NULL, NULL, NULL, NULL, "The cursor's shape in insert mode.", NULL},
     {"cursor-shape-select", 0, 0, set_cursor_shape_select, get_cursor_shape_select, false,
-     "block underline bar", 0, NULL, NULL, NULL, NULL, "The cursor's shape in select mode."},
+     "block underline bar", 0, NULL, NULL, NULL, NULL, "The cursor's shape in select mode.", NULL},
     {"cursorline", 0, 1, set_cursorline, get_cursorline, true, NULL, 0, NULL, NULL, NULL, NULL,
-     "Highlight the line the cursor is on."},
+     "Highlight the line the cursor is on.", NULL},
     {"search-highlight", 0, 1, set_search_highlight, get_search_highlight, true, NULL, 0, NULL,
-     NULL, NULL, NULL, "Highlight every match of the last search."},
+     NULL, NULL, NULL, "Highlight every match of the last search.", NULL},
     {"rulers", 1, 1000, NULL, NULL, false, NULL, EDITOR_RULERS_MAX, set_rulers, get_rulers, NULL,
-     NULL, "Text columns to mark with a vertical line, counting from 1."},
+     NULL, "Text columns to mark with a vertical line, counting from 1.", NULL},
     {"whitespace", 0, 0, set_whitespace, get_whitespace, false, "none all trailing", 0, NULL, NULL,
-     NULL, NULL, "Which spaces and tabs are drawn as visible marks."},
+     NULL, NULL, "Which spaces and tabs are drawn as visible marks.", NULL},
     {"indent-guides", 0, 1, set_indent_guides, get_indent_guides, true, NULL, 0, NULL, NULL, NULL,
-     NULL, "Draw a vertical line at each level of indentation."},
+     NULL, "Draw a vertical line at each level of indentation.", NULL},
     {"rainbow-brackets", 0, 1, set_rainbow_brackets, get_rainbow_brackets, true, NULL, 0, NULL,
-     NULL, NULL, NULL, "Colour brackets by how deeply they are nested (theme: rainbow.1 and up)."},
+     NULL, NULL, NULL, "Colour brackets by how deeply they are nested (theme: rainbow.1 and up).",
+     NULL},
     {"soft-wrap", 0, 1, set_soft_wrap, get_soft_wrap, true, NULL, 0, NULL, NULL, NULL, NULL,
-     "Wrap long lines at the window's edge instead of scrolling sideways."},
+     "Wrap long lines at the window's edge instead of scrolling sideways.", NULL},
     {"file-picker-show-hidden", 0, 1, set_file_picker_show_hidden, get_file_picker_show_hidden,
-     true, NULL, 0, NULL, NULL, NULL, NULL, "List hidden files in the file picker."},
+     true, NULL, 0, NULL, NULL, NULL, NULL, "List hidden files in the file picker.", NULL},
     {"picker-preview", 0, 1, set_picker_preview, get_picker_preview, true, NULL, 0, NULL, NULL,
-     NULL, NULL, "Show a preview of the chosen item beside a picker's list."},
+     NULL, NULL, "Show a preview of the chosen item beside a picker's list.", NULL},
     {"shell", 0, 0, NULL, NULL, false, NULL, SHELL_WORDS_MAX, NULL, NULL, &SHELL_WORDS, NULL,
-     "The program and arguments that run a shell command line, which is appended as the last word."},
+     "The program and arguments that run a shell command line, which is appended as the last word.",
+     NULL},
     {"format-on-save", 0, 1, set_format_on_save, get_format_on_save, true, NULL, 0, NULL, NULL,
-     NULL, NULL, "Format a file with its language server when it is saved."},
+     NULL, NULL, "Format a file with its language server when it is saved.", NULL},
     {"insert-final-newline", 0, 1, set_insert_final_newline, get_insert_final_newline, true, NULL,
-     0, NULL, NULL, NULL, NULL, "End a file with a line break when it is saved."},
+     0, NULL, NULL, NULL, NULL, "End a file with a line break when it is saved.", NULL},
     {"trim-trailing-whitespace", 0, 1, set_trim_trailing_whitespace, get_trim_trailing_whitespace,
-     true, NULL, 0, NULL, NULL, NULL, NULL, "Remove spaces and tabs at the ends of lines on save."},
+     true, NULL, 0, NULL, NULL, NULL, NULL, "Remove spaces and tabs at the ends of lines on save.",
+     NULL},
     {"editorconfig", 0, 1, set_editorconfig, get_editorconfig, true, NULL, 0, NULL, NULL, NULL,
-     NULL, "Follow the .editorconfig files that cover a file."},
+     NULL, "Follow the .editorconfig files that cover a file.", NULL},
     {"jump-label-alphabet", 0, 0, NULL, NULL, false, NULL, 0, NULL, NULL, NULL,
-     &JUMP_LABEL_ALPHABET, "The characters goto_word labels words with, best reached first."},
+     &JUMP_LABEL_ALPHABET, "The characters goto_word labels words with, best reached first.", NULL},
     {"auto-reload", 0, 1, set_auto_reload, get_auto_reload, true, NULL, 0, NULL, NULL, NULL, NULL,
-     "Reload a file that changed on disk, when the buffer has no unsaved changes."},
+     "Reload a file that changed on disk, when the buffer has no unsaved changes.", NULL},
     {"search-smart-case", 0, 1, set_search_smart_case, get_search_smart_case, true, NULL, 0, NULL,
-     NULL, NULL, NULL, "Match case only when the search has a capital letter in it."},
+     NULL, NULL, NULL, "Match case only when the search has a capital letter in it.", NULL},
     {"search-wrap-around", 0, 1, set_search_wrap_around, get_search_wrap_around, true, NULL, 0,
-     NULL, NULL, NULL, NULL, "Carry on a search from the other end of the file."},
+     NULL, NULL, NULL, NULL, "Carry on a search from the other end of the file.", NULL},
     {"diff-gutter", 0, 1, set_diff_gutter, get_diff_gutter, true, NULL, 0, NULL, NULL, NULL, NULL,
-     "Mark in the gutter the lines that differ from the last commit."},
+     "Mark in the gutter the lines that differ from the last commit.", NULL},
     {"inlay-hints", 0, 1, set_inlay_hints, get_inlay_hints, true, NULL, 0, NULL, NULL, NULL, NULL,
-     "Show the language server's inline hints, such as types and parameter names."},
+     "Show the language server's inline hints, such as types and parameter names.", NULL},
     {"code-lens", 0, 1, set_code_lens, get_code_lens, true, NULL, 0, NULL, NULL, NULL, NULL,
      "Show the language server's code lenses, such as references and tests to run, after their "
-     "lines."},
+     "lines.", NULL},
     {"inline-diagnostics", 0, 0, set_inline_diagnostics, get_inline_diagnostics, false,
      "off error warning info hint", 0, NULL, NULL, NULL, NULL,
-     "Show a diagnostic's message after the end of its line, from this severity up."},
+     "Show a diagnostic's message after the end of its line, from this severity up.", NULL},
     {"cursorcolumn", 0, 1, set_cursorcolumn, get_cursorcolumn, true, NULL, 0, NULL, NULL, NULL,
-     NULL, "Highlight the column the cursor is in."},
+     NULL, "Highlight the column the cursor is in.", NULL},
     {"gutters", 0, 0, NULL, NULL, false, GUTTER_WORDS, VIEW_GUTTERS_MAX, set_gutters, get_gutters,
-     NULL, NULL, "The columns drawn left of the text, in order."},
+     NULL, NULL, "The columns drawn left of the text, in order.", NULL},
     {"statusline-left", 0, 0, NULL, NULL, false, STATUS_WORDS, EDITOR_STATUS_SEGMENTS_MAX,
      set_status_left, get_status_left, NULL, NULL,
-     "The segments at the left of the status line, in order."},
+     "The segments at the left of the status line, in order.", &STATUS_OTHER},
     {"statusline-center", 0, 0, NULL, NULL, false, STATUS_WORDS, EDITOR_STATUS_SEGMENTS_MAX,
      set_status_center, get_status_center, NULL, NULL,
-     "The segments in the middle of the status line, shown when they fit."},
+     "The segments in the middle of the status line, shown when they fit.", &STATUS_OTHER},
     {"statusline-right", 0, 0, NULL, NULL, false, STATUS_WORDS, EDITOR_STATUS_SEGMENTS_MAX,
      set_status_right, get_status_right, NULL, NULL,
-     "The segments at the right of the status line, in order."},
+     "The segments at the right of the status line, in order.", &STATUS_OTHER},
     {"workspace-config", 0, 1, set_workspace_config, get_workspace_config, true, NULL, 0, NULL,
      NULL, NULL, NULL,
      "Lay the workspace's .celix/config.toml over this file, without its shell or its typed and "
-     "macro bindings."},
+     "macro bindings.", NULL},
     {"notification-timeout", 1, NOTIFICATION_TIMEOUT_MAX_MS, set_notification_timeout,
      get_notification_timeout, false, NULL, 0, NULL, NULL, NULL, NULL,
-     "How long a notification stays in the corner, in milliseconds."},
+     "How long a notification stays in the corner, in milliseconds.", NULL},
+    {"plugin-soft-limit", 0, PLUGIN_LIMIT_MAX_MS, set_plugin_soft_limit, get_plugin_soft_limit,
+     false, NULL, 0, NULL, NULL, NULL, NULL,
+     "How long a call into a plugin may run before the plugin log says so, in milliseconds; 0 "
+     "for no limit.", NULL},
+    {"plugin-hard-limit", 0, PLUGIN_LIMIT_MAX_MS, set_plugin_hard_limit, get_plugin_hard_limit,
+     false, NULL, 0, NULL, NULL, NULL, NULL,
+     "How long a call into a plugin may run before it is stopped, in milliseconds; 0 for no "
+     "limit.", NULL},
+    {"plugin-memory-limit", 1, PLUGIN_MEMORY_MAX_MB, set_plugin_memory_limit,
+     get_plugin_memory_limit, false, NULL, 0, NULL, NULL, NULL, NULL,
+     "The most memory all plugins together may hold, in MiB; takes effect when celix starts.",
+     NULL},
     {"auto-save-focus-lost", 0, 1, set_auto_save_focus_lost, get_auto_save_focus_lost, true, NULL,
      0, NULL, NULL, NULL, NULL,
-     "Write the buffers with changes when the terminal loses focus."},
+     "Write the buffers with changes when the terminal loses focus.", NULL},
     {"auto-save-delay", 0, AUTO_SAVE_DELAY_MAX_MS, set_auto_save_delay, get_auto_save_delay, false,
      NULL, 0, NULL, NULL, NULL, NULL,
-     "Write a buffer with changes this many milliseconds after the last one; 0 is off."},
+     "Write a buffer with changes this many milliseconds after the last one; 0 is off.", NULL},
     {"ambiguous-width", 0, 0, set_ambiguous_width, get_ambiguous_width, false, "narrow wide", 0,
      NULL, NULL, NULL, NULL,
      "How wide the terminal draws East Asian ambiguous characters, such as Greek letters and box "
-     "lines."},
+     "lines.", NULL},
     {"panel-width", PANEL_MIN_WIDTH, 1000, set_panel_width, get_panel_width, false, NULL, 0, NULL,
      NULL, NULL, NULL,
-     "Columns the side panel of the file explorer takes, its edge included, when there is room."},
+     "Columns the side panel of the file explorer takes, its edge included, when there is room.",
+     NULL},
 };
 
 // The setting called `name`, or NULL.
@@ -742,7 +808,8 @@ static void apply_choice(Editor *ed, const Setting *setting, toml_datum_t value)
 
 // Gives a list setting the numbers, or the places of the words, in `value`,
 // or records what is wrong with them, in which case the setting keeps what
-// it had. A word that is not one of the choices is recorded on its own line.
+// it had. A word that is not one of the choices, nor one the setting takes
+// besides them, is recorded on its own line.
 static void apply_list(Editor *ed, const Setting *setting, toml_datum_t value) {
     i64 values[SETTING_LIST_MAX];
     bool ok = value.type == TOML_ARRAY && value.u.arr.size <= setting->list_max;
@@ -751,8 +818,14 @@ static void apply_list(Editor *ed, const Setting *setting, toml_datum_t value) {
         toml_datum_t item = value.u.arr.elem[i];
         if (setting->choices && item.type == TOML_STRING) {
             Str word = {(const u8 *)item.u.str.ptr, item.u.str.len};
+            Err err = {0};
             values[i] = choice_place(setting, word);
-            if (values[i] < 0) {
+            if (values[i] < 0 && setting->other) {
+                if (setting->other->place(ed, word, &values[i], &err) != CX_OK) {
+                    problem(ed, item.lineno, "%s: %s", setting->name, err.msg);
+                    return;
+                }
+            } else if (values[i] < 0) {
                 problem(ed, item.lineno, "%s has no '%.*s': the choices are %s", setting->name,
                         (int)word.len, (const char *)word.ptr, setting->choices);
                 return;
@@ -903,7 +976,8 @@ Status config_get(const Editor *ed, Arena *a, Str name, Str *out, Err *err) {
         TRY(strbuf_append_byte(&text, '['));
         for (i = 0; i < count; i++) {
             if (setting->choices) {
-                Str word = choice_word(setting, values[i]);
+                Str word = setting->other ? setting->other->word(ed, values[i]) : (Str){0};
+                if (word.len == 0) word = choice_word(setting, values[i]);
                 TRY(strbuf_appendf(&text, "%s\"%.*s\"", i > 0 ? ", " : "", (int)word.len,
                                    (const char *)word.ptr));
             } else {
@@ -926,6 +1000,12 @@ Status config_get(const Editor *ed, Arena *a, Str name, Str *out, Err *err) {
     return CX_OK;
 }
 
+// True for what stands between the items of a list given as text: a blank, a
+// comma or a square bracket.
+static bool list_separator(u8 c) {
+    return c == ' ' || c == ',' || c == '[' || c == ']';
+}
+
 Status config_set(Editor *ed, Str name, Str value, Err *err) {
     const Setting *setting;
     i64 number;
@@ -945,13 +1025,13 @@ Status config_set(Editor *ed, Str name, Str value, Err *err) {
         for (;;) {
             isize start;
             bool quoted;
-            while (at < value.len && memchr(" ,[]", value.ptr[at], 4)) at++;
+            while (at < value.len && list_separator(value.ptr[at])) at++;
             if (at == value.len) break;
             quoted = value.ptr[at] == '"';
             if (quoted) at++;
             start = at;
             while (at < value.len &&
-                   (quoted ? value.ptr[at] != '"' : !memchr(" ,[]\"", value.ptr[at], 5))) {
+                   value.ptr[at] != '"' && (quoted || !list_separator(value.ptr[at]))) {
                 at++;
             }
             if (count == setting->list_max || at == start || (quoted && at == value.len)) {
@@ -976,13 +1056,15 @@ Status config_set(Editor *ed, Str name, Str value, Err *err) {
         while (at < value.len) {
             isize start, parsed = 0;
             Str item;
-            while (at < value.len && memchr(" ,[]\"", value.ptr[at], 5)) at++;
+            while (at < value.len && (list_separator(value.ptr[at]) || value.ptr[at] == '"')) at++;
             start = at;
-            while (at < value.len && !memchr(" ,[]\"", value.ptr[at], 5)) at++;
+            while (at < value.len && !list_separator(value.ptr[at]) && value.ptr[at] != '"') at++;
             if (at == start) break;
             item = (Str){value.ptr + start, at - start};
             if (setting->choices && count < setting->list_max) {
-                parsed = (isize)choice_place(setting, item);
+                i64 place = choice_place(setting, item);
+                if (place < 0 && setting->other) TRY(setting->other->place(ed, item, &place, err));
+                parsed = (isize)place;
                 if (parsed < 0) {
                     return ERR(err, CX_ERR_INVALID_ARG, "%s has no '%.*s': the choices are %s",
                                setting->name, (int)item.len, (const char *)item.ptr,
@@ -1090,7 +1172,7 @@ static Status parse_step(Editor *ed, Str text, ActionStep *out, Err *err) {
         out->command = ACTION_TYPED;
         return str_copy(&ed->config_arena, line, &out->typed);
     }
-    command = command_find(text);
+    command = command_lookup(ed, text);
     if (command < 0) {
         return ERR(err, CX_ERR_NOT_FOUND, "there is no command called '%.*s'", (int)text.len,
                    (const char *)text.ptr);
@@ -1102,11 +1184,15 @@ static Status parse_step(Editor *ed, Str text, ActionStep *out, Err *err) {
 // parse_step for a string of the file: what is wrong with it is recorded as
 // a problem on its line and `*out_ok` is false; only running out of memory
 // fails. A workspace's file may bind only commands by name: a typed command
-// or a macro (which can type one) could run anything.
-static Status resolve_step(Editor *ed, toml_datum_t value, ActionStep *out, bool *out_ok) {
+// or a macro (which can type one) could run anything. `*out_awaits` says
+// that all that is wrong is that no command has the name given: one may be
+// registered under it later (await_binding).
+static Status resolve_step(Editor *ed, toml_datum_t value, ActionStep *out, bool *out_ok,
+                           bool *out_awaits) {
     Str text = {(const u8 *)value.u.str.ptr, value.u.str.len};
     Err err = {0};
     Status st;
+    *out_awaits = false;
     if (ed->config.in_workspace && text.len > 0 && (text.ptr[0] == ':' || text.ptr[0] == '@')) {
         *out = (ActionStep){0};
         *out_ok = false;
@@ -1116,6 +1202,7 @@ static Status resolve_step(Editor *ed, toml_datum_t value, ActionStep *out, bool
     st = parse_step(ed, text, out, &err);
     *out_ok = st == CX_OK;
     if (st == CX_OK || st == CX_ERR_OOM) return st;
+    *out_awaits = st == CX_ERR_NOT_FOUND && text.ptr[0] != ':';
     problem(ed, value.lineno, "%s", err.msg);
     return CX_OK;
 }
@@ -1145,7 +1232,7 @@ static Status bind_steps(Editor *ed, const KeyPath *path, const ActionStep *step
         if (!action.steps) return CX_ERR_OOM;
         memcpy(action.steps, steps, (usize)count * sizeof steps[0]);
         TRY(ARRAY_PUSH(&ed->config_arena, &ed->actions, &action));
-        id = (i32)(command_count() + ed->actions.len - 1);
+        id = (i32)(ACTION_ID_FIRST - (ed->actions.len - 1));
     }
     TRY(keymap_bind(&ed->keymaps[path->mode], &ed->config_arena, path->keys, path->depth, id,
                     NULL));
@@ -1185,12 +1272,83 @@ static Status bind_steps(Editor *ed, const KeyPath *path, const ActionStep *step
     return CX_OK;
 }
 
-static Status apply_binding(Editor *ed, KeyPath *path, toml_datum_t value);
+// Keeps a binding of the file whose only fault is that it names commands
+// there are none of, to be made when there are (config_command_arrived):
+// the file is read before anything can register a command. `values` are its
+// `count` steps, all strings; the problems recorded for it are those from
+// `first_problem` on, which are marked as its own so that they can be
+// withdrawn.
+static Status await_binding(Editor *ed, const KeyPath *path, const toml_datum_t *values,
+                            isize count, isize first_problem) {
+    AwaitedBinding kept = {{path->mode, path->depth, {{0, 0}}}, path->mode_name, NULL, count, {0}};
+    isize i;
+    kept.steps = ARENA_ARRAY(&ed->config_arena, Str, count);
+    if (!kept.steps) return CX_ERR_OOM;
+    for (i = 0; i < count; i++) {
+        Str text = {(const u8 *)values[i].u.str.ptr, values[i].u.str.len};
+        TRY(str_copy(&ed->config_arena, text, &kept.steps[i]));
+    }
+    memcpy(kept.keys.keys, path->keys, (usize)path->depth * sizeof kept.keys.keys[0]);
+    TRY(ARRAY_PUSH(&ed->config_arena, &ed->awaited, &kept));
+    for (i = first_problem; i < ed->config.len; i++) {
+        ed->config.items[i].awaits = (i32)ed->awaited.len;
+    }
+    return CX_OK;
+}
+
+Status config_command_arrived(Editor *ed) {
+    ConfigReport *report = &ed->config;
+    ArenaMark mark = arena_mark(ed->scratch);
+    Status st = CX_OK;
+    isize i, k, kept;
+
+    for (i = 0; i < ed->awaited.len && st == CX_OK; i++) {
+        AwaitedBinding *b = &ed->awaited.items[i];
+        KeyPath path = {b->keys.mode, b->keymap, {{0, 0}}, b->keys.depth};
+        ActionStep *steps;
+        Str notice;
+        bool ready = b->count > 0;
+
+        for (k = 0; ready && k < b->count; k++) {
+            u8 first = b->steps[k].ptr[0];
+            ready = first == ':' || first == '@' || command_lookup(ed, b->steps[k]) >= 0;
+        }
+        if (!ready) continue;
+        steps = ARENA_ARRAY(ed->scratch, ActionStep, b->count);
+        if (!steps) st = CX_ERR_OOM;
+        for (k = 0; st == CX_OK && k < b->count; k++) {
+            st = parse_step(ed, b->steps[k], &steps[k], NULL);
+        }
+        memcpy(path.keys, b->keys.keys, (usize)path.depth * sizeof path.keys[0]);
+        if (st == CX_OK) st = bind_steps(ed, &path, steps, b->count, 0, &notice);
+        if (st == CX_OK && b->description.len > 0) {
+            st = keymap_set_description(&ed->keymaps[path.mode], &ed->config_arena, path.keys,
+                                        path.depth, b->description);
+        }
+        if (st != CX_OK) break;
+        b->count = 0;
+        kept = 0;
+        for (k = 0; k < report->len; k++) {
+            if (report->items[k].awaits != (i32)(i + 1)) report->items[kept++] = report->items[k];
+        }
+        report->total -= report->len - kept;
+        report->len = kept;
+    }
+    arena_rewind(mark);
+    return st;
+}
+
+static Status apply_binding(Editor *ed, KeyPath *path, toml_datum_t value, bool *out_bound);
 
 // The entry of a table of keys that names the group of keys the table is.
 // It cannot be a key: a key is one character or one of a fixed set of names,
 // and none of those names begins with a "+".
 #define GROUP_NAME_ENTRY "+name"
+// The entries of a table that is one binding with a description of its own,
+// shown by the which-key hints in place of the command's:
+// x = { "+run" = "yank", "+desc" = "Copy" }.
+#define BINDING_RUN_ENTRY "+run"
+#define BINDING_DESC_ENTRY "+desc"
 
 // Gives the group of keys that `path` leads to a name, shown in the which-key
 // hints; both the "+name" entry of the file and ":bind <mode> <keys> +name ->
@@ -1215,12 +1373,63 @@ static Status name_group(Editor *ed, const KeyPath *path, Str name, Err *err) {
     return st;
 }
 
+// A table that is one binding: its "+run" entry (entry `run` of `table`) is
+// what the keys of `path` run, written as any binding is but for a table,
+// and its "+desc" entry (`described`), if it has one, the description.
+// Either index is -1 for an entry that is not there. A "+desc" with no
+// "+run", anything else in the table, and no keys in `path` are problems;
+// the description is set only if the binding was made, and kept with a
+// binding that waits for its command.
+static Status apply_binding_table(Editor *ed, KeyPath *path, toml_datum_t table, int run,
+                                  int described) {
+    toml_datum_t value;
+    isize waiting = ed->awaited.len;
+    bool bound = false;
+    Str text;
+    if (run < 0 || path->depth == 0 || table.u.tab.size != (described >= 0 ? 2 : 1)) {
+        problem(ed, table.lineno,
+                "[keys.%s]: a binding with a description is a table of \"" BINDING_RUN_ENTRY
+                "\" and \"" BINDING_DESC_ENTRY "\" and nothing else: x = { \"" BINDING_RUN_ENTRY
+                "\" = \"yank\", \"" BINDING_DESC_ENTRY "\" = \"Copy\" }",
+                path->mode_name);
+        return CX_OK;
+    }
+    value = table.u.tab.value[run];
+    if (value.type == TOML_TABLE) {
+        problem(ed, value.lineno,
+                "[keys.%s]: \"" BINDING_RUN_ENTRY
+                "\" is a command name or a list of them, not a table",
+                path->mode_name);
+        return CX_OK;
+    }
+    TRY(apply_binding(ed, path, value, &bound));
+    if (described < 0 || (!bound && ed->awaited.len == waiting)) return CX_OK;
+    value = table.u.tab.value[described];
+    if (value.type != TOML_STRING) {
+        problem(ed, value.lineno,
+                "[keys.%s]: \"" BINDING_DESC_ENTRY "\" must be a description in quotes, not %s",
+                path->mode_name, type_name(value.type));
+        return CX_OK;
+    }
+    text = (Str){(const u8 *)value.u.str.ptr, value.u.str.len};
+    if (!bound) return str_copy(&ed->config_arena, text, &ed->awaited.items[waiting].description);
+    return keymap_set_description(&ed->keymaps[path->mode], &ed->config_arena, path->keys,
+                                  path->depth, text);
+}
+
 // A table of keys: each entry extends the path by one key, except the one
 // called "+name", whose string names the group the table makes (shown in the
 // which-key hints). The name is set once the table's own bindings are, as it
-// can only go on keys that lead somewhere.
+// can only go on keys that lead somewhere. A table with a "+run" or a "+desc"
+// entry is not a group but one binding (apply_binding_table).
 static Status apply_key_table(Editor *ed, KeyPath *path, toml_datum_t table) {
-    int i, named = -1;
+    int i, named = -1, run = -1, described = -1;
+    bool bound = false;
+    for (i = 0; i < table.u.tab.size; i++) {
+        if (str_eq(table_key(table, i), S(BINDING_RUN_ENTRY))) run = i;
+        if (str_eq(table_key(table, i), S(BINDING_DESC_ENTRY))) described = i;
+    }
+    if (run >= 0 || described >= 0) return apply_binding_table(ed, path, table, run, described);
     for (i = 0; i < table.u.tab.size; i++) {
         Str key_text = table_key(table, i);
         toml_datum_t value = table.u.tab.value[i];
@@ -1240,7 +1449,7 @@ static Status apply_key_table(Editor *ed, KeyPath *path, toml_datum_t table) {
             continue;
         }
         path->keys[path->depth++] = key;
-        TRY(apply_binding(ed, path, value));
+        TRY(apply_binding(ed, path, value, &bound));
         path->depth--;
     }
     if (named >= 0) {
@@ -1263,24 +1472,31 @@ static Status apply_key_table(Editor *ed, KeyPath *path, toml_datum_t table) {
     return CX_OK;
 }
 
-static Status apply_binding(Editor *ed, KeyPath *path, toml_datum_t value) {
+// Binds the keys of `path` to what `value` says, or, if it is a table, goes
+// on into it. `*out_bound` says whether the keys were bound here: not for a
+// table, nor for a value with something wrong in it.
+static Status apply_binding(Editor *ed, KeyPath *path, toml_datum_t value, bool *out_bound) {
     ActionStep one;
-    bool resolved;
+    bool resolved, awaits;
     StrBuf shown;
     Str notice;
+    isize first_problem = ed->config.len;
 
+    *out_bound = false;
     switch (value.type) {
     case TOML_TABLE: return apply_key_table(ed, path, value);
 
     case TOML_STRING:
-        TRY(resolve_step(ed, value, &one, &resolved));
+        TRY(resolve_step(ed, value, &one, &resolved, &awaits));
         if (resolved) TRY(bind_steps(ed, path, &one, 1, value.lineno, &notice));
+        if (awaits) TRY(await_binding(ed, path, &value, 1, first_problem));
+        *out_bound = resolved;
         return CX_OK;
 
     case TOML_ARRAY: {
         isize count = value.u.arr.size, i;
         ActionStep *steps = ARENA_ARRAY(ed->scratch, ActionStep, count);
-        bool ok = count > 0;
+        bool ok = count > 0, bad = count == 0;
         if (count > 0 && !steps) return CX_ERR_OOM;
         if (count == 0) problem(ed, value.lineno, "a list of commands cannot be empty");
         for (i = 0; i < count; i++) {
@@ -1290,20 +1506,26 @@ static Status apply_binding(Editor *ed, KeyPath *path, toml_datum_t value) {
                         "a list of commands can only hold command names, not %s",
                         type_name(item.type));
                 ok = false;
+                bad = true;
             } else {
-                TRY(resolve_step(ed, item, &steps[i], &resolved));
+                TRY(resolve_step(ed, item, &steps[i], &resolved, &awaits));
                 if (!resolved) ok = false;
+                if (!resolved && !awaits) bad = true;
                 if (resolved && steps[i].command == ACTION_KEYS && i + 1 < count) {
                     problem(ed, item.lineno ? item.lineno : value.lineno,
                             "a macro of keys is pressed after everything else the binding does, "
                             "so it can only be last in a list");
                     ok = false;
+                    bad = true;
                 }
             }
         }
         // A list with anything wrong in it is not bound at all: running
-        // part of it would do something the user did not ask for.
+        // part of it would do something the user did not ask for. One that
+        // only names commands there are none of waits for them.
         if (ok) TRY(bind_steps(ed, path, steps, count, value.lineno, &notice));
+        if (!ok && !bad) TRY(await_binding(ed, path, value.u.arr.elem, count, first_problem));
+        *out_bound = ok;
         return CX_OK;
     }
 
@@ -1408,11 +1630,12 @@ static Status apply_keys(Editor *ed, toml_datum_t keys) {
 // Reads the front of a :bind or :unbind line: a mode, then keys in key
 // notation, then if `with_target` the word "->" and what follows it (the
 // target, trimmed, in `*out_target`). "->" is no key, so it cannot be taken
-// for one. A last key word "+name" is not a key either: `*out_group` is then
-// true and the keys are those before it, which may be none. Keys written as
-// pasted text are refused: nothing can press them.
+// for one. A last key word "+name" or "+desc" is not a key either:
+// `*out_label` is then that word and the keys are those before it, which may
+// be none; it is empty otherwise. Keys written as pasted text are refused:
+// nothing can press them.
 static Status read_key_path(Str line, bool with_target, KeyPath *path, Str *out_target,
-                            bool *out_group, Err *err) {
+                            Str *out_label, Err *err) {
     const char *usage = with_target ? "usage: bind <mode> <keys> -> <command>"
                                     : "usage: unbind <mode> <keys>";
     isize at = 0, keys_from, keys_to, before_group = 0, i;
@@ -1422,7 +1645,7 @@ static Status read_key_path(Str line, bool with_target, KeyPath *path, Str *out_
 
     *path = (KeyPath){MODE_NORMAL, NULL, {{0, 0}}, 0};
     *out_target = (Str){0};
-    *out_group = false;
+    *out_label = (Str){0};
     for (i = 0; i < (isize)ARRAY_COUNT(KEY_MODES) && !path->mode_name; i++) {
         if (str_eq(word, str_from_cstr(KEY_MODES[i].name))) {
             path->mode = KEY_MODES[i].mode;
@@ -1444,12 +1667,15 @@ static Status read_key_path(Str line, bool with_target, KeyPath *path, Str *out_
             arrow = true;
             break;
         }
-        *out_group = with_target && str_eq(word, S(GROUP_NAME_ENTRY));
+        *out_label = with_target && (str_eq(word, S(GROUP_NAME_ENTRY)) ||
+                                     str_eq(word, S(BINDING_DESC_ENTRY)))
+                         ? word
+                         : (Str){0};
         before_group = keys_to;
         keys_to = at;
     }
     if (arrow != with_target) return ERR(err, CX_ERR_INVALID_ARG, "%s", usage);
-    if (*out_group) keys_to = before_group;
+    if (out_label->len > 0) keys_to = before_group;
     keys_text = (Str){line.ptr + keys_from, keys_to - keys_from};
     st = key_parse_sequence(keys_text, 0, path->keys, KEYMAP_MAX_SEQUENCE, &path->depth, &bad);
     if (st == CX_ERR_OVERFLOW) {
@@ -1466,7 +1692,7 @@ static Status read_key_path(Str line, bool with_target, KeyPath *path, Str *out_
                        "they belong in a macro");
         }
     }
-    if (path->depth == 0 && !*out_group) return ERR(err, CX_ERR_INVALID_ARG, "%s", usage);
+    if (path->depth == 0 && out_label->len == 0) return ERR(err, CX_ERR_INVALID_ARG, "%s", usage);
     if (arrow) {
         *out_target = str_trim((Str){line.ptr + at, line.len - at});
         if (out_target->len == 0) return ERR(err, CX_ERR_INVALID_ARG, "%s", usage);
@@ -1479,12 +1705,23 @@ Status config_bind(Editor *ed, Str line, Str *out_notice, Err *err) {
     Str target;
     ActionStep *steps;
     isize count = 0, at = 0;
-    bool names_group;
+    Str label;
 
     *out_notice = (Str){0};
-    TRY(read_key_path(line, true, &path, &target, &names_group, err));
-    if (names_group) {
+    TRY(read_key_path(line, true, &path, &target, &label, err));
+    if (str_eq(label, S(GROUP_NAME_ENTRY))) {
         TRY(name_group(ed, &path, target, err));
+        ed->config_is_default = false;
+        return CX_OK;
+    }
+    if (label.len > 0) {
+        Status st = keymap_set_description(&ed->keymaps[path.mode], &ed->config_arena, path.keys,
+                                           path.depth, target);
+        if (st == CX_ERR_NOT_FOUND || st == CX_ERR_INVALID_ARG) {
+            return ERR(err, st,
+                       "\"" BINDING_DESC_ENTRY "\" describes what keys run, but those run no command");
+        }
+        TRY(st);
         ed->config_is_default = false;
         return CX_OK;
     }
@@ -1519,9 +1756,9 @@ Status config_unbind(Editor *ed, Str line, Err *err) {
     Str target;
     i32 state = 0, command;
     isize i, k;
-    bool names_group;
+    Str label;
 
-    TRY(read_key_path(line, false, &path, &target, &names_group, err));
+    TRY(read_key_path(line, false, &path, &target, &label, err));
     for (i = 0; i < path.depth; i++) {
         KeymapStep step = keymap_step(&ed->keymaps[path.mode], &state, path.keys[i], &command);
         if (step == KEYMAP_UNBOUND || (step == KEYMAP_MATCHED && i + 1 < path.depth)) {
@@ -1554,10 +1791,13 @@ Status config_unbind(Editor *ed, Str line, Err *err) {
 
 // The palettes a style's colours may be named from: its own theme's first,
 // then those of the themes it inherits, nearest first. An entry is NULL
-// where a theme has none, or one of the wrong shape.
+// where a theme has none, or one of the wrong shape. `own_name` is what the
+// table being read calls its own palette, for messages: "[theme.palette]" in
+// config.toml, "[palette]" in a theme file.
 typedef struct ThemePalettes {
     const toml_datum_t *items[THEME_INHERITS_MAX + 1];
     isize count;
+    const char *own_name;
 } ThemePalettes;
 
 // A colour as the file gives it: a string (see theme_color_from_name), a
@@ -1593,8 +1833,8 @@ static bool read_color(Editor *ed, const ThemePalettes *palettes, toml_datum_t v
     if (theme_color_from_name(name, out)) return true;
     problem(ed, value.lineno,
             "'%.*s' is not a colour: use a name (red, light-blue, gray), \"#rrggbb\", "
-            "a number from 0 to 255, or a name from [theme.palette]",
-            (int)name.len, (const char *)name.ptr);
+            "a number from 0 to 255, or a name from %s",
+            (int)name.len, (const char *)name.ptr, palettes->own_name);
     return false;
 }
 
@@ -1720,6 +1960,7 @@ static Status apply_styles(Editor *ed, toml_datum_t table, bool in_config,
         }
     }
     palettes->items[0] = palette;
+    palettes->own_name = palette_name;
     // The palette's own colours are checked once, here, not at each use.
     for (i = 0; palette && i < palette->u.tab.size; i++) {
         Color colour;
@@ -1829,7 +2070,7 @@ static Status apply_theme(Editor *ed, Str name, i32 line, const toml_datum_t *ow
     toml_result_t parsed[THEME_INHERITS_MAX];
     toml_datum_t tables[THEME_INHERITS_MAX + 1];
     Str paths[THEME_INHERITS_MAX + 1], names[THEME_INHERITS_MAX];
-    ThemePalettes palettes = {{0}, 0};
+    ThemePalettes palettes = {{0}, 0, NULL};
     isize count = 0, files = 0, i, k;
     ThemeBase base = THEME_ONE_DARK;
     Str chosen = {0};
@@ -2015,6 +2256,7 @@ Status config_settings_reference(const Editor *ed, Arena *scratch, StrBuf *out) 
                 TRY(strbuf_appendf(out, "%s`\"%.*s\"`", place > 0 ? ", " : "", (int)word.len,
                                    (const char *)word.ptr));
             }
+            if (setting->other) TRY(strbuf_appendf(out, ", or %s", setting->other->what));
         } else if (setting->list_max > 0) {
             TRY(strbuf_appendf(out, "up to %d whole numbers, each %d to %d", (int)setting->list_max,
                                (int)setting->min, (int)setting->max));

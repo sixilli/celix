@@ -95,7 +95,8 @@ static void test_windows_hsplit(void) {
     press(&f, "esc g g");
     editor_resize(&f.ed, 80, 24);
     press(&f, "space w s");
-    CHECK(f.ed.layout.window_count == 2 && draw(&f, &g, &cursor));
+    CHECK(f.ed.layout.window_count == 2);
+    CHECK(draw(&f, &g, &cursor));
     // 23 rows: 12 above, then 11 below, each with its status line last.
     CHECK(row_has(&g, 11, "[scratch]") && row_has(&g, 22, "NOR"));
     {

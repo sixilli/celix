@@ -186,29 +186,42 @@ static bool host_terminate(Host *h) {
 
 #endif
 
+// The whole number from 0 to `max` that `text` begins with, and where it
+// ends in `*out_end`. False if `text` begins with no such number.
+static bool read_number(char *text, long max, long *out, char **out_end) {
+    *out = 0;
+    *out_end = text;
+    if (text[0] < '0' || text[0] > '9') return false;
+    *out = strtol(text, out_end, 10);
+    return *out <= max;
+}
+
 // Acts on the complete commands at the start of `c`, removing them. False
 // on a command that cannot be read or carried out.
 static bool run_commands(Host *h, Commands *c) {
     for (;;) {
-        char *eol = memchr(c->bytes, '\n', c->len);
+        char *eol = memchr(c->bytes, '\n', c->len), *end;
         size_t used;
-        int columns, rows;
-        unsigned long count;
+        long columns, rows, count;
         bool ok;
         if (!eol) return true;
         *eol = 0;
         used = (size_t)(eol - c->bytes) + 1;
-        if (sscanf(c->bytes, "keys %lu", &count) == 1) {
-            if (count > sizeof c->bytes - used) return false;
-            if (c->len < used + count) {
+        if (strncmp(c->bytes, "keys ", 5) == 0) {
+            if (!read_number(c->bytes + 5, (long)(sizeof c->bytes - used), &count, &end) ||
+                *end != 0) {
+                return false;
+            }
+            if (c->len < used + (size_t)count) {
                 *eol = '\n';
                 return true;
             }
-            ok = host_type(h, eol + 1, count);
-            used += count;
-        } else if (sscanf(c->bytes, "size %d %d", &columns, &rows) == 2) {
-            ok = columns > 0 && rows > 0 && columns <= 10000 && rows <= 10000 &&
-                 host_resize(h, columns, rows);
+            ok = host_type(h, eol + 1, (size_t)count);
+            used += (size_t)count;
+        } else if (strncmp(c->bytes, "size ", 5) == 0) {
+            ok = read_number(c->bytes + 5, 10000, &columns, &end) && *end == ' ' &&
+                 read_number(end + 1, 10000, &rows, &end) && *end == 0 && columns > 0 &&
+                 rows > 0 && host_resize(h, (int)columns, (int)rows);
         } else if (strcmp(c->bytes, "hangup") == 0) {
             ok = host_hang_up(h);
         } else if (strcmp(c->bytes, "term") == 0) {
@@ -272,16 +285,20 @@ int main(int argc, char **argv) {
     // A test that has gone away shows as the end of standard input, or as a
     // write to standard output that fails: neither is to end this program
     // before it has ended its child.
-    signal(SIGPIPE, SIG_IGN);
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) return give_up("cannot ignore a broken pipe");
 
     h.master = posix_openpt(O_RDWR | O_NOCTTY);
-    if (h.master < 0 || grantpt(h.master) != 0 || unlockpt(h.master) != 0 ||
-        !(slave_name = ptsname(h.master)) ||
-        (h.slave = open(slave_name, O_RDWR | O_NOCTTY)) < 0) {
+    h.slave = -1;
+    if (h.master >= 0 && grantpt(h.master) == 0 && unlockpt(h.master) == 0) {
+        slave_name = ptsname(h.master);
+        if (slave_name) h.slave = open(slave_name, O_RDWR | O_NOCTTY);
+    }
+    if (h.slave < 0) {
         fprintf(stderr, "no pseudo-terminal: %s\n", strerror(errno));
         return PTY_HOST_NO_PTY;
     }
-    if (!host_resize(&h, atoi(argv[first + 1]), atoi(argv[first + 2])) ||
+    if (!host_resize(&h, (int)strtol(argv[first + 1], NULL, 10),
+                     (int)strtol(argv[first + 2], NULL, 10)) ||
         tcgetattr(h.slave, &h.before) != 0) {
         return give_up("cannot set the terminal up");
     }
@@ -338,9 +355,10 @@ int main(int argc, char **argv) {
 #else
 
 // Copies what the console has drawn to standard output. False if its pipe
-// has broken.
+// has broken. Only the main thread calls it, so its buffer is kept off the
+// stack.
 static bool copy_output(Host *h) {
-    char buf[16384];
+    static char buf[16384];
     DWORD avail = 0, n = 0;
     if (!PeekNamedPipe(h->output, NULL, 0, NULL, &avail, NULL)) return false;
     if (avail == 0) return true;
@@ -364,7 +382,8 @@ int main(void) {
     DWORD code = 0;
     COORD size;
 
-    _setmode(_fileno(stderr), _O_BINARY); // the report's lines end in "\n" alone
+    // The report's lines end in "\n" alone.
+    if (_setmode(_fileno(stderr), _O_BINARY) < 0) return give_up("cannot set up standard error");
     argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv || argc < 5) return give_up("usage: pty_host HOME COLUMNS ROWS PROGRAM...");
 #define X(name) ok = ok && SetEnvironmentVariableW(L## #name, argv[1]);
@@ -419,6 +438,7 @@ int main(void) {
                         &si.StartupInfo, &h.process)) {
         return give_up("cannot start the program");
     }
+    CloseHandle(h.process.hThread);
 
     for (;;) {
         DWORD avail = 0;

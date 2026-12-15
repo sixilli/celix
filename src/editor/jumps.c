@@ -47,8 +47,8 @@ static void repack(Jumps *j, Arena *scratch) {
     ArenaMark mark = arena_mark(scratch);
     DocumentSpan *saved[JUMPS_MAX];
     Status st = CX_OK;
-    isize i;
-    for (i = 0; i < j->len && st == CX_OK; i++) {
+    isize len = j->len, i;
+    for (i = 0; i < len && st == CX_OK; i++) {
         isize count = j->items[i].spans.count;
         saved[i] = ARENA_ARRAY(scratch, DocumentSpan, count);
         if (saved[i]) {
@@ -58,7 +58,7 @@ static void repack(Jumps *j, Arena *scratch) {
         }
     }
     arena_reset(&j->arena);
-    for (i = 0; i < j->len && st == CX_OK; i++) {
+    for (i = 0; i < len && st == CX_OK; i++) {
         isize count = j->items[i].spans.count;
         j->items[i].spans.items = ARENA_ARRAY(&j->arena, DocumentSpan, count);
         if (j->items[i].spans.items) {

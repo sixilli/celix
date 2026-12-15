@@ -77,7 +77,7 @@ static void test_language_lookup(void) {
         CHECK(languages_add(&l, &sh) == CX_OK);
         shell = languages_by_name(&l, S("sh"));
         CHECK(str_eq(shell->id, S("shellscript")));
-        CHECK(str_eq(c->id, S("c")));
+        CHECK(c && str_eq(c->id, S("c")));
         CHECK(shell->indent.tab_width == 4 && shell->indent.unit == 2 && shell->indent.unit_known);
         CHECK(languages_for_path(&l, S("src/Makefile"), (Str){0}) == shell);
         CHECK(languages_for_path(&l, S("makefile"), (Str){0}) == NULL);

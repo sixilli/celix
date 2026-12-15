@@ -53,6 +53,9 @@ isize text_line_start(Rope r, isize at);
 isize text_line_end(Rope r, isize at);
 // Start of the next line; r.len if `at` is on the last line.
 isize text_next_line_start(Rope r, isize at);
+// Start of the last line that holds anything: of the line before the empty
+// one that a final line break leaves, or of the only line.
+isize text_last_line_start(Rope r);
 // End of the indentation of the line containing `at`: the run of spaces and
 // tabs it begins with, which is [text_line_start, text_indent_end). That is
 // the first character that is not blank, or the end of the line if there is
@@ -162,11 +165,11 @@ static inline TextWalk text_walk(Rope r) {
 static inline isize text_step(TextWalk *w, isize pos, isize column, TextColumns cols,
                               isize *out_columns) {
     isize i = pos - w->chunk_start, next;
-    if (i < 0 || i + 1 >= w->chunk.len) {
+    if (i < 0 || i >= w->chunk.len - 1) {
         w->chunk = rope_chunk_at(w->r, pos, &w->chunk_start);
         i = pos - w->chunk_start;
     }
-    if (i + 1 < w->chunk.len) {
+    if (i < w->chunk.len - 1) {
         u8 c = w->chunk.ptr[i], after = w->chunk.ptr[i + 1];
         if (c < 0x80 && after < 0x80 && !(c == '\r' && after == '\n')) {
             *out_columns = c != '\t'           ? 1

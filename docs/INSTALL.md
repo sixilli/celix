@@ -20,8 +20,117 @@ celix --health
 
 It lists each tool with the path it was found at, or `MISSING`.
 
-There are no packaged releases of celix yet: it is built from source, as
-the README's "Building" section describes.
+## Installing celix
+
+celix is installed as one directory: the program, and beside it a `runtime`
+directory with the grammar for C, the queries and the themes. celix finds
+`runtime` from where its own file is, so the directory can be put anywhere
+and moved later, as long as the two stay together.
+
+### From a release archive
+
+Each release has one archive per system, and a `.sha256` file for each:
+
+| System | Archive | Needs |
+|---|---|---|
+| Windows, x86-64 | `celix-<version>-windows-x86_64.zip` | Nothing else: it uses only what Windows has |
+| Linux, x86-64 | `celix-<version>-linux-x86_64.tar.gz` | glibc 2.34 or later (Ubuntu 22.04, Debian 12, Fedora 35, RHEL 9 and newer) |
+| macOS, Apple silicon | `celix-<version>-macos-arm64.tar.gz` | Nothing else |
+
+To check a download against its `.sha256` file, in the directory that has
+both:
+
+```
+sha256sum -c celix-<version>-linux-x86_64.tar.gz.sha256       # Linux
+shasum -a 256 -c celix-<version>-macos-arm64.tar.gz.sha256    # macOS
+Get-FileHash celix-<version>-windows-x86_64.zip               # Windows: compare by eye
+```
+
+**Windows.** Unpack the zip where you keep programs, then add the
+directory that holds `celix.exe` to your `PATH` (Settings, "Edit
+environment variables for your account"):
+
+```
+Expand-Archive celix-<version>-windows-x86_64.zip -DestinationPath $env:LOCALAPPDATA\Programs
+```
+
+That gives `%LOCALAPPDATA%\Programs\celix-<version>-windows-x86_64\`, with
+`celix.exe`, `runtime\`, `docs\` (these pages), `LICENSE` and `licenses\`
+(those of what celix is built from).
+
+**Linux and macOS.** The archive is laid out the way `/usr/local` and
+`~/.local` are, so it can be unpacked over one of them:
+
+```
+mkdir -p ~/.local
+tar xzf celix-<version>-linux-x86_64.tar.gz -C ~/.local --strip-components=1
+```
+
+That gives `~/.local/bin/celix`, which most systems already have on `PATH`,
+with the program itself and `runtime/` in `~/.local/lib/celix/`, and these
+pages and the licences in `~/.local/share/doc/celix/`. `bin/celix` is a
+link to `../lib/celix/celix`. To keep celix in a directory of its own
+instead, unpack it there and link to it from a directory on `PATH`:
+
+```
+tar xzf celix-<version>-linux-x86_64.tar.gz -C /opt
+ln -s /opt/celix-<version>-linux-x86_64/bin/celix ~/bin/celix
+```
+
+On macOS, a file downloaded with a browser is marked as coming from the
+internet, and macOS will not run an unsigned program so marked. Take the
+mark off the archive before unpacking it:
+
+```
+xattr -d com.apple.quarantine celix-<version>-macos-arm64.tar.gz
+```
+
+**Then, on any system,** `celix --health` shows what was installed and
+what it found: under `syntax`, the second `runtime` line is the installed
+directory, and `grammars` lists `c`.
+
+To remove celix, delete what was unpacked. Your own settings are not
+there: they are in `%APPDATA%\celix` on Windows and `~/.config/celix`
+elsewhere.
+
+The archives come with the grammar for C only. The grammars of the other
+languages are installed afterwards, for your user, as "Installing
+grammars" below describes; that needs a C compiler and git.
+
+### From source
+
+This needs a C11 compiler (GCC, Clang or MSVC), CMake 3.21 or later and
+Ninja. The vendored libraries are built with it; nothing is downloaded.
+
+```
+cmake --preset release
+cmake --build --preset release
+cmake --install build/release --prefix ~/.local --strip
+```
+
+With MSVC on Windows, through the wrapper that finds Visual Studio:
+
+```
+tools\msvc.cmd cmake --preset msvc-release
+tools\msvc.cmd cmake --build --preset msvc-release
+cmake --install build\msvc-release --prefix "%LOCALAPPDATA%\Programs\celix"
+```
+
+What is installed is what an archive holds, under the prefix: on Windows
+`celix.exe`, `runtime\`, `docs\`, `LICENSE` and `licenses\` directly in
+it; elsewhere `bin/celix`, `lib/celix/` and `share/doc/celix/`. The build
+directory is not needed afterwards. `install_manifest.txt` in the build
+directory lists every file installed, for removing them.
+
+To make the archive itself, which is written to `build/release/package/`:
+
+```
+cmake --build --preset release --target package
+```
+
+`bash tools/install_check.sh <prefix>` copies an installed celix somewhere
+else and runs it there with an empty home directory, to check that it
+needs nothing from the build.
 
 ## A C compiler
 
@@ -200,6 +309,15 @@ of your own to `languages.toml`, they are yours to vouch for.
 
 So that you know how far to trust this page:
 
+- **Installing celix**: the Windows archive (built with MSVC) and the
+  Linux archive (built on Ubuntu 22.04) have each been unpacked somewhere
+  else and run there, with the build directory out of the way; so has an
+  install from source with GCC on both. The macOS archive is made and
+  run by the project's continuous integration only; no one has yet used
+  it on a Mac, and the note on the quarantine mark above is what Apple
+  documents, not something tried here. No Linux other than Ubuntu 22.04
+  has been tried: the list of distributions is of those whose glibc is
+  2.34 or later.
 - **Windows 11**: building grammars has been run with Zig 0.13, with GCC
   (a MinGW-w64 build), and with Visual Studio Build Tools 2022 from its
   command prompt. The `winget` package names above have been checked to

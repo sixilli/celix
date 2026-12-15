@@ -35,6 +35,14 @@ void test_selection(void) {
     CHECK(range_is_forward(range_new(3, 7)));
     CHECK(range_is_empty(range_point(5)) && range_is_forward(range_point(5)));
     CHECK(range_eq(range_point(5), range_new(5, 5)));
+    // Apart: after the other's end, or at it when neither is empty.
+    CHECK(range_apart(range_new(0, 3), range_new(9, 4)));
+    CHECK(range_apart(range_new(3, 0), range_new(3, 5)));
+    CHECK(!range_apart(range_new(0, 3), range_new(2, 5)));
+    CHECK(!range_apart(range_new(4, 9), range_new(0, 3)));
+    CHECK(!range_apart(range_new(0, 3), range_point(3)));
+    CHECK(!range_apart(range_point(3), range_new(3, 5)));
+    CHECK(range_apart(range_point(3), range_point(4)) && !range_apart(range_point(3), range_point(3)));
 
     {
         // Already sorted and separate: unchanged.

@@ -26,6 +26,10 @@ typedef enum FileMode {
     FILE_CREATE_NEW, // created, and must not exist already; for writing
     // Created if missing, kept if not; every write goes at its end, even
     // with another program appending to it too. Others may read it meanwhile.
+    // On Windows the handle is opened without the right for others to delete,
+    // so while it is open the file cannot be renamed, replaced (file_rename,
+    // file_replace with it as either name) or removed, by this program or
+    // another: close it first. POSIX has no such limit.
     FILE_APPEND
 } FileMode;
 
@@ -149,6 +153,28 @@ MUST_CHECK Status file_follow_links(Arena *a, Str path, Str *out);
 // relative or absolute, through a link, or in different letter case where
 // the file system does not tell case apart. False if either is missing.
 bool file_same(Arena *scratch, Str a, Str b);
+
+// --- Lock files ----------------------------------------------------------------
+//
+// A lock file says that one running program has something to itself: the
+// file at `path`, which holds nothing, and a hold on it that the system
+// keeps for as long as the holder has it open. The system lets go of the
+// hold when the holder's process ends, however it ends, so a lock is never
+// stuck; the file stays, which tells the next taker that the holder before
+// it ended without releasing it. Two takers in one process exclude each
+// other as two processes do. POSIX holds it with flock(2), Windows by
+// opening the file with nothing shared.
+
+// Takes the lock at `path`, making the file if it is not there (its
+// directory must be). CX_ERR_BUSY, with `err` filled, if someone holds it.
+// `*out_left` is set if the file was there and nobody held it: its last
+// holder ended without file_lock_release.
+MUST_CHECK Status file_lock_take(Arena *scratch, Str path, File *out, bool *out_left, Err *err);
+// Gives the lock `f`, taken at `path`, back, and removes the file, in one
+// step as far as other takers can tell. Should the file not be removable,
+// the lock is still given back, and the next taker finds it left.
+// file_close on a lock gives it back and leaves the file, as ending does.
+void file_lock_release(Arena *scratch, Str path, File *f);
 
 // --- Directories ---------------------------------------------------------------
 

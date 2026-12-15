@@ -61,10 +61,19 @@ static void test_register_picker(void) {
     fixture_end(&f);
 }
 
+// A command registered at run time: counts its runs in what `user` points at.
+static Status mark_run(const CommandContext *cc, void *user) {
+    int *runs = user;
+    (void)cc;
+    (*runs)++;
+    return CX_OK;
+}
+
 // What each command does and its keys; none that one key runs, or that
 // belongs to another keymap.
 static void test_command_palette(void) {
     static Fixture f;
+    int runs = 0;
     if (!start_with(&f, "abc\ndef")) return;
     press(&f, "space ?");
     CHECK(f.ed.mode == MODE_PICKER && picker_has(&f, "Command palette               space"));
@@ -73,6 +82,24 @@ static void test_command_palette(void) {
     type(&f, "Go to last line");
     press(&f, "enter");
     CHECK(f.ed.mode == MODE_NORMAL && selection_primary(&f.ed.doc->selection).head >= 4);
+
+    // A command registered at run time is listed with its doc string and
+    // its keys, and runs when chosen; one that was removed is not listed,
+    // and a built-in command that was replaced is listed as what replaced it.
+    CHECK(command_register(&f.ed, &f.perm, S("mark_line"), S("Mark this line"), mark_run, &runs) ==
+          CX_OK);
+    CHECK(command_register(&f.ed, &f.perm, S("gone"), S("Gone again"), mark_run, &runs) == CX_OK);
+    CHECK(command_register(&f.ed, &f.perm, S("goto_last_line"), S("To the end"), mark_run, &runs) ==
+          CX_OK);
+    command(&f, "bind normal C-k a -> mark_line");
+    command(&f, "bind normal C-k b -> gone");
+    CHECK(command_unregister(&f.ed, S("gone")) == CX_OK);
+    press(&f, "space ?");
+    CHECK(picker_has(&f, "Mark this line                C-k a") && picker_has(&f, "To the end") &&
+          !picker_has(&f, "Go to last line") && !picker_has(&f, "Gone again"));
+    type(&f, "Mark this");
+    press(&f, "enter");
+    CHECK(f.ed.mode == MODE_NORMAL && runs == 1);
     fixture_end(&f);
 }
 

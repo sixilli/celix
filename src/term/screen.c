@@ -163,9 +163,10 @@ Status screen_query(Screen *s) {
     return send(s, &out);
 }
 
-Status screen_take_reply(Screen *s, const InputEvent *reply) {
+Status screen_take_reply(Screen *s, const InputEvent *reply, bool *out_stale) {
     StrBuf out;
     Color reported;
+    *out_stale = false;
     if (reply->reply_final == ']') {
         if (reply->reply_param[0] == 11 && color_parse_xterm(reply->text, &reported) == CX_OK) {
             s->caps.reported_background = reported;
@@ -188,7 +189,10 @@ Status screen_take_reply(Screen *s, const InputEvent *reply) {
         s->caps.kitty_keyboard = true;
         // Every terminal known to have the kitty keyboard protocol draws
         // styled underlines; what is on screen was sent without them.
-        if (!s->caps.styled_underline) s->shown_valid = false;
+        if (!s->caps.styled_underline) {
+            *out_stale = s->shown_valid;
+            s->shown_valid = false;
+        }
         s->caps.styled_underline = true;
         if (!s->entered) return CX_OK;
         // What undoes it is in place before it is done: popping flags that

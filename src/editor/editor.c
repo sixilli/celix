@@ -20,7 +20,6 @@
 #include "editor/disk_watch.h"
 #include "editor/file_style.h"
 #include "editor/info_box.h"
-#include "editor/recovery.h"
 #include "editor/search.h"
 #include "editor/workspace.h"
 #include "platform/file.h"
@@ -41,6 +40,10 @@ const char *mode_name(Mode mode) {
 }
 
 #define ELLIPSIS "\xE2\x80\xA6"
+
+static const EditorMessage *keep(Editor *ed, MessageLevel level, const char *fmt, va_list ap)
+    PRINTF_LIKE(3, 0);
+static void say(Editor *ed, MessageLevel level, const char *fmt, va_list ap) PRINTF_LIKE(3, 0);
 
 // Keeps a message in `messages`, as editor_message says, and returns it; NULL
 // for one that comes to nothing.
@@ -196,6 +199,12 @@ static Status bind_defaults(Editor *ed, Err *err) {
 #define DEFAULT_ESCAPE_DELAY_MS 25
 #define DEFAULT_LANGUAGE_SERVER_TIMEOUT_S 20
 #define DEFAULT_NOTIFICATION_TIMEOUT_MS 5000
+// Provisional, to be tuned on slow hardware: a call into a plugin that takes
+// a fifth of a second is worth a line in the plugin log, and one that takes
+// three seconds is taken for stuck.
+#define DEFAULT_PLUGIN_SOFT_MS 200
+#define DEFAULT_PLUGIN_HARD_MS 3000
+#define DEFAULT_PLUGIN_MEMORY_MB 256
 #define CONFIG_FILE_MAX_BYTES MB(4)
 // How long a frame will wait for the text to be parsed. With an event
 // loop, a parse that needs longer goes on in the background, so the wait
@@ -244,6 +253,9 @@ static Status reset_config(Editor *ed, Err *err) {
     ed->user_bindings.items = NULL;
     ed->user_bindings.len = 0;
     ed->user_bindings.cap = 0;
+    ed->awaited.items = NULL;
+    ed->awaited.len = 0;
+    ed->awaited.cap = 0;
     ed->tab_width = DEFAULT_TAB_WIDTH;
     ed->ambiguous_wide = false;
     ed->indent = 0;
@@ -256,6 +268,10 @@ static Status reset_config(Editor *ed, Err *err) {
     ed->undo_file = true;
     ed->language_server_timeout_s = DEFAULT_LANGUAGE_SERVER_TIMEOUT_S;
     ed->notification_timeout_ms = DEFAULT_NOTIFICATION_TIMEOUT_MS;
+    ed->config_resets++;
+    ed->plugin_soft_ms = DEFAULT_PLUGIN_SOFT_MS;
+    ed->plugin_hard_ms = DEFAULT_PLUGIN_HARD_MS;
+    ed->plugin_memory_mb = DEFAULT_PLUGIN_MEMORY_MB;
     ed->panel.width = PANEL_WIDTH_DEFAULT;
     ed->line_numbers = VIEW_NUMBERS_ABSOLUTE;
     ed->bufferline = EDITOR_BUFFERLINE_MULTIPLE;
@@ -269,8 +285,9 @@ static Status reset_config(Editor *ed, Err *err) {
     ed->search_wrap_around = true;
     ed->ruler_count = 0;
     ed->gutters = (ViewGutters){
-        {VIEW_GUTTER_DIAGNOSTICS, VIEW_GUTTER_DIFF, VIEW_GUTTER_LINE_NUMBERS, VIEW_GUTTER_SPACER},
-        4};
+        {VIEW_GUTTER_DIAGNOSTICS, VIEW_GUTTER_SIGNS, VIEW_GUTTER_DIFF, VIEW_GUTTER_LINE_NUMBERS,
+         VIEW_GUTTER_SPACER},
+        5};
     ed->status_left = (EditorStatusList){
         {EDITOR_STATUS_MODE, EDITOR_STATUS_RECORDING, EDITOR_STATUS_FILE_NAME,
          EDITOR_STATUS_MODIFIED, EDITOR_STATUS_DISK_STATE, EDITOR_STATUS_BUFFER_INDEX,
@@ -283,6 +300,7 @@ static Status reset_config(Editor *ed, Err *err) {
          EDITOR_STATUS_ENCODING, EDITOR_STATUS_LINE_ENDING, EDITOR_STATUS_BOM,
          EDITOR_STATUS_POSITION},
         10};
+    segments_sweep(ed);
     ed->whitespace = VIEW_WHITESPACE_NONE;
     ed->indent_guides = false;
     ed->rainbow_brackets = false;
@@ -493,6 +511,7 @@ static Status buffer_create(Editor *ed, Buffer **out) {
     }
     b->id = ++ed->next_buffer_id;
     b->doc.inline_diagnostics = ed->inline_diagnostics;
+    if (ed->undo_file) b->doc.undo_dir = ed->undo_dir;
     ed->buffers[ed->buffer_count++] = b;
     *out = b;
     return CX_OK;
@@ -502,24 +521,27 @@ static Status buffer_create(Editor *ed, Buffer **out) {
 // made sure it is not the one being edited (or is tearing everything down).
 static void buffer_destroy(Editor *ed, Buffer *b) {
     isize at = editor_buffer_index(ed, b), i;
+    i32 id = b->id;
     ASSERT(at >= 0);
     for (i = at; i + 1 < ed->buffer_count; i++) ed->buffers[i] = ed->buffers[i + 1];
     ed->buffer_count--;
-    marks_forget_buffer(&ed->marks, b->id);
-    for (i = 0; i < LAYOUT_NODES_MAX; i++) {
-        Window *w = ed->windows[i];
-        if (!w) continue;
-        jumps_forget_buffer(&w->jumps, b->id);
-        if (w->last_buffer == b) w->last_buffer = NULL;
-    }
+    marks_forget_buffer(&ed->marks, id);
+    segments_forget_buffer(&ed->segments, id);
+    if (ed->insert_kept_doc == &b->doc) editor_forget_insert_selection(ed);
     language_servers_closing(ed, b);
     if (b->doc.undo_log.path.len > 0 && document_commit(&b->doc, ed->now_ms) == CX_OK) {
         Status logged = undo_log_flush(&b->doc.undo_log, ed->scratch, &b->doc.history,
-                                       b->doc.history_drops, ed->now_ms);
+                                       b->doc.history_drops, ed->now_ms, NULL);
         (void)logged; // the buffer goes either way; what was not written is lost with it
         if (b->doc.undo_log.started) ed->undo_logs_written = true;
     }
+    for (i = 0; i < LAYOUT_NODES_MAX; i++) {
+        if (ed->windows[i]) jumps_forget_buffer(&ed->windows[i]->jumps, id);
+    }
     document_destroy(&b->doc);
+    for (i = 0; i < LAYOUT_NODES_MAX; i++) {
+        if (ed->windows[i] && ed->windows[i]->last_buffer == b) ed->windows[i]->last_buffer = NULL;
+    }
     pool_free(&ed->buffer_pool, b);
 }
 
@@ -585,6 +607,7 @@ Status editor_init(Editor *ed, Arena *perm, Arena *scratch, Err *err) {
     if (os_home_dir(perm, &ed->home) != CX_OK) ed->home = (Str){0};
     rope_pool_init(&ed->ropes, &ed->rope_arena);
     pool_init(&ed->buffer_pool, perm, sizeof(Buffer), _Alignof(Buffer));
+    segments_init(&ed->segments, perm);
     st = editor_new_buffer(ed);
     if (st != CX_OK) {
         editor_destroy(ed);
@@ -617,9 +640,10 @@ void editor_destroy(Editor *ed) {
     preview_forget(ed);
     picker_stop(&ed->picker);
     vcs_diffs_stop(&ed->vcs_diffs);
+    search_background_stop(ed);
     disk_watch_destroy(ed);
     while (ed->buffer_count > 0) buffer_destroy(ed, ed->buffers[ed->buffer_count - 1]);
-    undo_log_clean(ed);
+    undo_log_end(ed, true);
     ed->buffer = NULL;
     ed->doc = NULL;
     ed->view = NULL;
@@ -631,7 +655,8 @@ void editor_destroy(Editor *ed) {
     while (ed->loop && (ed->languages.parses_running > 0 || ed->languages.loads_running > 0 ||
                         file_picker_running(ed) > 0 ||
                         preview_running(ed) > 0 || ed->vcs_diffs.jobs_running > 0 ||
-                        ed->file_loads.running > 0 || picker_running(&ed->picker))) {
+                        ed->file_loads.running > 0 || picker_running(&ed->picker) ||
+                        ed->search_background.running > 0)) {
         loop_turn(ed->loop);
     }
     file_picker_destroy(ed);
@@ -651,6 +676,7 @@ void editor_destroy(Editor *ed) {
     arena_destroy(&ed->cwd_arena);
     arena_destroy(&ed->complete_arena);
     search_shown_destroy(ed);
+    document_selection_destroy(&ed->insert_kept);
     // The documents that carried the windows' parked selections are gone.
     for (i = 0; i < LAYOUT_NODES_MAX; i++) {
         Window *w = ed->windows[i];
@@ -866,21 +892,8 @@ Status editor_open(Editor *ed, Str path, Err *err) {
             editor_message_at(ed, MESSAGE_WARNING, "%s", note.msg);
         }
     }
-    {
-        // A session that ended without saving left its changes beside the
-        // file (editor/recovery.h). Out of memory here only loses the notice.
-        ArenaMark mark = arena_mark(ed->scratch);
-        Str recovery = {0};
-        if (recovery_path(ed->scratch, path, &recovery) == CX_OK &&
-            file_exists(ed->scratch, recovery)) {
-            editor_message_at(ed, MESSAGE_WARNING,
-                              "Unsaved changes from an earlier session are in %.*s",
-                              (int)recovery.len, (const char *)recovery.ptr);
-        }
-        arena_rewind(mark);
-    }
-    undo_log_attach(ed, &b->doc);
     TRY(show_new_buffer(ed, b, replaced, last_before));
+    undo_log_attach(ed, &b->doc);
     if (found == CX_OK) note_recent_file(ed, path);
     return CX_OK;
 }
@@ -997,6 +1010,10 @@ void editor_resize_window(Editor *ed, bool across, i32 by) {
     if (editor_place_windows(ed, rects)) {
         layout_resize(&ed->layout, rects, ed->window->node, across, by, WINDOW_MIN_HEIGHT);
     }
+}
+
+i32 editor_decoration_namespace(Editor *ed) {
+    return ed->decoration_namespaces++;
 }
 
 Status editor_split(Editor *ed, bool side_by_side) {
@@ -1159,6 +1176,12 @@ void editor_close_picker(Editor *ed) {
     ed->mode = ed->picker_return;
     ed->key_state = 0;
     ed->pending_count = 0;
+}
+
+void editor_forget_insert_selection(Editor *ed) {
+    if (!ed->insert_kept_doc) return;
+    document_forget_selection(ed->insert_kept_doc, &ed->insert_kept);
+    ed->insert_kept_doc = NULL;
 }
 
 Status editor_record_jump(Editor *ed) {
@@ -1392,10 +1415,16 @@ static Status run_action(Editor *ed, const Action *action) {
     return CX_OK;
 }
 
-// After a command: the count and the register that were given for it have
-// been used. A command still waiting for its argument key keeps both, and a
-// register chosen by this very key is for the command to come, and so is the
-// count given before it. The one place they are cleared after a command
+void editor_choose_register(Editor *ed, u32 name) {
+    ed->register_name = name;
+    ed->register_fresh = true;
+}
+
+// After a command, or a key that ran none: the count and the register that
+// were given for it have been used. A command still waiting for its argument
+// key keeps both, and a register chosen by this very key
+// (editor_choose_register) is for the command to come, and so is the count
+// given before it. The one place they are cleared after a key
 // (editor/command.h).
 static void forget_arguments(Editor *ed) {
     if (ed->next_key) return;
@@ -1407,17 +1436,17 @@ static void forget_arguments(Editor *ed) {
     ed->register_name = 0;
 }
 
-// `index` is what a keymap holds: a command, or past the end of the command
-// table, an action defined in the configuration.
+// `index` is what a keymap holds: a command's id, or the number of an action
+// defined in the configuration (ACTION_ID_FIRST).
 static void run_command(Editor *ed, isize index) {
-    bool is_action = index >= command_count();
-    const char *name = is_action ? "key binding" : command_at(index)->name;
+    bool is_action = index <= ACTION_ID_FIRST;
+    const char *name = is_action ? "key binding" : command_info(ed, index).name;
     Mode mode_before = ed->mode;
     Status st;
 
     ed->vertical_move = false;
     if (is_action) {
-        st = run_action(ed, &ed->actions.items[index - command_count()]);
+        st = run_action(ed, &ed->actions.items[ACTION_ID_FIRST - index]);
     } else {
         st = command_run(ed, index);
     }
@@ -1627,7 +1656,7 @@ static bool mode_key(Editor *ed, Key key) {
         input_insert(ed, key.code);
     }
     ed->pending_count = 0;
-    ed->count = 0;
+    forget_arguments(ed);
     return true;
 }
 
@@ -1761,7 +1790,7 @@ static void apply_paste(Editor *ed, Str text) {
         return;
     }
     st = snippet_session_replace(ed);
-    if (st == CX_OK) st = command_insert_text(ed, text);
+    if (st == CX_OK) st = command_paste_text(ed, text);
     if (st == CX_OK) st = menu_follow(ed);
     snippet_session_follow(ed);
     settle(ed, st, "paste");
@@ -1821,13 +1850,23 @@ static const i32 STATUS_GAPS[] = {0, 0, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2
 _Static_assert(sizeof STATUS_GAPS / sizeof STATUS_GAPS[0] == EDITOR_STATUS_POSITION + 1,
                "a gap for every segment");
 
-// A segment of the status line as it is drawn: its text, in scratch memory,
-// the columns that text takes, its style, and its gap (STATUS_GAPS).
+// The blank columns before a segment set by code (editor/segments.h).
+#define STATUS_CUSTOM_GAP 2
+
+// The most pieces a part of the status line can have: what the settings list
+// and, in the right part, every segment set by code that they do not.
+#define STATUS_PIECES_MAX (EDITOR_STATUS_SEGMENTS_MAX + SEGMENTS_MAX)
+
+// A segment of the status line as it is drawn: its text, in scratch memory
+// or the segment's own, the columns that text takes, its style, its gap
+// (STATUS_GAPS), and whether it is left out when the row is short: no (0),
+// or after (1) or before (2) the others that are.
 typedef struct StatusPiece {
     Str text;
     i32 width;
     Style style;
     i32 gap;
+    i32 yields;
 } StatusPiece;
 
 // The columns `count` pieces take side by side, each after its gap but the
@@ -1967,53 +2006,83 @@ static Status status_segment(Editor *ed, const Window *w, EditorStatusSegment se
 // it with a column to spare, and the centre part in the middle if it fits
 // between them. The file name in the left part takes what room the others
 // leave: it gives way from its left, and the segments after it give way
-// whole when they would leave it fewer than two columns. The branch name is
-// left out when it would leave fewer than STATUS_PATH_ROOM.
+// whole when they would leave it fewer than two columns.
+//
+// A segment set by code is drawn where the settings name it, and first in
+// the right part if they do not, in its style's colours over the status
+// line's background unless the style has one of its own. When the parts
+// would leave the file name fewer than STATUS_PATH_ROOM columns (or, with no
+// file name on the left, do not fit), pieces are left out whole until they
+// do: the segments set by code, from the last of the right part back to the
+// first of the left, and then the branch name. Those after the file name
+// give way with the others there.
 static Status render_status(Editor *ed, Grid *g, const Window *w, i32 x, i32 y, i32 width) {
     const EditorStatusList *lists[3] = {&ed->status_left, &ed->status_center, &ed->status_right};
     Style mode_style = ed->mode == MODE_INSERT   ? ed->theme.status_insert
                        : ed->mode == MODE_SELECT ? ed->theme.status_select
                                                  : ed->theme.status_mode;
-    StatusPiece pieces[3][EDITOR_STATUS_SEGMENTS_MAX];
-    i32 counts[3] = {0, 0, 0}, file = -1, branch_side = -1, branch = 0, side, i;
+    StatusPiece pieces[3][STATUS_PIECES_MAX];
+    i32 counts[3] = {0, 0, 0}, file = -1, side, i;
     i32 head, used, centre_width, right_width, right_x, centre_x, end, path_x, room, marks;
     i32 shown = 0, at;
     StrBuf path;
     Str name;
 
     for (side = 0; side < 3; side++) {
-        for (i = 0; i < lists[side]->count; i++) {
-            EditorStatusSegment segment = lists[side]->items[i];
-            StrBuf text;
-            strbuf_init(&text, ed->scratch);
-            TRY(status_segment(ed, w, segment, &text));
-            if (text.len == 0) continue;
-            if (side == 0 && segment == EDITOR_STATUS_FILE_NAME && file < 0) file = counts[0];
-            if (segment == EDITOR_STATUS_VERSION_CONTROL && branch_side < 0) {
-                branch_side = side;
-                branch = counts[side];
+        i32 unplaced = side == 2 ? SEGMENTS_MAX : 0;
+        for (i = -unplaced; i < lists[side]->count; i++) {
+            i32 segment = i < 0 ? EDITOR_STATUS_CUSTOM + i + unplaced : (i32)lists[side]->items[i];
+            i32 slot = segment - EDITOR_STATUS_CUSTOM;
+            StatusPiece piece = {.style = ed->theme.status};
+            if (slot >= 0) {
+                const SegmentsText *said = segments_text(&ed->segments, slot, w->buffer->id);
+                Style named;
+                if (!said || (i < 0 && segments_is_placed(ed, slot))) continue;
+                piece.text = (Str){said->text, said->len};
+                piece.gap = STATUS_CUSTOM_GAP;
+                piece.yields = 2;
+                if (theme_style(&ed->theme, (Str){said->style, said->style_len}, &named)) {
+                    if (named.bg == ed->theme.text.bg) named.bg = piece.style.bg;
+                    piece.style = named;
+                }
+            } else {
+                StrBuf text;
+                strbuf_init(&text, ed->scratch);
+                TRY(status_segment(ed, w, (EditorStatusSegment)segment, &text));
+                if (text.len == 0) continue;
+                if (side == 0 && segment == EDITOR_STATUS_FILE_NAME && file < 0) file = counts[0];
+                if (segment == EDITOR_STATUS_MODE || segment == EDITOR_STATUS_RECORDING) {
+                    piece.style = mode_style;
+                }
+                piece.text = strbuf_str(&text);
+                piece.gap = STATUS_GAPS[segment];
+                piece.yields = segment == EDITOR_STATUS_VERSION_CONTROL ? 1 : 0;
             }
-            pieces[side][counts[side]++] = (StatusPiece){
-                strbuf_str(&text), (i32)grapheme_str_width(strbuf_str(&text), ed->ambiguous_wide),
-                segment == EDITOR_STATUS_MODE || segment == EDITOR_STATUS_RECORDING
-                    ? mode_style
-                    : ed->theme.status,
-                STATUS_GAPS[segment]};
+            piece.width = (i32)grapheme_str_width(piece.text, ed->ambiguous_wide);
+            pieces[side][counts[side]++] = piece;
         }
     }
     for (;;) {
+        i32 from = -1, drop = 0;
         head = file >= 0 ? file : counts[0];
         used = status_width(pieces[0], head, true);
         centre_width = status_width(pieces[1], counts[1], false);
         right_width = status_width(pieces[2], counts[2], false) + (counts[2] > 0 ? 1 : 0);
-        if (branch_side < 0 || width - used - centre_width - right_width >= STATUS_PATH_ROOM) {
-            break;
+        if (width - used - centre_width - right_width >= (file >= 0 ? STATUS_PATH_ROOM : 0)) break;
+        for (side = 0; side < 3; side++) {
+            for (i = 0; i < (side == 0 ? head : counts[side]); i++) {
+                if (pieces[side][i].yields > 0 &&
+                    (from < 0 || pieces[side][i].yields >= pieces[from][drop].yields)) {
+                    from = side;
+                    drop = i;
+                }
+            }
         }
-        memmove(&pieces[branch_side][branch], &pieces[branch_side][branch + 1],
-                sizeof(StatusPiece) * (usize)(counts[branch_side] - branch - 1));
-        counts[branch_side]--;
-        if (branch_side == 0 && branch < file) file--;
-        branch_side = -1;
+        if (from < 0) break;
+        memmove(&pieces[from][drop], &pieces[from][drop + 1],
+                sizeof(StatusPiece) * (usize)(counts[from] - drop - 1));
+        counts[from]--;
+        if (from == 0 && file >= 0) file--;
     }
 
     grid_fill(g, x, y, width, 1, ed->theme.status);
@@ -2167,15 +2236,14 @@ bool editor_handle_mouse(Editor *ed, const InputEvent *e) {
     under = node >= 0 ? ed->windows[node] : NULL;
     if (e->button == MOUSE_WHEEL_UP || e->button == MOUSE_WHEEL_DOWN) {
         Window *edited = ed->window;
-        isize typed = ed->count;
         isize command = command_find(e->button == MOUSE_WHEEL_UP ? S("scroll_up") : S("scroll_down"));
         ASSERT(command >= 0);
         ed->message[0] = 0;
         if (under) st = editor_focus_window(ed, under);
         if (st == CX_OK) {
-            ed->count = MOUSE_WHEEL_LINES;
-            run_command(ed, command);
-            ed->count = typed;
+            ed->vertical_move = false;
+            settle(ed, command_run_counted(ed, command, MOUSE_WHEEL_LINES), "scroll");
+            ed->goals_live = ed->vertical_move;
             st = editor_focus_window(ed, edited);
         }
         settle(ed, st, "mouse");
@@ -2515,11 +2583,12 @@ Status editor_update_syntax(Editor *ed, Document *d, Err *err) {
 
 void editor_refresh_syntax(Editor *ed, Document *d) {
     Err err = {0};
-    const char *problems;
     Status st = editor_update_syntax(ed, d, &err);
+    const char *problems =
+        st == CX_OK && d->syntax.language ? language_note_problems(d->syntax.language) : NULL;
     if (st != CX_OK) {
         editor_message(ed, true, "%s", err.msg[0] ? err.msg : status_name(st));
-    } else if (d->syntax.language && (problems = language_note_problems(d->syntax.language))) {
+    } else if (problems) {
         editor_message_at(ed, MESSAGE_WARNING, "%s: some of its queries are not used: %s",
                           d->syntax.language->name, problems);
     } else if (d->syntax.language && language_note_missing(d->syntax.language) &&

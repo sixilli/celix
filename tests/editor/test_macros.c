@@ -176,7 +176,7 @@ static void test_repeat_insert(void) {
     // the command they were given to.
     press(&f, "g g \" a c Y esc g g l l .");
     CHECK(text_is(&f, "Y Y cc!!!!\nnew\nnew\n") && register_is(&f, '"', "cc"));
-    press(&f, "g e k 2 o z esc , .");
+    press(&f, "g e 2 o z esc , .");
     CHECK(text_is(&f, "Y Y cc!!!!\nnew\nnew\nz\nz\nz\nz\n"));
 
     // In the middle of an insertion there is nothing finished to repeat
@@ -243,13 +243,13 @@ static void test_macro_with_two_pastes(void) {
     editor_handle_paste(&f.ed, S("ab"));
     editor_handle_paste(&f.ed, S("cd"));
     press(&f, "Q");
-    CHECK(text_is(&f, "abcd") && register_is(&f, '@', "paste:ab paste:cd"));
+    CHECK(text_is(&f, "cdab") && register_is(&f, '@', "paste:ab paste:cd"));
 
     CHECK(set_register(&f, 'k', "paste:x paste:y"));
     press(&f, "\" k q");
-    CHECK(text_is(&f, "abcdxy"));
+    CHECK(text_is(&f, "yxcdab"));
     press(&f, "u");
-    CHECK(text_is(&f, "abcdx"));
+    CHECK(text_is(&f, "xcdab"));
     fixture_end(&f);
 }
 

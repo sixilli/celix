@@ -2,6 +2,7 @@
 
 #include "core/num.h"
 #include "core/text.h"
+#include "core/utf8.h"
 
 i32 wrap_prefix(Rope r, isize line_start, i32 width, TextColumns cols) {
     i32 most = width / 2;
@@ -15,17 +16,60 @@ i32 wrap_prefix(Rope r, isize line_start, i32 width, TextColumns cols) {
     return (i32)num_min(column + WRAP_MARK_COLUMNS, most);
 }
 
-bool wrap_row(Rope r, isize from, isize line_end, i32 room, TextColumns cols,
-              const VirtualTexts *virt, isize *out_next) {
+// The forced row start (wrap.h) of the line from `start` to `end` that is
+// nearest at or before `pos`; `start` if there is none.
+static isize anchor_before(Rope r, isize start, isize end, isize pos) {
+    isize base = start, at;
+    for (at = start + num_max((pos - start) / WRAP_ANCHOR_BYTES - 1, 1) * WRAP_ANCHOR_BYTES;
+         at < end; at += WRAP_ANCHOR_BYTES) {
+        isize found = text_cluster_start(r, at);
+        if (found > pos) break;
+        base = found;
+    }
+    return base;
+}
+
+// A forced row start is less than this many bytes before the multiple of
+// WRAP_ANCHOR_BYTES it is counted from: the start of the code point there,
+// then of a cluster, which text_cluster_start looks no further back for
+// than TEXT_CLUSTER_MAX from its end.
+#define WRAP_ANCHOR_BACK (TEXT_CLUSTER_MAX + UTF8_MAX_BYTES)
+
+// wrap_row, for a line that starts at `start`. The forced row start ahead of
+// `from` is looked for only when a cluster of the row ends within
+// WRAP_ANCHOR_BACK of the multiple it is counted from, so that a row far
+// from one, and every row of a line with none, pays nothing for it. A
+// cluster that reaches past it is cut there (only a cluster longer than
+// TEXT_CLUSTER_MAX, which is split differently from different starts, can),
+// so that the row ends at it whatever the walk.
+static bool row_in(Rope r, isize start, isize from, isize line_end, i32 room, TextColumns cols,
+                   const VirtualTexts *virt, isize *out_next) {
     TextWalk w = text_walk(r);
     isize reach = num_min(WRAP_REACH_MAX, room / 2);
     isize pos = from, column = 0, after_blank = from, blank_column = 0, index = -1;
-    ASSERT(room >= 1 && from <= line_end);
+    isize ahead = start + ((from - start) / WRAP_ANCHOR_BYTES + 1) * WRAP_ANCHOR_BYTES;
+    isize watch = ahead < line_end ? ahead - WRAP_ANCHOR_BACK : line_end + 1;
+    isize stop = -1, limit = line_end;
+    ASSERT(room >= 1 && from >= start && from <= line_end);
     while (pos <= line_end) {
         isize extra = virtual_text_at(virt, pos, &index), columns = 1, next = pos + 1;
         bool blank = false;
+        if (pos == stop) {
+            *out_next = pos;
+            return true;
+        }
         if (pos < line_end) {
-            next = num_min(text_step(&w, pos, column + extra, cols, &columns), line_end);
+            next = num_min(text_step(&w, pos, column + extra, cols, &columns), limit);
+            while (next >= watch) {
+                isize found = text_cluster_start(r, ahead);
+                ahead += WRAP_ANCHOR_BYTES;
+                watch = ahead < line_end ? ahead - WRAP_ANCHOR_BACK : line_end + 1;
+                if (found > from) {
+                    stop = limit = found;
+                    watch = line_end + 1;
+                    next = num_min(next, found);
+                }
+            }
             if (next - pos == 1) {
                 u8 c = w.chunk.ptr[pos - w.chunk_start];
                 blank = c == ' ' || c == '\t';
@@ -48,20 +92,19 @@ bool wrap_row(Rope r, isize from, isize line_end, i32 room, TextColumns cols,
     return false;
 }
 
-// The columns a row starting at `row` has for its text.
-static i32 row_room(Rope r, isize row, i32 width, TextColumns cols) {
-    isize start = text_line_start(r, row);
-    return row == start ? width : width - wrap_prefix(r, start, width, cols);
+bool wrap_row(Rope r, isize from, isize line_end, i32 room, TextColumns cols,
+              const VirtualTexts *virt, isize *out_next) {
+    return row_in(r, text_line_start(r, from), from, line_end, room, cols, virt, out_next);
 }
 
 isize wrap_row_start(Rope r, isize pos, isize known, i32 width, TextColumns cols,
                      const VirtualTexts *virt) {
     isize start = text_line_start(r, pos), end = text_line_end(r, pos), next;
-    isize row = known < 0 ? start : known;
+    isize row = num_max(known, anchor_before(r, start, end, pos));
     i32 continued = width - wrap_prefix(r, start, width, cols);
     i32 room = row == start ? width : continued;
     ASSERT(known < 0 || (known >= start && known <= pos));
-    while (wrap_row(r, row, end, room, cols, virt, &next) && next <= pos) {
+    while (row_in(r, start, row, end, room, cols, virt, &next) && next <= pos) {
         row = next;
         room = continued;
     }
@@ -80,7 +123,7 @@ static isize line_rows(Rope r, isize start, isize from, isize before, isize inde
     while (row < before) {
         if (n == index) *out_row = row;
         n++;
-        if (!wrap_row(r, row, end, room, cols, virt, &next)) break;
+        if (!row_in(r, start, row, end, room, cols, virt, &next)) break;
         row = next;
         room = continued;
     }
@@ -89,13 +132,17 @@ static isize line_rows(Rope r, isize start, isize from, isize before, isize inde
 
 // wrap_step, going up from a row of the line starting at `known`, a row
 // start of the line before `*row`, with the rows before it not looked for
-// unless the move needs them; negative if there is none.
+// unless the move needs them; negative if there is none. Going up, the rows
+// before `*row` are looked for from the forced row start before it, and the
+// row before a forced row start as the last of those from the one before
+// that.
 static isize step_from(Rope r, isize *row, isize count, isize known, i32 width, TextColumns cols,
                        const VirtualTexts *virt) {
     isize moved = 0;
     while (moved < count) {
-        isize end = text_line_end(r, *row), next;
-        if (wrap_row(r, *row, end, row_room(r, *row, width, cols), cols, virt, &next)) {
+        isize start = text_line_start(r, *row), end = text_line_end(r, *row), next;
+        i32 room = *row == start ? width : width - wrap_prefix(r, start, width, cols);
+        if (row_in(r, start, *row, end, room, cols, virt, &next)) {
             *row = next;
         } else if (end < r.len) {
             *row = text_next_line_start(r, end);
@@ -105,17 +152,23 @@ static isize step_from(Rope r, isize *row, isize count, isize known, i32 width, 
         moved++;
     }
     while (moved < -count) {
-        isize start = text_line_start(r, *row), before, take, from = start;
+        isize start = text_line_start(r, *row), before, take, from, base;
         if (*row == start) {
             if (start == 0) break;
             *row = wrap_row_start(r, text_line_end(r, start - 1), -1, width, cols, virt);
             moved++;
             continue;
         }
-        if (known > start && known < *row) from = known;
+        base = anchor_before(r, start, text_line_end(r, start), *row);
+        if (*row == base) {
+            *row = wrap_row_start(r, *row - 1, -1, width, cols, virt);
+            moved++;
+            continue;
+        }
+        from = known > base && known < *row ? known : base;
         before = line_rows(r, start, from, *row, -1, width, cols, virt, row);
-        if (from != start && before < -count - moved) {
-            from = start;
+        if (from != base && before < -count - moved) {
+            from = base;
             before = line_rows(r, start, from, *row, -1, width, cols, virt, row);
         }
         take = num_min(before, -count - moved);
@@ -250,16 +303,19 @@ static void rows_note(WrapRows *w, isize number, isize start) {
 
 // Finds a row of the line `w` is for, going on from the nearest row it knows
 // at or before the target: the row numbered `want`, if that is not negative,
-// else the one holding `pos`. If the line has no row `want` the last. Walks a
-// few rows past the one found, so that a next lookup nearby needs no walk.
-// Returns the row's start, and its number in `*out_number`.
+// else the one holding `pos`, which is not before the first row `w` has. If
+// the line has no row `want` the last. Walks a few rows past the one found,
+// so that a next lookup nearby needs no walk. Returns the row's start, and
+// its number in `*out_number`.
 static isize rows_find(WrapRows *w, Rope r, isize pos, isize want, i32 width, TextColumns cols,
                        const VirtualTexts *virt, isize *out_number) {
-    isize start = w->grid[0], end = text_line_end(r, start), row = start, number = 0, next, i;
+    isize start = text_line_start(r, w->grid[0]), end = text_line_end(r, start);
+    isize row = w->grid[0], number = 0, next, i;
     isize found = -1, found_number = 0, ahead = 0;
     i32 continued = width - wrap_prefix(r, start, width, cols), room;
     bool near_base = false;
 
+    ASSERT(w->grid_count > 0);
     if (want >= 0) {
         if (want >= w->near_first && want < w->near_first + w->near_count) {
             *out_number = want;
@@ -284,12 +340,12 @@ static isize rows_find(WrapRows *w, Rope r, isize pos, isize want, i32 width, Te
             return row;
         }
     }
-    room = number == 0 ? width : continued;
+    room = row == start ? width : continued;
     for (;;) {
         bool more;
         w->walked++;
         rows_note(w, number, row);
-        more = wrap_row(r, row, end, room, cols, virt, &next);
+        more = row_in(r, start, row, end, room, cols, virt, &next);
         if (found < 0 && (want >= 0 ? number == want : !more || next > pos)) {
             found = row;
             found_number = number;
@@ -303,13 +359,19 @@ static isize rows_find(WrapRows *w, Rope r, isize pos, isize want, i32 width, Te
     return found >= 0 ? found : row;
 }
 
-// The row holding `pos`, and its number in its line, with `w` made over if it is for another line.
+// The row holding `pos`, and its number among those `w` has, with `w` made
+// over, to begin at the forced row start before `pos` or else at the line's
+// start, if it is for another line, begins after `pos`, or begins two
+// stretches between forced row starts or more before it. That it serves the
+// stretch after its own is what lets a view lie across a forced row start
+// without its rows being found again at every look to the other side.
 static isize rows_of(WrapRows *w, Rope r, isize pos, i32 width, TextColumns cols,
                      const VirtualTexts *virt, isize *out_number) {
     isize start = text_line_start(r, pos);
-    if (w->grid_count == 0 || w->grid[0] != start) {
+    if (w->grid_count == 0 || w->grid[0] < start || w->grid[0] > pos ||
+        pos - w->grid[0] >= (isize)2 * WRAP_ANCHOR_BYTES) {
         *w = (WrapRows){.stride = 1, .walked = w->walked};
-        w->grid[0] = start;
+        w->grid[0] = anchor_before(r, start, text_line_end(r, pos), pos);
         w->grid_count = 1;
     }
     return rows_find(w, r, pos, -1, width, cols, virt, out_number);
@@ -334,6 +396,11 @@ isize wrap_rows_step(WrapRows *w, Rope r, isize *row, isize count, i32 width, Te
             continue;
         }
         rows_of(w, r, *row, width, cols, virt, &number);
+        if (number == 0) {
+            *row = wrap_rows_start(w, r, *row - 1, width, cols, virt);
+            moved++;
+            continue;
+        }
         take = num_min(number, -count - moved);
         *row = rows_find(w, r, -1, number - take, width, cols, virt, &number);
         moved += take;

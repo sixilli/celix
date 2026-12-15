@@ -157,7 +157,7 @@ Status git_head_parse(Str head, Str *out_name, bool *out_detached) {
     *out_name = (Str){0};
     *out_detached = false;
     TRY(git_ref_read(head, &name, &id));
-    if (id.len > 0) {
+    if (name.len == 0) {
         *out_name = (Str){id.ptr, GIT_SHORT_ID};
         *out_detached = true;
         return CX_OK;

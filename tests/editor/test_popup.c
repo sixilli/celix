@@ -86,14 +86,16 @@ static void test_popup_centred(void) {
 
     // In the middle, whatever the cursor; any key puts it away.
     CHECK(popup_show_centred(&f.ed, S("in the middle")) == CX_OK);
-    CHECK(draw(&f, &g, &cursor) && (y = row_of(&f, &g, "in the middle")) > 1);
+    y = draw(&f, &g, &cursor) ? row_of(&f, &g, "in the middle") : -1;
+    CHECK(y > 1);
     CHECK(margins(&g, y - 1, &left, &right) && (right - left == 0 || right - left == 1));
     press(&f, "j");
     CHECK(!f.ed.popup.shown && sel_is(&f, "4-5"));
 
     // The question, then its answers and Cancel, the first chosen.
     CHECK(popup_ask(&f.ed, S("Go where?"), GO, 2) == CX_OK);
-    CHECK(draw(&f, &g, &cursor) && (y = row_of(&f, &g, "Go where?")) > 1);
+    y = draw(&f, &g, &cursor) ? row_of(&f, &g, "Go where?") : -1;
+    CHECK(y > 1);
     CHECK(margins(&g, y - 1, &left, &right) && (right - left == 0 || right - left == 1));
     CHECK(row_has(&g, y + 2, " Line three    Line five    Cancel "));
     CHECK(style_eq(grid_cell_const(&g, left + 2, y + 2)->style, f.ed.theme.menu_selected));
@@ -219,8 +221,8 @@ void test_popup(void) {
     CHECK(style_eq(grid_cell_const(&g, cursor.x + 2, cursor.y - 2)->style, f.ed.theme.popup));
     CHECK(style_eq(grid_cell_const(&g, cursor.x + 4, cursor.y - 2)->style, f.ed.theme.popup_active));
     type(&f, "x");
-    CHECK(f.ed.signature.shown && draw(&f, &g, &cursor) &&
-          row_has(&g, cursor.y - 2, "f(int a, int b)"));
+    CHECK(f.ed.signature.shown);
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, cursor.y - 2, "f(int a, int b)"));
     // On the first row there is no room above: not drawn, and still up.
     press(&f, "esc");
     CHECK(!f.ed.signature.shown && f.ed.mode == MODE_NORMAL);

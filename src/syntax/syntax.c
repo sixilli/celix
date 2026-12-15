@@ -330,6 +330,7 @@ static Status start_parse(Syntax *s, Languages *languages, Rope text, const Foun
     Status st = CX_OK;
     isize i, n = 0;
 
+    ASSERT(found || count == 0);
     for (i = 0; i < count; i++) bytes += (usize)found[i].range_count * sizeof(TSRange) + 16;
     if (!languages->parses_ready) {
         pool_init(&languages->parses, &languages->arena, sizeof(SyntaxParse),
@@ -583,9 +584,9 @@ static Status update_layers(Syntax *s, Languages *languages, Arena *scratch, Rop
             f->layer.end = f->range_count > 0 ? (isize)f->ranges[f->range_count - 1].end_byte : 0;
             f->layer.shape = (u64)f->range_count;
             for (k = 0; k < f->range_count; k++) {
-                f->layer.shape = (f->layer.shape * 0x100000001B3u) ^
+                f->layer.shape = (f->layer.shape * 0x100000001B3U) ^
                                  (u64)((isize)f->ranges[k].start_byte - f->layer.start);
-                f->layer.shape = (f->layer.shape * 0x100000001B3u) ^
+                f->layer.shape = (f->layer.shape * 0x100000001B3U) ^
                                  (u64)((isize)f->ranges[k].end_byte - f->layer.start);
             }
             while (lo < hi) {
@@ -1070,7 +1071,7 @@ Status syntax_scopes_at(Syntax *s, Arena *a, Rope text, isize pos, bool winner_o
                 !painter->capture_clears[capture.index]) {
                 continue;
             }
-            over = !best.ptr || priority > best_priority ||
+            over = seen_count == 0 || priority > best_priority ||
                    (priority == best_priority &&
                     (depth > best_depth ||
                      (depth == best_depth &&

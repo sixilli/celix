@@ -48,9 +48,28 @@ struct ExplorerListing {
 // The working memory of a job's listing.
 #define EXPLORER_JOB_SCRATCH_BYTES MB(16)
 
+// What a job deleting a directory has: the path and an arena of its own to
+// work in, so that the worker touches nothing the main thread does. `status`
+// and `err` are the worker's until `done` has run; `status` is
+// CX_ERR_CANCELLED for as long as the work has not run.
+struct ExplorerDelete {
+    Editor *ed;
+    ExplorerDelete *next;
+    Arena arena; // the worker's working memory, and the two paths
+    Str path;    // in full
+    Str shown;   // as the messages name it
+    Status status;
+    Err err;
+};
+
+// The working memory of a job deleting a directory: about a directory's
+// listing for each level of the tree (dir_remove_all).
+#define EXPLORER_DELETE_BYTES MB(64)
+
 void explorer_destroy(Explorer *x) {
     ExplorerListing *l;
     isize i;
+    x->ending = true;
     if (x->settle) loop_timer_cancel(x->settle);
     for (i = 0; i < EXPLORER_WATCH_MAX; i++) {
         if (x->watches[i].watch) file_watch_stop(x->watches[i].watch);
@@ -182,7 +201,8 @@ static void listing_work(Job *job, void *user) {
 
 // Back on the main thread: the entries go into the tree if it is the one the
 // directory was asked in, else they are dropped. What the worker left in the
-// record is read here, after which the record is let go.
+// record is read here, after which the record is let go. A root that had no
+// rows to choose from until now has its first chosen.
 static void listing_done(void *user, bool cancelled) {
     ExplorerListing *l = user;
     Editor *ed = l->ed;
@@ -210,6 +230,9 @@ static void listing_done(void *user, bool cancelled) {
             n->open = false;
             editor_message(ed, true, "%s", err.msg[0] ? err.msg : status_name(st));
         } else {
+            if (x->selected == 0 && x->nodes.items[0].count > 0) {
+                x->selected = x->nodes.items[0].first;
+            }
             sync_watches(ed);
         }
         arena_rewind(mark);
@@ -910,7 +933,7 @@ static Status rename_entry(Editor *ed, Str argument, bool force) {
     st = file_rename(ed->scratch, from, to, &err);
     for (i = 0; st == CX_OK && i < count; i++) {
         language_servers_closing(ed, moved[i]);
-        st = document_respell_path(&moved[i]->doc, new_paths[i]);
+        st = document_file_moved(&moved[i]->doc, ed->scratch, new_paths[i]);
         if (st != CX_OK) {
             st = ERR(&err, st, "renamed, but its buffer still has the old name: %s",
                      status_name(st));
@@ -931,16 +954,62 @@ Status explorer_typed_rename_force(const CommandContext *cc, Str argument) {
     return rename_entry(cc->ed, argument, true);
 }
 
+// On a worker thread: deletes the record's directory, with the record's arena.
+static void delete_work(Job *job, void *user) {
+    ExplorerDelete *d = user;
+    (void)job;
+    d->status = dir_remove_all(&d->arena, d->path, &d->err);
+}
+
+// Back on the main thread: says how the deleting went, as the record has it
+// and not as `cancelled` has it (platform/job.h), and reads the tree again if
+// it is shown, as after any change to the disk. While the explorer is being
+// destroyed nothing is said and nothing read: the editor is going. The record
+// is let go either way.
+static void delete_done(void *user, bool cancelled) {
+    ExplorerDelete *d = user;
+    Editor *ed = d->ed;
+    Explorer *x = &ed->explorer;
+    ExplorerDelete **link;
+
+    (void)cancelled;
+    for (link = &x->deletes; *link != d; link = &(*link)->next) {
+    }
+    *link = d->next;
+    x->jobs_running--;
+    if (!x->ending) {
+        ArenaMark mark = arena_mark(ed->scratch);
+        Status st = d->status;
+        if (st == CX_OK) {
+            editor_message(ed, false, "Deleted %.*s", (int)d->shown.len, (const char *)d->shown.ptr);
+        } else if (d->err.msg[0] == 0) {
+            st = ERR(&d->err, st, "cannot delete %.*s: %s", (int)d->shown.len,
+                     (const char *)d->shown.ptr, status_name(st));
+        }
+        // A callback has nobody to hand the failure to: after_change has said it.
+        st = after_change(ed, st, &d->err, (Str){0});
+        (void)st;
+        arena_rewind(mark);
+        editor_wake(ed);
+    }
+    arena_destroy(&d->arena);
+    pool_free(&x->delete_pool, d);
+}
+
 // Deletes `argument`, or the entry chosen. A directory goes with everything in
 // it (dir_remove_all), and the dialog says how many entries that is; the
 // working directory and the root, and those above them, are refused. A link is
 // deleted, not what it leads to; one to a directory that the system will not
-// delete as a file (Windows) is deleted as a directory.
+// delete as a file (Windows) is deleted as a directory. With an event loop a
+// directory is deleted on a job, and this returns once it is started: the
+// outcome is said by delete_done. What is being deleted already, or lies in
+// a directory that is, is refused with CX_ERR_BUSY.
 static Status delete_entry(Editor *ed, Str argument, bool force) {
     Explorer *x = &ed->explorer;
     Err err = {0};
     StrBuf question;
     Str path, shown, rel = {0}, within;
+    const ExplorerDelete *going;
     isize inside = 0;
     bool is_dir, is_link, capped = false;
     Status st;
@@ -954,6 +1023,11 @@ static Status delete_entry(Editor *ed, Str argument, bool force) {
         return CX_ERR_NOT_FOUND;
     }
     shown = editor_display_path(ed, path);
+    for (going = x->deletes; going; going = going->next) {
+        if (!path_relative(path, going->path, &within)) continue;
+        editor_message(ed, true, "%.*s is being deleted", (int)shown.len, (const char *)shown.ptr);
+        return CX_ERR_BUSY;
+    }
     is_dir = dir_exists(ed->scratch, path);
     is_link = file_is_link(ed->scratch, path);
     if (!is_dir && !is_link && !file_exists(ed->scratch, path)) {
@@ -984,6 +1058,39 @@ static Status delete_entry(Editor *ed, Str argument, bool force) {
         TRY(strbuf_append_byte(&question, '?'));
         return ask(ed, strbuf_str(&question), "explorer-delete!", argument.len > 0 ? argument : rel,
                    S("Delete"));
+    }
+    if (is_dir && !is_link && ed->loop) {
+        ExplorerDelete *d;
+        if (!x->delete_pool_ready) {
+            pool_init(&x->delete_pool, ed->perm, sizeof *d, _Alignof(ExplorerDelete));
+            x->delete_pool_ready = true;
+        }
+        d = pool_alloc_zero(&x->delete_pool);
+        st = d ? arena_init(&d->arena, EXPLORER_DELETE_BYTES) : CX_ERR_OOM;
+        if (st == CX_OK) st = str_copy(&d->arena, path, &d->path);
+        if (st == CX_OK) st = str_copy(&d->arena, shown, &d->shown);
+        if (st == CX_OK) {
+            d->ed = ed;
+            d->status = CX_ERR_CANCELLED;
+            st = job_start(ed->loop, delete_work, delete_done, d, NULL, &err);
+        }
+        if (st != CX_OK) {
+            if (d) {
+                arena_destroy(&d->arena);
+                pool_free(&x->delete_pool, d);
+            }
+            if (err.msg[0] == 0) {
+                st = ERR(&err, st, "cannot delete %.*s: %s", (int)shown.len,
+                         (const char *)shown.ptr, status_name(st));
+            }
+            return said(ed, st, &err);
+        }
+        x->loop = ed->loop;
+        d->next = x->deletes;
+        x->deletes = d;
+        x->jobs_running++;
+        editor_message(ed, false, "Deleting %.*s...", (int)shown.len, (const char *)shown.ptr);
+        return CX_OK;
     }
     if (is_dir && !is_link) {
         st = dir_remove_all(ed->scratch, path, &err);
@@ -1079,6 +1186,13 @@ Status explorer_render(Editor *ed, Grid *g, LayerFrame *f) {
 
     panel_place(ed, &panel);
     if (panel.width == 0) return CX_OK;
+    if (x->deletes) {
+        Str name = path_base(x->deletes->path);
+        StrBuf doing;
+        strbuf_init(&doing, ed->scratch);
+        TRY(strbuf_appendf(&doing, "Deleting %.*s...", (int)name.len, (const char *)name.ptr));
+        title = strbuf_str(&doing);
+    }
     grid_fill(g, panel.x, panel.y, panel.width, panel.height, ed->theme.text);
     TRY(panel_draw_edge(g, panel, ed->theme.status, &in));
     grid_fill(g, in.x, in.y, in.width, 1, ed->theme.status);
@@ -1096,6 +1210,10 @@ Status explorer_render(Editor *ed, Grid *g, LayerFrame *f) {
     }
     x->followed = x->selected;
     x->scroll = (i32)num_clamp(x->scroll, 0, num_max(rows.len - height, 0));
+    if (x->nodes.len > 0 && x->nodes.items[0].loading && height > 0) {
+        TRY(grid_put_text_within(g, in.x + 1, in.y + 1, in.width - 1, S("Listing..."),
+                                 ed->theme.text, NULL));
+    }
     for (i = 0; i < height && x->scroll + i < rows.len; i++) {
         i32 node = rows.items[x->scroll + i], y = in.y + 1 + (i32)i;
         const ExplorerNode *n = &x->nodes.items[node];

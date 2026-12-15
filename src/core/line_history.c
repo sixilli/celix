@@ -27,6 +27,7 @@ void line_history_add(LineHistory *h, Str line) {
         h->count -= drop;
         used -= dropped_bytes;
     }
+    ASSERT(0 <= h->count && h->count < LINE_HISTORY_MAX);
     memcpy(h->buf + used, line.ptr, (usize)line.len);
     h->ends[h->count++] = used + line.len;
 }

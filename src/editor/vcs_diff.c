@@ -243,7 +243,7 @@ void vcs_diff_sync(Editor *ed) {
         VcsDiff *v = d ? &d->diff : NULL;
         if (!v) continue;
         v->column = all->gutter && v->has_base;
-        if (!ed->loop || d->load) continue;
+        if (!ed->loop || !ed->use_version_control || d->load) continue;
         if (!v->asked) ask_base(ed, d);
         if (!v->has_base ||
             (v->hunks_generation == v->base_generation && v->hunks_changes == d->changes)) {

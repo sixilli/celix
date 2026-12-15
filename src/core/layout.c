@@ -107,6 +107,7 @@ void layout_close(Layout *l, i32 window) {
     l->window_count--;
 
     only = l->nodes[parent].first;
+    ASSERT(only >= 0);
     if (l->nodes[only].next >= 0) return;
     // One child left: it takes its parent's place. A row in the place of a
     // row (or a column of a column) hands its children to the one above,
@@ -119,12 +120,14 @@ void layout_close(Layout *l, i32 window) {
         i64 total = 0;
         before = previous_sibling(l, only);
         for (; child >= 0; child = l->nodes[child].next) total += l->nodes[child].weight;
+        ASSERT(total > 0);
         for (child = l->nodes[only].first; child >= 0; child = l->nodes[child].next) {
             i64 scaled = (i64)l->nodes[child].weight * l->nodes[only].weight / total;
             l->nodes[child].weight = scaled > 0 ? (i32)scaled : 1;
             l->nodes[child].parent = parent;
             last = child;
         }
+        ASSERT(last >= 0);
         l->nodes[last].next = l->nodes[only].next;
         if (before < 0) {
             l->nodes[parent].first = l->nodes[only].first;
@@ -244,6 +247,7 @@ bool layout_resize(Layout *l, const LayoutRect rects[LAYOUT_NODES_MAX], i32 wind
         i32 spare = size[at] - least[at];
         moved = spare < -by ? spare : -by;
         if (moved <= 0) return false;
+        ASSERT(count >= 2);
         size[at] -= moved;
         size[at + 1 < count ? at + 1 : at - 1] += moved;
     }

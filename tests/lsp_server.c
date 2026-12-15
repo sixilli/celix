@@ -45,7 +45,8 @@
 // (gives them as "slow" answers), "tokensmany" (gives them as "tokens" does,
 // but with enough tokens of no length after them that the editor decodes the
 // answer on a worker), "lens" (gives code lenses, resolves them and runs their
-// command; see on_code_lens), "calls"
+// command; see on_code_lens), "lensplain" (gives the same lenses and does not
+// offer to resolve them), "calls"
 // (says who calls what; see on_call_hierarchy).
 // Only "utf16" does not want to hear of saves; the rest want the text too.
 //
@@ -227,6 +228,8 @@ static int on_initialize(const Message *m) {
                  : is(m->manner, "lens")
                      ? ",\"codeLensProvider\":{\"resolveProvider\":true},"
                        "\"executeCommandProvider\":{\"commands\":[\"celix.run\"]}"
+                 : is(m->manner, "lensplain")
+                     ? ",\"codeLensProvider\":{}"
                  : is(m->manner, "hints") || is(m->manner, "hintslow")
                      ? ",\"inlayHintProvider\":{\"resolveProvider\":false}"
                  : is(m->manner, "workspace")
@@ -1157,7 +1160,8 @@ static void on_semantic_tokens(const Message *m) {
     char reply[1024];
     long version = *version_of(m->uri);
     if (is(m->manner, "tokensmany")) {
-        size_t cap = 256 + MANY_TOKENS * sizeof ",0,0,0,0,0", len;
+        static const char TOKEN[] = ",0,0,0,0,0";
+        size_t cap = 256 + MANY_TOKENS * sizeof TOKEN, len;
         char *many = malloc(cap);
         int i;
         if (!many) exit(5);
@@ -1166,8 +1170,8 @@ static void on_semantic_tokens(const Message *m) {
                                "\"data\":[0,0,3,3,0,6,2,5,1,2",
                                m->id, version);
         for (i = 0; i < MANY_TOKENS; i++) {
-            memcpy(many + len, ",0,0,0,0,0", 10);
-            len += 10;
+            memcpy(many + len, TOKEN, sizeof TOKEN - 1);
+            len += sizeof TOKEN - 1;
         }
         memcpy(many + len, "]}}", 4);
         send(many);

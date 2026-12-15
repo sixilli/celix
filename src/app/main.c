@@ -21,6 +21,7 @@
 #include "platform/shutdown.h"
 #include "platform/tty.h"
 #include "platform/watchdog.h"
+#include "plugin/plugins.h"
 #include "prof/prof.h"
 #include "term/screen.h"
 
@@ -67,6 +68,7 @@ typedef struct App {
     ShutdownWatch *shutdown;
     Recovery recovery;
     Str recovery_dir;
+    bool ended_from_outside; // on_shutdown ran: the end is not the user's doing
     Watchdog *watchdog;
 
     // The files named on the command line: the next to open, and those that
@@ -78,6 +80,7 @@ typedef struct App {
     Screen screen;
     ColorLevel detected_colors; // what the environment says; `true-color` overrides it
     Editor editor;
+    Plugins plugins; // started after the first frames; nothing unless there is a plugins directory
     bool editor_ready;
     bool screen_ready;
     Status failure; // something went wrong inside a callback
@@ -269,6 +272,25 @@ static void print_server_report(App *app) {
     }
 }
 
+// The plugins of --health: the entry files are read as a session reads
+// them, and every plugin is loaded, those with a trigger too, so that one
+// that fails is named here.
+static void print_plugin_report(App *app) {
+    Err problem = {0};
+    StrBuf text;
+    if (plugins_start(&app->plugins, &app->editor, &app->perm, NULL, &problem) != CX_OK) {
+        printf("plugins\n  off: %s\n", problem.msg);
+        return;
+    }
+    plugins_load_all(&app->plugins);
+    strbuf_init(&text, &app->scratch);
+    if (plugins_report(&app->plugins, &text) != CX_OK) {
+        printf("plugins\n  out of memory; no report\n");
+        return;
+    }
+    printf("%.*s", (int)text.len, (const char *)text.ptr);
+}
+
 // The memory of --health: the most each of the main arenas held at once in
 // this run, which loaded the configuration and every grammar, against what
 // it reserves; for tuning the reservations.
@@ -281,10 +303,12 @@ static void print_memory_report(const App *app) {
         {"session", &app->perm},       {"scratch", &app->scratch},
         {"text", &ed->rope_arena},     {"config", &ed->config_arena},
         {"prompt", &ed->prompt_arena}, {"languages", &ed->languages.arena},
+        {"plugins", &app->plugins.interp.arena},
     };
     usize i;
     printf("memory (the most each arena held in this check)\n");
     for (i = 0; i < ARRAY_COUNT(arenas); i++) {
+        if (arenas[i].arena->reserved == 0) continue;
         printf("  %-10s %10.1f KiB of %6llu MiB reserved\n", arenas[i].name,
                (double)arenas[i].arena->peak / 1024.0,
                (unsigned long long)(arenas[i].arena->reserved >> 20));
@@ -367,7 +391,8 @@ static Status fit_to_terminal(App *app) {
 // show that the terminal has no kitty keyboard protocol if no report of its
 // flags came before them: the user's bindings of keys it cannot tell apart
 // are then reported (config_report_legacy_keys). A reply after which the
-// editor has said something (a message) counts as a change too.
+// editor has said something (a message) counts as a change too, and so does
+// one that makes the frame on the terminal wrong (screen_take_reply).
 static bool handle_event(App *app, const InputEvent *e) {
     switch (e->kind) {
     case INPUT_KEY: editor_handle_key(&app->editor, e->key); return true;
@@ -376,8 +401,8 @@ static bool handle_event(App *app, const InputEvent *e) {
     case INPUT_REPLY: {
         const TermCaps *caps = &app->screen.caps;
         isize said = app->editor.messages_said;
-        bool changed = false;
-        fail(app, screen_take_reply(&app->screen, e));
+        bool changed = false, stale = false;
+        fail(app, screen_take_reply(&app->screen, e, &stale));
         if (e->reply_final == ']' && color_is_rgb(caps->reported_background)) {
             changed = editor_set_terminal_light(&app->editor,
                                                 color_is_light(caps->reported_background));
@@ -385,7 +410,7 @@ static bool handle_event(App *app, const InputEvent *e) {
         if (e->reply_final == 'c' && !caps->kitty_keyboard && !app->editor.legacy_keys) {
             fail(app, config_report_legacy_keys(&app->editor));
         }
-        return changed || app->editor.messages_said != said;
+        return changed || stale || app->editor.messages_said != said;
     }
     case INPUT_FOCUS_IN:
         editor_focus_gained(&app->editor);
@@ -438,6 +463,9 @@ static void after_input(App *app, bool changed) {
         changed = true;
     }
     if (changed) fail(app, draw(app));
+    // After the frame, which is what finds a document's language: a plugin
+    // that loads for it gets a frame of its own.
+    if (plugins_tick(&app->plugins)) fail(app, draw(app));
 }
 
 // The editor changed something by itself (search results came in).
@@ -541,6 +569,7 @@ static void on_shutdown(void *user, i32 signal, const char *name) {
               (long long)written);
     app->editor.exit_code = 128 + signal;
     app->editor.quit = true;
+    app->ended_from_outside = true;
     loop_stop(app->loop);
 }
 
@@ -612,7 +641,10 @@ static Status open_files(App *app, bool have_piped_text, bool first_frame) {
         }
         if (made) TRY(editor_close_window(&app->editor, made));
         if (failure.msg[0] == 0) {
-            st = ERR(&failure, st, "cannot open '%s': %s", app->opt.files[i], status_name(st));
+            // Only the message is wanted: the failure itself is counted below.
+            Status said =
+                ERR(&failure, st, "cannot open '%s': %s", app->opt.files[i], status_name(st));
+            (void)said;
         }
         if (app->open_failures++ == 0) app->first_open_failure = failure;
     }
@@ -687,15 +719,18 @@ static Status start_editor(App *app, Err *err) {
     app->editor.use_system_clipboard = true;
     app->editor.terminal_clipboard = have_terminal;
     app->editor.use_language_servers = true;
+    app->editor.use_version_control = true;
     if (recent_files_keep(&app->editor) != CX_OK) {
         log_write(&app->editor.log, LOG_WARN, "the recent files are not kept: no data directory");
-    }
-    if (undo_log_keep(&app->editor) != CX_OK) {
-        log_write(&app->editor.log, LOG_WARN, "undo history is not kept: no state directory");
     }
     prof_mark("editor ready");
     TRY(editor_load_config(&app->editor, app->opt.config, err));
     prof_mark("configuration loaded");
+    // After the configuration, whose `undo-file` says whether the buffer
+    // there is already is to have a log.
+    if (undo_log_keep(&app->editor) != CX_OK) {
+        log_write(&app->editor.log, LOG_WARN, "undo history is not kept: no state directory");
+    }
     // What entering turns on; a later change of the setting is applied by
     // each frame.
     app->screen.modes.mouse = app->editor.mouse;
@@ -773,22 +808,42 @@ static Status run_editor(App *app, Err *err) {
         }
     }
 
+    // Plugins come last of all that start-up does, and only if there is a
+    // plugins directory: the keys typed meanwhile wait in the terminal, so
+    // they find the plugins' bindings made.
+    {
+        Err problem = {0};
+        isize said = app->editor.messages_said;
+        if (plugins_start(&app->plugins, &app->editor, &app->perm, NULL, &problem) != CX_OK) {
+            editor_message(&app->editor, true, "Plugins are off: %s", problem.msg);
+        }
+        prof_mark(app->plugins.interp.lua ? "plugins read" : "no plugins");
+        if (app->editor.messages_said != said) {
+            st = draw(app);
+            if (st != CX_OK) return ERR(err, st, "cannot draw");
+        }
+    }
+
     TRY(loop_run(app->loop));
     if (app->failure != CX_OK) return ERR(err, app->failure, "the session ended on an error");
     return CX_OK;
 }
 
-// Puts the terminal back, whatever state the session reached, and writes
-// what the log has kept since the last frame.
+// Puts the terminal back, whatever state the session reached, closes the
+// undo logs (an end asked for from outside leaves those of unsaved buffers
+// to be asked about: editor/undo_log.h), and writes what the log has kept
+// since the last frame.
 static void stop_editor(App *app) {
     if (app->watchdog) watchdog_stop(app->watchdog);
     if (app->shutdown) shutdown_watch_stop(app->shutdown);
     recovery_disarm(&app->recovery);
     if (app->input) tty_input_stop(app->input);
+    if (app->plugins.interp.lua) plugins_destroy(&app->plugins);
     if (app->loop) {
         language_servers_quit(&app->editor);
         loop_destroy(app->loop);
     }
+    if (app->editor_ready) undo_log_end(&app->editor, !app->ended_from_outside);
     if (app->editor_ready) editor_log_flush(&app->editor);
     if (app->screen_ready) screen_leave(&app->screen);
     tty_raw_leave(&app->tty);
@@ -958,7 +1013,9 @@ static Status app_run(App *app, Err *err) {
         print_config_report(&app->editor.config, app->editor.theme_name);
         print_syntax_report(app);
         print_server_report(app);
+        print_plugin_report(app);
         print_memory_report(app);
+        plugins_destroy(&app->plugins);
         // Unlike a session, this one is torn down: it is not in a hurry,
         // and the grammars it loaded are not memory the system reclaims
         // unseen by a leak checker.

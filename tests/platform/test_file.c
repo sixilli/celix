@@ -154,6 +154,24 @@ void test_file(void) {
     CHECK(!file_same(&a, S(TEST_FILE_2), S(TEST_FILE)));
     CHECK(file_remove(&a, S(TEST_FILE)) == CX_OK);
 
+    // A lock file has one holder at a time, in one process as between two;
+    // released, it is gone; closed without that, as by a process ending, it
+    // stays, and the next taker is told.
+    {
+        File lock = {0}, second = {0};
+        bool left = true;
+        CHECK(file_lock_take(&a, S("celix_test.lock"), &lock, &left, &err) == CX_OK && !left);
+        CHECK(file_lock_take(&a, S("celix_test.lock"), &second, &left, &err) == CX_ERR_BUSY);
+        CHECK(!second.open);
+        file_lock_release(&a, S("celix_test.lock"), &lock);
+        CHECK(!lock.open && !file_exists(&a, S("celix_test.lock")));
+        CHECK(file_lock_take(&a, S("celix_test.lock"), &lock, &left, &err) == CX_OK && !left);
+        file_close(&lock);
+        CHECK(file_lock_take(&a, S("celix_test.lock"), &lock, &left, &err) == CX_OK && left);
+        file_lock_release(&a, S("celix_test.lock"), &lock);
+        CHECK(!file_exists(&a, S("celix_test.lock")));
+    }
+
     // A hard link is a second name for one file; a copy is not.
     {
         FileId id, id_link, id_other;
@@ -202,7 +220,7 @@ void test_file(void) {
     // A tree is counted, to a limit, and removed whole; a link inside it is
     // taken as a link: what it leads to, outside the tree, stays.
     {
-        static const char *const tree[] = {
+        static const char *const TREE[] = {
             "celix_test_tree/", "celix_test_tree/a=1", "celix_test_tree/d/", "celix_test_tree/d/b=2",
             "celix_test_tree/d/e/", "celix_test_tree/d/e/c=3", "celix_test_outside/",
             "celix_test_outside/keep=k"};
@@ -210,7 +228,7 @@ void test_file(void) {
         bool capped;
         Status made;
         CHECK(test_remove_all(&a, S("celix_test_tree")) && test_remove_all(&a, S("celix_test_outside")));
-        CHECK(test_make_tree(&a, tree, ARRAY_COUNT(tree)));
+        CHECK(test_make_tree(&a, TREE, ARRAY_COUNT(TREE)));
         CHECK(dir_count_all(&a, S("celix_test_tree"), 100, &count, &capped, &err) == CX_OK &&
               count == 5 && !capped);
         CHECK(dir_count_all(&a, S("celix_test_tree"), 3, &count, &capped, &err) == CX_OK && capped &&

@@ -508,7 +508,8 @@ static void check_locals(Languages *languages, Arena *scratch, RopePool *pool) {
         }
         syntax_destroy(&s);
         rope_release(&text);
-        if (i + 1 == ARRAY_COUNT(LOCAL_CASES) || strcmp(LOCAL_CASES[i + 1].language, c->language)) {
+        if (i + 1 == ARRAY_COUNT(LOCAL_CASES) ||
+            strcmp(LOCAL_CASES[i + 1].language, c->language) != 0) {
             fprintf(stderr, "  %s: locals checked\n", c->language);
         }
     }
@@ -792,7 +793,8 @@ void test_grammars(void) {
                 bool found = syntax_object_around(&s, LANGUAGE_OBJECT_FUNCTION, false, pos, pos + 1,
                                                   &from, &to);
                 CHECK(found && rope_copy_str(&scratch, text, from, to, &got) == CX_OK);
-                if (!found || got.len < head_len || memcmp(got.ptr, sample->fn_head, (usize)head_len)) {
+                if (!found || got.len < head_len ||
+                    memcmp(got.ptr, sample->fn_head, (usize)head_len) != 0) {
                     fprintf(stderr, "  %s: the function around \"%s\" is [%d, %d)\n", language->name,
                             sample->fn_anchor, (int)from, (int)to);
                     CHECK(false);

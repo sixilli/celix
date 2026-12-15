@@ -7,6 +7,7 @@
 #include "core/num.h"
 #include "core/number.h"
 #include "core/regex.h"
+#include "core/sort.h"
 #include "core/text.h"
 #include "core/textobject.h"
 #include "core/utf8.h"
@@ -26,6 +27,7 @@ static i32 gutter_columns(const Document *d, ViewGutter kind) {
     case VIEW_GUTTER_DIAGNOSTICS:
     case VIEW_GUTTER_SPACER: return 1;
     case VIEW_GUTTER_DIFF: return d->diff.column ? 1 : 0;
+    case VIEW_GUTTER_SIGNS: return d->decorations.signs > 0 ? 1 : 0;
     case VIEW_GUTTER_LINE_NUMBERS: break;
     }
     while (lines >= 10) {
@@ -118,7 +120,7 @@ static isize walk_line(Rope text, const VirtualTexts *virt, isize pos, isize sto
     TextWalk w = text_walk(text);
     isize column = *io_column, index = virtual_text_first(virt, pos);
     while (pos < stop) {
-        isize piece = index < (virt ? virt->count : 0) ? virt->items[index].pos : stop;
+        isize piece = virt && index < virt->count ? virt->items[index].pos : stop;
         isize extra, width, next;
         if (piece > pos) {
             next = text_column_walk(text, pos, num_min(piece, stop), target, cols, &column);
@@ -529,6 +531,7 @@ static Style style_tint(Style style, Style over) {
 static Style cell_style(const Theme *theme, CellKind kind, u8 scope, u8 diagnostic,
                         u32 layers) {
     Style style = theme->text;
+    u8 severity = MARK_SEVERITY(diagnostic);
     switch (kind) {
     case CELL_TEXT:
         if (layers & LAYER_CURSORLINE) style = style_over(style, theme->cursorline);
@@ -540,8 +543,8 @@ static Style cell_style(const Theme *theme, CellKind kind, u8 scope, u8 diagnost
     case CELL_CURSOR_PRIMARY: return theme->cursor;
     }
     style = style_tint(style, theme->scopes[scope].style);
-    if (MARK_SEVERITY(diagnostic) < DIAGNOSTIC_SEVERITY_COUNT) {
-        style = style_tint(style, theme->diagnostic_text[MARK_SEVERITY(diagnostic)]);
+    if (severity < DIAGNOSTIC_SEVERITY_COUNT) {
+        style = style_tint(style, theme->diagnostic_text[severity]);
     }
     if (diagnostic & (DIAGNOSTIC_TAG_UNNECESSARY << 4)) {
         style = style_tint(style, theme->diagnostic_unnecessary);
@@ -622,6 +625,19 @@ static Status visible_matches(Regex *re, Arena *a, Rope text, isize from, isize 
     return st;
 }
 
+// An overlay of a frame's list, by where it starts.
+typedef struct OverlayStart {
+    isize from;
+    isize index;
+} OverlayStart;
+
+static int compare_overlay_starts(const void *a, const void *b, void *ctx) {
+    const OverlayStart *x = a, *y = b;
+    (void)ctx;
+    if (x->from != y->from) return x->from < y->from ? -1 : 1;
+    return x->index < y->index ? -1 : x->index > y->index;
+}
+
 // What drawing one frame needs, row after row.
 typedef struct ViewFrame {
     const View *v;
@@ -678,6 +694,19 @@ typedef struct ViewFrame {
     // The text's chunk the drawing last looked in (text_step), so that a
     // character costs no look-up in the rope.
     TextWalk steps;
+    Arena *scratch; // for what a row looks up; left as found by whoever does
+    // The document's decorations (core/decoration.h). Over the bytes from
+    // `scopes_from` to `scopes_to`: the style of the one drawn over the
+    // others at each byte, 0 for none; NULL when no styled one is there.
+    u8 *decor;
+    // The overlays that start among those bytes, in the order they are
+    // drawn; the same in order of start, the next of which not yet passed is
+    // `overlay_next`; and for each the cell its text starts at, as two
+    // numbers (x, y), or -1 where its character is not drawn.
+    DecorationList overlays;
+    const OverlayStart *overlay_starts;
+    isize overlay_next;
+    i32 *overlay_cells;
 } ViewFrame;
 
 // Where the line from `start` to `end` (its line break) is drawn from without
@@ -767,7 +796,9 @@ static isize nearest_indent(Rope text, isize line, isize step, TextColumns cols,
 
 // The gutter of a line, its columns in the order of the view's gutters: the
 // mark of the worst thing said of it; the diff's mark ("▍" for a line added
-// or changed, "▔" for one that lines were removed before); its number.
+// or changed, "▔" for one that lines were removed before); its number; the
+// sign of the decoration drawn over the others that start on it, in the
+// line number's style with the sign's own laid over it.
 // `line` is the line the frame is at (line_start).
 static Status draw_gutter(ViewFrame *f, i32 y, isize line, isize cursor_line) {
     const VcsDiff *diff = &f->d->diff;
@@ -791,6 +822,19 @@ static Status draw_gutter(ViewFrame *f, i32 y, isize line, isize cursor_line) {
                     f->g, x, y, changed == DIFF_MARK_REMOVED ? S("\xE2\x96\x94") : S("\xE2\x96\x8D"),
                     1, f->theme->diff[changed]));
             }
+        } else if (kind == VIEW_GUTTER_SIGNS && columns > 0) {
+            ArenaMark mark = arena_mark(f->scratch);
+            DecorationList signs;
+            Status st = decoration_collect(&f->d->decorations, f->scratch, DECORATION_SIGN, start,
+                                           next - 1, &signs);
+            if (st == CX_OK && signs.count > 0) {
+                const Decoration *top = &signs.items[signs.count - 1];
+                st = grid_put_cluster(f->g, x, y, top->text, 1,
+                                      style_over(f->theme->line_number,
+                                                 f->theme->scopes[top->style].style));
+            }
+            arena_rewind(mark);
+            TRY(st);
         } else if (kind == VIEW_GUTTER_LINE_NUMBERS) {
             isize shown = line + 1;
             u8 number[NUMBER_FORMAT_MAX];
@@ -810,15 +854,20 @@ static Status draw_gutter(ViewFrame *f, i32 y, isize line, isize cursor_line) {
 }
 
 // The look of the character at `pos`, which starts in text column
-// `column`: what cell_style makes of it with all that is known of it.
+// `column`: what cell_style makes of it with all that is known of it, and
+// over that the style of the decoration on it, unless a cursor is: whole
+// where nothing is selected, and as a syntax style is where something is, so
+// that the selection still shows.
 static Style text_style(const ViewFrame *f, CellKind kind, isize pos, isize column) {
-    u8 scope = 0;
+    u8 scope = 0, decor = 0;
     u8 said = NO_DIAGNOSTIC;
     u32 layers = 0;
+    Style style;
     i32 i;
     if (pos >= f->scopes_from && pos < f->scopes_to) {
         if (f->scopes) scope = f->scopes[pos - f->scopes_from];
         if (f->found && f->found[pos - f->scopes_from]) layers |= LAYER_SEARCH;
+        if (f->decor) decor = f->decor[pos - f->scopes_from];
     }
     if (f->marks && pos >= f->scopes_from && pos <= f->scopes_to) {
         said = f->marks[pos - f->scopes_from];
@@ -831,7 +880,10 @@ static Style text_style(const ViewFrame *f, CellKind kind, isize pos, isize colu
         if (f->options.rulers[i] - 1 == column) layers |= LAYER_RULER;
     }
     if (column == f->cursor_column) layers |= LAYER_CURSORCOLUMN;
-    return cell_style(f->theme, kind, scope, said, layers);
+    style = cell_style(f->theme, kind, scope, said, layers);
+    if (decor && kind == CELL_TEXT) style = style_over(style, f->theme->scopes[decor].style);
+    if (decor && kind == CELL_SELECTED) style = style_tint(style, f->theme->scopes[decor].style);
+    return style;
 }
 
 // The pieces with no columns of the virtual text at `pos`, the end of a line
@@ -839,37 +891,58 @@ static Style text_style(const ViewFrame *f, CellKind kind, isize pos, isize colu
 // style, and the titles of its code lenses in ui.virtual.inlay-hint, one
 // after the other two columns apart, from column `from` of the text area: in
 // the room the row has left, the last ending in "…" where it is cut. Never
-// in a further row, and nothing if `from` is left of the area.
+// in a further row, and nothing if `from` is left of the area. After them, in
+// the same way, the texts of the decorations that start on the line the
+// frame is at, the one drawn over the others first, in ui.virtual.inlay-hint
+// with its own style laid over it.
 static Status draw_diagnostic_text(const ViewFrame *f, i32 y, isize pos, i32 from) {
-    isize k = f->virt_index;
+    ArenaMark mark = arena_mark(f->scratch);
+    DecorationList after;
+    isize k = f->virt_index, left;
     Style base = f->theme->text;
+    Status st;
     while (k < f->virt.count && f->virt.items[k].pos == pos && f->virt.items[k].columns > 0) k++;
     if (from < 0) return CX_OK;
     if (f->options.cursorline && pos >= f->cursor_line_from && pos <= f->cursor_line_to) {
         base = style_over(base, f->theme->cursorline);
     }
-    for (; k < f->virt.count && f->virt.items[k].pos == pos; k++) {
-        const VirtualText *piece = &f->virt.items[k];
+    st = decoration_collect(&f->d->decorations, f->scratch, DECORATION_EOL, f->line_start,
+                            f->next_start - 1, &after);
+    left = after.count;
+    while (st == CX_OK && from < f->text_width) {
         i32 room = f->text_width - from, used = 0;
         Style style = base;
-        Str shown = piece->text;
-        if (room <= 0) return CX_OK;
-        if (piece->kind == DIAGNOSTIC_TEXT_LENS) {
-            style = style_over(style, f->theme->inlay_hint);
+        Str text, shown;
+        if (k < f->virt.count && f->virt.items[k].pos == pos) {
+            const VirtualText *piece = &f->virt.items[k++];
+            text = piece->text;
+            if (piece->kind == DIAGNOSTIC_TEXT_LENS) {
+                style = style_over(style, f->theme->inlay_hint);
+            } else {
+                style = style_over(style, f->theme->diagnostic[piece->kind]);
+                style = style_over(style, f->theme->inline_diagnostic[piece->kind]);
+            }
+        } else if (left > 0) {
+            const Decoration *said = &after.items[--left];
+            text = said->text;
+            style = style_over(style_over(style, f->theme->inlay_hint),
+                               f->theme->scopes[said->style].style);
         } else {
-            style = style_over(style, f->theme->diagnostic[piece->kind]);
-            style = style_over(style, f->theme->inline_diagnostic[piece->kind]);
+            break;
         }
+        shown = text;
         if (grapheme_str_width(shown, f->options.cols.ambiguous_wide) > room) {
             shown = grapheme_fit_head(shown, room - 1, f->options.cols.ambiguous_wide);
         }
-        TRY(grid_put_text(f->g, f->text_x + from, y, shown, style, &used));
-        if (shown.len < piece->text.len) {
-            return grid_put_cluster(f->g, f->text_x + from + used, y, S("\xE2\x80\xA6"), 1, style);
+        st = grid_put_text(f->g, f->text_x + from, y, shown, style, &used);
+        if (st == CX_OK && shown.len < text.len) {
+            st = grid_put_cluster(f->g, f->text_x + from + used, y, S("\xE2\x80\xA6"), 1, style);
+            break;
         }
         from += used + 2;
     }
-    return CX_OK;
+    arena_rewind(mark);
+    return st;
 }
 
 // One row of line `line`: its text from `from` up to `stop`, the next row's
@@ -884,8 +957,9 @@ static Status draw_diagnostic_text(const ViewFrame *f, i32 y, isize pos, i32 fro
 //
 // The line break, where it is not highlighted or marked, is drawn only if a
 // diagnostic is shown there (visible_diagnostics), as a blank cell. On a
-// line's last row the text of its diagnostic and its lenses follow
-// (draw_diagnostic_text).
+// line's last row the text of its diagnostic and its lenses follow, and that
+// of its decorations (draw_diagnostic_text). The cell of each character an
+// overlay starts in is noted for view_render to draw the overlay at.
 //
 // What cannot be sent as it is gets a stand-in one column wide, with the
 // theme's `control` laid over it: a control picture for a C0 control
@@ -1021,6 +1095,15 @@ static Status draw_line(ViewFrame *f, i32 y, isize line, isize from, isize colum
             }
             f->label_next++;
         }
+        while (f->overlay_next < f->overlays.count &&
+               (f->overlay_starts[f->overlay_next].from < next ||
+                f->overlay_starts[f->overlay_next].from == pos)) {
+            const OverlayStart *met = &f->overlay_starts[f->overlay_next++];
+            if (met->from >= pos && screen >= 0) {
+                f->overlay_cells[2 * met->index] = f->text_x + screen;
+                f->overlay_cells[2 * met->index + 1] = y;
+            }
+        }
         if (screen + columns >= f->text_width) edge_kind = kind;
         if (kind == CELL_CURSOR_PRIMARY && screen >= 0) {
             *f->out_cursor = (ViewCursor){f->text_x + screen, y, true};
@@ -1136,10 +1219,12 @@ Status view_render(const View *v, Document *d, const Selection *selection, const
         NULL, -1, primary_line_from, text_line_end(text, primary_line_from),
         -1,   0,  -1, options.wrap ? 0 : v->left_column, -1, 0,
         view_knows(v, d, options.cols), 0, NULL, view_virtual(d), -1, -1,
-        0,    0,  0,  text_walk(text)};
+        0,    0,  0,  text_walk(text), scratch, NULL, {NULL, 0}, NULL, 0, NULL};
+    DecorationList styled = {0};
+    OverlayStart *starts = NULL;
     Status st = CX_OK;
-    isize line;
-    i32 row, i;
+    isize line, i;
+    i32 row;
 
     *out_cursor = (ViewCursor){0, 0, false};
     *out_highlight = CX_OK;
@@ -1173,6 +1258,47 @@ Status view_render(const View *v, Document *d, const Selection *selection, const
         }
     }
     frame.marks = visible_diagnostics(d, scratch, frame.scopes_from, frame.scopes_to);
+    // The decorations: each styled one painted over those it is drawn over,
+    // and the overlays put in order of start for the rows to meet them in.
+    // Without the memory for them the text is drawn without them.
+    if (frame.scopes_to > frame.scopes_from) {
+        st = decoration_collect(&d->decorations, scratch, DECORATION_STYLE, frame.scopes_from,
+                                frame.scopes_to, &styled);
+    }
+    if (st == CX_OK && styled.count > 0) {
+        frame.decor = arena_push_zero(scratch, (usize)(frame.scopes_to - frame.scopes_from), 1);
+        if (!frame.decor) st = CX_ERR_OOM;
+    }
+    for (i = 0; frame.decor && i < styled.count; i++) {
+        const Decoration *over = &styled.items[i];
+        isize from = num_max(over->from, frame.scopes_from);
+        isize to = num_min(over->to, frame.scopes_to);
+        if (to > from && over->style != 0) {
+            memset(frame.decor + (from - frame.scopes_from), over->style, (usize)(to - from));
+        }
+    }
+    if (st == CX_OK) {
+        st = decoration_collect(&d->decorations, scratch, DECORATION_OVERLAY, frame.scopes_from,
+                                frame.scopes_to, &frame.overlays);
+    }
+    if (st == CX_OK && frame.overlays.count > 0) {
+        starts = ARENA_ARRAY(scratch, OverlayStart, frame.overlays.count);
+        frame.overlay_cells = ARENA_ARRAY(scratch, i32, 2 * frame.overlays.count);
+        if (!starts || !frame.overlay_cells) st = CX_ERR_OOM;
+    }
+    if (starts && frame.overlay_cells) {
+        for (i = 0; i < frame.overlays.count; i++) {
+            starts[i] = (OverlayStart){frame.overlays.items[i].from, i};
+        }
+        sort_array(starts, frame.overlays.count, sizeof *starts, compare_overlay_starts, NULL);
+        frame.overlay_starts = starts;
+        memset(frame.overlay_cells, 0xFF, 2 * (usize)frame.overlays.count * sizeof(i32));
+    }
+    if (st != CX_OK) {
+        frame.overlays = (DecorationList){0};
+        if (*out_highlight == CX_OK) *out_highlight = st;
+        st = CX_OK;
+    }
     if (options.search) {
         // A pattern that takes too long on this text shows no matches; searching
         // with it says why.
@@ -1253,6 +1379,13 @@ Status view_render(const View *v, Document *d, const Selection *selection, const
             row++;
             from = next;
         } while (more && row < height && st == CX_OK);
+    }
+    for (i = 0; i < frame.overlays.count && st == CX_OK; i++) {
+        const Decoration *over = &frame.overlays.items[i];
+        i32 cx = frame.overlay_cells[2 * i], cy = frame.overlay_cells[2 * i + 1];
+        if (cx < 0) continue;
+        st = grid_put_text_within(g, cx, cy, frame.text_x + text_width - cx, over->text,
+                                  style_over(theme->text, theme->scopes[over->style].style), NULL);
     }
     for (i = 0; i < options.label_count && st == CX_OK; i++) {
         i32 cx = frame.label_cells[2 * i], cy = frame.label_cells[2 * i + 1];

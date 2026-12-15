@@ -47,7 +47,7 @@ Status hashmap_put(Arena *a, HashMap *m, HashKey key, isize value) {
             return CX_OK;
         }
     }
-    if (m->cap == 0 || (m->len + 1) * 4 > m->cap * 3) {
+    if (!s || (m->len + 1) * 4 > m->cap * 3) {
         isize cap = m->cap == 0 ? HASHMAP_FIRST_CAP : m->cap * 2, i;
         HashSlot *slots = ARENA_ARRAY(a, HashSlot, cap);
         if (!slots) return CX_ERR_OOM;

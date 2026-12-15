@@ -7,7 +7,7 @@
 // the windows' room, fewer where the windows would be left too narrow, and
 // none where that leaves the panel itself too narrow.
 static void test_panel_place(void) {
-    Fixture f;
+    static Fixture f; // too big for the stack
     LayoutRect panel, rest;
     if (!fixture_start(&f)) return;
     editor_resize(&f.ed, 60, 8);

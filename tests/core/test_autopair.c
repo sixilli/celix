@@ -3,7 +3,7 @@
 #include "test.h"
 
 void test_autopair(void) {
-    Str D = S(AUTOPAIR_DEFAULT_PAIRS);
+    static const Str D = S_INIT(AUTOPAIR_DEFAULT_PAIRS);
     Str angle = S("<>\"\"");
     CHECK(autopair_closer(D, '(') == ')' && autopair_closer(D, '`') == '`');
     CHECK(autopair_closer(D, ')') == 0);

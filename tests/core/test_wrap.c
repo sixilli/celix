@@ -211,6 +211,77 @@ static void test_wrap_rows_index(RopePool *pool) {
     rope_release(&r);
 }
 
+// A line longer than WRAP_ANCHOR_BYTES, and no other, has a row start forced
+// at each multiple of that from its start, moved back to the start of the
+// cluster there. The rows are the same found forward from the line's start,
+// from the forced row start before a position, up from a later row, and by a
+// WrapRows; and a row far into the line is found without the rows before
+// the forced row start before it.
+static void test_wrap_anchors(RopePool *pool) {
+    enum { LEN = 3 * WRAP_ANCHOR_BYTES + 5000, WIDTH = 10, MOST = 20000 };
+    static const isize ANCHORS[] = {WRAP_ANCHOR_BYTES - 1, (isize)2 * WRAP_ANCHOR_BYTES,
+                                    (isize)3 * WRAP_ANCHOR_BYTES};
+    static const isize STEPS[] = {-6, -1, 1, 5};
+    static const Str WORDS = S_INIT("ab cd efgh i jklmno pq ");
+    static u8 text[LEN];
+    static isize rows[MOST];
+    WrapRows w = {0};
+    Rope r;
+    isize count = 0, anchors = 0, next = 0, i, j, k;
+    bool more = true;
+
+    // Without indentation a first row of WIDTH holds ten of the "x", and
+    // each row after it eight: one starts at 10 + 8 * 4094, six bytes
+    // before WRAP_ANCHOR_BYTES.
+    for (i = 0; i < LEN; i++) text[i] = 'x';
+    CHECK(rope_from_str(pool, (Str){text, WRAP_ANCHOR_BYTES}, &r) == CX_OK);
+    CHECK(!wrap_row(r, WRAP_ANCHOR_BYTES - 6, r.len, WIDTH - 2, TAB4, NULL, &next) &&
+          next == r.len);
+    rope_release(&r);
+    CHECK(rope_from_str(pool, (Str){text, WRAP_ANCHOR_BYTES + 1}, &r) == CX_OK);
+    CHECK(wrap_row(r, WRAP_ANCHOR_BYTES - 6, r.len, WIDTH - 2, TAB4, NULL, &next) &&
+          next == WRAP_ANCHOR_BYTES);
+    rope_release(&r);
+
+    // A wide character lies across the first multiple; words follow.
+    for (i = 0; i < 3; i++) text[WRAP_ANCHOR_BYTES - 1 + i] = (u8)CJK[i];
+    for (i = WRAP_ANCHOR_BYTES + 2; i < LEN; i++) text[i] = WORDS.ptr[i % WORDS.len];
+    CHECK(rope_from_str(pool, (Str){text, LEN}, &r) == CX_OK);
+    next = 0;
+    while (more && count < MOST) {
+        rows[count] = next;
+        more = wrap_row(r, next, LEN, count == 0 ? WIDTH : WIDTH - 2, TAB4, NULL, &next);
+        count++;
+    }
+    CHECK(!more && count > 10000);
+    for (i = 2; i + 6 < count; i++) {
+        bool near = false;
+        for (j = 0; j < (isize)ARRAY_COUNT(ANCHORS); j++) {
+            if (rows[i] == ANCHORS[j]) anchors++;
+            near = near || rows[i] == ANCHORS[j] || rows[i - 2] == ANCHORS[j];
+        }
+        if (!near && i % 211 != 0) continue;
+        CHECK(wrap_row_start(r, rows[i + 1] - 1, -1, WIDTH, TAB4, NULL) == rows[i]);
+        CHECK(wrap_rows_start(&w, r, rows[i + 1] - 1, WIDTH, TAB4, NULL) == rows[i]);
+        for (k = 0; k < (isize)ARRAY_COUNT(STEPS); k++) {
+            isize a = rows[i], b = rows[i];
+            if (i + STEPS[k] < 0) continue;
+            CHECK(wrap_step(r, &a, STEPS[k], WIDTH, TAB4, NULL) == STEPS[k] &&
+                  a == rows[i + STEPS[k]]);
+            CHECK(wrap_rows_step(&w, r, &b, STEPS[k], WIDTH, TAB4, NULL) == STEPS[k] && b == a);
+        }
+    }
+    CHECK(anchors == (isize)ARRAY_COUNT(ANCHORS));
+    for (i = count - 2; i > 0; i -= 977) {
+        CHECK(wrap_rows_start(&w, r, rows[i], WIDTH, TAB4, NULL) == rows[i]);
+    }
+
+    w = (WrapRows){0};
+    CHECK(wrap_rows_start(&w, r, LEN, WIDTH, TAB4, NULL) == rows[count - 1]);
+    CHECK(w.walked < 2000);
+    rope_release(&r);
+}
+
 void test_wrap(void) {
     Arena nodes;
     RopePool pool;
@@ -221,5 +292,6 @@ void test_wrap(void) {
     test_wrap_virtual(&pool);
     test_wrap_known(&pool);
     test_wrap_rows_index(&pool);
+    test_wrap_anchors(&pool);
     arena_destroy(&nodes);
 }

@@ -7,7 +7,7 @@
 #include "base/base.h"
 
 #define JUMP_LABEL_ALPHABET_MAX 32
-#define JUMP_LABEL_MAX (JUMP_LABEL_ALPHABET_MAX * JUMP_LABEL_ALPHABET_MAX)
+#define JUMP_LABEL_MAX ((isize)JUMP_LABEL_ALPHABET_MAX * JUMP_LABEL_ALPHABET_MAX)
 #define JUMP_LABEL_ALPHABET_DEFAULT "abcdefghijklmnopqrstuvwxyz"
 
 typedef struct JumpLabel {

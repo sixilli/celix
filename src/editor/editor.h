@@ -39,6 +39,7 @@
 #include "editor/preview.h"
 #include "editor/recent_files.h"
 #include "editor/registers.h"
+#include "editor/segments.h"
 #include "editor/shell.h"
 #include "editor/snippet_session.h"
 #include "editor/theme.h"
@@ -189,6 +190,41 @@ typedef struct Action {
     isize count;
 } Action;
 
+// What a keymap holds for an action, where it holds a command's id for a
+// command: ACTION_ID_FIRST for the first of Editor.actions, one less for each
+// after it. Every command's id is 0 or more.
+#define ACTION_ID_FIRST (-2)
+
+// A command registered at run time (editor/command.h): what it is called,
+// its line of documentation, and the function with what it is called with.
+typedef Status (*CommandUserFn)(const CommandContext *cc, void *user);
+
+typedef struct RegisteredCommand {
+    const char *name;
+    const char *doc;  // "" while `fn` is NULL
+    CommandUserFn fn; // NULL once the command is removed
+    void *user;
+    isize builtin;    // the built-in command of the same name, whose place it takes; -1 if none
+} RegisteredCommand;
+
+// The commands registered at run time. One whose name is new is in `added`,
+// and keeps its place there, and so its id, for good: removing it leaves the
+// place, for a command registered under the name again. One that takes the
+// place of a built-in command is in `replaced`, in no order, and is known by
+// the built-in's id.
+typedef struct CommandRegistry {
+    struct {
+        RegisteredCommand *items;
+        isize len;
+        isize cap;
+    } added;
+    struct {
+        RegisteredCommand *items;
+        isize len;
+        isize cap;
+    } replaced;
+} CommandRegistry;
+
 // A key sequence the user bound, by the keymap it is in (a Mode, or one of
 // the KEYMAP_ values).
 typedef struct UserBinding {
@@ -202,7 +238,19 @@ typedef struct ConfigProblem {
     i32 line; // 1-based; 0 if the problem is not tied to a line
     Str text;
     Str file; // the theme file or the workspace's file it is in; empty for the configuration file
+    i32 awaits; // one more than the place in Editor.awaited of the binding it is about; 0 if none
 } ConfigProblem;
+
+// A binding of the configuration file that names a command there is none
+// of, kept to be made if every command it names is registered later
+// (editor/config.h).
+typedef struct AwaitedBinding {
+    UserBinding keys;
+    const char *keymap; // the keymap's name in the file
+    Str *steps;         // what the binding runs, each step as it is written
+    isize count;        // 0 once the binding is made
+    Str description;    // its "+desc"; empty if it has none
+} AwaitedBinding;
 
 #define CONFIG_PROBLEMS_KEPT 64
 
@@ -302,7 +350,9 @@ typedef enum EditorBufferline {
 // number of selections, when more than one; the language; the file's
 // encoding, when it is not UTF-8; "CRLF"; "BOM";
 // the cursor's line and column, and the line count. A segment with nothing
-// to say is left out with its gap.
+// to say is left out with its gap. EDITOR_STATUS_CUSTOM and every number
+// above it is a segment set by code, named in the same settings: the one in
+// slot (number - EDITOR_STATUS_CUSTOM) of editor/segments.h.
 typedef enum EditorStatusSegment {
     EDITOR_STATUS_MODE,
     EDITOR_STATUS_RECORDING,
@@ -323,6 +373,8 @@ typedef enum EditorStatusSegment {
     EDITOR_STATUS_BOM,
     EDITOR_STATUS_POSITION
 } EditorStatusSegment;
+
+#define EDITOR_STATUS_CUSTOM (EDITOR_STATUS_POSITION + 1)
 
 // The most segments one part of the status line can list.
 #define EDITOR_STATUS_SEGMENTS_MAX 16
@@ -360,6 +412,34 @@ typedef struct SearchTyped {
     u8 pattern[EDITOR_PROMPT_MAX];
 } SearchTyped;
 
+// What one search typed on the command line was asked: two that ask the same
+// find the same, from where the line was opened.
+typedef struct SearchAsk {
+    PromptKind kind;
+    const Document *doc;
+    u64 changes;
+    bool wrap, smart_case;
+    isize len;
+    u8 pattern[EDITOR_PROMPT_MAX];
+} SearchAsk;
+
+// The search typed on the command line over a text too long to search
+// between two keys (editor/search.c): it runs on a worker, and what it finds
+// is shown when it lands. `job` is the one running for the line as it stands,
+// if any; a key that changes the line abandons it. `running` counts those
+// started whose end has not come back, abandoned or not. While `landed`, the
+// last to come back asked `ask` and found `match` (if `found`; `wrapped` if
+// round the end of the text) or was given up on (`st` CX_ERR_BUSY).
+typedef struct SearchJob SearchJob;
+typedef struct SearchBackground {
+    SearchJob *job;
+    isize running;
+    bool landed, found, wrapped;
+    Status st;
+    Range match;
+    SearchAsk ask;
+} SearchBackground;
+
 struct Editor {
     Arena *perm;    // lives as long as the editor
     Arena *scratch; // reset before every key and every frame
@@ -389,6 +469,7 @@ struct Editor {
     View *view;
     i32 next_buffer_id;
     i32 next_window_id;
+    i32 decoration_namespaces; // how many editor_decoration_namespace has handed out
     // The languages there are. Grammars load on first use, and only once
     // there is a runtime directory to load them from.
     Languages languages;
@@ -450,6 +531,7 @@ struct Editor {
     EditorStatusList status_left;
     EditorStatusList status_center;
     EditorStatusList status_right;
+    Segments segments; // the segments set by code, and their names in the three lists above
     ViewWhitespace whitespace; // which blanks are drawn in ui.virtual.whitespace
     bool rainbow_brackets;     // brackets drawn by depth, in rainbow.1 and up
     bool indent_guides;       // guides in ui.virtual.indent-guide at each indent stop
@@ -500,6 +582,15 @@ struct Editor {
     ConfigReport config;
     bool config_is_default; // nothing has been applied since the last reset
     bool workspace_config;  // the `workspace-config` setting: read the workspace's file too
+    u32 config_resets;      // how often the configuration went back to the defaults, keymaps and all
+    // Plugins (plugin/plugins.h, a layer above this one). The settings
+    // `plugin-soft-limit` and `plugin-hard-limit`, in milliseconds, 0 for
+    // none, and `plugin-memory-limit`, in MiB; and the plugin log's file,
+    // set by what starts the plugins and empty while there are none.
+    i32 plugin_soft_ms;
+    i32 plugin_hard_ms;
+    i32 plugin_memory_mb;
+    Str plugin_log_path;
     struct {
         Action *items;
         isize len;
@@ -512,6 +603,15 @@ struct Editor {
         isize len;
         isize cap;
     } user_bindings;
+    // The bindings of the file that wait for a command. Reset with `actions`.
+    struct {
+        AwaitedBinding *items;
+        isize len;
+        isize cap;
+    } awaited;
+    // The commands registered at run time, which a reload of the
+    // configuration leaves alone (editor/command.h).
+    CommandRegistry commands;
 
     Mode mode;
     Keymap keymaps[KEYMAP_COUNT]; // by Mode, then the others (KEYMAP_POPUP, KEYMAP_MENU)
@@ -543,6 +643,7 @@ struct Editor {
     Selection prompt_selection;
     View prompt_view;
     SearchTyped search_typed;
+    SearchBackground search_background;
     // The lines entered before, in buffers from `perm`. While an older line
     // is shown (`prompt_recalled` entries back; 0 while none is), the one
     // that was being typed waits in `prompt_draft`.
@@ -635,6 +736,13 @@ struct Editor {
     // turns it on, for the same reason: an editor made for a test must
     // not start the real servers installed on the machine.
     bool use_language_servers;
+    // Whether version control is looked at unasked: the branch read for the
+    // status line (vcs_refresh_branch) and each document shown compared with
+    // what HEAD has (vcs_diff_sync). Off until the application turns it on,
+    // for the same reason: an editor made for a test must not read the
+    // repository it happens to be built in, nor run git there. The commands
+    // a user gives (the changed files, blame) do not ask this.
+    bool use_version_control;
 
     // The last find-character movement, for repeating it.
     u32 find_char;
@@ -653,6 +761,13 @@ struct Editor {
     u32 macro_register; // where the recording will go
     KeyTape insert;     // the last stay in insert mode, from the keys that began it
     bool insert_open;   // that stay is still going on
+    // The selection `i` or `a` began the stay in insert mode from, parked in
+    // `insert_kept_doc` (NULL when there is none) so that what is typed
+    // carries it along: leaving insert mode puts it back. Moving the cursors
+    // in insert mode gives it up (editor_forget_insert_selection).
+    DocumentSelection insert_kept;
+    Document *insert_kept_doc;
+    bool insert_kept_after; // begun by `a`: what is typed joins the selection
     KeyTape replay;     // to be pressed again when the key in hand is done
     isize replay_at;    // while replaying: the one being pressed
     bool replaying;
@@ -805,6 +920,11 @@ LayoutRect editor_window_area(const Editor *ed, const Window *w);
 // status line. Nothing changes while not every window is shown.
 void editor_resize_window(Editor *ed, bool across, i32 by);
 
+// A namespace for decorations (core/decoration.h) that nobody else has: the
+// number its owner puts in `Decoration.ns` of what it adds to any document's
+// `decorations`, and clears them by.
+i32 editor_decoration_namespace(Editor *ed);
+
 // Shows the picker, which the caller has just filled (picker_begin,
 // picker_add). With no items there is nothing to pick: says so, using
 // `empty_message`, and opens nothing.
@@ -832,9 +952,18 @@ void editor_input_insert(Editor *ed, Str text);
 // Keys with KEY_MOD_PASTE are inserted as pasted text, not pressed.
 MUST_CHECK Status editor_replay_keys(Editor *ed, const Key *keys, isize len, isize count);
 
+// Makes `name` the register of the command to come: it outlasts the key
+// being handled, which chose it, and is used up by the one after
+// (CommandContext.register_name).
+void editor_choose_register(Editor *ed, u32 name);
+
 // Records where the cursor is as a place to come back to. Commands that
 // move far call this first.
 MUST_CHECK Status editor_record_jump(Editor *ed);
+
+// Gives up the selection kept for the stay in insert mode (`insert_kept`), if
+// there is one: leaving insert mode then leaves the cursors where they are.
+void editor_forget_insert_selection(Editor *ed);
 // Makes the `count` ranges the selection of the current document, `primary`
 // being the main one. They are put in order and merged as
 // selection_from_ranges does.

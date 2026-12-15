@@ -49,7 +49,7 @@ static Status command_line(Editor *ed, const char *command, Str argument, Str *o
 // that may not be written, is not written over: with `ask`, a dialog asks
 // whether to write it all the same (CX_ERR_BUSY), else the message line says
 // to add "!". A file another buffer holds is never taken. `ask` is the
-// typed command the dialog's answer runs ("write!", "write-force-quit"), or
+// typed command the dialog's answer runs ("write!", "write-quit!"), or
 // NULL to ask nothing.
 static Status save_document(Editor *ed, Str path, bool force, const char *ask) {
     Err err = {0};
@@ -286,24 +286,17 @@ static Status typed_quit_all_force(const CommandContext *cc, Str argument) {
     return quit_all(cc->ed, true);
 }
 
-// A refused write is asked about: the answer is `write-force-quit`.
+// A refused write is asked about: the answer is `write-quit!`.
 static Status typed_write_quit(const CommandContext *cc, Str argument) {
-    TRY(save_document(cc->ed, argument, false, "write-force-quit"));
+    TRY(save_document(cc->ed, argument, false, "write-quit!"));
     return quit_window(cc->ed, false);
 }
 
 // Writes over what refused it, and closes the window or quits only if that
-// worked.
-static Status typed_write_force_quit(const CommandContext *cc, Str argument) {
+// worked: a write that still fails leaves the text on screen with its error.
+static Status typed_write_quit_force(const CommandContext *cc, Str argument) {
     TRY(save_document(cc->ed, argument, true, NULL));
     return quit_window(cc->ed, false);
-}
-
-// Closes the window, or quits, even if the write fails.
-static Status typed_write_quit_force(const CommandContext *cc, Str argument) {
-    Status ignored = save_document(cc->ed, argument, false, NULL);
-    (void)ignored; // the user asked to leave regardless
-    return quit_window(cc->ed, true);
 }
 
 // A new window beside or below the one being edited, on the same buffer, or
@@ -377,6 +370,23 @@ static Status typed_earlier(const CommandContext *cc, Str argument) {
 
 static Status typed_later(const CommandContext *cc, Str argument) {
     return history_steps(cc->ed, argument, HISTORY_LATER);
+}
+
+// Goes to the revision of the number given, on whichever branch of the
+// history it is: 0 is the text as first read, and each change made since
+// has the next number.
+static Status typed_revision(const CommandContext *cc, Str argument) {
+    isize revision = 0;
+    if (number_parse_count(argument, &revision) != CX_OK) {
+        editor_message(cc->ed, true, "needs a revision's number, 0 or more");
+        return CX_ERR_INVALID_ARG;
+    }
+    return command_history_move(cc->ed, HISTORY_REVISION, revision);
+}
+
+static Status typed_undo_log_aside(const CommandContext *cc, Str argument) {
+    (void)argument;
+    return undo_log_set_aside(cc->ed, cc->doc);
 }
 
 static Status typed_new(const CommandContext *cc, Str argument) {
@@ -1165,6 +1175,24 @@ static Status typed_log_open(const CommandContext *cc, Str argument) {
     return editor_go_to_file(ed, path);
 }
 
+// Opens the plugin log, which is written as things are logged
+// (plugin/plugins.h).
+static Status typed_plugin_log(const CommandContext *cc, Str argument) {
+    Editor *ed = cc->ed;
+    Str path = ed->plugin_log_path;
+    (void)argument;
+    if (path.len == 0) {
+        editor_message(ed, false, "No plugins are in use: there is no plugins directory");
+        return CX_OK;
+    }
+    if (!file_exists(ed->scratch, path)) {
+        editor_message(ed, false, "Nothing has been logged in %.*s", (int)path.len,
+                       (const char *)path.ptr);
+        return CX_OK;
+    }
+    return editor_go_to_file(ed, path);
+}
+
 // :bind <mode> <keys> -> <steps>, until the configuration is reloaded; see
 // config_bind.
 static Status typed_bind(const CommandContext *cc, Str argument) {
@@ -1305,7 +1333,7 @@ static Status typed_move(const CommandContext *cc, Str argument) {
         }
     }
     language_servers_closing(ed, cc->buffer);
-    st = document_respell_path(d, path);
+    st = document_file_moved(d, cc->scratch, path);
     if (st != CX_OK) {
         editor_message(ed, true, "cannot use that file name: %s", status_name(st));
         return st;
@@ -1509,9 +1537,10 @@ static const TypedCommand TYPED_COMMANDS[] = {
     {"goto", "g", typed_goto, "Go to the given line"},
     {"earlier", "ea ear", typed_earlier, "Go back in history by a count"},
     {"later", "lat", typed_later, "Go forward in history by a count"},
+    {"revision", "rev", typed_revision, "Go to a numbered state of the history"},
+    {"undo-log-aside", "", typed_undo_log_aside, "Start the undo history again, keeping the old"},
     {"write-quit", "wq x", typed_write_quit, "Save and close the window or quit"},
-    {"write-quit!", "wq! x!", typed_write_quit_force, "Save and close, even if saving fails"},
-    {"write-force-quit", "", typed_write_force_quit, "Save over the file, then close or quit"},
+    {"write-quit!", "wq! x!", typed_write_quit_force, "Save over the file, then close or quit"},
     {"config-reload", "", typed_config_reload, "Reload the configuration"},
     {"config-open", "", typed_config_open, "Open the configuration file"},
     {"config-open-workspace", "", typed_config_open_workspace, "Open the workspace configuration"},
@@ -1565,6 +1594,7 @@ static const TypedCommand TYPED_COMMANDS[] = {
     {"reset-diff-change", "diffget diffg", typed_reset_diff_change, "Put the change at the cursor back to HEAD"},
     {"messages", "", typed_messages, "Show recent messages"},
     {"log-open", "", typed_log_open, "Open the log file"},
+    {"plugin-log", "", typed_plugin_log, "Open the plugin log"},
     {"pipe", "", typed_pipe, "Replace selections with command output"},
     {"pipe-to", "", typed_pipe_to, "Pipe selections to a command"},
     {"insert-output", "", typed_insert_output, "Insert command output before selections"},
@@ -1595,7 +1625,7 @@ bool typed_command_takes_path(isize index) {
     TypedCommandFn fn = TYPED_COMMANDS[index].fn;
     return fn == typed_open || fn == write_document || fn == write_document_force ||
            fn == typed_update || fn == typed_write_quit || fn == typed_write_quit_force ||
-           fn == typed_write_force_quit || fn == typed_write_buffer_close ||
+           fn == typed_write_buffer_close ||
            fn == typed_write_buffer_close_force || fn == typed_move || fn == typed_read || fn == typed_cd || fn == typed_vsplit || fn == typed_hsplit;
 }
 
@@ -1640,7 +1670,7 @@ Status typed_command_run(Editor *ed, Str line) {
                          fn == typed_write_quit_all_force;
         bool saves = saves_all || fn == write_document || fn == write_document_force ||
                      fn == typed_update || fn == typed_write_quit || fn == typed_write_quit_force ||
-                     fn == typed_write_force_quit || fn == typed_write_buffer_close ||
+                     fn == typed_write_buffer_close ||
                      fn == typed_write_buffer_close_force;
         CommandContext cc;
         Status st;

@@ -5,6 +5,7 @@
 #include "core/str.h"
 #include "core/strbuf.h"
 #include "core/text.h"
+#include "platform/job.h"
 
 typedef ARRAY_OF(Range) RangeList;
 
@@ -89,23 +90,14 @@ static Status find_from(RegexScan *scan, isize start, isize first, bool forward,
     return CX_OK;
 }
 
-// Moves the selection one match on. With `extend` the match joins the
+// Moves the selection to `match`. With `extend` the match joins the
 // selection as its new primary range; otherwise it replaces the primary.
-// With `record`, where it moved from becomes a jump. `first`, forward only,
-// is find_from's, or -1 if nothing is known.
-static Status step(Editor *ed, RegexScan *scan, bool forward, bool extend, bool record,
-                   isize first, bool *out_found, bool *out_wrapped) {
+// With `record`, where it moved from becomes a jump.
+static Status select_match(Editor *ed, Range match, bool extend, bool record) {
     const Selection *sel = &ed->doc->selection;
-    Range primary = selection_primary(sel);
-    isize start = forward ? range_to(primary) : range_from(primary);
-    Range match;
     Range *ranges;
     isize count = sel->len, at = sel->primary;
 
-    ASSERT(forward || first < 0);
-    TRY(find_from(scan, start, first < 0 ? start : first, forward, ed->search_wrap_around,
-                  out_found, &match, out_wrapped));
-    if (!*out_found) return CX_OK;
     if (record) TRY(editor_record_jump(ed));
     ranges = ARENA_ARRAY(ed->scratch, Range, sel->len + 1);
     if (!ranges) return CX_ERR_OOM;
@@ -113,6 +105,21 @@ static Status step(Editor *ed, RegexScan *scan, bool forward, bool extend, bool 
     if (extend) at = count++;
     ranges[at] = match;
     return editor_select(ed, ranges, count, at);
+}
+
+// Moves the selection one match on, as select_match does. `first`, forward
+// only, is find_from's, or -1 if nothing is known.
+static Status step(Editor *ed, RegexScan *scan, bool forward, bool extend, bool record,
+                   isize first, bool *out_found, bool *out_wrapped) {
+    Range primary = selection_primary(&ed->doc->selection);
+    isize start = forward ? range_to(primary) : range_from(primary);
+    Range match;
+
+    ASSERT(forward || first < 0);
+    TRY(find_from(scan, start, first < 0 ? start : first, forward, ed->search_wrap_around,
+                  out_found, &match, out_wrapped));
+    if (!*out_found) return CX_OK;
+    return select_match(ed, match, extend, record);
 }
 
 // The last pattern searched for is the contents of this register, so that
@@ -292,12 +299,164 @@ static bool kind_is_search(PromptKind kind) {
     return kind == PROMPT_SEARCH || kind == PROMPT_SEARCH_BACKWARD;
 }
 
+// --- The search of a long text, on a worker ----------------------------------
+//
+// A text longer than SEARCH_BACKGROUND_BYTES is not searched on the main
+// thread while a pattern is typed: a gigabyte takes a fifth of a second at
+// the least, and seconds backward or for a pattern that starts with no
+// literal. The key starts a job that searches a snapshot of the text with a
+// pattern compiled for it alone, and returns; what was shown stays until the
+// job's answer lands, and then the line is previewed again, which finds the
+// answer kept (`ed->search_background`) and shows it. The worker runs
+// find_from, as a search on the main thread does, so it finds the same.
+//
+// The next key that changes what is asked abandons the job: it is told to
+// stop, which it notices at its next window, and its answer is dropped when
+// it comes back. So does anything that ends the line. A job's record is in
+// an arena of its own, with its snapshot and its pattern, until its `done`:
+// it outlasts the command line, and editor_destroy waits for `running`.
+//
+// Enter never waits for a job. If the answer for the line has landed, it is
+// used; otherwise the job is abandoned and the search is made at once on the
+// main thread, as every accepted search was before. The keys that follow
+// enter (in a macro, or typed ahead) act on the match, so the match must be
+// there when the command returns; and waiting for the worker instead would
+// mean turning the event loop inside a command, where the next key's
+// callback would run inside this one.
+
+// Longer texts are searched on a worker while a pattern is typed. A megabyte
+// is a few milliseconds for the slowest kind of search on the main thread.
+#define SEARCH_BACKGROUND_BYTES ((isize)MB(1))
+
+struct SearchJob {
+    Arena arena;    // holds this record and the scan's windows
+    Job *job;
+    Editor *editor;
+    Editor *owner;  // `editor`, or NULL once the answer is not wanted
+    SearchAsk ask;
+    // From job_start until `done`, the worker's.
+    Rope text;      // the snapshot searched
+    Regex re;
+    isize start, first; // find_from's
+    Status st;
+    bool found, wrapped;
+    Range match;
+};
+
+static bool ask_eq(const SearchAsk *a, const SearchAsk *b) {
+    return a->kind == b->kind && a->doc == b->doc && a->changes == b->changes &&
+           a->wrap == b->wrap && a->smart_case == b->smart_case && a->len == b->len &&
+           memcmp(a->pattern, b->pattern, (usize)a->len) == 0;
+}
+
+// A RegexScanStopFn.
+static bool job_stopped(void *user) {
+    return job_is_cancelled(user);
+}
+
+// On a worker thread.
+static void search_work(Job *job, void *user) {
+    SearchJob *j = user;
+    RegexScan scan;
+    regex_scan_init(&scan, &j->re, &j->arena, j->text, REGEX_SCAN_WINDOW);
+    regex_scan_stop_when(&scan, job_stopped, job);
+    j->st = find_from(&scan, j->start, j->first, j->ask.kind == PROMPT_SEARCH, j->ask.wrap,
+                      &j->found, &j->match, &j->wrapped);
+}
+
+static void release_job(SearchJob *j) {
+    Arena arena = j->arena;
+    rope_release(&j->text);
+    regex_destroy(&j->re);
+    arena_destroy(&arena);
+}
+
+// Back on the main thread. An answer still wanted is kept, and the line
+// previewed again to show it; if the text has changed since, that preview
+// finds the answer is to another question and searches again. A search that
+// failed for want of memory is said, not tried again.
+static void search_done(void *user, bool cancelled) {
+    SearchJob *j = user;
+    Editor *ed = j->editor;
+    SearchBackground *bg = &ed->search_background;
+    bool wanted = j->owner && !cancelled;
+    Status st = j->st;
+
+    bg->running--;
+    if (j->owner) bg->job = NULL;
+    if (wanted && (st == CX_OK || st == CX_ERR_BUSY)) {
+        bg->landed = true;
+        bg->st = st;
+        bg->found = j->found;
+        bg->wrapped = j->wrapped;
+        bg->match = j->match;
+        bg->ask = j->ask;
+        st = CX_OK;
+    }
+    release_job(j);
+    if (!wanted) return;
+    // Under a picker opened over the line, the answer waits for the next key.
+    if (st == CX_OK && ed->mode == MODE_PROMPT) {
+        ArenaMark mark = arena_mark(ed->scratch);
+        st = search_prompt_preview(ed);
+        arena_rewind(mark);
+    }
+    if (st != CX_OK) editor_message(ed, true, "search: %s", status_name(st));
+    editor_wake(ed);
+}
+
+// Starts the search `ask` asks for on a worker, from where the line was
+// opened. `re`, the pattern compiled, becomes the job's, or is destroyed.
+// `first` is step's.
+static Status search_start(Editor *ed, const SearchAsk *ask, Regex *re, isize first) {
+    Range primary = selection_primary(&ed->prompt_selection);
+    isize start = ask->kind == PROMPT_SEARCH ? range_to(primary) : range_from(primary);
+    SearchJob *j;
+    Arena arena;
+    Status st = arena_init(&arena, ed->scratch->reserved);
+
+    j = st == CX_OK ? ARENA_NEW(&arena, SearchJob) : NULL;
+    if (!j) {
+        if (st == CX_OK) arena_destroy(&arena);
+        regex_destroy(re);
+        return st == CX_OK ? CX_ERR_OOM : st;
+    }
+    j->arena = arena;
+    j->editor = ed;
+    j->owner = ed;
+    j->ask = *ask;
+    j->text = rope_retain(ed->doc->text);
+    j->re = *re;
+    *re = (Regex){0};
+    j->start = start;
+    j->first = first < 0 ? start : first;
+    st = job_start(ed->loop, search_work, search_done, j, &j->job, NULL);
+    if (st != CX_OK) {
+        release_job(j);
+        return st;
+    }
+    ed->search_background.running++;
+    ed->search_background.job = j;
+    return CX_OK;
+}
+
+void search_background_stop(Editor *ed) {
+    SearchJob *j = ed->search_background.job;
+    if (!j) return;
+    j->owner = NULL;
+    job_cancel(j->job);
+    ed->search_background.job = NULL;
+}
+
 Status search_prompt_cancel(Editor *ed) {
+    search_background_stop(ed);
     *ed->view = ed->prompt_view;
     return document_set_selection(ed->doc, &ed->prompt_selection);
 }
 
 Status search_prompt_begin(Editor *ed) {
+    search_background_stop(ed);
+    ed->search_background.landed = false;
     arena_reset(&ed->prompt_arena);
     ed->search_typed.len = 0;
     ed->prompt_view = *ed->view;
@@ -309,42 +468,71 @@ Status search_prompt_begin(Editor *ed) {
 // anything reported or remembered. A forward search for a literal pattern
 // that extends the one searched for before, in the same text, starts where
 // that one's match began (`ed->search_typed`): typing a long pattern over a
-// large text does not search all of it again on each key.
+// large text does not search all of it again on each key. The preview of a
+// search over a long text is left to a worker (see above), and what is shown
+// stays as it is until that lands.
 static Status apply(Editor *ed, Str pattern, bool final) {
     PromptKind kind = ed->prompt_kind;
     SearchTyped *typed = &ed->search_typed;
+    SearchBackground *bg = &ed->search_background;
+    SearchAsk ask = {0};
     Regex re = {0};
     RegexScan scan;
-    bool ok = false, found = false, wrapped = false, literal, extends;
+    bool search = kind_is_search(kind), extend = ed->prompt_return == MODE_SELECT;
+    bool ok = false, found = false, wrapped = false, literal, extends, asked, known, background;
     Status st = CX_OK;
 
-    TRY(search_prompt_cancel(ed));
     // Accepting an empty search repeats the last one.
-    if (pattern.len == 0 && final && kind_is_search(kind)) {
+    if (pattern.len == 0 && final && search) {
         pattern = last_pattern(ed);
-    } else if (pattern.len > 0 && final && kind_is_search(kind)) {
+    } else if (pattern.len > 0 && final && search) {
         TRY(search_remember(ed, pattern));
     }
-    if (pattern.len == 0) return CX_OK;
-    TRY(compile(ed, pattern, final, &re, &ok));
-    if (!ok) return CX_OK;
+    asked = search && pattern.len > 0 && pattern.len <= EDITOR_PROMPT_MAX;
+    if (asked) {
+        ask.kind = kind;
+        ask.doc = ed->doc;
+        ask.changes = ed->doc->changes;
+        ask.wrap = ed->search_wrap_around;
+        ask.smart_case = ed->search_smart_case;
+        ask.len = pattern.len;
+        memcpy(ask.pattern, pattern.ptr, (usize)pattern.len);
+    }
+    if (asked && !final && bg->job && ask_eq(&bg->job->ask, &ask)) return CX_OK;
+    search_background_stop(ed);
 
     literal =
         kind == PROMPT_SEARCH && pattern.len <= EDITOR_PROMPT_MAX && regex_is_literal(pattern);
     extends = literal && typed->len > 0 && typed->doc == ed->doc &&
               typed->changes == ed->doc->changes && pattern.len >= typed->len &&
               memcmp(pattern.ptr, typed->pattern, (usize)typed->len) == 0;
+    known = asked && bg->landed && ask_eq(&bg->ask, &ask);
+    background = asked && !final && !known && !(extends && typed->found_at < 0) && ed->loop &&
+                 !ed->doc->load && ed->doc->text.len > SEARCH_BACKGROUND_BYTES;
+    if (!background) TRY(search_prompt_cancel(ed));
+    if (pattern.len == 0) return CX_OK;
+    st = compile(ed, pattern, final, &re, &ok);
+    if (background && (st != CX_OK || !ok)) TRY(search_prompt_cancel(ed));
+    TRY(st);
+    if (!ok) return CX_OK;
+    if (background) return search_start(ed, &ask, &re, extends ? typed->found_at : -1);
+
     regex_scan_init(&scan, &re, ed->scratch, ed->doc->text, REGEX_SCAN_WINDOW);
     if (extends && typed->found_at < 0) {
         found = false;
-    } else if (kind_is_search(kind)) {
-        st = step(ed, &scan, kind == PROMPT_SEARCH, ed->prompt_return == MODE_SELECT, final,
+    } else if (known) {
+        st = bg->st;
+        found = bg->found;
+        wrapped = bg->wrapped;
+        if (st == CX_OK && found) st = select_match(ed, bg->match, extend, final);
+    } else if (search) {
+        st = step(ed, &scan, kind == PROMPT_SEARCH, extend, final,
                   extends ? typed->found_at : -1, &found, &wrapped);
-        if (st == CX_OK && final && found && wrapped) {
-            editor_message(ed, false, "Wrapped around the document");
-        }
     } else {
         st = reshape(ed, &scan, kind, &found);
+    }
+    if (search && st == CX_OK && final && found && wrapped) {
+        editor_message(ed, false, "Wrapped around the document");
     }
     regex_destroy(&re);
     typed->len = 0;

@@ -90,7 +90,7 @@ static void test_yank_history(void) {
     CHECK(!registers_history_get(&r, 2, &values, &count));
 
     // The count is bounded: the oldest go. No register holds the entries.
-    for (i = 0; i < 3 * REGISTERS_HISTORY_MAX; i++) {
+    for (i = 0; i < (isize)3 * REGISTERS_HISTORY_MAX; i++) {
         Str n = {(const u8 *)"x", 1};
         u8 digit[2] = {(u8)('A' + i % 26), (u8)('a' + i / 26)};
         n = (Str){digit, 2};

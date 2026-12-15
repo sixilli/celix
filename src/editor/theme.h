@@ -178,6 +178,12 @@ typedef enum ThemeKey {
 // "_" or "-".
 ThemeKey theme_set(Theme *t, Str key, Style style);
 
+// The style that goes by `key` in a finished theme: one of the interface's,
+// or of source text as theme_scope_for finds it (so "keyword.control" is
+// "keyword" in a theme with only that). False, and the style of plain source
+// text, if the theme has no such name.
+bool theme_style(const Theme *t, Str key, Style *out);
+
 // Call after the last theme_set: gives the buffer line the status line's
 // styles where it was given none of its own ("ui.statusline" for the row,
 // "ui.statusline.mode" for the current name), then gives the theme's

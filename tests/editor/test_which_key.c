@@ -29,7 +29,8 @@ void test_which_key(void) {
     // "g": at once, a box titled with the key, each key that can follow
     // and what it does, against the bottom right above the status line.
     press(&f, "g");
-    CHECK(f.ed.which_key.shown && draw(&f, &g, &cursor));
+    CHECK(f.ed.which_key.shown);
+    CHECK(draw(&f, &g, &cursor));
     CHECK(frame_has(&f, &g, "g  Go to file start"));
     CHECK(frame_has(&f, &g, "d  Go to definition") && frame_has(&f, &g, "g: Goto"));
     CHECK(frame_has(&f, &g, "e  "));
@@ -48,7 +49,8 @@ void test_which_key(void) {
     }
     // The sequence ends: the box goes.
     press(&f, "g");
-    CHECK(!f.ed.which_key.shown && draw(&f, &g, &cursor) && !frame_has(&f, &g, "Go to file start"));
+    CHECK(!f.ed.which_key.shown);
+    CHECK(draw(&f, &g, &cursor) && !frame_has(&f, &g, "Go to file start"));
     // Escape out of a sequence: gone too.
     press(&f, "space");
     CHECK(draw(&f, &g, &cursor) && frame_has(&f, &g, "space") && frame_has(&f, &g, "f  "));
@@ -113,6 +115,42 @@ void test_which_key(void) {
     CHECK(f.ed.message_is_error && message_text(&f, "names the keys of a table"));
     CHECK(load_config(&f, ""));
 
+    // A binding written as a table of "+run" and "+desc" is shown by its
+    // description, on a line of its own; the box ends above the status line,
+    // so its last two rows are these. What is wrong with such a table is a
+    // problem on its line, and the description of a binding that was not
+    // made is not set.
+    CHECK(load_config(&f, "[keys.normal]\n"
+                          "\"C-k\" = { \"+name\" = \"Mine\", "
+                          "a = { \"+run\" = \"move_left\", \"+desc\" = \"Back one\" }, "
+                          "b = \"move_left\" }\n"
+                          "\"C-j\" = { \"+desc\" = \"Nothing\" }\n"
+                          "\"C-l\" = { \"+run\" = \"move_left\", x = \"move_right\" }\n"
+                          "\"C-n\" = { \"+run\" = { x = \"move_right\" } }\n"
+                          "g = { g = { \"+run\" = [], \"+desc\" = \"Top\" } }\n"
+                          "Q = { \"+run\" = [\"move_left\", \"move_left\"], \"+desc\" = 3 }\n"));
+    CHECK(f.ed.config.total == 5);
+    press(&f, "C-k");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, editor_view_height(&f.ed) - 3, "a  Back one"));
+    CHECK(row_has(&g, editor_view_height(&f.ed) - 2, "b  Move left"));
+    press(&f, "esc g");
+    CHECK(draw(&f, &g, &cursor) && frame_has(&f, &g, "g  Go to file start"));
+    press(&f, "esc");
+    // :bind describes a binding in the same notation, and binding the keys
+    // again drops the description.
+    command(&f, "bind normal C-k b +desc -> Back too");
+    CHECK(f.ed.message[0] == 0);
+    press(&f, "C-k");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, editor_view_height(&f.ed) - 2, "b  Back too"));
+    press(&f, "esc");
+    command(&f, "bind normal C-k a -> move_left");
+    press(&f, "C-k");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, editor_view_height(&f.ed) - 3, "a  Move left"));
+    press(&f, "esc");
+    command(&f, "bind normal C-k +desc -> Nothing");
+    CHECK(f.ed.message_is_error && message_text(&f, "those run no command"));
+    CHECK(load_config(&f, ""));
+
     // More keys than fit in the height go on in a second column.
     editor_resize(&f.ed, 100, 16);
     press(&f, "g");
@@ -129,7 +167,8 @@ void test_which_key(void) {
     // Turned off: never.
     CHECK(load_config(&f, "[editor]\nwhich-key = false\n"));
     press(&f, "g");
-    CHECK(!f.ed.which_key.shown && draw(&f, &g, &cursor) && !frame_has(&f, &g, "Go to file start"));
+    CHECK(!f.ed.which_key.shown);
+    CHECK(draw(&f, &g, &cursor) && !frame_has(&f, &g, "Go to file start"));
     press(&f, "esc");
 
     // Put off: not at once, but once the delay is up, with a frame asked for.

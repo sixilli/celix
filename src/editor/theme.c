@@ -567,6 +567,19 @@ u8 theme_scope_for(const Theme *t, Str name) {
     return 0;
 }
 
+bool theme_style(const Theme *t, Str key, Style *out) {
+    u8 scope;
+    usize i;
+    for (i = 0; i < ARRAY_COUNT(UI_KEYS); i++) {
+        if (!str_eq(key, str_from_cstr(UI_KEYS[i].name))) continue;
+        memcpy(out, (const u8 *)t + UI_KEYS[i].first, sizeof *out);
+        return true;
+    }
+    scope = theme_scope_for(t, key);
+    *out = t->scopes[scope].style;
+    return scope != 0;
+}
+
 // --- Colours and attributes ------------------------------------------------------
 
 typedef struct ColorName {

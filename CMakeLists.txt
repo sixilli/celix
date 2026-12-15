@@ -93,9 +93,22 @@ if(CELIX_ANALYZE)
     # 28251: wants MUST_CHECK repeated on every definition. The declaration
     # in the header is the contract; repeating it adds nothing.
     target_compile_options(celix_options INTERFACE
-      /analyze /analyze:external- /wd28251)
+      /analyze /analyze:external- /wd28251 /analyze:stacksize32768)
+    # stacksize: C6262 reports a function whose frame is over 16 KB unless
+    # told otherwise. Drawing the windows holds two copies of the theme
+    # (about 22 KB) on the main thread's stack, once and not recursively;
+    # 32 KB still catches a large struct put on the stack by mistake.
+    # 6387 in the pseudo-terminal host: the analyzer does not know that a
+    # CreateProcessW that succeeded filled in the process and thread
+    # handles, and reports each later use of them as possibly zero.
+    set_source_files_properties(tests/pty_host.c PROPERTIES COMPILE_OPTIONS /wd6387)
   elseif(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     target_compile_options(celix_options INTERFACE -fanalyzer)
+    # tty_reopen_input makes the console descriptor 0 for the rest of the
+    # process on purpose; the analyzer reports `_dup2(fd, 0)` as a
+    # descriptor that is never closed.
+    set_source_files_properties(src/platform/tty_win32.c PROPERTIES
+      COMPILE_OPTIONS -Wno-analyzer-fd-leak)
   else()
     message(WARNING "CELIX_ANALYZE: use CELIX_CLANG_TIDY with Clang")
   endif()
@@ -188,6 +201,29 @@ if(MSVC)
   target_compile_options(yyjson PRIVATE /W0)
 else()
   target_compile_options(yyjson PRIVATE -w)
+endif()
+
+# Lua: the interpreter plugins run in (src/plugin). The library without its
+# two programs. It is given its memory by us (mem/heap), so its own use of
+# the C heap is never reached.
+file(GLOB lua_sources CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/third_party/lua/src/*.c)
+add_library(lua STATIC ${lua_sources})
+target_include_directories(lua SYSTEM PUBLIC third_party/lua/src)
+set_target_properties(lua PROPERTIES
+  INTERPROCEDURAL_OPTIMIZATION OFF INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF)
+if(MSVC)
+  target_compile_options(lua PRIVATE /W0)
+  target_compile_definitions(lua PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(lua PRIVATE -w)
+endif()
+if(NOT WIN32)
+  # What its own Makefile defines for Linux and macOS, less readline: POSIX
+  # for io.popen and temporary files, dlopen for modules written in C.
+  # Strict C11 hides POSIX otherwise.
+  target_compile_definitions(lua PRIVATE LUA_USE_POSIX LUA_USE_DLOPEN
+    _POSIX_C_SOURCE=200809L _DEFAULT_SOURCE _DARWIN_C_SOURCE)
+  target_link_libraries(lua PRIVATE m ${CMAKE_DL_LIBS})
 endif()
 
 # tree-sitter's runtime is one translation unit that includes the rest.
@@ -315,6 +351,7 @@ endif()
 set(CELIX_CORE_SOURCES
   src/base/base.c
   src/mem/arena.c
+  src/mem/heap.c
   src/mem/pool.c
   src/prof/prof.c
   src/core/array.c
@@ -328,6 +365,7 @@ set(CELIX_CORE_SOURCES
   src/core/column_index.c
   src/core/comment.c
   src/core/date.c
+  src/core/decoration.c
   src/core/editorconfig.c
   src/core/encoding.c
   src/core/diff.c
@@ -425,6 +463,7 @@ set(CELIX_CORE_SOURCES
   src/editor/preview.c
   src/editor/registers.c
   src/editor/search.c
+  src/editor/segments.c
   src/editor/shell.c
   src/editor/snippet_session.c
   src/editor/theme.c
@@ -435,7 +474,9 @@ set(CELIX_CORE_SOURCES
   src/editor/vcs.c
   src/editor/which_key.c
   src/editor/workspace.c
-  src/editor/workspace_diagnostics.c)
+  src/editor/workspace_diagnostics.c
+  src/plugin/interp.c
+  src/plugin/plugins.c)
 set(CELIX_PLATFORM_SOURCES
   src/platform/file_util.c
   src/platform/os_util.c
@@ -470,7 +511,7 @@ list(APPEND CELIX_CORE_SOURCES ${CELIX_PLATFORM_SOURCES})
 add_library(celix_core STATIC ${CELIX_CORE_SOURCES})
 target_include_directories(celix_core PUBLIC src)
 find_package(Threads REQUIRED)
-target_link_libraries(celix_core PUBLIC celix_options Threads::Threads PRIVATE utf8proc tomlc17 pcre2-8-static tree_sitter yyjson uv_a
+target_link_libraries(celix_core PUBLIC celix_options Threads::Threads PRIVATE utf8proc tomlc17 pcre2-8-static tree_sitter yyjson lua uv_a
   ${CMAKE_DL_LIBS})
 # Repeated as SYSTEM so that libuv's headers are held to its standards, not ours.
 target_include_directories(celix_core SYSTEM PRIVATE third_party/libuv/include)
@@ -513,6 +554,7 @@ add_executable(celix_tests
   tests/test_util_os.c
   tests/base/test_base.c
   tests/mem/test_arena.c
+  tests/mem/test_heap.c
   tests/mem/test_pool.c
   tests/mem/test_sync_pool.c
   tests/fuzz/test_fuzz_corpus.c
@@ -527,6 +569,7 @@ add_executable(celix_tests
   tests/core/test_column_index.c
   tests/core/test_comment.c
   tests/core/test_date.c
+  tests/core/test_decoration.c
   tests/core/test_editorconfig.c
   tests/core/test_encoding.c
   tests/core/test_diff.c
@@ -619,6 +662,7 @@ add_executable(celix_tests
   tests/editor/test_registers.c
   tests/editor/test_recovery.c
   tests/editor/test_search.c
+  tests/editor/test_segments.c
   tests/editor/test_disk_watch.c
   tests/editor/test_shell.c
   tests/editor/test_mouse.c
@@ -646,6 +690,8 @@ add_executable(celix_tests
   tests/editor/test_inlay_hints.c
   tests/editor/test_code_lens.c
   tests/editor/test_semantic_tokens.c
+  tests/plugin/test_interp.c
+  tests/plugin/test_plugins.c
   tests/app/test_pty.c)
 target_include_directories(celix_tests PRIVATE tests tests/editor .)
 
@@ -666,7 +712,7 @@ foreach(name IN LISTS CELIX_FUZZ_TARGETS)
   endif()
 endforeach()
 target_compile_definitions(celix_tests PRIVATE FUZZ_CORPUS_DIR="${CMAKE_SOURCE_DIR}/fuzz/corpus")
-target_link_libraries(celix_tests PRIVATE celix_core tree_sitter tomlc17 yyjson)
+target_link_libraries(celix_tests PRIVATE celix_core tree_sitter tomlc17 yyjson lua)
 add_dependencies(celix_tests celix_runtime)
 # A program for the process tests to run.
 add_executable(test_child tests/child.c)
@@ -718,6 +764,14 @@ add_test(NAME third-party-inventory
 add_test(NAME smoke-version COMMAND celix --version)
 add_test(NAME smoke-health
   COMMAND celix --health --config ${CMAKE_SOURCE_DIR}/tests/data/empty.toml)
+# A configuration with a plugins directory beside it: --health reads the
+# entry files and loads every plugin. Its log and the place installed
+# plugins would be are kept inside the build directory.
+add_test(NAME smoke-health-plugins
+  COMMAND celix --health --config ${CMAKE_SOURCE_DIR}/tests/data/with_plugins/config.toml)
+set_tests_properties(smoke-health-plugins PROPERTIES
+  PASS_REGULAR_EXPRESSION "hello +loaded"
+  ENVIRONMENT "LOCALAPPDATA=${CMAKE_BINARY_DIR}/health-plugins;XDG_DATA_HOME=${CMAKE_BINARY_DIR}/health-plugins;XDG_STATE_HOME=${CMAKE_BINARY_DIR}/health-plugins")
 # The test runner provides no terminal. With --exit-when-ready celix goes as
 # far as building its first frame and stops; without it, it must refuse to
 # start and say why.
@@ -818,3 +872,103 @@ if(CELIX_CLANG_TIDY)
   set_target_properties(celix_core celix celix_tests test_child test_crash_child test_lsp_server test_pty_host bench_floor
     startup_bench micro_bench key_probe PROPERTIES C_CLANG_TIDY "${CELIX_CLANG_TIDY_COMMAND}")
 endif()
+
+# ---------------------------------------------------------------------------
+# Installing, and the release archives
+#
+#   cmake --install build/release --prefix <prefix> [--strip]
+#   cmake --build --preset release --target package
+#
+# celix finds what it comes with in the `runtime` directory beside its
+# executable (editor_runtime_dirs), so the executable and that directory
+# are installed side by side, and what is installed can be moved anywhere.
+#
+#   Windows                    elsewhere
+#   <prefix>/celix.exe         <prefix>/lib/celix/celix
+#   <prefix>/runtime/          <prefix>/lib/celix/runtime/
+#                              <prefix>/bin/celix -> ../lib/celix/celix
+#   <prefix>/LICENSE           <prefix>/share/doc/celix/LICENSE
+#   <prefix>/docs/             <prefix>/share/doc/celix/
+#   <prefix>/licenses/         <prefix>/share/doc/celix/licenses/
+#
+# The link in bin/ is what goes on PATH: the system's own answer to "which
+# file is this program" (os_exe_path) is the file the link leads to.
+#
+# Only what is listed here is installed: the vendored libraries' own install
+# rules are left out with their directories (EXCLUDE_FROM_ALL above).
+# ---------------------------------------------------------------------------
+if(WIN32)
+  set(CELIX_INSTALL_APP .)
+  set(CELIX_INSTALL_LICENSE .)
+  set(CELIX_INSTALL_DOC docs)
+  set(CELIX_INSTALL_LICENSES licenses)
+else()
+  set(CELIX_INSTALL_APP lib/celix)
+  set(CELIX_INSTALL_LICENSE share/doc/celix)
+  set(CELIX_INSTALL_DOC share/doc/celix)
+  set(CELIX_INSTALL_LICENSES share/doc/celix/licenses)
+endif()
+
+install(TARGETS celix RUNTIME DESTINATION ${CELIX_INSTALL_APP})
+if(NOT WIN32)
+  install(CODE "
+    file(MAKE_DIRECTORY \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin\")
+    file(CREATE_LINK ../lib/celix/celix \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/celix\" SYMBOLIC)
+    list(APPEND CMAKE_INSTALL_MANIFEST_FILES \"\${CMAKE_INSTALL_PREFIX}/bin/celix\")
+    message(STATUS \"Installing: \$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/celix -> ../lib/celix/celix\")")
+endif()
+
+# The runtime directory, from the same sources the build's copy is made of
+# and not from that copy, which may hold what a test or a person put there.
+install(TARGETS grammar_c LIBRARY DESTINATION ${CELIX_INSTALL_APP}/runtime/grammars)
+install(FILES runtime/languages.toml DESTINATION ${CELIX_INSTALL_APP}/runtime)
+install(FILES ${theme_files} DESTINATION ${CELIX_INSTALL_APP}/runtime/themes)
+foreach(copied IN LISTS query_copies)
+  file(RELATIVE_PATH query ${CELIX_RUNTIME_DIR}/queries ${copied})
+  get_filename_component(query_language ${query} DIRECTORY)
+  install(FILES ${query_source_${query}}
+    DESTINATION ${CELIX_INSTALL_APP}/runtime/queries/${query_language})
+endforeach()
+
+# The licence, the pages for people using celix, and the licence of
+# everything vendored, each under the path third_party/README.md gives it.
+install(FILES LICENSE DESTINATION ${CELIX_INSTALL_LICENSE})
+file(GLOB doc_files CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/docs/*.md)
+install(FILES ${doc_files} DESTINATION ${CELIX_INSTALL_DOC})
+install(FILES third_party/README.md DESTINATION ${CELIX_INSTALL_LICENSES})
+file(GLOB_RECURSE third_party_licences RELATIVE ${CMAKE_SOURCE_DIR}/third_party CONFIGURE_DEPENDS
+  ${CMAKE_SOURCE_DIR}/third_party/LICENSE* ${CMAKE_SOURCE_DIR}/third_party/LICENCE*
+  ${CMAKE_SOURCE_DIR}/third_party/COPYING ${CMAKE_SOURCE_DIR}/third_party/AUTHORS*)
+foreach(licence IN LISTS third_party_licences)
+  get_filename_component(licence_dir ${licence} DIRECTORY)
+  install(FILES third_party/${licence} DESTINATION ${CELIX_INSTALL_LICENSES}/${licence_dir})
+endforeach()
+
+# One archive of what is installed: celix-<version>-<system>-<processor>,
+# a zip on Windows and a tar.gz elsewhere, with its SHA-256 beside it, in
+# <build>/package.
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" celix_processor)
+if(celix_processor STREQUAL "amd64")
+  set(celix_processor x86_64)
+elseif(celix_processor STREQUAL "aarch64")
+  set(celix_processor arm64)
+endif()
+if(WIN32)
+  set(celix_system windows)
+  set(CPACK_GENERATOR ZIP)
+elseif(APPLE)
+  set(celix_system macos)
+  set(CPACK_GENERATOR TGZ)
+else()
+  string(TOLOWER "${CMAKE_SYSTEM_NAME}" celix_system)
+  set(CPACK_GENERATOR TGZ)
+  # Not on macOS, where stripping undoes the signature the linker gives an
+  # arm64 program, without which it is not run.
+  set(CPACK_STRIP_FILES ON)
+endif()
+set(CPACK_PACKAGE_NAME celix)
+set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
+set(CPACK_PACKAGE_FILE_NAME celix-${PROJECT_VERSION}-${celix_system}-${celix_processor})
+set(CPACK_PACKAGE_DIRECTORY ${CMAKE_BINARY_DIR}/package)
+set(CPACK_PACKAGE_CHECKSUM SHA256)
+include(CPack)

@@ -26,10 +26,11 @@ Status palette_open(const CommandContext *cc) {
 
     TRY(picker_begin(&ed->picker, "Commands", run_chosen));
     ed->picker.no_place = true;
-    for (i = 0; i < command_count(); i++) {
-        const Command *c = command_at(i);
-        Str name = str_from_cstr(c->name);
-        bool left_out = str_eq(name, S("no_op")) || str_eq(name, S("not_implemented"));
+    for (i = 0; i < command_id_count(ed); i++) {
+        CommandInfo c = command_info(ed, i);
+        Str name = str_from_cstr(c.name);
+        bool left_out = !c.available || str_eq(name, S("no_op")) ||
+                        str_eq(name, S("not_implemented"));
         StrBuf line, keys;
 
         for (k = 0; k < singles; k++) left_out = left_out || single[k]->command == (i32)i;
@@ -48,10 +49,10 @@ Status palette_open(const CommandContext *cc) {
         if (left_out) continue;
         strbuf_init(&line, ed->scratch);
         if (keys.len > 0) {
-            TRY(strbuf_appendf(&line, "%-*s  %.*s", PALETTE_DOC_COLUMNS, c->doc, (int)keys.len,
+            TRY(strbuf_appendf(&line, "%-*s  %.*s", PALETTE_DOC_COLUMNS, c.doc, (int)keys.len,
                                (const char *)keys.ptr));
         } else {
-            TRY(strbuf_append(&line, str_from_cstr(c->doc)));
+            TRY(strbuf_append(&line, str_from_cstr(c.doc)));
         }
         TRY(picker_add(&ed->picker, strbuf_str(&line), i));
     }

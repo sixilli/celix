@@ -291,8 +291,8 @@ static void test_language_servers_conversation(void) {
 
     // To the next, and its words with who said them.
     press(&f, "] d");
-    CHECK(sel_is(&f, "9-12") && draw(&f, &g, &cursor) &&
-          row_has(&g, 9, "stand-in: opened as stand"));
+    CHECK(sel_is(&f, "9-12"));
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 9, "stand-in: opened as stand"));
     press(&f, "] d");
     CHECK(sel_is(&f, "0-1"));
     press(&f, "[ d");
@@ -1139,7 +1139,8 @@ static void test_language_servers_inlay_hints(void) {
     CHECK(await(&f, &w, is_ready) && await(&f, &w, has_two_diagnostics));
     CHECK(!hints_asked(&f) && !f.ed.language_servers.hints_timer);
     command(&f, "set inlay-hints true");
-    CHECK(await(&f, &w, has_first_hints) && draw(&f, &g, &cursor));
+    CHECK(await(&f, &w, has_first_hints));
+    CHECK(draw(&f, &g, &cursor));
     CHECK(row_has(&g, 0, "int name: a;") && row_has(&g, 1, "int b: int;"));
     CHECK(row_has(&g, 2, "int c; = 3") && row_has(&g, 3, "#1 4") && row_has(&g, 5, "xxxxxxxxxx"));
     cursor_at(&f, 21);
@@ -1147,7 +1148,8 @@ static void test_language_servers_inlay_hints(void) {
     type(&f, "3");
     press(&f, "esc");
     CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "int name: a;") && !row_has(&g, 3, "#1"));
-    CHECK(await(&f, &w, has_second_hints) && draw(&f, &g, &cursor) && row_has(&g, 3, "#2 34"));
+    CHECK(await(&f, &w, has_second_hints));
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 3, "#2 34"));
     command(&f, "set ambiguous-width wide");
     CHECK(draw(&f, &g, &cursor) && f.ed.doc->inlay_hints.count == 0);
     CHECK(await(&f, &w, has_third_hints) && f.ed.doc->inlay_hints.ambiguous_wide);
@@ -1260,7 +1262,8 @@ static void test_language_servers_semantic_tokens(void) {
     press(&f, "i");
     type(&f, "x");
     press(&f, "esc");
-    CHECK(tokens_of(&f)->count == 1 && draw(&f, &g, &cursor));
+    CHECK(tokens_of(&f)->count == 1);
+    CHECK(draw(&f, &g, &cursor));
     CHECK(!drawn_as(&f, &g, 6, "s", "function.builtin"));
     CHECK(await(&f, &w, has_changed_tokens) && tokens_of(&f)->items[1].from == 29);
     CHECK(tokens_of(&f)->items[1].to == 34);
@@ -1890,6 +1893,9 @@ static void test_language_servers_code_actions(void) {
 static const CodeLenses *lenses_of(const Fixture *f) {
     return &f->ed.doc->code_lenses;
 }
+static bool has_lenses(Fixture *f) {
+    return lenses_of(f)->count > 0;
+}
 static bool lenses_resolved(Fixture *f) {
     const CodeLenses *l = lenses_of(f);
     return l->count == 2 && l->items[1].title.len > 0;
@@ -1932,6 +1938,16 @@ static void test_language_servers_code_lens(void) {
     command(&f, "set code-lens false");
     CHECK(draw(&f, &g, &cursor) && lenses_of(&f)->count == 0 && !row_has(&g, 3, "references"));
     close_probe(&f);
+
+    // A lens given without a command by a server that does not offer to
+    // resolve lenses can never have one: it is not kept.
+    w = (Waiting){0};
+    snprintf(server, sizeof server, "language-server = ['%s', 'lensplain']", TEST_LSP_SERVER_PATH);
+    if (!open_probe(&f, &w, server)) return;
+    f.ed.use_language_servers = true;
+    CHECK(await(&f, &w, has_lenses) && !client_of(&f)->can_resolve_code_lens);
+    CHECK(lenses_of(&f)->count == 1 && str_eq(lenses_of(&f)->items[0].title, S("Run")));
+    close_probe(&f);
 }
 
 // What the probe file holds, and what the stand-in's formatting makes of its
@@ -1943,7 +1959,8 @@ static void test_language_servers_code_lens(void) {
 
 // A line more at the end of the document, which the formatting leaves be.
 static void change_document(Fixture *f, const char *line) {
-    press(f, "g e o");
+    press(f, "g e i down end");
+    type(f, "\n");
     type(f, line);
     press(f, "esc");
 }
@@ -2256,7 +2273,8 @@ static void test_language_servers_crash(void) {
     // with the file open in it again.
     command(&f, "w");
     CHECK(await(&f, &w, is_failed) && message_text(&f, "exit code 4); starting it again"));
-    CHECK(s->restarts == 1 && s->restart_timer && draw(&f, &g, &cursor));
+    CHECK(s->restarts == 1 && s->restart_timer);
+    CHECK(draw(&f, &g, &cursor));
     CHECK(row_has(&g, 8, "restarting"));
     CHECK(await(&f, &w, is_ready) && await(&f, &w, has_two_diagnostics));
     CHECK(s->generation == 2 && s->restart_timer == NULL);

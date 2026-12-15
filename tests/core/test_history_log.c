@@ -55,10 +55,15 @@ void test_history_log(void) {
     seen = (HistoryLogRecord){.kind = HISTORY_LOG_SEEN, .index = 4, .size = 7,
                               .mtime_ns = 1700000000123456789, .hash = 0xFEDCBA9876543210ULL};
 
+    // A log of this version or of the one before is read; a later one, or
+    // something else, is not.
     history_log_header(header);
-    CHECK(history_log_has_header((Str){header, HISTORY_LOG_HEADER_LEN}));
-    CHECK(!history_log_has_header(S("CXUNDO\x02\x00")));
-    CHECK(!history_log_has_header(S("CXUN")));
+    CHECK(history_log_version((Str){header, HISTORY_LOG_HEADER_LEN}) == 2);
+    CHECK(history_log_version(S("CXUNDO\x01\x00")) == 1);
+    CHECK(history_log_version(S("CXUNDO\x03\x00")) == 0);
+    CHECK(history_log_version(S("CXUNDO\x00\x00")) == 0);
+    CHECK(history_log_version(S("CXUNDO\x02\x01")) == 0);
+    CHECK(history_log_version(S("CXUN")) == 0);
 
     // Each kind comes back as it went in, and its length is what its first
     // four bytes say.
@@ -86,6 +91,16 @@ void test_history_log(void) {
                              &got, &len) == CX_OK);
     CHECK(got.kind == HISTORY_LOG_SEEN && got.index == 4 && got.size == 7 &&
           got.mtime_ns == seen.mtime_ns && got.hash == seen.hash);
+
+    // Where the history stood.
+    {
+        HistoryLogRecord current = {.kind = HISTORY_LOG_CURRENT, .index = 3};
+        isize at = out.len;
+        CHECK(history_log_encode(&out, &current) == CX_OK);
+        CHECK(history_log_decode(&a, (Str){out.ptr + at, out.len - at}, &got, &len) == CX_OK);
+        CHECK(len == out.len - at && got.kind == HISTORY_LOG_CURRENT && got.index == 3);
+        strbuf_truncate(&out, at);
+    }
 
     // A revision with no selection recorded keeps none.
     {

@@ -51,9 +51,10 @@ Status number_parse_u64(Str s, u32 base, u64 *out) {
 
 Status number_parse_i64(Str s, i64 *out) {
     bool negative = s.len > 0 && s.ptr[0] == '-';
+    isize sign = negative ? 1 : 0;
     u64 magnitude;
     *out = 0;
-    TRY(number_parse_u64((Str){s.ptr + negative, s.len - negative}, 10, &magnitude));
+    TRY(number_parse_u64((Str){s.ptr + sign, s.len - sign}, 10, &magnitude));
     if (magnitude > (u64)INT64_MAX + (negative ? 1U : 0U)) return CX_ERR_OVERFLOW;
     *out = negative && magnitude > 0 ? -(i64)(magnitude - 1) - 1 : (i64)magnitude;
     return CX_OK;
@@ -83,9 +84,10 @@ isize number_format_u64(u64 value, u32 base, bool upper, u8 buf[NUMBER_FORMAT_MA
 
 isize number_format_i64(i64 value, u8 buf[NUMBER_FORMAT_MAX]) {
     bool negative = value < 0;
+    isize sign = negative ? 1 : 0;
     u64 magnitude = negative ? (u64)(-(value + 1)) + 1 : (u64)value;
     if (negative) buf[0] = '-';
-    return (isize)negative + number_format_u64(magnitude, 10, false, buf + negative);
+    return sign + number_format_u64(magnitude, 10, false, buf + sign);
 }
 
 bool number_find(Str line, isize at, isize *out_from, isize *out_to) {

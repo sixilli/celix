@@ -168,14 +168,17 @@ Str grid_line(const Grid *g, GridLine which) {
 
 Status grid_put_rule(Grid *g, i32 x, i32 y, i32 width, GridRule kind, Str label, Str tail,
                      Style style) {
+    static const GridLine LEFT[] = {GRID_LINE_LEFT_TOP, GRID_LINE_LEFT_MIDDLE,
+                                    GRID_LINE_LEFT_BOTTOM};
+    static const GridLine RIGHT[] = {GRID_LINE_RIGHT_TOP, GRID_LINE_RIGHT_MIDDLE,
+                                     GRID_LINE_RIGHT_BOTTOM};
     i32 i, used = 0;
     if (width < 2) return CX_OK;
-    TRY(grid_put_cluster(g, x, y, grid_line(g, (GridLine)(GRID_LINE_LEFT_TOP + kind)), 1, style));
+    TRY(grid_put_cluster(g, x, y, grid_line(g, LEFT[kind]), 1, style));
     for (i = 1; i < width - 1; i++) {
         TRY(grid_put_cluster(g, x + i, y, grid_line(g, GRID_LINE_HORIZONTAL), 1, style));
     }
-    TRY(grid_put_cluster(g, x + width - 1, y, grid_line(g, (GridLine)(GRID_LINE_RIGHT_TOP + kind)),
-                         1, style));
+    TRY(grid_put_cluster(g, x + width - 1, y, grid_line(g, RIGHT[kind]), 1, style));
     if (label.len > 0 && width > 6) {
         TRY(grid_put_text_within(g, x + 2, y, width - 4, label, style, &used));
     }

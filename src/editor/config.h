@@ -17,8 +17,17 @@
 // A binding that makes unreachable one the user made before (a key runs a
 // command or leads on, never both) is reported, and stands; replacing what
 // the defaults bind that way is not. A table of keys may name its group for
-// the which-key hints: space = { "+name" = "Leader", w = "..." }. A macro is pressed after the rest of the binding is done, so in
-// a list it can only be last, and a macro cannot be run from inside a macro.
+// the which-key hints: space = { "+name" = "Leader", w = "..." }. A binding
+// may be given a description, shown there in place of its command's, by
+// writing it as a table of what it runs and the description:
+// x = { "+run" = "yank", "+desc" = "Copy" }. A macro is pressed after the
+// rest of the binding is done, so in a list it can only be last, and a macro
+// cannot be run from inside a macro.
+//
+// A binding that names a command there is none of is a problem, and the keys
+// stay as they were. It is kept, though, as the file is read before a
+// command can be registered (editor/command.h): if every command it names is
+// there later, the binding is made then and its problems are withdrawn.
 //
 //   [keys.insert]
 //   j = { k = "normal_mode" }
@@ -91,9 +100,13 @@ MUST_CHECK Status config_toggle(Editor *ed, Str name, Err *err);
 // command name, ":" and a typed command, or "@" and keys, written one after
 // another and separated by a ";" word. A "@" step takes the rest of the line,
 // so it can only be last. `:bind <mode> <keys> +name -> <name>` names the
-// group the keys lead to, as the "+name" entry of a key table does. Keys
-// written as pasted text (paste:) are refused, in a "@" macro they are
-// accepted. Lasts until the configuration is reloaded.
+// group the keys lead to, as the "+name" entry of a key table does, and
+// `:bind <mode> <keys> +desc -> <description>` describes the binding the keys
+// have, as a "+desc" entry does (an empty one cannot be given: bind the keys
+// again to be rid of it). A command must be there to be bound: `:bind` does
+// not wait for one as the file does. Keys written as pasted text (paste:)
+// are refused, in a "@" macro they are accepted. Lasts until the
+// configuration is reloaded.
 // CX_ERR_NOT_FOUND for an unknown mode or command, CX_ERR_INVALID_ARG for
 // anything else malformed, with the reason in `err`. If the binding takes the
 // place of one the user made before, `*out_notice` (in scratch memory) says
@@ -104,6 +117,12 @@ MUST_CHECK Status config_bind(Editor *ed, Str line, Str *out_notice, Err *err);
 // that lead to more removes them all. CX_ERR_NOT_FOUND if the keys are not
 // bound, or as config_bind for a bad line.
 MUST_CHECK Status config_unbind(Editor *ed, Str line, Err *err);
+
+// Makes the bindings of the file that were kept back because they named a
+// command that was not there, where every command named now is, and
+// withdraws the problems recorded for them: command_register calls it. Uses
+// the scratch arena and leaves it as it found it.
+MUST_CHECK Status config_command_arrived(Editor *ed);
 
 // The name of the keymap at `index` among those `[keys.<mode>]` takes, or
 // NULL past the last.

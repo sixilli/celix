@@ -13,7 +13,7 @@ if(NOT SRC_DIR)
 endif()
 
 # Lowest layer first. A package may include from itself and anything earlier.
-set(LAYERS base port mem prof core platform syntax lsp term editor app fuzz)
+set(LAYERS base port mem prof core platform syntax lsp term editor plugin app fuzz)
 
 set(BANNED_CALLS
     "malloc|calloc|realloc|free|strdup|strndup|_strdup|aligned_alloc|alloca|_alloca")
@@ -34,6 +34,9 @@ set(SYSTEM_HEADERS_syntax tree_sitter/api.h)
 # float.h: DBL_MAX, to refuse the numbers JSON has no value for.
 set(SYSTEM_HEADERS_lsp yyjson.h tomlc17.h float.h)
 set(SYSTEM_HEADERS_editor tomlc17.h) # pure when given text: only toml_parse is used
+# Lua: the interpreter and its libraries. Only plugin/ sees it; it is given
+# its memory (mem/heap) and runs on the main thread.
+set(SYSTEM_HEADERS_plugin lua.h lauxlib.h lualib.h)
 
 set(violations "")
 file(GLOB_RECURSE files RELATIVE "${SRC_DIR}" "${SRC_DIR}/*.c" "${SRC_DIR}/*.h")

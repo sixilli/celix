@@ -134,8 +134,10 @@ static bool pty_end(Pty *p, bool ok, const char *want) {
 // directory `name` of its own, on a terminal of 80 by 24 (`controlling`:
 // see pty_host.c's --no-ctty), and waits for that text to be drawn. False
 // if it is not; where the system has no pseudo-terminal the host has then
-// ended with PTY_NONE.
-static bool pty_start(Pty *p, Loop *loop, Arena *a, const char *name, bool controlling) {
+// ended with PTY_NONE. With `plugin` given, the session's configuration
+// directory has a plugins directory, holding that as its one entry file.
+static bool pty_start(Pty *p, Loop *loop, Arena *a, const char *name, bool controlling,
+                      const char *plugin) {
     Str args[7];
     isize n = 0;
     ProcessOptions o = {0};
@@ -152,6 +154,13 @@ static bool pty_start(Pty *p, Loop *loop, Arena *a, const char *name, bool contr
     CHECK(dir_create_all(a, p->dir) == CX_OK);
     CHECK(path_join(a, p->dir, S("notes.txt"), &notes) == CX_OK);
     CHECK(test_write_file(a, notes, S("saved text\n")));
+    if (plugin) {
+        Str plugins, file;
+        CHECK(path_join(a, p->dir, S("celix/plugins"), &plugins) == CX_OK);
+        CHECK(dir_create_all(a, plugins) == CX_OK);
+        CHECK(path_join(a, plugins, S("pty.lua"), &file) == CX_OK);
+        CHECK(test_write_file(a, file, str_from_cstr(plugin)));
+    }
     args[n++] = S(TEST_PTY_HOST_PATH);
     if (!controlling) args[n++] = S("--no-ctty");
     args[n++] = p->dir;
@@ -199,7 +208,7 @@ void test_pty(void) {
     // to the alternate screen and on the modes the editor uses; quitting
     // switches them off again and leaves the terminal's settings as they
     // were found.
-    ok = pty_start(&p, loop, &a, "quit", true);
+    ok = pty_start(&p, loop, &a, "quit", true, NULL);
     if (!ok && p.ended && p.exit_code == PTY_NONE) {
         printf("pty tests skipped: %.*s", (int)p.report.len, p.report.ptr);
         goto done;
@@ -227,7 +236,7 @@ void test_pty(void) {
 
     // A bracketed paste is text, not keys, and one edit: one undo takes all
     // of it away.
-    ok = pty_start(&p, loop, &a, "paste", true);
+    ok = pty_start(&p, loop, &a, "paste", true, NULL);
     ok = ok && pty_send(&p, NULL, S(CSI "200~dd\nxx" CSI "201~:w\r")) &&
          pty_wait(&p, S("Wrote 16 bytes"));
     if (ok) {
@@ -243,7 +252,7 @@ void test_pty(void) {
     // SIGTERM: the unsaved text goes to a recovery file, the file is left
     // alone, the terminal is put back, and the status is a shell's for a
     // program SIGTERM ended.
-    ok = pty_start(&p, loop, &a, "term", true);
+    ok = pty_start(&p, loop, &a, "term", true, NULL);
     ok = ok && pty_send(&p, NULL, S("iunsaved ")) && pty_wait(&p, S("unsaved")) &&
          pty_send(&p, "term", (Str){0});
     CHECK(pty_end(&p, ok, "exit 143\nmodes kept\n"));
@@ -255,9 +264,9 @@ void test_pty(void) {
     // so no SIGHUP comes: its input ends, and that alone ends the session
     // as a hangup would. On Windows the console is closed.
 #ifdef _WIN32
-    ok = pty_start(&p, loop, &a, "hangup", true);
+    ok = pty_start(&p, loop, &a, "hangup", true, NULL);
 #else
-    ok = pty_start(&p, loop, &a, "hangup", false);
+    ok = pty_start(&p, loop, &a, "hangup", false, NULL);
 #endif
     ok = ok && pty_send(&p, NULL, S("iunsaved ")) && pty_wait(&p, S("unsaved")) &&
          pty_send(&p, "hangup", (Str){0});
@@ -276,6 +285,20 @@ void test_pty(void) {
         CHECK(str_find(log, S("ended by the end of terminal input")) >= 0);
 #endif
     }
+
+    // A plugins directory beside the configuration: its entry file is read
+    // once the session is up, and the plugin's key, which loads it, is
+    // bound for keys typed before then.
+    ok = pty_start(&p, loop, &a, "plugins", true,
+                   "return { name = 'pty',\n"
+                   "    keys = { { 'normal', 'space z z', 'pty_greet' } },\n"
+                   "    setup = function()\n"
+                   "        local cx = require('celix')\n"
+                   "        cx.command('pty_greet', function() cx.notify('greeted by a plugin') end)\n"
+                   "    end }\n");
+    ok = ok && pty_send(&p, NULL, S(" zz")) && pty_wait(&p, S("greeted by a plugin")) &&
+         pty_send(&p, NULL, S(":q\r"));
+    CHECK(pty_end(&p, ok, "exit 0\n"));
 
     CHECK(test_remove_all(&a, S("celix_pty_test")));
 done:

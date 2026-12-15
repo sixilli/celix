@@ -114,6 +114,12 @@ static void test_mouse_wheel(void) {
     CHECK(f.ed.view->top_line == 6);
     mouse(&f, MOUSE_WHEEL_UP, MOUSE_PRESS, TEXT_X, 2);
     CHECK(f.ed.view->top_line == 3);
+    // The register and the count typed for the command to come are not the
+    // wheel's: they are still there after it.
+    press(&f, "\" a 2");
+    mouse(&f, MOUSE_WHEEL_DOWN, MOUSE_PRESS, TEXT_X, 2);
+    mouse(&f, MOUSE_WHEEL_UP, MOUSE_PRESS, TEXT_X, 2);
+    CHECK(f.ed.view->top_line == 3 && f.ed.register_name == 'a' && f.ed.count == 2);
     fixture_end(&f);
 }
 

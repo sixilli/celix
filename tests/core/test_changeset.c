@@ -1,5 +1,6 @@
 #include "core/changeset.h"
 
+#include "core/num.h"
 #include "test.h"
 
 // --- Helpers ---------------------------------------------------------------
@@ -435,6 +436,139 @@ static void test_changeset_compose_large(Arena *a, Arena *text, RopePool *pool) 
     rope_release(&out);
 }
 
+// changeset_from_edits as it once was, a step at a time through the public
+// builders: the reference the one that sizes everything first is held to.
+static Status from_edits_by_steps(Arena *a, isize doc_len, const TextEdit *edits, isize count,
+                                  ChangeSet *out) {
+    isize pos = 0, i;
+    *out = (ChangeSet){0};
+    for (i = 0; i < count; i++) {
+        TRY(changeset_retain(a, out, edits[i].from - pos));
+        TRY(changeset_insert(a, out, edits[i].text));
+        TRY(changeset_delete(a, out, edits[i].to - edits[i].from));
+        pos = edits[i].to;
+    }
+    return changeset_retain(a, out, doc_len - pos);
+}
+
+// changeset_compose as it once was, a step at a time through the public
+// builders and copying all text: the reference the one that takes its room
+// first and shares text is held to.
+static Status compose_by_steps(Arena *a, const ChangeSet *first, const ChangeSet *second,
+                               ChangeSet *out) {
+    isize ia = 0, ib = 0, ua = 0, ub = 0;
+    *out = (ChangeSet){0};
+    for (;;) {
+        const ChangeOp *opa = ia < first->len ? &first->items[ia] : NULL;
+        const ChangeOp *opb = ib < second->len ? &second->items[ib] : NULL;
+        isize n;
+        if (opa && opa->kind == CHANGE_DELETE) {
+            TRY(changeset_delete(a, out, opa->len));
+            ia++;
+            continue;
+        }
+        if (opb && opb->kind == CHANGE_INSERT) {
+            TRY(changeset_insert(a, out, (Str){opb->text, opb->len}));
+            ib++;
+            continue;
+        }
+        if (!opa || !opb) return opa || opb ? CX_ERR_INVALID_ARG : CX_OK;
+        n = num_min(opa->len - ua, opb->len - ub);
+        if (opa->kind == CHANGE_RETAIN && opb->kind == CHANGE_RETAIN) {
+            TRY(changeset_retain(a, out, n));
+        } else if (opa->kind == CHANGE_RETAIN) {
+            TRY(changeset_delete(a, out, n));
+        } else if (opb->kind == CHANGE_RETAIN) {
+            TRY(changeset_insert(a, out, (Str){opa->text + ua, n}));
+        }
+        ua += n;
+        ub += n;
+        if (ua == opa->len) {
+            ia++;
+            ua = 0;
+        }
+        if (ub == opb->len) {
+            ib++;
+            ub = 0;
+        }
+    }
+}
+
+// True if the two have the same steps, inserts that stand side by side
+// counting as one whatever pieces their text is in: where a piece lies in
+// memory decides whether it joins the one before it, and nothing else.
+static bool same_steps(const ChangeSet *x, const ChangeSet *y) {
+    isize i = 0, k = 0, ui = 0, uk = 0;
+    if (x->len_before != y->len_before || x->len_after != y->len_after) return false;
+    while (i < x->len && k < y->len) {
+        ChangeOp a = x->items[i], b = y->items[k];
+        isize n = num_min(a.len - ui, b.len - uk);
+        if (a.kind != b.kind) return false;
+        if (a.kind != CHANGE_INSERT && a.len != b.len) return false;
+        if (a.kind == CHANGE_INSERT && memcmp(a.text + ui, b.text + uk, (usize)n) != 0) return false;
+        ui += n;
+        uk += n;
+        if (ui == a.len) {
+            i++;
+            ui = 0;
+        }
+        if (uk == b.len) {
+            k++;
+            uk = 0;
+        }
+    }
+    return i == x->len && k == y->len;
+}
+
+// Random edits, many of them touching the one before, empty, or at an end of
+// the text, built and composed both ways: the results have the same steps,
+// with `text` the arena of the steps and apart from it.
+static void test_changeset_against_steps(Arena *a, Arena *text) {
+    enum { ROUNDS = 3000, EDITS = 24 };
+    static const char LETTERS[] = "abcdefghijklmnopqrstuvwxyz";
+    u64 seed = 15;
+    int round, bad = 0;
+
+    for (round = 0; round < ROUNDS && !bad; round++) {
+        ArenaMark mark = arena_mark(a);
+        ChangeSet made[2] = {{0}}, by_steps[2] = {{0}}, both = {0}, both_by_steps = {0};
+        isize doc_len = (isize)(test_rand(&seed) % 120), which;
+        arena_reset(text);
+        for (which = 0; which < 2 && !bad; which++) {
+            TextEdit edits[EDITS];
+            isize count = (isize)(test_rand(&seed) % (EDITS + 1)), pos = 0, i;
+            for (i = 0; i < count; i++) {
+                isize gap = (isize)(test_rand(&seed) % 3 == 0 ? test_rand(&seed) % 12 : 0);
+                isize del = (isize)(test_rand(&seed) % 2 == 0 ? test_rand(&seed) % 6 : 0);
+                isize ins = (isize)(test_rand(&seed) % 2 == 0 ? test_rand(&seed) % 5 : 0);
+                edits[i].from = num_min(pos + gap, doc_len);
+                edits[i].to = num_min(edits[i].from + del, doc_len);
+                edits[i].text = (Str){(const u8 *)LETTERS + test_rand(&seed) % 20, ins};
+                pos = edits[i].to;
+            }
+            if (changeset_from_edits(a, doc_len, edits, count, &made[which]) != CX_OK) bad = 1;
+            if (!bad &&
+                from_edits_by_steps(a, doc_len, edits, count, &by_steps[which]) != CX_OK) {
+                bad = 2;
+            }
+            if (!bad && !same_steps(&made[which], &by_steps[which])) bad = 3;
+            if (!bad && !is_canonical(&made[which])) bad = 4;
+            doc_len = made[which].len_after;
+        }
+        if (!bad &&
+            changeset_compose(a, (round % 2) ? text : a, &made[0], &made[1], &both) != CX_OK) {
+            bad = 5;
+        }
+        if (!bad && compose_by_steps(a, &by_steps[0], &by_steps[1], &both_by_steps) != CX_OK) {
+            bad = 6;
+        }
+        if (!bad && !same_steps(&both, &both_by_steps)) bad = 7;
+        arena_rewind(mark);
+    }
+    if (bad) fprintf(stderr, "changeset against steps: %d failed in round %d\n", bad, round);
+    CHECK(!bad);
+}
+
 // Applies `cs` one rope edit per step, as changeset_apply once did: the
 // reference the one-pass apply is held to.
 static Status apply_by_steps(const ChangeSet *cs, Rope text, Rope *out) {
@@ -562,6 +696,7 @@ void test_changeset(void) {
     test_changeset_properties(&a, &pool);
     test_changeset_compose_typing(&a, &text, &pool);
     test_changeset_compose_large(&a, &text, &pool);
+    test_changeset_against_steps(&a, &text);
     test_changeset_apply_one_pass(&a, &pool);
     test_changeset_lines(&a, &pool);
 

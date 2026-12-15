@@ -338,7 +338,8 @@ static void test_view_search_matches(void) {
     press(&f, "/");
     type(&f, "ab");
     press(&f, "enter");
-    CHECK(sel_is(&f, "5-7") && draw(&f, &g, &cursor));
+    CHECK(sel_is(&f, "5-7"));
+    CHECK(draw(&f, &g, &cursor));
     CHECK(style_at(&g, TEXT_X, 0, style_over(t->text, t->search_match)));
     CHECK(style_at(&g, TEXT_X + 1, 0, style_over(t->text, t->search_match)));
     CHECK(style_at(&g, TEXT_X + 2, 0, t->text));
@@ -547,7 +548,7 @@ static void test_view_long_line(void) {
     if (!start_long_line(&f)) return;
     CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1<5678901234567890123456789"));
     CHECK(find_cursor(&f, &g, &cx, &cy) && cx == 29 && row_has(&g, 6, "1:1048580/1"));
-    press(&f, "a");
+    press(&f, "A");
     type(&f, "xyz");
     press(&f, "esc");
     CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1<901234567890123456789xyz"));
@@ -579,14 +580,18 @@ static void test_view_long_line_wrapped(void) {
 
     if (!start_long_line(&f)) return;
     command(&f, "set soft-wrap true");
-    // The first row holds 25 characters, each continuation 23.
-    CHECK(draw(&f, &g, &cursor) && row_is(&g, 5, "     \xE2\x86\xAA 23456789"));
-    CHECK(row_is(&g, 4, "     \xE2\x86\xAA 90123456789012345678901"));
+    // The first row holds 25 characters, each continuation 23, but that a
+    // row starts at every multiple of WRAP_ANCHOR_BYTES: the last of those
+    // is four characters before the line's end, and the row before it is
+    // cut short there.
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 5, "     \xE2\x86\xAA 6789"));
+    CHECK(row_is(&g, 4, "     \xE2\x86\xAA 0123456789012345"));
+    CHECK(row_is(&g, 3, "     \xE2\x86\xAA 78901234567890123456789"));
     CHECK(row_has(&g, 6, "1:1048580/1"));
-    press(&f, "a");
+    press(&f, "A");
     type(&f, "xyz");
     press(&f, "esc");
-    CHECK(draw(&f, &g, &cursor) && row_is(&g, 5, "     \xE2\x86\xAA 23456789xyz"));
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 5, "     \xE2\x86\xAA 6789xyz"));
     CHECK(row_has(&g, 6, "1:1048584/1"));
     fixture_end(&f);
 }
@@ -623,10 +628,11 @@ static void test_view_row_hint(void) {
     fixture_end(&f);
 }
 
-// Scrolling and moving up in one line of 1 MB, after its first frame, looks
-// at the rows moved and a few more, not at the rows before them: the rows
-// looked at are counted, and the first frame's walk of the line (some 45,000
-// rows) is what a return to walking it from its start would cost each time.
+// The first frame at the end of one line of 1 MB, and scrolling and moving
+// up in it after that, look at the rows shown or moved and those back to the
+// forced row start before them (some 1,400 rows apart here), not at the
+// rows before that: the rows looked at are counted, and the line has some
+// 45,000.
 static void test_view_long_line_up(void) {
     static Fixture f; // too big for the stack
     static const char *const UP[] = {"C-y", "C-u", "pageup", "k", "C-y"};
@@ -639,7 +645,7 @@ static void test_view_long_line_up(void) {
     command(&f, "set soft-wrap true");
     CHECK(draw(&f, &g, &cursor));
     first = f.ed.view->rows.walked;
-    CHECK(first > 20000);
+    CHECK(first < 2000);
     wrap_at = view_wrap_width(f.ed.view, f.ed.doc, editor_window_area(&f.ed, f.ed.window).width);
     for (k = 0; k < (isize)ARRAY_COUNT(UP); k++) {
         for (i = 0; i < 12; i++) {
@@ -757,7 +763,79 @@ static void test_view_inline_diagnostics(void) {
     fixture_end(&f);
 }
 
+// Decorations (core/decoration.h) on the grid: a style over a stretch, the
+// one of the highest priority and then of the highest namespace over the
+// others; text after a line's end; text over the cells of the text; a sign in
+// a gutter column that is there only while there is a sign. They go with the
+// text through an edit, its undo and its redo, and clearing a namespace takes
+// away its own and no others.
+static void test_view_decorations(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor;
+    Decorations *marks;
+    Decoration d;
+    Color keyword, string;
+    i32 mine, other;
+
+    if (!start_with(&f, "abc def\nxy\n")) return;
+    marks = &f.ed.doc->decorations;
+    mine = editor_decoration_namespace(&f.ed);
+    other = editor_decoration_namespace(&f.ed);
+    CHECK(mine != other);
+    d = (Decoration){.from = 4, .to = 7, .ns = mine, .kind = DECORATION_STYLE};
+    d.style = theme_scope_for(&f.ed.theme, S("keyword"));
+    keyword = f.ed.theme.scopes[d.style].style.fg;
+    CHECK(decoration_add(marks, &d, 11) == CX_OK);
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(grid_cell(&g, TEXT_X + 4, 0)->style.fg == keyword);
+    CHECK(grid_cell(&g, TEXT_X + 2, 0)->style.fg == f.ed.theme.text.fg);
+
+    d = (Decoration){.from = 5, .to = 6, .ns = other, .kind = DECORATION_STYLE};
+    d.style = theme_scope_for(&f.ed.theme, S("string"));
+    string = f.ed.theme.scopes[d.style].style.fg;
+    CHECK(decoration_add(marks, &d, 11) == CX_OK);
+    d.from = 6;
+    d.to = 7;
+    d.priority = -1;
+    CHECK(decoration_add(marks, &d, 11) == CX_OK);
+    CHECK(draw(&f, &g, &cursor) && keyword != string);
+    CHECK(grid_cell(&g, TEXT_X + 4, 0)->style.fg == keyword);
+    CHECK(grid_cell(&g, TEXT_X + 5, 0)->style.fg == string);
+    CHECK(grid_cell(&g, TEXT_X + 6, 0)->style.fg == keyword);
+
+    d = (Decoration){.ns = mine, .kind = DECORATION_EOL, .text = S("blame"), .style = d.style};
+    CHECK(decoration_add(marks, &d, 11) == CX_OK);
+    d = (Decoration){.from = 1, .to = 1, .ns = other, .kind = DECORATION_OVERLAY, .text = S("ZZ")};
+    CHECK(decoration_add(marks, &d, 11) == CX_OK);
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "aZZ def  blame"));
+    CHECK(grid_cell(&g, TEXT_X + 9, 0)->style.fg == string);
+
+    d = (Decoration){.from = 8, .to = 10, .ns = other, .kind = DECORATION_SIGN, .text = S("S")};
+    CHECK(decoration_add(marks, &d, 11) == CX_OK);
+    CHECK(draw(&f, &g, &cursor) && cell_is(&g, 1, 1, "S"));
+    CHECK(row_has(&g, 1, "2 xy") && cell_is(&g, TEXT_X + 1, 0, "a"));
+
+    press(&f, "i");
+    type(&f, "X");
+    press(&f, "esc");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "XaZZ def  blame") && cell_is(&g, 1, 1, "S"));
+    CHECK(grid_cell(&g, TEXT_X + 1 + 6, 0)->style.fg == string);
+    press(&f, "u");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, " aZZ def  blame"));
+    CHECK(grid_cell(&g, TEXT_X + 1 + 5, 0)->style.fg == string);
+    press(&f, "U");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "XaZZ def  blame"));
+    CHECK(grid_cell(&g, TEXT_X + 1 + 6, 0)->style.fg == string);
+
+    decoration_clear(marks, other);
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, " Xabc def  blame"));
+    CHECK(cell_is(&g, TEXT_X, 0, "X") && grid_cell(&g, TEXT_X + 6, 0)->style.fg == keyword);
+    fixture_end(&f);
+}
+
 void test_view(void) {
+    test_view_decorations();
     test_view_inline_diagnostics();
     test_view_inlay_hints();
     test_view_long_line_up();

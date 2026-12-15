@@ -86,7 +86,9 @@ graphemes). This is the heart of the editor and everything else depends on it.
 - [x] Column lookups that do not scan from the start of the line (needed
       for very long lines; today they cost time proportional to the column)
       (a point every 4 KB of the line asked about last, beside the document;
-      the first soft-wrapped frame of a very long line still walks it once)
+      under soft wrap a line over 32 KB has a row forced to start every
+      32 KB, so a frame no longer walks it; the status line's column
+      number still walks a 10 MB line once, 6 to 13 ms)
 - [x] Line-ending handling (LF, CRLF) as a property of the document
 
 **Selections**
@@ -114,9 +116,10 @@ graphemes). This is the heart of the editor and everything else depends on it.
 - [x] Configurable memory limit
 - [x] Spill old revisions to an append-only log on disk; the same log gives
       persistent undo (`undo-file`, done 2026-12-12)
-- [ ] Crash recovery from the undo log: a prompt to replay what was
+- [x] Crash recovery from the undo log: a prompt to replay what was
       flushed after the last save, `fsync`, a lock against two sessions
-      on one file *(later)*
+      on one file (done 2026-12-13; where the dead session's history
+      stood is not recorded, so a replay goes to its newest revision)
 
 **Motions and text objects** (pure functions: text and range in, range out)
 - [x] Character, line (with a sticky goal column), word and WORD motions
@@ -177,7 +180,7 @@ Package: `editor/`. Needs: Text core. Turns key presses into transactions.
 - [x] Binding targets: command, typed command with arguments, command
       list, nested keymap (custom minor mode)
 - [x] Binding targets: raw-key macro
-- [ ] Binding targets: plugin command
+- [x] Binding targets: a command registered at run time
 - [x] Merge user bindings over defaults key by key; unbinding (`no_op`)
 - [x] Per-context keymaps for UI components: prompt, picker
 - [x] Per-context keymaps for the menu, popup, snippet and shell
@@ -734,7 +737,8 @@ Packages: `core/` for parsing, `editor/` for applying. Needs: Foundation.
 - [x] The theme, in `[theme]` of the configuration file
 - [x] Theme selection by name, from theme files
 - [x] Language and language-server settings
-- [ ] `[plugins] paths`
+- [x] No `[plugins]` section: `config.toml` never mentions a plugin
+      (section 14)
 
 **Runtime**
 - [x] `:set`, `:get`, `:toggle` for a session
@@ -747,15 +751,42 @@ Packages: `core/` for parsing, `editor/` for applying. Needs: Foundation.
 ## 14. Lua plugins
 
 Package: `plugin/` (new; vendors Lua). Needs: Configuration, Editing model,
-UI components. The interpreter is created only when plugins are configured.
+UI components. The design, with its reasons and the tasks in build order
+(PL1 to PL5), is in `agents/PLUGINS.md`; what the maintainer decided there
+is what this section lists. In short: plugins are fully trusted Lua, listed
+in the files of a `plugins/` directory beside `config.toml` (which never
+mentions a plugin), run after the first frame, and with no such directory
+no interpreter is started.
 
-**Runtime**
-- [ ] Lua built in with its own allocator and a memory cap
-- [ ] Plugin discovery from the configured paths, load order, lazy loading
+**Groundwork that is useful without Lua** (PL1)
+- [x] Run-time command registry: commands added after startup, seen by the
+      keymaps, the palette and which-key (`command_register`; also what
+      "Binding targets: plugin command" of section 3 needs)
+- [x] Names for groups of keys, shown by which-key (`"+name"` in the
+      configuration)
+- [x] A description on a binding, shown by which-key in place of the
+      command's (`"+desc"`)
+- [x] Marks: ranges per buffer and namespace that move with the text, drawn
+      as a styled range, a gutter sign, text at the line's end, or text
+      over characters (`core/decoration`). Diagnostics keep their own
+      store: they need a payload and drawing rules the marks do not have. Marks that change line
+      layout (text between characters, lines between lines) come later,
+      with soft wrap
+- [x] Status segments that code sets by name (`editor/segments`)
+- [ ] A top line that code sets
+- [x] Panels docked to a side or the bottom (`editor/panel`)
+- [x] Input to a child process
+
+**Runtime** (PL2)
+- [ ] Lua 5.4 built in with its own allocator and a memory cap
+- [ ] Discovery from the `plugins/` directory: every `.lua` file in name
+      order, each returning one entry or a list; an entry names a plugin,
+      its options, its keys and when it loads (a command, a key, a file
+      type, an event); its code is loaded at first use
 - [ ] Error isolation: a failing plugin is reported and disabled, nothing else
 - [ ] Runs on the main thread; async work as coroutines over the event loop
-- [ ] Every entry into plugin code runs under a context naming the plugin
-      and entry point
+- [ ] Every entry into plugin code runs under `lua_pcall` and a context
+      naming the plugin and entry point (`Ctx`, section 5)
 - [ ] Instruction-count hook: enforce the context's time allowance and
       Ctrl-C; capture a Lua stack trace; unwind the call
 - [ ] Soft limit (warn and log once) and hard limit (interrupt), configurable
@@ -763,17 +794,43 @@ UI components. The interpreter is created only when plugins are configured.
       long, and its stack
 - [ ] Freeze report: plugin, entry point, API call in progress, elapsed
       time, stack trace; written to the log and shown as a notification
-- [ ] Restricted standard library (decide what `io` / `os` access is allowed)
+- [ ] A plugin log, and `:plugin-log`
+- [x] The standard library: all of `io` and `os` (plugins are fully
+      trusted, as in Neovim; decided, nothing to restrict)
 
-**API** (one stable, documented surface; generated reference)
-- [ ] Editor: documents, text, selections, apply a transaction
-- [ ] Commands: register, run; keymaps: bind
-- [ ] Events: document open / change / save, mode change, selection change
-- [ ] UI: picker, popup, prompt, menu, notification, described declaratively
-- [ ] Jobs: spawn a process, timers, async callbacks on the main thread
-- [ ] Settings: declare plugin options in `config.toml`
-- [ ] Language servers: requests and notifications *(later)*
-- [ ] API versioning
+**API** (one stable, documented surface; generated reference) (PL3 to PL5)
+- [ ] Commands, keys and named groups of keys; a plugin may replace a
+      built-in command or key (named in `--health`), not the built-in
+      interface parts
+- [ ] Buffers: read, edit by one transaction, selections
+- [ ] Events, a fixed documented list: buffer opened, changed (once a
+      frame, with the ranges), saved, closed; mode, selection, focus,
+      language server attached, diagnostics changed, before quit
+- [ ] Marks and status segments from Lua
+- [ ] Timers, processes, the file system, JSON, regex, the clipboard and
+      registers; coroutines that wait on a process, a timer or a request
+- [ ] Windows, immediate mode: a float or a panel whose draw function
+      places widgets (text, list, tree, input, columns, table, separator,
+      progress) that the editor lays out, clips and styles; a list calls
+      only for the rows on screen; keys are named actions with default
+      keys, a keymap per window
+- [ ] The built-in parts whole: pick, prompt, notify, menu
+- [ ] Options a plugin declares, set in its entry's `opts`; a wrong one is
+      reported with the file and the name
+- [ ] Language servers: requests, and diagnostics as a named source
+- [ ] Syntax: the node at a position, a query over a range
+- [ ] `:plugin-install` and `celix --plugin install`: a git address and an
+      exact commit per plugin; nothing is fetched unasked
+- [ ] An API version from the first release; a plugin says which it was
+      written for, and `--health` names any written for another
+
+**Proofs** (kept in `examples/`, each a test of the API)
+- [ ] todo-comments and gitsigns (after PL3)
+- [ ] A file tree and a trouble-style list (after PL4)
+- [ ] A formatter-and-linter plugin, flash, a session plugin (after PL5)
+
+**Out, at least at first:** an embedded terminal; replacing the message
+line or the command line; a remote interface; plugins off the main thread.
 
 ---
 
@@ -829,7 +886,9 @@ Cross-cutting. Needs: grows with everything else.
 
 **Tooling**
 - [x] Strict warnings on GCC, Clang, MSVC; analyzer presets; sanitizer preset
-- [ ] clang-tidy and clang-format verified once LLVM is installed
+- [x] clang-tidy clean for the whole tree (LLVM 23 in WSL, 2026-12-14), with
+      GCC's and MSVC's analyzers
+- [ ] clang-format verified
 - [x] Run the test suite on Linux (through WSL: `tools/linux_check.sh`),
       plain and with AddressSanitizer and UBSan
 - [ ] Run the test suite on macOS (today it is compile-checked)
@@ -905,6 +964,8 @@ movement keys.
   stopped at. This is deliberate: stopping at every comma would make them
   useless for going from one argument or statement to the next.
 - With no trailing line break, the cursor can sit past the last character.
+- After `i` or `a` the selection is kept, as in Helix, but it is not drawn
+  while in insert mode: it is back, with what `a` typed, on leaving it.
 - `esc` in normal mode drops the selection, shrinking each one to its
   cursor (as `;` does). This is deliberate: Helix leaves the selection
   alone. Several cursors stay several cursors; `,` reduces them to one.

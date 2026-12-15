@@ -54,6 +54,9 @@ static bool hunks_apply(Str old, Str new_text, const DiffHunk *hunks, isize coun
     for (i = 0; i <= count; i++) {
         DiffHunk h = i < count ? hunks[i] : (DiffHunk){on, on, nn, nn};
         if (h.old_from < o || h.new_from - nl != h.old_from - o) return false;
+        if (h.old_to < h.old_from || h.old_to > on || h.new_to < h.new_from || h.new_to > nn) {
+            return false;
+        }
         if (i > 0 && i < count && h.old_from == o) return false;
         if (i < count && h.old_from == h.old_to && h.new_from == h.new_to) return false;
         memcpy(built + len, old.ptr + os[o], (usize)(os[h.old_from] - os[o]));

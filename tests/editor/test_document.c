@@ -399,12 +399,12 @@ static void test_document_safe_save(Arena *scratch, RopePool *pool) {
     // private file stays private. Some file systems (a Windows drive seen
     // from WSL, say) keep no permission bits, and there it cannot be seen.
     {
-        static const mode_t modes[] = {0755, 0600};
+        static const mode_t MODES[] = {0755, 0600};
         usize i;
-        for (i = 0; i < sizeof modes / sizeof modes[0]; i++) {
+        for (i = 0; i < sizeof MODES / sizeof MODES[0]; i++) {
             struct stat sb;
-            CHECK(chmod(DOC_DIR "/" DOC_NAME, modes[i]) == 0);
-            if (stat(DOC_DIR "/" DOC_NAME, &sb) != 0 || (sb.st_mode & 07777) != modes[i]) {
+            CHECK(chmod(DOC_DIR "/" DOC_NAME, MODES[i]) == 0);
+            if (stat(DOC_DIR "/" DOC_NAME, &sb) != 0 || (sb.st_mode & 07777) != MODES[i]) {
                 fprintf(stderr, "  (this file system keeps no permission bits: keeping them "
                                 "on save not tested)\n");
                 break;
@@ -413,7 +413,7 @@ static void test_document_safe_save(Arena *scratch, RopePool *pool) {
             CHECK(document_load(&d, scratch, S(DOC_DIR "/" DOC_NAME), 0, &err) == CX_OK);
             CHECK(edit(&d, scratch, 0, 0, S("x")) == CX_OK);
             CHECK(document_save(&d, scratch, 1, false, &err) == CX_OK);
-            CHECK(stat(DOC_DIR "/" DOC_NAME, &sb) == 0 && (sb.st_mode & 07777) == modes[i]);
+            CHECK(stat(DOC_DIR "/" DOC_NAME, &sb) == 0 && (sb.st_mode & 07777) == MODES[i]);
             document_destroy(&d);
         }
     }
@@ -626,6 +626,7 @@ static void test_document_parked_selections(Arena *scratch, RopePool *pool) {
     CHECK(document_park_selection(&d, &first) == CX_OK);
     CHECK(selection_point(scratch, 11, &sel) == CX_OK && document_set_selection(&d, &sel) == CX_OK);
     CHECK(document_park_selection(&d, &second) == CX_OK);
+    if (!first.selection.items || !second.selection.items) goto done;
 
     CHECK(selection_point(scratch, 0, &sel) == CX_OK && document_set_selection(&d, &sel) == CX_OK);
     CHECK(edit(&d, scratch, 0, 0, S("XX")) == CX_OK && document_commit(&d, 2) == CX_OK);
@@ -646,6 +647,7 @@ static void test_document_parked_selections(Arena *scratch, RopePool *pool) {
     CHECK(range_eq(second.selection.items[0], range_point(11)));
     CHECK(document_unpark_selection(&d, &second) == CX_OK && d.parked == NULL);
 
+done:
     document_selection_destroy(&first);
     document_selection_destroy(&second);
     document_destroy(&d);
@@ -783,6 +785,39 @@ static void test_document_typing_after_paste(Arena *scratch, RopePool *pool) {
     document_destroy(&d);
 }
 
+// Decorations go where a change puts them, stay in the text through a
+// reload, and are gone when another text is loaded.
+static void test_document_decorations(Arena *scratch, RopePool *pool) {
+    ArenaMark mark = arena_mark(scratch);
+    Document d;
+    Err err = {0};
+    Decoration sign = {.from = 4, .to = 7, .kind = DECORATION_SIGN, .text = S("s")};
+    DecorationList found;
+
+    CHECK(test_write_file(scratch, S(DOC_FILE), S("one\ntwo\n")));
+    CHECK(document_init(&d, pool, DOCUMENT_HISTORY_SIZE, 0) == CX_OK);
+    CHECK(document_load(&d, scratch, S(DOC_FILE), 0, &err) == CX_OK);
+    CHECK(decoration_add(&d.decorations, &sign, d.text.len) == CX_OK);
+    CHECK(edit(&d, scratch, 0, 0, S("X")) == CX_OK);
+    CHECK(decoration_collect(&d.decorations, scratch, DECORATION_SIGN, 0, d.text.len, &found) ==
+          CX_OK);
+    CHECK(found.count == 1 && found.items[0].from == 5 && found.items[0].to == 8);
+
+    CHECK(test_write_file(scratch, S(DOC_FILE), S("uno\n")));
+    CHECK(document_reload(&d, scratch, 1, &err) == CX_OK);
+    CHECK(decoration_collect(&d.decorations, scratch, DECORATION_SIGN, 0, d.text.len, &found) ==
+          CX_OK);
+    CHECK(found.count == 1 && found.items[0].to <= d.text.len);
+
+    CHECK(document_load(&d, scratch, S(DOC_FILE), 2, &err) == CX_OK);
+    CHECK(decoration_collect(&d.decorations, scratch, DECORATION_SIGN, 0, d.text.len, &found) ==
+          CX_OK);
+    CHECK(found.count == 0 && d.decorations.signs == 0);
+    document_destroy(&d);
+    test_remove_file(scratch, S(DOC_FILE));
+    arena_rewind(mark);
+}
+
 void test_document(void) {
     Arena scratch, nodes;
     RopePool pool;
@@ -802,6 +837,7 @@ void test_document(void) {
     test_document_save_through_link(&scratch, &pool);
     test_document_full_history(&scratch, &pool);
     test_document_uri(&scratch, &pool);
+    test_document_decorations(&scratch, &pool);
 
     CHECK(rope_pool_live_nodes(&pool) == 0);
     rope_pool_destroy(&pool);

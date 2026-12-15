@@ -43,7 +43,8 @@ isize virtual_text_at(const VirtualTexts *v, isize pos, isize *io_index) {
 
 isize virtual_text_columns_in(const VirtualTexts *v, isize from, isize to) {
     isize i, sum = 0;
-    for (i = virtual_text_first(v, from); i < (v ? v->count : 0) && v->items[i].pos < to; i++) {
+    if (!v) return 0;
+    for (i = virtual_text_first(v, from); i < v->count && v->items[i].pos < to; i++) {
         sum += v->items[i].columns;
     }
     return sum;

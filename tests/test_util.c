@@ -40,7 +40,7 @@ bool test_write_file_after(Arena *a, Str path, Str content, Str after) {
     FileStat before, now;
     u64 start = clock_now_ns();
     if (file_stat(a, after, &before) != CX_OK) return false;
-    while (clock_now_ns() - start < 5000000000ull) {
+    while (clock_now_ns() - start < 5000000000ULL) {
         if (!test_write_file(a, path, content) || file_stat(a, path, &now) != CX_OK) return false;
         if (now.mtime_ns > before.mtime_ns) return true;
     }

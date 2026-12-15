@@ -27,7 +27,14 @@ Checks: >
   -cert-sig30-c,
   -bugprone-signal-handler,
   -clang-analyzer-optin.core.EnumCastOutOfRange,
-  -clang-analyzer-optin.performance.Padding
+  -clang-analyzer-optin.performance.Padding,
+  -readability-avoid-nested-conditional-operator,
+  -readability-function-cognitive-complexity,
+  -readability-non-const-parameter,
+  -readability-suspicious-call-argument,
+  -readability-redundant-casting,
+  -bugprone-branch-clone,
+  -bugprone-too-small-loop-variable
 
 # Reasons for the exclusions above, in order:
 #   easily-swappable-parameters: fires on any (ptr, len, len) signature.
@@ -65,16 +72,38 @@ Checks: >
 #     signal handler may call. The one function of ours our handlers call,
 #     tty_emergency_restore, is written to be safe there
 #     (platform/tty_internal.h says so), which the checks cannot see.
+#   avoid-nested-conditional-operator: `a ? x : b ? y : z`, laid out one
+#     case to a line, is house style for choosing among a few values; the
+#     chain of ifs it would be replaced by needs a variable and says less.
+#   function-cognitive-complexity: its remedy is to split a function into
+#     helpers with one caller each, which this codebase avoids on
+#     purpose: a parser or a dispatcher reads best as one function with
+#     its cases in order. function-size still bounds how long one gets.
+#   non-const-parameter: reports the buffer a module is given to keep
+#     (`*r = (ByteRing){buf, cap}`), which it later writes through, and
+#     parameters that only the other platform's implementation writes.
+#     GCC's -Wcast-qual still guards const.
+#   suspicious-call-argument: guesses from names that two arguments are
+#     swapped; `path_join(scratch, cwd, dir, &dir)` is its one finding.
+#   redundant-casting: whether a cast to mode_t or the like is redundant
+#     depends on the platform's own typedefs; the cast is for the
+#     platform where it is not.
+#   branch-clone: in a chain of tests, two branches that are not
+#     neighbours may rightly do the same (the first and the last case of
+#     an option parser; `error = errno` either side of a refusal), and
+#     merging them would reorder the tests.
+#   too-small-loop-variable: a u8 index over an enum's _COUNT of a dozen,
+#     stored into u8 fields; widening it adds a narrowing cast at each
+#     store.
 #
 # Options below, where they differ from clang-tidy's defaults:
+#   identifier-naming, structs: the JSON library's `struct yyjson_val` is
+#     named in a forward declaration (lsp/client.h) and keeps its name.
 #   identifier-naming: constants are UPPER_CASE wherever they are, also
 #     `static const` tables inside a function; functions ending in `_` are
 #     the private halves of macros (ERR, ASSERT); feature-test macros
 #     (_POSIX_C_SOURCE) are spelled as the C library defines them, which
 #     is also why reserved-identifier allows that one name.
-#   function-cognitive-complexity: macros are not counted. TRY(...) is an
-#     `if` and a return, and counting it made every function that checks
-#     its errors look complicated.
 #   cert-err33-c: the return values of printing to a stream (fprintf,
 #     fputs, fflush, ...) and of snprintf into fixed buffers, where cutting
 #     short is what is wanted, may be left unused. Everything else in the
@@ -93,6 +122,8 @@ CheckOptions:
     value: lower_case
   - key: readability-identifier-naming.StructCase
     value: CamelCase
+  - key: readability-identifier-naming.StructIgnoredRegexp
+    value: '^yyjson_[a-z_]+$'
   - key: readability-identifier-naming.EnumCase
     value: CamelCase
   - key: readability-identifier-naming.TypedefCase
@@ -105,16 +136,12 @@ CheckOptions:
     value: UPPER_CASE
   - key: readability-identifier-naming.GlobalConstantCase
     value: UPPER_CASE
-  - key: readability-function-cognitive-complexity.Threshold
-    value: '40'
   - key: readability-identifier-naming.StaticConstantCase
     value: UPPER_CASE
   - key: readability-identifier-naming.FunctionIgnoredRegexp
     value: '^[a-z0-9_]+_$'
   - key: readability-identifier-naming.MacroDefinitionIgnoredRegexp
     value: '^_(POSIX_C_SOURCE|GNU_SOURCE|DEFAULT_SOURCE|XOPEN_SOURCE|DARWIN_C_SOURCE|CRT_SECURE_NO_WARNINGS|WIN32_LEAN_AND_MEAN)$'
-  - key: readability-function-cognitive-complexity.IgnoreMacros
-    value: 'true'
   - key: cert-err33-c.CheckedFunctions
     value: '^::aligned_alloc$;^::asctime_s$;^::at_quick_exit$;^::atexit$;^::bsearch$;^::bsearch_s$;^::btowc$;^::c16rtomb$;^::c32rtomb$;^::calloc$;^::clock$;^::cnd_broadcast$;^::cnd_init$;^::cnd_signal$;^::cnd_timedwait$;^::cnd_wait$;^::ctime_s$;^::fclose$;^::fgetc$;^::fgetpos$;^::fgets$;^::fgetwc$;^::fopen$;^::fopen_s$;^::fprintf_s$;^::fputwc$;^::fputws$;^::fread$;^::freopen$;^::freopen_s$;^::fscanf$;^::fscanf_s$;^::fseek$;^::fsetpos$;^::ftell$;^::fwprintf$;^::fwprintf_s$;^::fwrite$;^::fwscanf$;^::fwscanf_s$;^::getc$;^::getchar$;^::getenv$;^::getenv_s$;^::gets_s$;^::getwc$;^::getwchar$;^::gmtime$;^::gmtime_s$;^::localtime$;^::localtime_s$;^::malloc$;^::mbrtoc16$;^::mbrtoc32$;^::mbsrtowcs$;^::mbsrtowcs_s$;^::mbstowcs$;^::mbstowcs_s$;^::memchr$;^::mktime$;^::mtx_init$;^::mtx_lock$;^::mtx_timedlock$;^::mtx_trylock$;^::mtx_unlock$;^::printf_s$;^::putwc$;^::raise$;^::realloc$;^::remove$;^::rename$;^::scanf$;^::scanf_s$;^::setlocale$;^::setvbuf$;^::signal$;^::snprintf_s$;^::sprintf$;^::sprintf_s$;^::sscanf$;^::sscanf_s$;^::strchr$;^::strerror_s$;^::strftime$;^::strpbrk$;^::strrchr$;^::strstr$;^::strtod$;^::strtof$;^::strtoimax$;^::strtok$;^::strtok_s$;^::strtol$;^::strtold$;^::strtoll$;^::strtoul$;^::strtoull$;^::strtoumax$;^::strxfrm$;^::swprintf$;^::swprintf_s$;^::swscanf$;^::swscanf_s$;^::thrd_create$;^::thrd_detach$;^::thrd_join$;^::thrd_sleep$;^::time$;^::timespec_get$;^::tmpfile$;^::tmpfile_s$;^::tmpnam$;^::tmpnam_s$;^::tss_create$;^::tss_get$;^::tss_set$;^::ungetc$;^::ungetwc$;^::vfprintf_s$;^::vfscanf$;^::vfscanf_s$;^::vfwprintf$;^::vfwprintf_s$;^::vfwscanf$;^::vfwscanf_s$;^::vprintf_s$;^::vscanf$;^::vscanf_s$;^::vsnprintf_s$;^::vsprintf$;^::vsprintf_s$;^::vsscanf$;^::vsscanf_s$;^::vswprintf$;^::vswprintf_s$;^::vswscanf$;^::vswscanf_s$;^::vwprintf_s$;^::vwscanf$;^::vwscanf_s$;^::wcrtomb$;^::wcschr$;^::wcsftime$;^::wcspbrk$;^::wcsrchr$;^::wcsrtombs$;^::wcsrtombs_s$;^::wcsstr$;^::wcstod$;^::wcstof$;^::wcstoimax$;^::wcstok$;^::wcstok_s$;^::wcstol$;^::wcstold$;^::wcstoll$;^::wcstombs$;^::wcstombs_s$;^::wcstoul$;^::wcstoull$;^::wcstoumax$;^::wcsxfrm$;^::wctob$;^::wctrans$;^::wctype$;^::wmemchr$;^::wprintf_s$;^::wscanf$;^::wscanf_s$'
   - key: bugprone-reserved-identifier.AllowedIdentifiers

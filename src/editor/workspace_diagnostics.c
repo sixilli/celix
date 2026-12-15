@@ -55,6 +55,7 @@ static Status move_over(WorkspaceDiagnostics *w) {
     arena_reset(next);
     files = ARENA_ARRAY(next, WorkspaceFile, WORKSPACE_DIAGNOSTICS_FILES_MAX);
     if (!files) return CX_ERR_OOM;
+    ASSERT(w->files || w->count == 0);
     for (i = 0; i < w->count; i++) {
         WorkspaceDiagnostic *items = ARENA_ARRAY(next, WorkspaceDiagnostic, w->files[i].count);
         if (!items) return CX_ERR_OOM;
@@ -79,6 +80,7 @@ Status workspace_diagnostics_set(WorkspaceDiagnostics *w, Str path, const LspDia
     if (count == 0) return CX_OK;
     if (w->count == WORKSPACE_DIAGNOSTICS_FILES_MAX) return CX_ERR_BUSY;
     if (!w->files) TRY(move_over(w));
+    ASSERT(w->files);
     mark = arena_mark(&w->arenas[w->current]);
     st = keep(&w->arenas[w->current], path, items, count, &w->files[w->count]);
     if (st != CX_OK) {

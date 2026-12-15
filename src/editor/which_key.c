@@ -53,10 +53,8 @@ void which_key_after_key(Editor *ed) {
     }
 }
 
-// What a key does: its command's description; for a binding of several
-// steps, the steps; for a key that leads to more keys, the name of the group
-// they are (the node's name), or how many there are if it has none.
-static Status describe(Editor *ed, const Keymap *km, const KeymapNode *node, StrBuf *out) {
+Status which_key_describe(const Editor *ed, const Keymap *km, const KeymapNode *node,
+                          StrBuf *out) {
     isize i;
     if (node->command == KEYMAP_NO_COMMAND) {
         const KeymapNode *under[1];
@@ -66,12 +64,14 @@ static Status describe(Editor *ed, const Keymap *km, const KeymapNode *node, Str
         }
         return strbuf_appendf(out, "+%d key%s", (int)more, more == 1 ? "" : "s");
     }
-    if (node->command < command_count()) {
-        return strbuf_append(out, str_from_cstr(command_at(node->command)->doc));
+    if (node->name.len > 0) return strbuf_append(out, node->name);
+    if (node->command >= 0) {
+        CommandInfo info = command_info(ed, node->command);
+        return strbuf_append(out, str_from_cstr(info.available ? info.doc : info.name));
     }
     // A binding from the configuration that runs several steps.
     {
-        const Action *action = &ed->actions.items[node->command - command_count()];
+        const Action *action = &ed->actions.items[ACTION_ID_FIRST - node->command];
         for (i = 0; i < action->count; i++) {
             const ActionStep *step = &action->steps[i];
             if (i > 0) TRY(strbuf_append(out, S(", ")));
@@ -79,7 +79,7 @@ static Status describe(Editor *ed, const Keymap *km, const KeymapNode *node, Str
                 TRY(strbuf_append_byte(out, '@'));
                 TRY(key_format_sequence(step->keys, step->key_count, out));
             } else if (step->command >= 0) {
-                TRY(strbuf_append(out, str_from_cstr(command_at(step->command)->name)));
+                TRY(strbuf_append(out, str_from_cstr(command_info(ed, step->command).name)));
             } else {
                 TRY(strbuf_append_byte(out, ':'));
                 TRY(strbuf_append(out, step->typed));
@@ -160,7 +160,7 @@ Status which_key_render(Editor *ed, Grid *g, LayerFrame *f) {
     const KeymapNode *children[WHICH_KEY_ROWS_MAX];
     InfoRow rows[WHICH_KEY_ROWS_MAX];
     StrBuf keys[WHICH_KEY_ROWS_MAX];
-    i32 commands[WHICH_KEY_ROWS_MAX];
+    const KeymapNode *first[WHICH_KEY_ROWS_MAX]; // the key each row was made for
     isize count, shown = 0, i, k;
     Str group;
     isize placeholder = command_find(S("not_implemented"));
@@ -179,7 +179,8 @@ Status which_key_render(Editor *ed, Grid *g, LayerFrame *f) {
     if (count > WHICH_KEY_ROWS_MAX) count = WHICH_KEY_ROWS_MAX;
     // The keymap keeps a prefix's keys newest first; shown in the order
     // they were bound, related keys stay together as the default table
-    // has them. Keys that run the same command share a line.
+    // has them. Keys that run the same command, described the same, share
+    // a line.
     for (i = count - 1; i >= 0; i--) {
         i32 command = children[i]->command;
         StrBuf text;
@@ -188,7 +189,10 @@ Status which_key_render(Editor *ed, Grid *g, LayerFrame *f) {
         // A key that was unbound leaves a node that leads nowhere.
         if (command == KEYMAP_NO_COMMAND && children[i]->first_child == 0) continue;
         k = 0;
-        while (k < shown && (command == KEYMAP_NO_COMMAND || commands[k] != command)) k++;
+        while (k < shown && (command == KEYMAP_NO_COMMAND || first[k]->command != command ||
+                             !str_eq(first[k]->name, children[i]->name))) {
+            k++;
+        }
         if (k < shown) {
             TRY(strbuf_append(&keys[k], S(", ")));
             TRY(key_format(children[i]->key, &keys[k]));
@@ -197,8 +201,8 @@ Status which_key_render(Editor *ed, Grid *g, LayerFrame *f) {
         strbuf_init(&keys[shown], ed->scratch);
         TRY(key_format(children[i]->key, &keys[shown]));
         strbuf_init(&text, ed->scratch);
-        TRY(describe(ed, km, children[i], &text));
-        commands[shown] = command;
+        TRY(which_key_describe(ed, km, children[i], &text));
+        first[shown] = children[i];
         rows[shown++].text = strbuf_str(&text);
     }
     for (i = 0; i < shown; i++) rows[i].key = strbuf_str(&keys[i]);

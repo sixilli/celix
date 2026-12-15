@@ -2,6 +2,7 @@
 #include "platform/os.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -181,7 +182,11 @@ Status os_cwd(Arena *a, Str *out) {
 
 // There is no POSIX call for this; each system has its own way. Where
 // neither is known the answer is "not found", and what would have been
-// found beside the program has to be pointed to by other means.
+// found beside the program has to be pointed to by other means. Linux
+// gives the file itself. macOS gives the path the program was started by,
+// which may be a link to it (bin/celix of an installed celix is one), so
+// the links are followed here; a path that cannot be followed is given as
+// it came.
 Status os_exe_path(Arena *a, Str *out) {
     usize cap = 512;
     *out = (Str){0};
@@ -194,7 +199,9 @@ Status os_exe_path(Arena *a, Str *out) {
         {
             u32 size = (u32)cap;
             if (_NSGetExecutablePath(buf, &size) == 0) {
-                *out = str_from_cstr(buf);
+                char *real = arena_push(a, PATH_MAX, 1);
+                if (!real) return CX_ERR_OOM;
+                *out = str_from_cstr(realpath(buf, real) ? real : buf);
                 return CX_OK;
             }
         }

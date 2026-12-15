@@ -16,7 +16,7 @@ static Str in_dir(Arena *a, Str dir, const char *name) {
 void test_recovery(void) {
     Str dir = S("celix_recovery_test");
     Str kept, edited, third, recovery, scratch_name;
-    Fixture f;
+    static Fixture f; // too big for the stack
     Err err = {0};
     isize written = 0;
     char name[64];

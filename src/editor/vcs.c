@@ -124,7 +124,7 @@ Status vcs_refresh_branch(Editor *ed) {
     Status st = CX_ERR_NOT_FOUND;
 
     v->branch_len = 0;
-    if (!ed->loop) return CX_OK;
+    if (!ed->loop || !ed->use_version_control) return CX_OK;
     if (ed->cwd.len > 0) st = vcs_work_tree(ed->scratch, ed->cwd, &root, &git_dir, NULL);
     if (st == CX_OK) st = path_join(ed->scratch, git_dir, S("HEAD"), &head);
     if (st == CX_OK) st = file_read_all(ed->scratch, head, GIT_FILE_MAX, &head, NULL);

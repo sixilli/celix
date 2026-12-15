@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -235,6 +236,72 @@ Status file_remove(Arena *scratch, Str path) {
     if (st == CX_OK && unlink(cpath) != 0) error = errno;
     arena_rewind(mark);
     return st != CX_OK ? st : errno_status(error);
+}
+
+// How often file_lock_take starts again when the file it opened was removed
+// by a holder releasing it before the hold could be had.
+#define FILE_LOCK_ATTEMPTS 16
+
+// A holder releasing removes the file while it still has the hold, so a
+// taker may open the file, wait out the holder, and then have a hold on a
+// file that is no longer at `path`: it looks, and starts again if so.
+Status file_lock_take(Arena *scratch, Str path, File *out, bool *out_left, Err *err) {
+    ArenaMark mark = arena_mark(scratch);
+    char *cpath;
+    int fd = -1, error = EBUSY, attempt;
+    bool made = false, existed = false;
+    Status st;
+
+    *out = (File){0};
+    *out_left = false;
+    st = str_to_cstr(scratch, path, &cpath);
+    if (st != CX_OK) {
+        arena_rewind(mark);
+        return ERR(err, st, "cannot lock '%.*s': the path is not usable", (int)path.len,
+                   (const char *)path.ptr);
+    }
+    for (attempt = 0; attempt < FILE_LOCK_ATTEMPTS; attempt++) {
+        struct stat held, named;
+        do {
+            fd = open(cpath, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+            made = fd >= 0;
+            existed = fd < 0 && errno == EEXIST;
+            if (existed) fd = open(cpath, O_RDWR | O_CLOEXEC);
+        } while (fd < 0 && errno == EINTR);
+        error = errno;
+        if (fd < 0 && existed && error == ENOENT) {
+            error = EBUSY;
+            continue;
+        }
+        if (fd < 0) break;
+        if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            error = errno == EWOULDBLOCK ? EBUSY : errno;
+            (void)close(fd); // nothing was written through it
+            fd = -1;
+            break;
+        }
+        if (fstat(fd, &held) == 0 && stat(cpath, &named) == 0 && held.st_dev == named.st_dev &&
+            held.st_ino == named.st_ino) {
+            break;
+        }
+        (void)close(fd); // nothing was written through it
+        fd = -1;
+        error = EBUSY;
+    }
+    arena_rewind(mark);
+    if (fd < 0) return fail(err, error, "lock", path);
+    out->handle = fd;
+    out->open = true;
+    *out_left = !made;
+    return CX_OK;
+}
+
+void file_lock_release(Arena *scratch, Str path, File *f) {
+    Status removed;
+    if (!f->open) return;
+    removed = file_remove(scratch, path);
+    (void)removed; // a file that stays is found left by the next taker, as the header says
+    file_close(f);
 }
 
 // Whether `path` exists and is a directory (`want_dir`) or a regular file.

@@ -1,10 +1,12 @@
 // Commands: every action a user can take, by name.
 //
-// A command is a name, a function and a line of documentation, in one
-// table. Keymaps refer to commands by their index in that table; the
-// command palette, the generated reference and configuration refer to them
-// by name. There is no other way to make the editor do something, which is
-// what guarantees that anything can be rebound.
+// A command is a name, a function and a line of documentation. The built-in
+// ones are one table; more can be registered while the editor runs
+// (command_register). Keymaps refer to a command by its id: for a built-in
+// one its index in the table, for a registered one a number after those.
+// The command palette, the generated reference and configuration refer to
+// them by name. There is no other way to make the editor do something, which
+// is what guarantees that anything can be rebound.
 //
 // Typed commands (`:write`, `:quit`) are a second, smaller table of things
 // that take an argument typed on the command line.
@@ -40,11 +42,13 @@
 // The count and the register are taken from the editor (Editor.count,
 // Editor.register_name) and are cleared there by the dispatcher after the
 // command, in one place (editor.c), not by the command (a key that runs no
-// command, such as one typed as text, drops the count too); they stay for the
-// argument key of a command that waits for one, and a register chosen by
-// `"` stays for the command that follows. Only `normal_mode` and
-// command_goto_line use the count up at once, so that a later step of the
-// same binding has none.
+// command, such as one typed as text, drops them too); they stay for the
+// argument key of a command that waits for one, and a register chosen
+// (editor_choose_register) stays for the command that follows. Only
+// `normal_mode` and command_goto_line use the count up at once, so that a
+// later step of the same binding has none. What runs a command that no key
+// asked for (the mouse wheel) gives it a count of its own and leaves the
+// editor's alone (command_run_counted).
 //
 // Helpers that a command shares with code outside commands (typing in insert
 // mode, a picker's choice, the work of a typed command) take the Editor and
@@ -75,12 +79,70 @@ typedef struct Command {
     const char *doc;
 } Command;
 
+// The built-in commands, as the table has them, whatever is registered.
 isize command_count(void);
 const Command *command_at(isize index);
-// The index of the command called `name`, or -1.
+// The index of the built-in command called `name`, or -1.
 isize command_find(Str name);
-// Runs the command at `index` with a context made for it now.
-MUST_CHECK Status command_run(Editor *ed, isize index);
+
+// --- Commands registered at run time ---------------------------------------------
+//
+// A registered command is a command like any other: bound by name in the
+// default table's way, in config.toml and by `:bind`, listed by the palette,
+// described by which-key and the key reference from its doc string.
+//
+// Names. A name no built-in command has makes a new command. A built-in
+// command's name takes that command's place: its id and its keys stay, they
+// now run the registered function, and command_info says so (`replaced`);
+// removing the registration brings the built-in back. A name registered at
+// run time already is refused (CX_ERR_EXISTS): remove the first one first.
+//
+// The configuration is read before anything is registered, so a binding in
+// it may name a command that comes later: the binding is made when a command
+// of that name is registered (editor/config.h says how it is reported until
+// then).
+//
+// Removing a registered command leaves its id and its keys: they say that
+// there is no such command, until one is registered under the name again.
+
+// Registers a command. `name` and `doc` are copied into `a`, which also
+// holds what the registry grows by and must live as long as the editor.
+// `name` is not empty. CX_ERR_EXISTS if a command was registered under the
+// name already. The configuration's bindings that waited for the name are
+// made (config_command_arrived).
+MUST_CHECK Status command_register(Editor *ed, Arena *a, Str name, Str doc, CommandUserFn fn,
+                                   void *user);
+
+// Removes what command_register did for `name`. CX_ERR_NOT_FOUND if nothing
+// is registered under it.
+MUST_CHECK Status command_unregister(Editor *ed, Str name);
+
+// The id of the command called `name`, built in or registered, or -1; -1 too
+// for one that was removed.
+isize command_lookup(const Editor *ed, Str name);
+
+// Ids run from 0 to one less than this: the built-in commands, then those
+// registered, the removed ones among them.
+isize command_id_count(const Editor *ed);
+
+// What the command with id `id` is now.
+typedef struct CommandInfo {
+    const char *name;
+    const char *doc; // of a replaced built-in, the registered one's; "" for a removed command
+    bool available;  // false for a removed command: it has a name and nothing to run
+    bool replaced;   // a built-in command whose place a registered one has taken
+} CommandInfo;
+
+CommandInfo command_info(const Editor *ed, isize id);
+
+// Runs the command with id `id` with a context made for it now. A removed
+// command is CX_ERR_NOT_FOUND, with a message.
+MUST_CHECK Status command_run(Editor *ed, isize id);
+
+// The same with `count` as the command's count and no register, for what
+// runs a command that no key asked for: the count and the register typed
+// for the command to come are neither used nor touched.
+MUST_CHECK Status command_run_counted(Editor *ed, isize id, isize count);
 
 // --- The default key bindings ----------------------------------------------------
 
@@ -161,9 +223,10 @@ MUST_CHECK Status command_relist_buffer_picker(Editor *ed);
 // (Editor.count), so that a later step of the same binding has none.
 MUST_CHECK Status command_goto_line(Editor *ed, isize line);
 
-// What undo, redo, earlier and later do: `n` is how many times for undo and
-// redo, and how many revisions for earlier and later. Having nowhere to go
-// is a message, not a failure.
+// What undo, redo, earlier, later and `:revision` do: `n` is how many times
+// for undo and redo, how many revisions for earlier and later, and the
+// revision's number for HISTORY_REVISION. Having nowhere to go is a
+// message, not a failure.
 MUST_CHECK Status command_history_move(Editor *ed, HistoryMove move, isize n);
 
 // What `:sort` and `:rsort` do, in one transaction: with several
@@ -197,6 +260,11 @@ bool command_awaits_jump_label(const Editor *ed);
 // Inserts pasted text at every cursor, as it is. Not a command, because it
 // takes the text as an argument.
 MUST_CHECK Status command_insert_text(Editor *ed, Str text);
+
+// Puts text pasted from the terminal into the document: at every cursor in
+// insert mode; in any other mode before every selection, as `P` does, where
+// it ends up selected.
+MUST_CHECK Status command_paste_text(Editor *ed, Str text);
 
 // Pastes entry `index` of the yank history (0 is the newest) after every
 // selection, as `p` does, and arms `paste_cycle` to go on from it. A message

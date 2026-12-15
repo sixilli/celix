@@ -12,10 +12,14 @@ void history_log_header(u8 out[HISTORY_LOG_HEADER_LEN]) {
     out[7] = (u8)(HISTORY_LOG_VERSION >> 8);
 }
 
-bool history_log_has_header(Str bytes) {
-    u8 want[HISTORY_LOG_HEADER_LEN];
-    history_log_header(want);
-    return bytes.len >= HISTORY_LOG_HEADER_LEN && memcmp(bytes.ptr, want, sizeof want) == 0;
+i32 history_log_version(Str bytes) {
+    i32 version;
+    if (bytes.len < HISTORY_LOG_HEADER_LEN ||
+        memcmp(bytes.ptr, HISTORY_LOG_MAGIC, sizeof HISTORY_LOG_MAGIC) != 0) {
+        return 0;
+    }
+    version = bytes.ptr[6] | bytes.ptr[7] << 8;
+    return version <= HISTORY_LOG_VERSION ? version : 0;
 }
 
 // --- Encoding ------------------------------------------------------------------
@@ -63,8 +67,10 @@ Status history_log_encode(StrBuf *out, const HistoryLogRecord *r) {
     isize start = out->len, body;
     u32 n, check;
     Status st = put_u32(out, 0);
+    ASSERT(r->kind != HISTORY_LOG_NONE);
     if (st == CX_OK) st = strbuf_append_byte(out, (u8)r->kind);
     switch (r->kind) {
+    case HISTORY_LOG_NONE: break;
     case HISTORY_LOG_ROOT:
         if (st == CX_OK) st = put_i64(out, r->time_ms);
         if (st == CX_OK) st = put_i64(out, r->doc_len);
@@ -85,6 +91,9 @@ Status history_log_encode(StrBuf *out, const HistoryLogRecord *r) {
         if (st == CX_OK) st = put_i64(out, r->size);
         if (st == CX_OK) st = put_i64(out, r->mtime_ns);
         if (st == CX_OK) st = put_u64(out, r->hash);
+        break;
+    case HISTORY_LOG_CURRENT:
+        if (st == CX_OK) st = put_i64(out, r->index);
         break;
     }
     body = out->len - start - 4;
@@ -235,6 +244,8 @@ static Status decode_body(Reader *r, Arena *a, HistoryLogRecord *out) {
         out->mtime_ns = (i64)get_u64(r);
         out->hash = get_u64(r);
         break;
+    case HISTORY_LOG_CURRENT: out->index = get_len(r); break;
+    case HISTORY_LOG_NONE:
     default: r->bad = true; break;
     }
     if (r->at != r->bytes.len) r->bad = true;

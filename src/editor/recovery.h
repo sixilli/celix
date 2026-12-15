@@ -10,9 +10,11 @@
 // UTF-8, whatever the file's encoding, with the line endings it has. A
 // recovery file left from before is replaced.
 //
-// What then: opening a file with a recovery file beside it says so on the
-// message line (editor_open). Nothing is restored by itself: taking what is
-// wanted from it, and deleting it after, is the user's to do.
+// What then: opening a file with a recovery file beside it says so
+// (undo_log_attach): on the message line, or in the question the file's undo
+// log asks when it has unsaved edits to replay (editor/undo_log.h), never
+// both. Nothing is restored by itself: taking what is wanted from it, and
+// deleting it after, is the user's to do.
 //
 // A crash (a fatal signal, an unhandled exception) writes none: see
 // platform/crash.h for why.

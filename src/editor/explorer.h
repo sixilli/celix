@@ -51,7 +51,22 @@
 // a link inside it goes as a link, and what it leads to stays); the dialog says
 // how many entries go, counting no more than EXPLORER_DELETE_COUNT_MAX, past
 // which it says "more than" that. A failure is said in the message line;
-// either way the tree is read again. A file open in a buffer that is renamed,
+// either way the tree is read again.
+//
+// With an event loop, a directory is deleted on a job (a file, a link or
+// anything else is one call, made at once): the worker has the path and an
+// arena of its own in a record, and leaves there what dir_remove_all
+// answered. Meanwhile the message line and the panel's title row say
+// "Deleting <name>...", the editor takes keys as ever, and deleting that
+// directory or anything in it again is refused. When the job ends the message
+// line says "Deleted <name>", or what could not be deleted, and the tree is
+// read again if the panel is shown; if it was put away meanwhile only the
+// message is said. The record outlasts the panel and the tree: it is the
+// explorer's, which lives as long as the editor, and explorer_destroy waits
+// for the job.
+//
+// A root too large to list on the main thread has a row saying "Listing..."
+// until its entries arrive. A file open in a buffer that is renamed,
 // itself or with its directory, stays open under its new name. One that is
 // deleted, or whose directory is, stays open with its text, which a save
 // writes again (disk_watch says it has gone).
@@ -73,6 +88,7 @@ typedef struct Loop Loop;
 typedef struct LoopTimer LoopTimer;
 typedef struct FileWatch FileWatch;
 typedef struct ExplorerListing ExplorerListing;
+typedef struct ExplorerDelete ExplorerDelete;
 
 // Directories this far below the root are not opened.
 #define EXPLORER_DEPTH_MAX 64
@@ -153,9 +169,18 @@ typedef struct Explorer {
     Arena watch_names[2];
     i32 watch_names_slot;
     LoopTimer *settle; // running from the first change until the tree is read
+    // Directories being deleted on jobs, the newest first; they count in
+    // `jobs_running`. A record is the explorer's, like a listing's, and is let
+    // go when its job has ended.
+    Pool delete_pool;
+    bool delete_pool_ready;
+    ExplorerDelete *deletes;
+    bool ending; // explorer_destroy is waiting for the jobs: their answers change nothing
 } Explorer;
 
-// Stops the watches, and waits for the jobs listing directories to end.
+// Stops the watches, calls off the jobs listing directories, and waits for
+// those and for the jobs deleting directories, which are not cut short: a
+// tree is not left half deleted because the editor was closed.
 void explorer_destroy(Explorer *x);
 
 // A mouse report. If it is a press of the left button or a wheel step over the

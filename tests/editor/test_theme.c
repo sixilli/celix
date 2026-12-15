@@ -32,10 +32,11 @@ static bool same_interface(const Theme *a, const Theme *b) {
 static void test_theme_scopes(void) {
     const Style marker = {color_indexed(200), color_indexed(201), ATTR_ITALIC, COLOR_DEFAULT};
     const Style other = {color_indexed(3), COLOR_DEFAULT, 0, COLOR_DEFAULT};
-    Theme t = theme_base(THEME_TERMINAL);
+    static Theme t, before; // too big for the stack together
     int scope;
     i32 i;
 
+    t = theme_base(THEME_TERMINAL);
     // Every built-in theme styles what marked-up text is made of, the
     // finer names by way of the coarser.
     for (i = 0; i < THEME_BASE_COUNT; i++) {
@@ -50,7 +51,7 @@ static void test_theme_scopes(void) {
     // nothing of the interface changes.
     for (scope = SCOPE_NONE + 1; scope < SCOPE_COUNT; scope++) {
         const char *name = scope_name((Scope)scope);
-        Theme before = t;
+        before = t;
         CHECK(theme_set(&t, str_from_cstr(name), marker) == THEME_KEY_SET);
         CHECK(style_eq(scope_style(&t, name), marker));
         CHECK(same_interface(&before, &t));
@@ -70,6 +71,13 @@ static void test_theme_scopes(void) {
     CHECK(theme_scope_for(&t, S("keywords")) == 0 && theme_scope_for(&t, S("variable.other")) == 0);
     CHECK(theme_scope_for(&t, S("")) == 0 && theme_scope_for(&t, S(".")) == 0);
     CHECK(style_eq(t.scopes[0].style, (Style){0}));
+    // A style is found by name: the interface's, and source text's as above.
+    {
+        Style found;
+        CHECK(theme_style(&t, S("ui.statusline"), &found) && style_eq(found, t.status));
+        CHECK(theme_style(&t, S("keyword.control.return"), &found) && style_eq(found, marker));
+        CHECK(!theme_style(&t, S("keywords"), &found) && style_eq(found, t.scopes[0].style));
+    }
 
     // Names that mean the same are one entry, under either name: a capture
     // of either, and anything finer, finds what the theme gave the other.
@@ -84,11 +92,11 @@ static void test_theme_scopes(void) {
 
     // Names that are not names, or belong to the interface, set nothing.
     {
-        Theme before = t;
         static const char *const NOT_NAMES[] = {
             "ui.cursor.nonesuch", "ui", "diagnostic.nonesuch", "diff.nonesuch", "",
             ".keyword", "keyword.", "key..word", "key word", "keyword/x", "k\xC3\xA9"};
         usize n;
+        before = t;
         for (n = 0; n < ARRAY_COUNT(NOT_NAMES); n++) {
             CHECK(theme_set(&t, str_from_cstr(NOT_NAMES[n]), marker) == THEME_KEY_UNKNOWN);
         }
@@ -129,10 +137,11 @@ void test_theme(void) {
     static const char *const ATTRS[] = {"bold", "dim", "italic", "underlined", "reversed", "crossed_out"};
     static const char *const UNDERLINES[] = {"line", "curl", "dotted", "dashed", "double"};
     const Style marker = {color_indexed(200), color_indexed(201), ATTR_ITALIC, COLOR_DEFAULT};
-    Theme t = theme_base(THEME_TERMINAL);
+    static Theme t; // the themes here are too big for the stack together
     u32 attr = 0, all = 0;
     isize i;
 
+    t = theme_base(THEME_TERMINAL);
     // Colours: the terminal's sixteen by name, any of its 256 by number,
     // and any colour at all by its red, green and blue.
     CHECK(color_of("black") == color_indexed(0) && color_of("red") == color_indexed(1));
@@ -172,8 +181,9 @@ void test_theme(void) {
 
     // Every name of the interface can be set, and changes the theme.
     for (i = 0; i < (isize)ARRAY_COUNT(UI_NAMES); i++) {
-        Theme fresh = theme_base(THEME_TERMINAL);
-        Theme base = fresh;
+        static Theme fresh, base;
+        fresh = theme_base(THEME_TERMINAL);
+        base = fresh;
         CHECK(theme_set(&fresh, str_from_cstr(UI_NAMES[i]), marker) == THEME_KEY_SET);
         CHECK(memcmp(&base, &fresh, sizeof fresh) != 0);
         CHECK(memcmp(&base.scope_count, &fresh.scope_count,
@@ -234,7 +244,8 @@ void test_theme(void) {
     // Finishing a theme with no background of its own changes nothing.
     t = theme_base(THEME_TERMINAL);
     {
-        Theme before = t;
+        static Theme before;
+        before = t;
         theme_finish(&t);
         CHECK(memcmp(&before, &t, sizeof t) == 0);
     }
@@ -262,9 +273,11 @@ void test_theme(void) {
     // everything. The terminal's leaves every background to the terminal.
     // Paper is light: dark text on a light background.
     {
-        Theme one = theme_default(), terminal = theme_base(THEME_TERMINAL);
-        Theme paper = theme_base(THEME_PAPER);
+        static Theme one, terminal, paper;
         ThemeBase base = THEME_TERMINAL;
+        one = theme_default();
+        terminal = theme_base(THEME_TERMINAL);
+        paper = theme_base(THEME_PAPER);
         CHECK(color_is_rgb(one.text.fg) && color_is_rgb(one.text.bg));
         CHECK(one.line_number.bg == one.text.bg && one.message.bg == one.text.bg);
         CHECK(one.selection.bg != one.text.bg && one.cursor.bg != one.text.bg);

@@ -30,8 +30,8 @@ void test_date(void) {
     CHECK(date_is(date_from_unix(4107542400, 0), 2100, 3, 1));
     // 2023-11-14T22:13:20Z is the next day two hours east, and stays the
     // same day five hours west.
-    CHECK(date_is(date_from_unix(1700000000, 2 * 3600), 2023, 11, 15));
-    CHECK(date_is(date_from_unix(1700000000, -5 * 3600), 2023, 11, 14));
+    CHECK(date_is(date_from_unix(1700000000, (i64)2 * 3600), 2023, 11, 15));
+    CHECK(date_is(date_from_unix(1700000000, (i64)-5 * 3600), 2023, 11, 14));
     CHECK(date_is(date_from_unix(-62135596800, 0), 1, 1, 1));
 
     {

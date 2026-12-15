@@ -55,6 +55,7 @@ void document_destroy(Document *d) {
     inlay_hints_destroy(&d->inlay_hints);
     semantic_tokens_destroy(&d->semantic_tokens);
     code_lens_destroy(&d->code_lenses);
+    decoration_destroy(&d->decorations);
     diagnostic_text_destroy(&d->diagnostic_text);
     vcs_diff_destroy(&d->diff);
     if (d->untold_arena[0].base) arena_destroy(&d->untold_arena[0]);
@@ -209,6 +210,7 @@ Status document_load(Document *d, Arena *scratch, Str path, i64 now_ms, Err *err
     inlay_hints_clear(&d->inlay_hints);
     semantic_tokens_clear(&d->semantic_tokens);
     code_lens_clear(&d->code_lenses);
+    decoration_clear_all(&d->decorations);
     if (d->untold_tracking) {
         // No change leads from the old text to this one: the whole of it.
         d->has_untold = true;
@@ -271,23 +273,50 @@ Status document_set_path(Document *d, Str path) {
     }
     d->saved_revision = -1; // no revision is known to match the new file
     d->disk_known = false;
-    // The log is of the old file: it is still read, never written again.
-    undo_log_freeze(&d->undo_log, true);
     vcs_diff_refetch(&d->diff);
     return CX_OK;
 }
 
-Status document_open_undo_log(Document *d, Arena *scratch, Str dir, i64 now_ms, bool *out_aside,
+Status document_open_undo_log(Document *d, Arena *scratch, i64 now_ms, UndoLogFound *out,
                               Err *err) {
-    bool restored = false;
-    *out_aside = false;
-    if (d->path.len == 0 || d->partial || d->read_only || !d->disk_known || !d->disk_exists ||
-        d->has_pending || d->history.len > 1 || d->saved_revision != 0) {
+    Range cursor = selection_primary(&d->selection);
+    *out = UNDO_LOG_FOUND_NONE;
+    if (d->undo_dir.len == 0 || d->path.len == 0 || d->partial || d->read_only ||
+        !d->disk_known || !d->disk_exists || d->has_pending || d->history.len > 1 ||
+        d->saved_revision != 0) {
         return CX_OK;
     }
-    TRY(undo_log_open(&d->undo_log, scratch, dir, d->path, &d->history, d->text, &d->disk,
-                      d->history_drops, now_ms, &restored, out_aside, err));
-    if (restored) d->saved_revision = d->history.current;
+    TRY(undo_log_open(&d->undo_log, scratch, d->undo_dir, d->path, &d->history, d->text,
+                      &d->disk, d->history_drops, now_ms, out, err));
+    if (*out != UNDO_LOG_FOUND_RESTORED) return CX_OK;
+    d->saved_revision = d->history.current;
+    if (d->history.current > 0 && d->selection.len == 1 && range_from(cursor) == 0) {
+        ArenaMark mark = arena_mark(scratch);
+        isize index = d->history.current;
+        Revision made = {0};
+        HistoryFetch fetch = {&index, &made, 1};
+        Status placed = undo_log_fetch(&d->undo_log, scratch, &fetch, NULL);
+        if (placed == CX_OK && made.after.len > 0 &&
+            selection_is_valid(&made.after, d->text.len)) {
+            placed = document_set_selection(d, &made.after);
+        }
+        (void)placed; // the history is back either way; the cursor then stays where it was
+        arena_rewind(mark);
+    }
+    return CX_OK;
+}
+
+Status document_forget_history(Document *d, i64 now_ms) {
+    bool saved;
+    TRY(document_commit(d, now_ms));
+    saved = d->saved_revision == d->history.current;
+    d->history_drops++;
+    arena_reset(&d->history_arena);
+    TRY(history_init(&d->history, &d->history_arena, d->text.len, now_ms));
+    d->saved_revision = saved ? 0 : -1;
+    if (saved && d->disk_known && d->disk_exists) {
+        undo_log_saw(&d->undo_log, 0, 1, d->history_drops, &d->disk, text_hash(d->text));
+    }
     return CX_OK;
 }
 
@@ -308,11 +337,20 @@ Status document_uri(Document *d, Arena *scratch, Str *out) {
 
 Status document_respell_path(Document *d, Str path) {
     isize saved = d->saved_revision;
-    bool known = d->disk_known, frozen = d->undo_log.frozen;
+    bool known = d->disk_known;
     TRY(document_set_path(d, path));
     d->saved_revision = saved;
     d->disk_known = known;
-    undo_log_freeze(&d->undo_log, frozen);
+    return CX_OK;
+}
+
+Status document_file_moved(Document *d, Arena *scratch, Str path) {
+    TRY(document_respell_path(d, path));
+    if (d->undo_log.path.len > 0) {
+        Status logged = undo_log_follow(&d->undo_log, scratch, d->undo_dir, d->path,
+                                        d->history_drops, true);
+        (void)logged; // the move stands; a failure is kept with the log, to be told of
+    }
     return CX_OK;
 }
 
@@ -339,7 +377,7 @@ void document_untrack_changes(Document *d) {
 
 // Everything else a change to the text must reach, besides the text, the
 // selection and the history: the syntax tree, the diagnostics, the inlay
-// hints, the code lenses, the semantic tokens, and the changes a language server is still to be told of. `d->text`
+// hints, the code lenses, the semantic tokens, the decorations, and the changes a language server is still to be told of. `d->text`
 // is still the text from before the change. Nothing here can fail the edit.
 static void note_change(Document *d, const ChangeSet *changes) {
     isize dropped = inlay_hints_edit(&d->inlay_hints, d->text, changes);
@@ -348,6 +386,7 @@ static void note_change(Document *d, const ChangeSet *changes) {
     syntax_edit(&d->syntax, d->text, changes);
     diagnostics_map(&d->diagnostics, changes);
     semantic_tokens_edit(&d->semantic_tokens, changes);
+    decoration_edit(&d->decorations, changes);
     if (d->untold_tracking && !d->untold_lost) {
         Arena *idle = &d->untold_arena[1 - d->untold_slot];
         ChangeSet first = d->untold, merged = {0};
@@ -635,7 +674,7 @@ Status document_commit(Document *d, i64 now_ms) {
             st = CX_OK;
         }
         if (st == CX_OK && d->saved_revision == 0) {
-            undo_log_saw(&d->undo_log, 0, d->history_drops, &d->disk, d->undo_log.seen_hash);
+            undo_log_saw(&d->undo_log, 0, 1, d->history_drops, &d->disk, d->undo_log.seen_hash);
         }
     }
     TRY(st);
@@ -699,6 +738,9 @@ Status document_history_move(Document *d, Arena *scratch, i64 now_ms, HistoryMov
     case HISTORY_REDO: target = history_redo_target(&d->history); break;
     case HISTORY_EARLIER: target = history_earlier_target(&d->history, steps); break;
     case HISTORY_LATER: target = history_later_target(&d->history, steps); break;
+    case HISTORY_REVISION:
+        target = steps < d->history.len && steps != d->history.current ? steps : -1;
+        break;
     }
     if (target < 0) return CX_OK;
     TRY(move_to(d, scratch, target));
@@ -819,7 +861,7 @@ Status document_reload(Document *d, Arena *scratch, i64 now_ms, Err *err) {
     d->disk = disk;
     vcs_diff_refetch(&d->diff);
     if (d->undo_log.path.len > 0 && found == CX_OK) {
-        undo_log_saw(&d->undo_log, d->history.current, d->history_drops, &disk,
+        undo_log_saw(&d->undo_log, d->history.current, d->history.len, d->history_drops, &disk,
                      text_hash(d->text));
     }
     return CX_OK;
@@ -862,6 +904,7 @@ Status document_load_piece(Document *d, Rope *piece, bool again) {
         for (spans = d->spans; spans; spans = spans->next_parked) {
             for (i = 0; i < spans->count; i++) spans->items[i] = (DocumentSpan){0, 0, false};
         }
+        decoration_clear_all(&d->decorations);
         adopt_selection(d, at_start);
     }
     count_change(d, again ? 0 : d->text.len);
@@ -1104,11 +1147,15 @@ Status document_save(Document *d, Arena *scratch, i64 now_ms, bool force, Err *e
     d->disk_exists = true;
     d->disk = disk;
     vcs_diff_refetch(&d->diff);
-    if (d->undo_log.path.len > 0) {
-        Status logged;
-        undo_log_saw(&d->undo_log, d->history.current, d->history_drops, &disk,
-                     text_hash(d->text));
-        logged = undo_log_flush(&d->undo_log, scratch, &d->history, d->history_drops, now_ms);
+    if (d->undo_dir.len > 0) {
+        Status logged = undo_log_follow(&d->undo_log, scratch, d->undo_dir, d->path,
+                                        d->history_drops, false);
+        if (logged == CX_OK && d->undo_log.path.len > 0) {
+            undo_log_saw(&d->undo_log, d->history.current, d->history.len, d->history_drops,
+                         &disk, text_hash(d->text));
+            logged = undo_log_flush(&d->undo_log, scratch, &d->history, d->history_drops, now_ms,
+                                    NULL);
+        }
         (void)logged; // the save stands; a failure is kept with the log, which the editor tells of
     }
     return CX_OK;

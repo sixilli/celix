@@ -98,6 +98,18 @@ static void test_text_lines_and_columns(Arena *scratch, RopePool *pool) {
     CHECK(text_next_line_start(r, 0) == 6);
     CHECK(text_next_line_start(r, 6) == 14);
     CHECK(text_next_line_start(r, 16) == 19); // last line: the end of the text
+    CHECK(text_last_line_start(r) == 15);
+    rope_release(&r);
+    // The empty line a final line break leaves is not the last one, unless
+    // it is the only one.
+    CHECK(rope_from_str(pool, S("a\nbc\n"), &r) == CX_OK);
+    CHECK(text_last_line_start(r) == 2);
+    rope_release(&r);
+    CHECK(rope_from_str(pool, S("\n"), &r) == CX_OK);
+    CHECK(text_last_line_start(r) == 0);
+    rope_release(&r);
+    CHECK(rope_from_str(pool, S(""), &r) == CX_OK);
+    CHECK(text_last_line_start(r) == 0);
     rope_release(&r);
 
     // Indentation, from anywhere on the line.
@@ -190,7 +202,7 @@ static void test_text_detect_indent(Arena *scratch, RopePool *pool) {
     CHECK(detects(pool, " \tx\n", false, 0));
     CHECK(detects(pool, "", false, 0));
     // Only the first lines are looked at.
-    CHECK(repeated(scratch, pool, S("x\n"), 2 * TEXT_INDENT_SAMPLE_LINES, &many) == CX_OK);
+    CHECK(repeated(scratch, pool, S("x\n"), (isize)2 * TEXT_INDENT_SAMPLE_LINES, &many) == CX_OK);
     CHECK(rope_insert(many, many.len, S("    y\n"), &r) == CX_OK);
     CHECK(!text_detect_indent(r, &indent) && indent == 0);
     rope_release(&r);
@@ -217,7 +229,7 @@ static void test_text_is_utf8(Arena *scratch, RopePool *pool) {
     Rope r, many;
     CHECK(repeated(scratch, pool, S("\xE2\x82\xAC"), 300000, &many) == CX_OK);
     CHECK(text_is_utf8(many));
-    CHECK(rope_insert(many, 3 * 90000, S("\xFF"), &r) == CX_OK);
+    CHECK(rope_insert(many, (isize)3 * 90000, S("\xFF"), &r) == CX_OK);
     CHECK(!text_is_utf8(r));
     rope_release(&r);
     rope_release(&many);

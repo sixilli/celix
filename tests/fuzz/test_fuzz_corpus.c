@@ -27,7 +27,7 @@ typedef struct FuzzTarget {
 
 #define FUZZ_INPUT_MAX 512
 
-static const u8 interesting[] = {0x00, 0x1b, '[', ']', ';', '$', '{', '}', '\\', '\n', '\r',
+static const u8 INTERESTING[] = {0x00, 0x1b, '[', ']', ';', '$', '{', '}', '\\', '\n', '\r',
                                  '"',  0x7f, 0x80, 0xc0, 0xed, 0xf4, 0xff, '0', '9',  ':',  '%'};
 
 // Makes an input from a corpus entry (or from nothing, when `base` is empty):
@@ -45,7 +45,7 @@ static usize fuzz_mutate(uint64_t *rng, Str base, u8 out[FUZZ_INPUT_MAX]) {
     for (u64 e = 0; e < edits; e++) {
         u64 r = test_rand(rng);
         usize at = len > 0 ? (usize)(r >> 8) % len : 0;
-        u8 byte = (r & 1) ? interesting[(r >> 32) % sizeof interesting] : (u8)(r >> 40);
+        u8 byte = (r & 1) ? INTERESTING[(r >> 32) % sizeof INTERESTING] : (u8)(r >> 40);
         switch (r % 3) {
         case 0:
             if (len > 0) out[at] = byte;
@@ -66,7 +66,7 @@ static usize fuzz_mutate(uint64_t *rng, Str base, u8 out[FUZZ_INPUT_MAX]) {
 }
 
 void test_fuzz_corpus(void) {
-    static const FuzzTarget targets[] = {
+    static const FuzzTarget TARGETS[] = {
         {"key", fuzz_key, 4000},         {"input", fuzz_input, 4000},
         {"config", fuzz_config, 300},    {"lsp_frame", fuzz_lsp_frame, 4000},
         {"lsp_action", fuzz_lsp_action, 4000}, {"utf8", fuzz_utf8, 4000},
@@ -76,16 +76,16 @@ void test_fuzz_corpus(void) {
     Arena a;
     CHECK(arena_init(&a, MB(8)) == CX_OK);
 
-    for (usize t = 0; t < sizeof targets / sizeof targets[0]; t++) {
+    for (usize t = 0; t < sizeof TARGETS / sizeof TARGETS[0]; t++) {
         ArenaMark mark = arena_mark(&a);
         Str dir = {0};
         DirList list = {0};
         Str *corpus = NULL;
         isize count = 0;
-        uint64_t rng = 0x5eed0000u + t;
+        uint64_t rng = 0x5eed0000U + t;
         u8 input[FUZZ_INPUT_MAX];
 
-        Str dir_parts[2] = {S_INIT(FUZZ_CORPUS_DIR), str_from_cstr(targets[t].name)};
+        Str dir_parts[2] = {S_INIT(FUZZ_CORPUS_DIR), str_from_cstr(TARGETS[t].name)};
         CHECK(str_join(&a, dir_parts, 2, S("/"), &dir) == CX_OK);
         CHECK(dir_read(&a, dir, &list, NULL) == CX_OK);
         corpus = ARENA_ARRAY(&a, Str, list.len + 1);
@@ -97,15 +97,15 @@ void test_fuzz_corpus(void) {
             if (list.items[i].is_dir) continue;
             CHECK(str_join(&a, file_parts, 2, S("/"), &path) == CX_OK);
             CHECK(test_read_file(&a, path, &content));
-            targets[t].run(content.ptr, (size_t)content.len);
+            TARGETS[t].run(content.ptr, (size_t)content.len);
             corpus[count++] = content;
         }
         CHECK(count > 0);
-        targets[t].run(NULL, 0);
-        for (i32 n = 0; n < targets[t].generated && count > 0; n++) {
+        TARGETS[t].run(NULL, 0);
+        for (i32 n = 0; n < TARGETS[t].generated && count > 0; n++) {
             Str base = (n % 8 == 0) ? (Str){0} : corpus[(isize)(test_rand(&rng) % (u64)count)];
             usize len = fuzz_mutate(&rng, base, input);
-            targets[t].run(input, len);
+            TARGETS[t].run(input, len);
         }
         arena_rewind(mark);
     }

@@ -199,7 +199,45 @@ interpreter and refuses arguments holding `" % & | < > ^`.
 
 ## The editor ended and I lost changes
 
-It depends on how it ended.
+It depends on how it ended. In every case below, a file that was on disk
+also has its undo history in a log (unless `undo-file` is off), written
+to the disk about once a second while you edit. When a session ends
+without closing that log and you open the file again, celix asks:
+
+```
+notes.txt: 3 edits from a session that ended without saving.
+ Replay them    Put them aside    Cancel
+```
+
+- **Replay them** puts the text back where that session had it: its edits
+  applied again, and what it had undone, undone (the count is of both). If
+  it had undone its way onto another branch of the history, the replay
+  ends on that branch. The buffer is then modified and not saved: look,
+  undo back through the steps with `u` if they are not what you want, and
+  save when they are. `:revision N` is the command behind it: it goes to
+  one state of the history by its number.
+- **Put them aside** starts the undo history again from the file as it is.
+  The old log is kept beside the others, with `.aside` after its name.
+  `:undo-log-aside` does the same at any time.
+- **Cancel** leaves the file as saved. The edits are still the next steps
+  of redo (`U`, `:later`).
+
+You are asked once. At most the last second of typing is missing from the
+log. A session you ended yourself with `:q!` is not asked about; what it
+did not save can still be redone. A buffer that never had a file has no
+log.
+
+A log written by a celix from before logs recorded where the history
+stood is replayed to its newest edit, as it always was. The other way
+round, an older celix does not read a log this one has written to in the
+new way: it says the file's history was put aside, renames the log with
+`.aside` after its name (in the `undo` directory of the state directory)
+and starts a new one. Nothing is lost, but nothing reads that file by
+itself either.
+
+Only one celix at a time writes a file's log. If you open a file that
+another running celix has open, the message line says so, and the second
+one keeps that buffer's undo history in memory only.
 
 **A request to end** (the terminal was closed, or `SIGTERM`, `SIGHUP` or
 `SIGINT` was sent to celix; on Windows, Ctrl-Break or closing the console
@@ -216,18 +254,23 @@ A buffer with no file goes in the log's directory, as
 were written.
 
 Your file is never touched. celix does not restore the recovery file for
-you either. The next time you open the file, the message line says
-"Unsaved changes from an earlier session are in ...". Open the recovery file
-(`:open notes.txt.celix-recovery`), take what you want, and delete it
-yourself.
+you either. The next time you open the file, the question above names the
+recovery file too ("The text as that session left it is in ..."); if there
+are no edits to replay, the message line says "Unsaved changes from an
+earlier session are in ...". The recovery file is the text at the very end;
+replaying gets there by undo steps, up to the last second. Open the recovery
+file (`:open notes.txt.celix-recovery`) if you want it, take what you want,
+and delete it yourself.
 
 **A crash** (a segmentation fault, an unhandled exception): celix puts the
 terminal back, ends the programs it started, and adds a line to the log. It
 writes **no** recovery files, because the crash may have happened in the
-middle of an edit and it is not safe to read the text then. Please report
-it with the last lines of the log.
+middle of an edit and it is not safe to read the text then. The undo log has
+what was typed up to about a second before, and you are asked about it as
+above. Please report the crash with the last lines of the log.
 
-**Killed outright** (`kill -9`, power loss): nothing can be written. Programs
+**Killed outright** (`kill -9`, power loss): nothing can be written then,
+but the undo log is already on the disk, and you are asked as above. Programs
 celix started may keep running. Windows log-off and shutdown end it as a
 crash does.
 

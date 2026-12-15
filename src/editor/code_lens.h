@@ -8,7 +8,8 @@
 // the text, but for those on the lines the edit touched, which are dropped,
 // as inlay hints are. A server may give a lens without its command, to be
 // asked for when it is wanted (resolved): such a lens has no title, and is
-// not drawn until it has.
+// not drawn until it has. One that can never have a command, because its
+// server does not resolve lenses, is not given to this module at all.
 #ifndef CELIX_EDITOR_CODE_LENS_H
 #define CELIX_EDITOR_CODE_LENS_H
 

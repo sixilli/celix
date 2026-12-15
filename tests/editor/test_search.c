@@ -419,7 +419,91 @@ static void test_search_settings(void) {
     fixture_end(&f);
 }
 
+// Turns the loop until every search a worker was making has come back.
+static void searches_land(Fixture *f) {
+    while (f->ed.search_background.running > 0) loop_turn(f->loop);
+}
+
+// Over a text of more than a megabyte, with a loop, a search typed is made
+// on a worker: the key returns with what was shown, the match shows when the
+// answer lands, and enter, escape, a change of the text and the editor's end
+// each cope with a search that is still running.
+static void test_search_background(void) {
+    enum { LINES = 250000, FIRST = 4 + LINES * 5 };
+    static Fixture f; // too big for the stack
+    static char text[FIRST + 32];
+    isize i;
+    memcpy(text, "nee\n", 4);
+    for (i = 0; i < LINES; i++) memcpy(text + 4 + i * 5, "line\n", 5);
+    memcpy(text + FIRST, "needle one\nneedle two\n", 23);
+    if (!start_with(&f, text) || !fixture_attach_loop(&f, NULL, NULL)) {
+        fixture_end(&f);
+        return;
+    }
+
+    // The key does not wait for the search; its match shows when it lands.
+    press(&f, "/");
+    type(&f, "needle");
+    CHECK(f.ed.search_background.job && sel_is(&f, "0-1"));
+    f.wakes = 0;
+    searches_land(&f);
+    CHECK(f.ed.mode == MODE_PROMPT && sel_is(&f, "1250004-1250010") && f.wakes > 0);
+    // What is shown stays until the next answer: here, that there is none.
+    type(&f, "x");
+    CHECK(sel_is(&f, "1250004-1250010"));
+    searches_land(&f);
+    CHECK(sel_is(&f, "0-1") && f.ed.message[0] == 0);
+
+    // Enter does not wait either: the match is there when the key returns,
+    // and the worker's answer, when it comes, changes nothing.
+    press(&f, "backspace");
+    CHECK(f.ed.search_background.job && sel_is(&f, "0-1"));
+    press(&f, "enter");
+    CHECK(f.ed.mode == MODE_NORMAL && !f.ed.search_background.job &&
+          sel_is(&f, "1250004-1250010"));
+    searches_land(&f);
+    CHECK(sel_is(&f, "1250004-1250010"));
+    press(&f, "n");
+    CHECK(sel_is(&f, "1250015-1250021"));
+
+    // Backward from the second "needle", and a pattern; enter after the
+    // answer has landed goes to it.
+    press(&f, "?");
+    type(&f, "ne+dle\\s");
+    searches_land(&f);
+    CHECK(f.ed.search_background.landed && sel_is(&f, "1250004-1250011"));
+    press(&f, "enter");
+    CHECK(f.ed.mode == MODE_NORMAL && sel_is(&f, "1250004-1250011"));
+
+    // Leaving the line drops the search that was running.
+    press(&f, "g g /");
+    type(&f, "needle");
+    press(&f, "esc");
+    CHECK(!f.ed.search_background.job && sel_is(&f, "0-1"));
+    searches_land(&f);
+    CHECK(f.ed.mode == MODE_NORMAL && sel_is(&f, "0-1"));
+
+    // Text that comes in while a search runs is searched: the answer for
+    // the text as it was is not shown.
+    press(&f, "/");
+    type(&f, "needle");
+    {
+        Transaction t = {{0}, {0}};
+        TextEdit e = {4, 4, S("needle ")};
+        CHECK(changeset_from_edits(f.ed.scratch, f.ed.doc->text.len, &e, 1, &t.changes) == CX_OK);
+        CHECK(document_apply(f.ed.doc, &t) == CX_OK);
+    }
+    searches_land(&f);
+    CHECK(f.ed.mode == MODE_PROMPT && sel_is(&f, "4-10"));
+
+    // The editor ends with a search running.
+    type(&f, " t");
+    CHECK(f.ed.search_background.job != NULL);
+    fixture_end(&f);
+}
+
 void test_search(void) {
+    test_search_background();
     test_search_settings();
     test_search_next_and_prev();
     test_search_preview();

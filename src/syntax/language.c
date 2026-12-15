@@ -622,6 +622,7 @@ static Status load_query(const LoadSource *src, const Language *language, Arena 
     TRY(gather_query(src, scratch, str_from_cstr(src->name), file, 0, &files, notes, err));
     found = files.count;
     if (found == 0) return CX_OK;
+    ASSERT(0 < found && found <= QUERY_FILES_MAX);
     own = found - 1;
     for (i = 0; i < found; i++) total += texts[i].len + 1;
 
@@ -1120,9 +1121,9 @@ static Status load_locals(const LoadSource *src, Language *language, Arena *scra
                 }
             }
             if (kind != LANGUAGE_LOCAL_NONE && str_eq(value, S("parent"))) {
-                pattern->parent |= (u16)(1u << kind);
+                pattern->parent |= (u16)(1U << kind);
             } else if (kind != LANGUAGE_LOCAL_NONE && str_eq(value, S("global"))) {
-                pattern->global |= (u16)(1u << kind);
+                pattern->global |= (u16)(1U << kind);
             } else if (kind == LANGUAGE_LOCAL_NONE || !str_eq(value, S("local"))) {
                 usable = false;
             }
@@ -1315,12 +1316,15 @@ static void load_done(void *user, bool cancelled) {
     Languages *l = load->languages;
     Language *language = load->language;
     LanguageBackground background = load->background;
-    Status st;
+    Status st = CX_OK;
 
     if (cancelled) {
         unload(&load->made);
         language->state = LANGUAGE_UNLOADED;
-    } else if ((st = adopt(l, language, &load->made, load->status)) != CX_OK) {
+    } else {
+        st = adopt(l, language, &load->made, load->status);
+    }
+    if (st != CX_OK) {
         Str why = str_from_cstr(load->err.msg[0] ? load->err.msg : status_name(st));
         language->load_failure = st;
         // Without memory for the reason, the status is said alone.

@@ -86,6 +86,9 @@ MUST_CHECK Status regex_find(Regex *re, Str text, isize from, bool *out_found, i
 // The size a window starts at.
 #define REGEX_SCAN_WINDOW ((isize)KB(64))
 
+// Asked before each window is filled; true ends the search.
+typedef bool (*RegexScanStopFn)(void *user);
+
 typedef struct RegexScan {
     Regex *re;
     Arena *arena; // where the window is
@@ -96,16 +99,25 @@ typedef struct RegexScan {
     // The window holds text[begin, end), searched as part of text[lo, hi).
     bool held;
     isize lo, hi, begin, end;
+    RegexScanStopFn stop; // NULL: nothing stops it
+    void *stop_user;
 } RegexScan;
 
 // Starts a scan of `text` for `re`, with windows from `window` bytes (callers
 // pass REGEX_SCAN_WINDOW; tests something tiny). Allocates nothing yet.
 void regex_scan_init(RegexScan *s, Regex *re, Arena *a, Rope text, isize window);
 
+// Makes the scan's searches give up with CX_ERR_CANCELLED once `stop(user)`
+// is true: for a search on a worker thread that may be told its result is no
+// longer wanted. A search is not stopped inside a window, so one that is
+// stopped has read at most a window more.
+void regex_scan_stop_when(RegexScan *s, RegexScanStopFn stop, void *user);
+
 // What regex_find gives for the bytes [lo, hi) of the text copied out as one
 // Str, searched from `from`, with positions in the rope: `^`, `$`, `\A`, `\z`
 // and look-behind see only [lo, hi). Requires lo <= from <= hi <= text.len.
-// CX_ERR_BUSY as regex_find; CX_ERR_OOM if a window cannot be had.
+// CX_ERR_BUSY as regex_find; CX_ERR_OOM if a window cannot be had;
+// CX_ERR_CANCELLED if stopped (regex_scan_stop_when).
 MUST_CHECK Status regex_scan_find(RegexScan *s, isize lo, isize hi, isize from, bool *out_found,
                                   isize *out_from, isize *out_to);
 

@@ -70,13 +70,13 @@ static void test_open_and_switch(void) {
     press(&f, "j l l");
     CHECK(sel_is(&f, "8-9"));
     press(&f, "i X esc");
-    CHECK(text_is(&f, "alpha\nliXne two\n") && sel_is(&f, "9-10"));
+    CHECK(text_is(&f, "alpha\nliXne two\n") && sel_is(&f, "10-9"));
     press(&f, "g n");
     CHECK(showing(&f, FILE_B, 2) && sel_is(&f, "0-1"));
     press(&f, "u"); // nothing to undo here
     CHECK(text_is(&f, "beta\n"));
     press(&f, "g n"); // round the end of the list
-    CHECK(showing(&f, FILE_A, 2) && sel_is(&f, "9-10") && text_is(&f, "alpha\nliXne two\n"));
+    CHECK(showing(&f, FILE_A, 2) && sel_is(&f, "10-9") && text_is(&f, "alpha\nliXne two\n"));
     CHECK(draw(&f, &g, &cursor) && row_has(&g, 6, FILE_A " [+]  1/2"));
     press(&f, "u");
     CHECK(text_is(&f, "alpha\nline two\n"));
@@ -663,7 +663,7 @@ static void test_change_directory(void) {
     CHECK(!document_is_modified(f.ed.doc));
     command(&f, "pwd");
     CHECK(os_cwd(&f.check, &now) == CX_OK && str_to_cstr(&f.check, now, &shown) == CX_OK);
-    CHECK(!str_eq(now, before) && message_text(&f, shown));
+    CHECK(shown && !str_eq(now, before) && message_text(&f, shown));
     CHECK(os_chdir(&f.check, before, &(Err){0}) == CX_OK);
     fixture_end(&f);
 }

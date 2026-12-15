@@ -16,6 +16,14 @@
 // the job was cancelled; a cancelled job's result is to be thrown away.
 // After `done` the Job pointer is dead.
 //
+// `cancelled` is what job_is_cancelled would answer when `done` runs, not
+// whether `work` was cut short: it is true for a job cancelled after its work
+// had run to the end, and for every job whose `done` runs once the loop is
+// closing (loop_destroy), whether its work finished before that, finished
+// meanwhile, or never ran. A job whose work has an effect outside its own record (a file
+// written, a tree deleted) therefore records in `user` what it did, and its
+// `done` reads that and not `cancelled` to know.
+//
 // There are a few worker threads, shared by all jobs. They are started by
 // the first job, not before.
 #ifndef CELIX_PLATFORM_JOB_H

@@ -131,10 +131,10 @@ isize motion_word_end(Rope r, isize pos, bool big) {
 enum {
     SW_BREAK = TEXT_WORD_BREAK,
     SW_GAP = TEXT_WORD_BLANK,
-    SW_LOWER,
-    SW_UPPER,
-    SW_DIGIT,
-    SW_PUNCT
+    SW_LOWER = 1,
+    SW_UPPER = 2,
+    SW_DIGIT = 3,
+    SW_PUNCT = 4
 };
 
 static int subword_kind_of(u32 codepoint) {

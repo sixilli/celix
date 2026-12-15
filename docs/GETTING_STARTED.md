@@ -16,9 +16,16 @@ yet. You can name several files; the first is shown. Other forms:
 ```
 celix +40 main.c             # start on line 40
 celix main.c:40:5            # start on line 40, column 5
+celix --vsplit a.c b.c       # each file in a window of its own, side by side
+celix --hsplit a.c b.c       # the same, one above the other
 cmd | celix                  # text from a pipe becomes an unsaved buffer
 celix --help                 # every option
 ```
+
+With `--vsplit` or `--hsplit` every file named gets a window, in the order
+given, and the first has the focus. Text from a pipe counts as the first.
+Without either, the files are open as buffers and one window shows the
+first; `space b b` picks another, and `space w` has the keys for windows.
 
 To leave: type `:q` and press `enter`. If a buffer has changes you have not
 saved, `:q` does not quit. It names the buffers and asks: "Save all and
@@ -177,9 +184,34 @@ it.
 
 `space e f` moves you into the panel again, and `space e r` opens the
 directories down to the file you are editing and chooses it. A key the
-explorer does not use leaves it and does what it always does. Making,
-renaming and deleting ask you to confirm first. The explorer does not see
-changes made by other programs; press `R`. Its width is `panel-width`.
+explorer does not use leaves it and does what it always does. The tree
+follows changes other programs make in the directories that are open;
+where it has not, `R` reads it again. Its width is `panel-width`.
+
+Making, renaming and deleting ask before they act. `d` on an entry puts a
+question in a box in the middle of the screen:
+
+```
+Delete the directory src and the 3 entries in it?
+ Delete    Cancel
+```
+
+`y` does it; `n` or `esc` leaves everything as it is. `tab` moves between
+the answers and `enter` takes the one marked. For a directory the question says how many entries go with it
+("more than 10000" past that many), and everything in it is deleted. The
+directory you are working in, and any directory above it, is refused.
+There is no trash: what is deleted is gone. A large directory is deleted in
+the background. The panel's top row says "Deleting ..." while that goes on,
+you can keep working, and the message line says when it is done or what
+could not be deleted.
+
+A file you have open that is deleted, or whose directory is, stays open
+with its text, and `:w` writes it again. One that is renamed stays open
+under its new name.
+
+The same three actions are typed commands, which take a path from the
+explorer's root: `:explorer-new`, `:explorer-rename` and
+`:explorer-delete`. With `!` after the name they act without asking.
 
 ## Marks
 
@@ -228,6 +260,41 @@ Every action has a name you can bind to a key. See
 - Undo is a tree, not a line. `A-u` and `A-U` step through the states of the
   text in the order they happened, so an undone change is not lost when you
   type something new.
+
+### Undo that outlives the session
+
+A file's undo history is kept on disk, in a log of its own in celix's state
+directory, and comes back when you open the file again: `u` undoes what you
+did yesterday. The log is added to about once a second while you edit, and
+never on the path of a key. It is used only while the file is as celix left
+it; if another program changed the file since, the history starts again and
+the old log is put aside. A buffer that never had a file has no log, and
+`undo-file = false` turns the logs off. Only one running celix writes a
+file's log; a second one that opens the same file says so and keeps that
+buffer's history in memory.
+
+### If the editor ends without you
+
+The same log is what saves your work when a session ends without saving:
+the terminal was closed, the machine lost power, celix crashed. Open the
+file again and celix asks:
+
+```
+notes.txt: 3 edits from a session that ended without saving.
+ Replay them    Put them aside    Cancel
+```
+
+**Replay them** makes the edits again, and leaves the buffer changed and
+not saved, for you to look at, undo, or save. **Put them aside** starts
+the history again from the file as it is. **Cancel** leaves the file as
+saved, with the edits still there as the next steps of redo (`U`). At most
+about the last second of typing is missing.
+
+When celix is asked to end from outside (the terminal closes, `SIGTERM`)
+it also writes each unsaved buffer next to its file, as
+`notes.txt.celix-recovery`, and the question names that file. Your own
+file is never written for you. The details, case by case, are in
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md#the-editor-ended-and-i-lost-changes).
 
 ## Where the keys differ from Helix
 

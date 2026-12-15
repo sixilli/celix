@@ -152,15 +152,21 @@ static bool match_here(const u8 *p, const u8 *end, const Rest *rest, const u8 *s
             s++;
             continue;
         }
-        if (c == '[' && (close = class_end(p, end))) {
-            if (s == send || *s == '/' || !class_has(p, close, *s)) return false;
-            p = close + 1;
-            s++;
-            continue;
+        if (c == '[') {
+            close = class_end(p, end);
+            if (close) {
+                if (s == send || *s == '/' || !class_has(p, close, *s)) return false;
+                p = close + 1;
+                s++;
+                continue;
+            }
         }
-        if (c == '{' && (close = brace_end(p, end))) {
-            Choice choice = match_choice(p, close, end, rest, s, send);
-            if (choice != CHOICE_LITERAL) return choice == CHOICE_YES;
+        if (c == '{') {
+            close = brace_end(p, end);
+            if (close) {
+                Choice choice = match_choice(p, close, end, rest, s, send);
+                if (choice != CHOICE_LITERAL) return choice == CHOICE_YES;
+            }
         }
         if (c == '\\' && p + 1 < end) c = *++p;
         if (s == send || *s != c) return false;

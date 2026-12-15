@@ -149,6 +149,11 @@ isize text_next_line_start(Rope r, isize at) {
     return rope_line_to_byte(r, rope_byte_to_line(r, at) + 1);
 }
 
+isize text_last_line_start(Rope r) {
+    isize start = rope_line_to_byte(r, r.newlines);
+    return start == r.len && start > 0 ? text_line_start(r, start - 1) : start;
+}
+
 isize text_line_end(Rope r, isize at) {
     isize line = rope_byte_to_line(r, at);
     isize end;

@@ -96,7 +96,8 @@ static void test_highlight_frames(void) {
     CHECK(cells_are(&f, &g, TEXT_X + 4, 3, 6, SCOPE_KEYWORD));
     // And undo takes them back.
     press(&f, "esc u");
-    CHECK(text_is(&f, SOURCE) && draw(&f, &g, &cursor));
+    CHECK(text_is(&f, SOURCE));
+    CHECK(draw(&f, &g, &cursor));
     CHECK(cells_are(&f, &g, TEXT_X + 4, 2, 6, SCOPE_KEYWORD));
     CHECK(cells_are(&f, &g, TEXT_X + 1, 0, 6, SCOPE_COMMENT));
     press(&f, "U");
@@ -402,7 +403,8 @@ static void test_highlight_background(void) {
     // (On a very slow machine, taking in the edit may itself go to the
     // background: wait for that too.)
     while (syntax_is_parsing(&f.ed.doc->syntax)) {
-        CHECK(loop_run(f.loop) == CX_OK && draw(&f, &g, &cursor));
+        CHECK(loop_run(f.loop) == CX_OK);
+        CHECK(draw(&f, &g, &cursor));
     }
     {
         char row[512];

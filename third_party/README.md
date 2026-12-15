@@ -22,6 +22,7 @@ Rules:
 | tree-sitter | 0.27.2 (commit `3fb7be4`) | https://github.com/tree-sitter/tree-sitter | MIT (see `tree-sitter/LICENSE`); the ICU headers it bundles under `lib/src/unicode` are under the Unicode licence beside them | `lib/include/`, `lib/src/` without `wasm-stdlib/` and the `.def` files, `LICENSE` | `syntax/` | Syntax trees and the queries run over them |
 | tomlc17 | R261116 (commit `93f6a3e`, 2026-11-16) | https://github.com/cktan/tomlc17 | MIT (see `tomlc17/LICENSE`) | `tomlc17.c`, `tomlc17.h`, `LICENSE` | `editor/config` | Parsing `config.toml` |
 | yyjson | 0.13.0 (commit `6447536`) | https://github.com/ibireme/yyjson | MIT (see `yyjson/LICENSE`) | `src/yyjson.c`, `src/yyjson.h` (as `yyjson.c`, `yyjson.h`), `LICENSE` | `lsp/client` | Reading and writing the JSON of the language-server protocol, in the client's own arenas |
+| Lua | 5.4.9 (`lua-5.4.9.tar.gz`, sha256 `2335b6c582a52654f94612bf10d2f4672805d05329aa6568b1d8cd9e5c6fb8e6`, as https://www.lua.org/ftp/ publishes it) | https://www.lua.org/ftp/lua-5.4.9.tar.gz | MIT (see `lua/LICENSE`, which is the notice at the end of `lua/src/lua.h`: the release has no licence file) | `src/*.c` and `src/*.h` without the two programs (`lua.c`, `luac.c`), `lua.hpp` and the `Makefile`; `LICENSE` written here from `lua.h` | `plugin/` | The interpreter plugins run in, on memory `mem/heap` gives it |
 
 ## Grammars
 

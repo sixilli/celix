@@ -43,12 +43,13 @@ static void git_exited(void *user, i64 code, bool killed) {
 // named from here, so that git is never run anywhere else.
 static Str start_dir;
 
-// Runs git with the words after "git" in `words`, in the directory `cwd`
-// below the build directory, and waits for it. True if it ended with 0.
+// Runs git with the words after "git" in `words`, which a NULL ends, in the
+// directory `cwd` below the build directory, and waits for it. True if it
+// ended with 0.
 // Anything but `init` is refused in a directory that is not itself the top of
 // a repository: git would otherwise find the one the build directory is in,
 // and act on that.
-static bool git_in(Fixture *f, const char *cwd, const char *const *words, isize count) {
+static bool git_in(Fixture *f, const char *cwd, const char *const *words) {
     Str args[16], where, dot_git;
     ProcessOptions o = {0};
     GitRun run = {false, 0};
@@ -64,9 +65,9 @@ static bool git_in(Fixture *f, const char *cwd, const char *const *words, isize 
         return false;
     }
     args[0] = S("git");
-    for (i = 0; i < count; i++) args[i + 1] = str_from_cstr(words[i]);
+    for (i = 0; words[i]; i++) args[i + 1] = str_from_cstr(words[i]);
     o.args = args;
-    o.arg_count = count + 1;
+    o.arg_count = i + 1;
     o.cwd = where;
     o.on_exit = git_exited;
     o.user = &run;
@@ -74,9 +75,7 @@ static bool git_in(Fixture *f, const char *cwd, const char *const *words, isize 
     return loop_run(f->loop) == CX_OK && run.ended && run.code == 0;
 }
 
-#define GIT(f, cwd, ...)                                                                  \
-    git_in(f, cwd, (const char *const[]){__VA_ARGS__},                                    \
-           (isize)(sizeof((const char *const[]){__VA_ARGS__}) / sizeof(const char *)))
+#define GIT(f, cwd, ...) git_in(f, cwd, (const char *const[]){__VA_ARGS__, NULL})
 
 static bool has_item(const Fixture *f, const char *want) {
     Str text = str_from_cstr(want);
@@ -183,7 +182,7 @@ static void test_vcs_repository(Fixture *f) {
     CHECK(enter(f, REPO));
     CHECK(GIT(f, REPO, "checkout", "-q", "--detach"));
     CHECK(vcs_refresh_branch(&f->ed) == CX_OK && f->ed.vcs.branch_len == 7);
-    CHECK(GIT(f, REPO, "worktree", "add", "-q", "-b", "linked", "../" LINKED));
+    CHECK(GIT(f, REPO, "worktree", "add", "-q", "-b", "linked", ("../" LINKED)));
     CHECK(enter(f, LINKED));
     CHECK(vcs_refresh_branch(&f->ed) == CX_OK && branch_is(f, "linked"));
     // Its new branch is at the commit the detached head is at, the ref kept
@@ -228,6 +227,23 @@ void test_vcs(void) {
 
     if (!start_with(&f, "here\n")) return;
     if (!fixture_attach_loop(&f, NULL, NULL)) return;
+    // An editor made for a test looks at no repository unasked, not even with
+    // a loop: the build directory is in one whenever celix is built from a
+    // checkout, and its branch and files are not the tests' to read.
+    {
+        Err err = {0};
+        Grid g;
+        ViewCursor cursor;
+        CHECK(test_write_file(&f.check, S("celix_vcs_unasked.txt"), S("x\n")));
+        CHECK(editor_open(&f.ed, S("celix_vcs_unasked.txt"), &err) == CX_OK);
+        CHECK(vcs_refresh_branch(&f.ed) == CX_OK && f.ed.vcs.branch_len == 0);
+        CHECK(draw(&f, &g, &cursor));
+        CHECK(!f.ed.doc->diff.asked && process_live_count(f.loop) == 0);
+        command(&f, "buffer-close");
+        CHECK(f.ed.buffer_count == 1);
+        CHECK(file_remove(&f.check, S("celix_vcs_unasked.txt")) == CX_OK);
+    }
+    f.ed.use_version_control = true;
     if (vcs_find_git(&f.check, &git) != CX_OK) {
         fprintf(stderr, "  (git is not installed: version control not tested)\n");
         press(&f, "space g g");

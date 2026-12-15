@@ -5,8 +5,9 @@
 // below it waits for the next key, and falling off the tree means the keys
 // pressed so far are not bound.
 //
-// A keymap knows commands only as small integers (their index in the
-// command table), so this module has no idea what any command does.
+// A keymap knows commands only as small integers (a command's id, or the
+// number that stands for an action of the configuration), so this module
+// has no idea what any command does.
 // Building a keymap from the default table and from config.toml is the same
 // operation: keymap_bind, once per binding, later bindings replacing
 // earlier ones.
@@ -27,7 +28,10 @@ typedef struct KeymapNode {
     i32 command;      // KEYMAP_NO_COMMAND if this node only leads further
     i32 first_child;  // index into the node array, 0 if none
     i32 next_sibling; // 0 if none
-    Str name;         // what the keys below this node are, for the hints; empty if unnamed
+    // For the hints. On a node that leads further, what the keys below it
+    // are; on one that runs a command, a description that stands in place of
+    // the command's own. Empty if there is none.
+    Str name;
 } KeymapNode;
 
 typedef struct Keymap {
@@ -51,7 +55,8 @@ typedef struct KeymapDisplaced {
 // Binding a sequence removes anything bound to a longer sequence that
 // starts with it, and binding a longer sequence unbinds its shorter
 // prefixes: a key either runs a command or leads somewhere, never both.
-// Pass KEYMAP_NO_COMMAND to unbind.
+// Pass KEYMAP_NO_COMMAND to unbind. A name or description the keys had goes
+// with what they were bound to.
 // CX_ERR_INVALID_ARG if the sequence is empty or too long.
 // `out`, which may be NULL, says what the binding made unreachable.
 MUST_CHECK Status keymap_bind(Keymap *km, Arena *a, const Key *keys, isize count, i32 command,
@@ -71,6 +76,13 @@ MUST_CHECK Status keymap_set_name(Keymap *km, Arena *a, const Key *keys, isize c
 // The same, with the keys written in key notation and separated by spaces.
 // CX_ERR_INVALID_ARG if any key is malformed.
 MUST_CHECK Status keymap_set_name_text(Keymap *km, Arena *a, Str keys, Str name);
+
+// Describes what the sequence runs, copying `text` into `a`: the hints show
+// it in place of the command's own description. The sequence must already
+// run a command, so describe a binding after making it. CX_ERR_INVALID_ARG
+// if the sequence is empty or too long, CX_ERR_NOT_FOUND if it runs nothing.
+MUST_CHECK Status keymap_set_description(Keymap *km, Arena *a, const Key *keys, isize count,
+                                         Str text);
 
 typedef enum KeymapStep {
     KEYMAP_UNBOUND, // no binding starts this way; the state is reset

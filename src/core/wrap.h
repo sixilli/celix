@@ -16,6 +16,16 @@
 // (its line break, or the end of the text) takes one column, so that a
 // cursor there has a cell. A row holds at least one cluster, however wide.
 //
+// A line longer than WRAP_ANCHOR_BYTES has forced row starts as well: one at
+// the start of the cluster that holds each byte a multiple of
+// WRAP_ANCHOR_BYTES from the line's start. The row before one ends there,
+// however short that leaves it, and the rows after it depend on nothing
+// before it; so the row that holds a position is found from the forced row
+// start before the position, and what that costs is bounded by
+// WRAP_ANCHOR_BYTES and not by the line's length. A line no longer than
+// that has none, and where a row of any line starts still depends only on
+// the text before wrap_row_extent of it, never on how long the line is.
+//
 // Every function that takes `virt` counts the virtual text it lists
 // (core/virtual_text.h; NULL for none) among the columns: a piece and the
 // cluster after it are one, which a row holds whole or not at all.
@@ -39,6 +49,19 @@
 // The columns of the mark that ends a continuation's prefix: an arrow and a
 // space.
 #define WRAP_MARK_COLUMNS 2
+// The bytes between the forced row starts of a line, and so the length above
+// which a line has any. 32 KB is several times the longest line that is
+// written as a line (a paragraph of prose is a few kilobytes, a wide row of
+// a table some ten), so those break between words only, as they always did;
+// beyond it are minified or generated lines, where one row in some four
+// hundred (at 80 columns) ending early is not noticed. Finding a row walks
+// at most this much text, a quarter of a millisecond, where a line of 10 MB
+// walked from its start took 70 ms. A smaller number buys shorter walks that
+// are already short with more forced breaks in more lines; it must stay
+// well above TEXT_CLUSTER_MAX, so that no two forced row starts fall in one
+// cluster.
+#define WRAP_ANCHOR_BYTES 32768
+_Static_assert(WRAP_ANCHOR_BYTES >= 4 * TEXT_CLUSTER_MAX, "forced row starts must stay apart");
 
 // The columns a continuation of the line starting at `line_start` begins
 // with: the line's indentation and WRAP_MARK_COLUMNS, but never more than
@@ -53,9 +76,10 @@ i32 wrap_prefix(Rope r, isize line_start, i32 width, TextColumns cols);
 bool wrap_row(Rope r, isize from, isize line_end, i32 room, TextColumns cols,
               const VirtualTexts *virt, isize *out_next);
 
-// The start of the row that holds `pos`. Walks the line from its start, or,
-// if `known` is not negative, from `known`: a row start in the line of
-// `pos` that is not after it, which the caller has from an earlier walk.
+// The start of the row that holds `pos`. Walks the line from the forced row
+// start before `pos`, or from the line's start if there is none, or, if
+// `known` is nearer, from `known`: a row start in the line of `pos` that is
+// not after it, which the caller has from an earlier walk.
 isize wrap_row_start(Rope r, isize pos, isize known, i32 width, TextColumns cols,
                      const VirtualTexts *virt);
 
@@ -89,9 +113,11 @@ isize wrap_at_column(Rope r, isize row, isize column, i32 width, TextColumns col
 isize wrap_move(Rope r, isize pos, isize count, isize known, i32 width, TextColumns cols,
                 const VirtualTexts *virt, isize *goal_column);
 
-// The rows of one line whose starts are known, numbered from 0 at the line's
-// start. Zeroed, it knows nothing. `grid` holds the start of every
-// `stride`th row from the first (stride doubles when it fills); `near` the
+// The rows of one line whose starts are known, numbered from 0 at the first
+// of them: the line's start, or in a line with forced row starts the one
+// before the position it was made for. Zeroed, it knows nothing. `grid`
+// holds the start of every `stride`th row from the first, which is
+// `grid[0]` (stride doubles when it fills); `near` the
 // starts of a run of consecutive rows, numbers `near_first` and on, which
 // is where the last lookup ended. Valid for one text, width, TextColumns and
 // virtual text: the owner clears it when the width, TextColumns or virtual
@@ -120,9 +146,10 @@ isize wrap_row_extent(Rope r, isize row);
 // position before which the text is as it was when they were found.
 void wrap_rows_forget(WrapRows *w, Rope r, isize valid_to);
 
-// As wrap_row_start, from the nearest start `w` has before `pos` and not
-// from the line's start; what it walks is added to `w`, which is made over
-// if it is of another line.
+// As wrap_row_start, from the nearest start `w` has before `pos`; what it
+// walks is added to `w`, which is made over if it is of another line, or of
+// a part of the line that `pos` is before or more than two forced row
+// starts past.
 isize wrap_rows_start(WrapRows *w, Rope r, isize pos, i32 width, TextColumns cols,
                       const VirtualTexts *virt);
 

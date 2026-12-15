@@ -17,9 +17,10 @@ This file records project-level decisions. Code-level rules live in
 1. **Fast, and measurably so.** Startup time and input latency are tracked
    numbers (see [Performance](#performance)), on every platform, with Windows
    treated as a first-class target.
-2. **Modular inside, curated outside.** The code is split into strict layers,
-   but plugins do not get to rebuild the UI. Lua plugins drive a fixed set of
-   built-in UI components through an API.
+2. **Modular inside, extensible outside.** The code is split into strict
+   layers. Lua plugins add commands, keys, marks on the text, status line
+   parts and windows of their own through an API; they do not write to the
+   screen, and they do not replace the editor's own interface parts.
 3. **Robust.** Every runtime failure is a status code that somebody handles.
    An error in a command, plugin or language server never costs the user
    their buffer.
@@ -28,8 +29,10 @@ This file records project-level decisions. Code-level rules live in
 
 ## Non-goals
 
-- Neovim-level extensibility: no plugin-defined rendering, no remote UI
-  protocol, no Vimscript.
+- Matching Neovim's extensibility. Neovim is the measure, and the test is
+  that a handful of the plugins in the LazyVim distribution can be written
+  for celix; but there is no remote UI protocol, no Vimscript, no embedded
+  terminal for now, and no plugin running off the main thread.
 - Compatibility with Helix or Neovim configuration or plugins.
 - A GUI.
 
@@ -57,7 +60,7 @@ Hard dependencies, vendored and built from source:
 |---|---|---|
 | Event loop, processes, pipes, TTY | libuv | |
 | Configuration file | tomlc17 | Parses from memory, and gives the line of every value, which is what makes precise error messages possible |
-| Plugins | Lua 5.4 (PUC) | Gets its own allocator; its heap is garbage-collected. The interpreter is created only if the config names plugin directories |
+| Plugins | Lua 5.4.9 (PUC), vendored | Its memory comes from an arena through `mem/heap`, under a cap (`plugin-memory-limit`). The interpreter is created only if a `plugins/` directory exists beside the configuration file, and after the first frame |
 | Syntax tree, text objects, indentation | tree-sitter | Grammars are loaded on first use of a language |
 | JSON for LSP and DAP | yyjson | Parses into a per-message arena |
 | Regex | PCRE2 | With its JIT. Wrapped by `core/regex`, the only file that includes it |
@@ -275,6 +278,7 @@ and the packages below it; the build fails otherwise.
 
 ```
 app/        main, command line, wiring
+plugin/     the Lua boundary: the interpreter, plugin entries, the API
 editor/     editor state and services: documents, views, commands, health
 term/       the terminal: turns grids into escape sequences
 lsp/        language servers: the protocol, its JSON, its positions
@@ -336,6 +340,22 @@ Threads and shared text:
   snapshot can reach is never changed.
 - Editor state is touched only by the main thread. Background jobs receive
   snapshots and plain data, and hand results back to the main thread.
+- There is one lock. The undo log is flushed to the drive by a job, so
+  that a slow disk does not freeze typing, and that job's record holds a
+  mutex for as long as the flush takes. It is how the main thread waits
+  for a flush in flight before it renames or replaces the log (Windows
+  refuses both while the file is open); it guards that record's file
+  handle and result, and nothing else.
+
+Marks that code puts on the text (`core/decoration`): a range with a style,
+a sign in the `signs` gutter column, text after the line's end, or text
+drawn over it, grouped by owner so that one owner clears its own at once.
+They move through every edit, undo and redo. A lookup for a frame costs by
+what is on screen, and an edit maps only the marks between its first and
+last place; the rest are shifted as one. Diagnostics, semantic tokens and
+inlay hints keep their own stores. Status line segments set by code
+(`editor/segments`) and commands registered while the editor runs
+(`command_register`) are the other parts built for plugins to stand on.
 
 Undo history:
 
@@ -743,7 +763,12 @@ editorconfig = true       # the default; false ignores .editorconfig files
   below, broken after a space where one is near, each later row starting
   with the line's indentation and `↪`. `j` and `k` still move by line;
   `g j` and `g k` move by row. Scrolling counts rows, and nothing scrolls
-  sideways.
+  sideways. A line longer than 32 KB also starts a row at every 32 KB from
+  its start (at the character that holds that byte), wherever that falls,
+  so the row before each of those is cut short, perhaps inside a word: it
+  is what lets a place far into a minified or generated line be shown
+  without reading the line from its start. Shorter lines never break that
+  way.
 - The file picker shows files as they are found.
 - `celix +N file` and `celix file:line:column` start there (the second
   only when no file has the whole name); `--` ends the options. An
@@ -1400,9 +1425,19 @@ it, soft wrap counts its width, and selections draw around it.
   limit, old revisions leave memory and are read back from the log when
   undo reaches them. A log holds at most 64 MB of revisions; at exit,
   logs older than 30 days and all but the newest 256 go. Text that was
-  deleted stays in the log. Not kept: the cursor, and anything two
-  sessions on one file write over each other. The format is in
-  `core/history_log.h`.
+  deleted stays in the log. The log is flushed to the drive by a job,
+  its first write included, and a lock file keeps a second session on
+  the same file from writing it. A session that ended without closing
+  its log is noticed at the next open, which asks whether to replay its
+  edits: they are replayed to the revision that session stood at
+  (`:revision N`), which the log records since its version 2. A
+  version-1 log is read as before and rewritten as version 2 when it
+  first needs that record; a celix from before version 2 puts a
+  version-2 log aside unread. The format is in `core/history_log.h`.
+- **Search in a large file** (over 1 MB) runs on a worker while the
+  pattern is typed, on a snapshot of the text; a key returns at once and
+  the match shows when the answer lands. Enter does not wait: it uses
+  the answer if it has landed and searches in the foreground otherwise.
 - Several files on the command line are all opened; the first is shown.
 - A file changed by another program is noticed as it happens: the
   directories of the open files are watched (after the first frame, at
@@ -1488,16 +1523,24 @@ program.
   `~/.config/celix/config.toml` elsewhere, or wherever `--config` says.
 - `:config-reload` applies an edited file without restarting, and
   `celix --health` lists everything wrong with it, by line.
-- The same file is to list the directories to search for Lua plugins
-  (not read today: `[plugins]` is reported as unknown until plugins exist):
-
-  ```toml
-  [plugins]
-  paths = ["~/.config/celix/plugins"]
-  ```
-
-- A user with no plugins never starts a Lua interpreter. With plugins, the
-  interpreter starts after the first frame wherever the plugin allows it.
+- `config.toml` is celix's own and never mentions a plugin: it has no
+  `[plugins]` section and its keys name built-in commands only, so
+  everything in it can be checked as it is read, with no interpreter.
+- The interpreter and the loading of plugins are built (`src/plugin/`);
+  the API so far is three names (`cx.command`, `cx.notify`,
+  `cx.version`), and `agents/PLUGINS.md` holds the design of the rest
+  and its tasks. Every call into a plugin runs under `lua_pcall` with a
+  time allowance (`plugin-soft-limit`, `plugin-hard-limit`): one that
+  fails at load or keeps running past the hard limit is named, logged
+  (`:plugin-log`) and switched off, and `--health` lists what was found.
+  Plugins and everything about them are Lua, in a `plugins/`
+  directory beside `config.toml`: every `.lua` file in it is read in name
+  order and returns one entry or a list, an entry naming a plugin, its
+  options, its keys and when it loads (on a command, a key, a file type or
+  an event). Nothing is fetched unasked.
+- A user with no `plugins/` directory never starts a Lua interpreter. With
+  one, the files are run after the first frame, and a plugin's own code is
+  loaded at its first use.
 - Plugins run on the main thread, as in Neovim: every API call can touch
   editor state directly, with no locking. Asynchronous work (processes,
   timers, language-server requests) is written as Lua coroutines that yield
@@ -1525,9 +1568,16 @@ program.
     long it has waited and where, which covers work that never finishes
     without freezing anything.
 - There is no workspace trust prompt.
-- Plugins are Lua scripts. They describe UI declaratively (picker, popup,
-  prompt, menu, panel and so on, with callbacks) and the C side owns layout,
-  rendering and input.
+- Plugins are Lua scripts. What they put on the text (signs, styled ranges,
+  text at a line's end, overlays) is retained: marks that the editor keeps
+  in place through edits and draws itself. A window of a plugin's own (a
+  floating one, or a panel docked to a side or the bottom) is drawn in
+  immediate mode: the plugin's function is called when the window is to be
+  drawn and names its rows and widgets in cells. Either way the C side owns
+  the screen; a plugin never writes to the terminal.
+- A plugin may replace a built-in command or a built-in key, which
+  `--health` then names. The API has a version number from its first
+  release.
 - A bad config never prevents the editor from opening. Errors are reported
   with file, line and key, and the affected settings fall back to defaults.
 
@@ -1769,7 +1819,7 @@ for everything but the Windows-only files, and check those with clangd,
 which applies the same configuration:
 
 ```
-wsl --exec bash -c "cmake -S . -B build/wsl-tidy -G Ninja -DCELIX_CLANG_TIDY=ON -DCELIX_CLANG_TIDY_EXE=<path to clang-tidy> && cmake --build build/wsl-tidy -- -k 0"
+wsl --exec bash tools/linux_check.sh tidy -DCELIX_CLANG_TIDY_EXE=<path to clang-tidy>
 clangd --check=src/platform/os_win32.c        # and each other *_win32.c
 ```
 
@@ -1781,16 +1831,26 @@ To build and test the Linux side from Windows, with WSL installed (a
 compiler, CMake and Ninja inside it):
 
 ```
-wsl -- bash tools/linux_check.sh debug
-wsl -- bash tools/linux_check.sh asan -DCELIX_SANITIZE=ON
-wsl -- bash tools/linux_check.sh tsan
+wsl --exec bash tools/linux_check.sh debug
+wsl --exec bash tools/linux_check.sh asan -DCELIX_SANITIZE=ON
+wsl --exec bash tools/linux_check.sh tsan
+wsl --exec bash tools/linux_check.sh clean
 ```
 
 `tsan` builds with ThreadSanitizer and runs the unit tests, for changes
-to anything that works on another thread. It builds into
-`build/wsl-<name>` and prints only failures and totals. This
-is the real check of the POSIX code: it runs. macOS can only be
-compile-checked from here.
+to anything that works on another thread. The script prints the build
+directory, then only failures, sanitizer summaries and totals. It runs
+the unit tests once, itself, so the CTest total it prints is one less
+than `ctest` gives. This is the real check of the POSIX code: it runs.
+macOS can only be compile-checked from here.
+
+The build directory is not in the repository, which WSL sees as a
+Windows drive where file access is several times slower: it is
+`${XDG_CACHE_HOME:-$HOME/.cache}/celix-build/<checkout>/wsl-<name>` on
+the Linux side, one `<checkout>` per worktree. `clean` removes this
+checkout's directories there and those of checkouts that no longer
+exist. To build in the repository as before:
+`wsl --exec env CELIX_CHECK_BUILD_ROOT=build bash tools/linux_check.sh debug`.
 
 To compile-check the POSIX code from Windows, with Zig installed:
 
@@ -1808,6 +1868,65 @@ tools\msvc.cmd cmake --preset msvc-release
 tools\msvc.cmd cmake --build --preset msvc-release
 tools\msvc.cmd ctest --preset msvc-release
 ```
+
+### Installing and packaging
+
+```
+cmake --install build/release --prefix <prefix> --strip
+cmake --build --preset release --target package
+bash tools/install_check.sh <prefix>
+```
+
+celix finds what it comes with in the `runtime` directory beside its
+executable, so the two are installed side by side and what is installed
+can be moved anywhere:
+
+```
+Windows                    elsewhere
+<prefix>\celix.exe         <prefix>/lib/celix/celix
+<prefix>\runtime\          <prefix>/lib/celix/runtime/
+                           <prefix>/bin/celix -> ../lib/celix/celix
+<prefix>\LICENSE           <prefix>/share/doc/celix/LICENSE
+<prefix>\docs\             <prefix>/share/doc/celix/
+<prefix>\licenses\         <prefix>/share/doc/celix/licenses/
+```
+
+`licenses/` holds `third_party/README.md` and the licence file of
+everything vendored. Nothing of the vendored libraries' own install rules
+is installed.
+
+The `package` target (CPack) makes the release archive of that tree in
+`build/<preset>/package/`: `celix-<version>-<system>-<processor>`, a zip
+on Windows and a tar.gz elsewhere, with its SHA-256 beside it. The
+Windows archive is the MSVC release build (`tools\msvc.cmd cmake --build
+--preset msvc-release --target package`), which imports only KERNEL32.
+The Linux archive links only the C library dynamically and needs the
+glibc it was built with or a newer one: built on Ubuntu 22.04 that is
+glibc 2.34. A fully static build is not offered, because grammars are
+loaded with `dlopen`. The archives carry the grammar for C only; the
+others are installed by the user (`celix --grammar install`).
+
+`tools/install_check.sh` copies an installed tree, or an unpacked
+archive, somewhere else and runs it there with an empty home directory:
+`--version`, `--health` (which must load the installed C grammar and
+report nothing broken) and `--exit-when-ready` on a C file.
+
+### Continuous integration
+
+`.github/workflows/ci.yml` runs the commands of this section on GitHub's
+machines: the MSVC debug and release presets and a MinGW debug build on
+Windows; GCC debug and release, Clang debug, and the `asan` and `tsan`
+variants of `tools/linux_check.sh` on Linux; Clang debug and release on
+macOS; the `analyze`, `msvc-analyze` and `tidy` presets; and the
+structural rules by themselves. Each job keeps its test logs as an
+artifact. `tools/linux_check.sh` ends with 1 if the build, a test or a
+sanitizer's report says so. The workflow has not run yet: it was written
+and its commands tried on Windows and Linux, and its first run is also
+the first run of the tests on macOS.
+
+A tag `v<version>`, where `<version>` is the one in `CMakeLists.txt`,
+also builds the three archives, unpacks each elsewhere and runs it, and
+attaches them to a draft release for the maintainer to publish.
 
 ## Repository layout
 

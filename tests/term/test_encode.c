@@ -745,14 +745,17 @@ static void test_encode_clipboard(Arena *a) {
     CHECK(str_eq(strbuf_str(&out), S("\x1B]52;c;\x1B\\")));
 }
 
-// Feeds `bytes` to a fresh parser and hands every reply in them to `s`.
-static bool screen_takes(Screen *s, Str bytes) {
+// Feeds `bytes` to a fresh parser and hands every reply in them to `s`;
+// `*stale` is whether any of them left the frame on the terminal wrong.
+static bool screen_takes(Screen *s, Str bytes, bool *stale) {
     InputParser p;
     InputEvent e;
-    bool ok = true;
+    bool ok = true, one = false;
+    *stale = false;
     input_parser_init(&p);
     while (input_parser_next(&p, &bytes, &e)) {
-        ok = ok && e.kind == INPUT_REPLY && screen_take_reply(s, &e) == CX_OK;
+        ok = ok && e.kind == INPUT_REPLY && screen_take_reply(s, &e, &one) == CX_OK;
+        *stale = *stale || one;
     }
     return ok;
 }
@@ -765,6 +768,7 @@ static void test_screen_replies(void) {
     const Style plain = {COLOR_DEFAULT, COLOR_DEFAULT, 0, COLOR_DEFAULT};
     Screen s;
     isize unbracketed;
+    bool stale;
 
     CHECK(screen_init(&s, caps, modes, true) == CX_OK);
     CHECK(screen_resize(&s, 10, 3) == CX_OK && screen_enter(&s) == CX_OK);
@@ -777,26 +781,28 @@ static void test_screen_replies(void) {
     unbracketed = s.bytes_last_frame;
 
     // Mode 2026 not recognised, device attributes: still nothing known.
-    CHECK(screen_takes(&s, S("\x1B[?2026;0$y\x1B[?62;22c\x1B[?1049;1$y")));
-    CHECK(!s.caps.sync_output && !s.caps.kitty_keyboard);
+    CHECK(screen_takes(&s, S("\x1B[?2026;0$y\x1B[?62;22c\x1B[?1049;1$y"), &stale));
+    CHECK(!s.caps.sync_output && !s.caps.kitty_keyboard && !stale);
 
     // The background colour is kept when it reads as one; another report, or
     // a colour that does not read, changes nothing.
-    CHECK(screen_takes(&s, S("\x1B]11;nonsense\x07\x1B]12;rgb:1/2/3\x07")));
+    CHECK(screen_takes(&s, S("\x1B]11;nonsense\x07\x1B]12;rgb:1/2/3\x07"), &stale));
     CHECK(s.caps.reported_background == COLOR_DEFAULT);
-    CHECK(screen_takes(&s, S("\x1B]11;rgb:ffff/fafa/e8e8\x1B\\")));
-    CHECK(s.caps.reported_background == color_rgb(0xff, 0xfa, 0xe8));
+    CHECK(screen_takes(&s, S("\x1B]11;rgb:ffff/fafa/e8e8\x1B\\"), &stale));
+    CHECK(s.caps.reported_background == color_rgb(0xff, 0xfa, 0xe8) && !stale);
 
     // Synchronised output is reported (reset, as it is between frames): the
     // next frame is bracketed. Keyboard flags are reported: the protocol is
     // in use.
     // A terminal with the keyboard protocol draws styled underlines too: the
-    // screen is drawn again whole, as it was sent without them.
-    CHECK(screen_takes(&s, S("\x1B[?2026;2$y\x1B[?0u\x1B[?62;22c")));
-    CHECK(s.caps.sync_output && s.caps.kitty_keyboard && s.caps.styled_underline);
+    // screen is drawn again whole, as it was sent without them, and the
+    // caller is told that it is due now. A second report changes nothing.
+    CHECK(screen_takes(&s, S("\x1B[?2026;2$y\x1B[?0u\x1B[?62;22c"), &stale));
+    CHECK(s.caps.sync_output && s.caps.kitty_keyboard && s.caps.styled_underline && stale);
     grid_clear(screen_grid(&s), plain, false);
     CHECK(screen_present(&s, 0, 0, CURSOR_BAR, false) == CX_OK);
     CHECK(s.bytes_last_frame > 16);
+    CHECK(screen_takes(&s, S("\x1B[?0u"), &stale) && !stale);
     grid_clear(screen_grid(&s), plain, false);
     CHECK(grid_put_text(screen_grid(&s), 0, 0, S("b"), plain, NULL) == CX_OK);
     CHECK(screen_present(&s, 0, 0, CURSOR_BAR, false) == CX_OK);
