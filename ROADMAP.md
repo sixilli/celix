@@ -27,7 +27,7 @@ Contents:
 14. [Lua plugins](#14-lua-plugins)
 15. [Command line and session](#15-command-line-and-session)
 16. [Quality and release](#16-quality-and-release)
-17. [Helix keymap parity](#helix-keymap-parity)
+17. [Default keymap coverage](#default-keymap-coverage)
 
 A suggested first slice is at the [end](#a-first-vertical-slice).
 
@@ -577,7 +577,7 @@ Package: `syntax/` (vendors tree-sitter). Needs: Text core, Jobs.
 - [x] Text-object queries for the rest
 - [x] Indentation
 - [x] Locals (scopes, definitions, references)
-- [x] Query sources tracked with their licences (not Helix's query files)
+- [x] Query sources tracked with their licences
 
 **Features on top**
 - [x] Syntax-aware selection: expand, shrink, next / previous sibling,
@@ -913,20 +913,19 @@ Cross-cutting. Needs: grows with everything else.
 
 ---
 
-## Helix keymap parity
+## Default keymap coverage
 
-The goal is parity of features with Helix, not of keys (decided
-2026-12-09; see "Default keys" in the README). The default keymap is laid
-out as Helix's but for the `space` menu, which is grouped (README, "Default keys"). This is what stands behind it.
+The default keymap groups occasional commands under named `space` prefixes
+while keeping everyday motions and edits on one or two keys (see "Default
+keys" in the README).
 
 - [x] Regroup the `space` menu into named groups a key deeper (files,
       search, code, buffers, windows, version control), keeping one or
-      two keys for what is used all day; every Helix feature stays
-      reachable, on a key that may differ
+      two keys for what is used all day; every command stays reachable in
+      the grouped layout
 - [x] Group names for prefixes from the configuration (`"+name"`), so that
       a regrouped or user-made prefix is named in the which-key box
-- [x] A table in the README of the keys that differ from Helix's, once any
-      do
+- [x] A table in the README of the grouped `space` keys
 
 **Working:** `h j k l` and arrows; `w b e W B E`; `f t F T` and `A-.`;
 `G`, `home`, `end`, `pageup`, `pagedown`, `C-b C-f C-u C-d`; `g` followed by
@@ -973,11 +972,11 @@ movement keys.
   stopped at. This is deliberate: stopping at every comma would make them
   useless for going from one argument or statement to the next.
 - With no trailing line break, the cursor can sit past the last character.
-- After `i` or `a` the selection is kept, as in Helix, but it is not drawn
+- After `i` or `a` the selection is kept, though it is not drawn
   while in insert mode: it is back, with what `a` typed, on leaving it.
 - `esc` in normal mode drops the selection, shrinking each one to its
-  cursor (as `;` does). This is deliberate: Helix leaves the selection
-  alone. Several cursors stay several cursors; `,` reduces them to one.
+  cursor (as `;` does). Several cursors stay several cursors; `,`
+  reduces them to one.
 
 ## A first vertical slice
 

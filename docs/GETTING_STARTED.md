@@ -327,44 +327,39 @@ it also writes each unsaved buffer next to its file, as
 file is never written for you. The details, case by case, are in
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md#the-editor-ended-and-i-lost-changes).
 
-## Where the keys differ from Helix
+## The space menu and key layout
 
-celix uses Helix's editing model and, to start with, Helix's keys. Someone
-who knows Helix finds the same keys for moving, selecting and editing. The
-goal is the same features, not the same keys, and the keys that are used
-now and then have moved into groups. The differences you will meet:
+Everyday motions, selections and edits stay on one or two keys, while
+occasional commands are organised into named groups under `space`:
 
-| Keys | Does here | In Helix |
-|---|---|---|
-| `K` | Show hover information | `space k` |
-| `A-k` | Keep selections matching a pattern | `K` |
-| `space space` | Command palette (`space ?` also works) | `space ?` |
-| `space f f`, `f d`, `f o`, `f c` | Find file; in this directory; under the selection; open the configuration | `space f`, `space F`, `g f`, `:config-open` |
-| `space s s`, `s S`, `s g`, `s d`, `s j`, `s r` | File symbols; project symbols; search project; search directory; jump list; registers | `space s`, `S`, `/`, `.`, `j`, none |
-| `space c c`, `c b`, `c l` | Toggle comment; block; line | `space c`, `space C`, `A-c` |
-| `space c a`, `c r`, `c f`, `c h` | Code actions; rename; format; select references | `space a`, `space r`, `=`, `space h` |
-| `space b b`, `b n`, `b p`, `b a` | Buffers; next; previous; last used | `space b`, `g n`, `g p`, `g a` |
-| `space b w`, `b d`, `b o` | Save; close the buffer; close the others | `:w`, `:bc`, `:bco` |
-| `space g g`, `g n`, `g p` | Changed files; next and previous change | `space g`, `] g`, `[ g` |
-| `space g r`, `g b` | Put the change under the cursor back to `HEAD`; who changed the line last | `:reset-diff-change`, none |
-| `space d d`, `d D`, `d n`, `d p` | File diagnostics; all; next; previous | `space d`, `D`, `] d`, `[ d` |
+| Keys | What it does |
+|---|---|
+| `K` | Show hover information |
+| `A-k` | Keep selections matching a pattern |
+| `space space` | Command palette (`space ?` also works) |
+| `space f f`, `f d`, `f o`, `f c` | Find file; in this directory; under the selection; open the configuration |
+| `space s s`, `s S`, `s g`, `s d`, `s j`, `s r` | File symbols; project symbols; search project; search directory; jump list; registers |
+| `space c c`, `c b`, `c l` | Toggle comment; block; line |
+| `space c a`, `c r`, `c f`, `c h` | Code actions; rename; format; select references |
+| `space b b`, `b n`, `b p`, `b a` | Buffers; next; previous; last used |
+| `space b w`, `b d`, `b o` | Save; close the buffer; close the others |
+| `space g g`, `g n`, `g p` | Changed files; next and previous change |
+| `space g r`, `g b` | Put the change under the cursor back to `HEAD`; who changed the line last |
+| `space d d`, `d D`, `d n`, `d p` | File diagnostics; all; next; previous |
 
-The Helix keys for `space /`, `=`, `g f`, `g n`, `g p`, `g a`, `] g`, `[ g`,
-`] d` and `[ d` still work. The system clipboard keys (`space y`, `Y`, `p`,
-`P`, `R`) are the same.
+Direct shortcuts (`space /`, `=`, `g f`, `g n`, `g p`, `g a`, `] g`, `[ g`,
+`] d` and `[ d`), the system clipboard keys (`space y`, `Y`, `p`, `P`, `R`),
+and `space '` (reopen last picker) are bound as well.
 
-Beyond the keys:
+Key conventions worth knowing:
 
 - `esc` in select mode drops the selection as well as leaving the mode;
-  `v` leaves it keeping the selection, as `esc` does in Helix.
+  `v` leaves select mode while keeping the selection.
 - `Z` keeps you in the `z` view keys until you press something else.
 - `] e` and `[ e` go to the next and previous entry of a list, such as an
   argument; `] x` and `[ x` the next and previous markup element.
-- celix is configured with one TOML file, and extended with plugins in
-  Lua, in files of their own: see [PLUGINS.md](PLUGINS.md).
-- Configuration, themes and language files are not compatible with
-  Helix's. Themes written for Helix are close to working; see
-  [CONFIGURATION.md](CONFIGURATION.md#themes).
+- celix is configured with one TOML file ([CONFIGURATION.md](CONFIGURATION.md)),
+  and extended with plugins in Lua ([PLUGINS.md](PLUGINS.md)).
 
 ## Colour and language support
 

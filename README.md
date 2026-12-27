@@ -1,6 +1,6 @@
 # celix
 
-A modal, selection-first terminal text editor in C, in the spirit of Helix:
+A modal, selection-first terminal text editor in C, inspired in part by Helix and Kakoune:
 multiple selections, tree-sitter, LSP, and sensible defaults out of the box.
 Configured with one TOML file, extended with Lua plugins.
 
@@ -36,7 +36,7 @@ This file records project-level decisions. Code-level rules live in
   that a handful of the plugins in the LazyVim distribution can be written
   for celix; but there is no remote UI protocol, no Vimscript, no embedded
   terminal for now, and no plugin running off the main thread.
-- Compatibility with Helix or Neovim configuration or plugins.
+- Compatibility with other editors' configuration files or plugins.
 - A GUI.
 
 ## Decisions
@@ -102,7 +102,7 @@ Cross-platform support is a requirement, not a later port.
 - All operating-system differences live in `platform/`. libuv covers most of
   them; where behaviour still differs (process trees, path identity, atomic
   rename, console input) the difference is handled once, there, and follows
-  what Helix and Neovim do unless there is a reason not to.
+  established terminal-editor conventions unless there is a reason not to.
 - Development happens on Windows. The Linux build is built and tested, with
   and without sanitizers, through WSL (`tools/linux_check.sh`) after each
   piece of work that touches portable or POSIX code. macOS can only be
@@ -120,7 +120,7 @@ Cross-platform support is a requirement, not a later port.
 
 ### Grammars
 
-Grammars are distributed the way Helix does it:
+Grammars are loaded dynamically per language:
 
 - Each grammar is a shared library, loaded the first time a file of that
   language is opened. None are linked into the binary, so the executable
@@ -199,8 +199,8 @@ tests have a grammar to use.
 **Where the queries come from.** The highlight queries are
 nvim-treesitter's, vendored under `third_party/nvim-treesitter/` (Apache
 2.0) and copied into the runtime directory by the build; the text-object
-queries are written here (`runtime/queries/`). None is from Helix (see
-Licensing). Three things follow from using nvim-treesitter's:
+queries are written here (`runtime/queries/`), with every vendored file's
+licence recorded alongside it (see Licensing). Three things follow from using nvim-treesitter's:
 
 - **A query and its grammar go together.** Each query is written for one
   commit of its grammar, so the `source` and `rev` of every language in
@@ -308,7 +308,7 @@ base/       types, status codes, assertions
 - **Fat structs.** State lives in a few large, plainly visible structs
   rather than many small objects linked by pointers.
 
-Ideas taken from Helix, reimplemented from their concepts:
+Core editing concepts:
 
 - Selections as ranges with an anchor and a head; every edit applies to all
   selections.
@@ -445,7 +445,7 @@ first-class feature and not a layer added on top.
 
 ### Editing model
 
-Selection first, as in Helix and Kakoune: select something, then act on it.
+Selection first: select something, then act on it.
 
 - There may be any number of selections. Every command applies to all of
   them, and selections that come to overlap merge.
@@ -506,7 +506,7 @@ something are listed, as `:reg` lists them.
   Pasting gives each selection its own value, repeating the last if there
   are more selections than values.
 - With no register chosen, commands use `"`. `d` and `c` yank what they
-  remove, as in Helix; `A-d` and `A-c` do not.
+  remove; `A-d` and `A-c` do not.
 - Names with a meaning:
 
   | Name | |
@@ -537,29 +537,20 @@ something are listed, as `:reg` lists them.
 
 ### Default keys
 
-The goal is to do everything Helix does, not to put it on the same keys.
-Today the default keymap follows Helix: someone who knows Helix finds the
-same key doing the same job in normal, select and insert mode, in the `g`,
-`m`, `z`, space and bracket prefixes, and on the command line (`:w`, `:q`,
-`:wq`). That will change where a clearer arrangement is worth it:
+The default keymap covers normal, select and insert modes, the `g`, `m`,
+`z`, `space` and `[`/`]` prefixes, and typed `:` commands (`:w`, `:q`,
+`:wq`), written out as one declarative table of bindings in
+`src/editor/command.c`:
 
-- **Decided (2026-12-09): logical grouping is worth an extra keystroke**,
-  above all for actions used now and then. The `space` menu is to become
-  groups of related commands, each a key deeper (files, search, code,
-  buffers, windows, version control), as LazyVim arranges its leader
-  key, so that the which-key box reads as a short list of groups and
-  each group as a short list of actions. Keys pressed all day (motions,
-  editing, `g d`) stay one or two keys.
-- The regrouping is not done yet; it is in ROADMAP.md under "Helix keymap
-  parity".
-
-- The layout comes from Helix's published keymap documentation. It is a
-  description of which key does what, written out afresh as our own table
-  of bindings to our own commands; nothing is taken from Helix's source.
+- **Logical grouping under `space`:** occasional commands live in named
+  groups a key deeper (files, search, code, buffers, windows, diagnostics,
+  version control) so that the which-key box reads as a short list of
+  groups and each group as a short list of actions. Keys pressed all day
+  (motions, editing, `g d`, `K`, `space space`, `space /`) stay one or
+  two keys.
 - A key whose feature does not exist here yet (only `space G`, debugging,
   today) is still in the table, bound to a placeholder that says "... is
-  not implemented yet". The whole layout can be read in one place
-  (`src/editor/command.c`).
+  not implemented yet".
 - `Z` stays in the view keys: each key under `z` then runs without the
   prefix, until a key that is not one of them, which leaves and is pressed
   as usual. Any prefix can be made to stay the same way from the
@@ -568,28 +559,28 @@ same key doing the same job in normal, select and insert mode, in the `g`,
 - `] e` and `[ e` go to the next and previous entry of a list (an
   argument, an element, a field; `m a e`, `m i e`), `] x` and `[ x` to the
   next and previous markup element (HTML, JSX; `m a x`, `m i x`).
-- The `space` menu is laid out in groups, so its keys differ from Helix's:
+- Key highlights of the grouped `space` menu and top-level shortcuts:
 
-  | Keys | Does | In Helix |
-  |---|---|---|
-  | `K` | Show hover info | `space k` |
-  | `A-k` | Keep selections matching a pattern | `K` |
-  | `space space` | Command palette | `space ?` (also kept) |
-  | `space f f`, `f d`, `f o`, `f c` | Find file; in this directory; file under selection; open the configuration | `space f`, `space F`, `g f`, `:config-open` |
-  | `space s s`, `s S`, `s g`, `s d`, `s j`, `s r` | File symbols; project symbols; search project; search directory; jump list; registers | `space s`, `S`, `/`, `.`, `j`, none |
-  | `space c c`, `c b`, `c l` | Toggle comment; block; line | `space c`, `C`, `A-c` |
-  | `space c a`, `c r`, `c f`, `c h` | Code actions; rename; format; select references | `space a`, `r`, `=`, `h` |
-  | `space b b`, `b n`, `b p`, `b a` | Buffers; next; previous; last used | `space b`, `g n`, `g p`, `g a` |
-  | `space b w`, `b d`, `b o` | Save; close the buffer; close the others | `:w`, `:bc`, `:bco` |
-  | `space g g`, `g n`, `g p` | Changed files; next and previous change | `space g`, `] g`, `[ g` |
-  | `space g r`, `g b` | Put the change under the cursor back to `HEAD`; who changed the line last | `:reset-diff-change`, none |
-  | `space d d`, `d D`, `d n`, `d p` | File diagnostics; all; next; previous | `space d`, `D`, `] d`, `[ d` |
+  | Keys | Does |
+  |---|---|
+  | `K` | Show hover info |
+  | `A-k` | Keep selections matching a pattern |
+  | `space space` | Command palette (`space ?` also works) |
+  | `space f f`, `f d`, `f o`, `f c` | Find file; in this directory; file under selection; open the configuration |
+  | `space s s`, `s S`, `s g`, `s d`, `s j`, `s r` | File symbols; project symbols; search project; search directory; jump list; registers |
+  | `space c c`, `c b`, `c l` | Toggle comment; block; line |
+  | `space c a`, `c r`, `c f`, `c h` | Code actions; rename; format; select references |
+  | `space b b`, `b n`, `b p`, `b a` | Buffers; next; previous; last used |
+  | `space b w`, `b d`, `b o` | Save; close the buffer; close the others |
+  | `space g g`, `g n`, `g p` | Changed files; next and previous change |
+  | `space g r`, `g b` | Put the change under the cursor back to `HEAD`; who changed the line last |
+  | `space d d`, `d D`, `d n`, `d p` | File diagnostics; all; next; previous |
 
-  `space /`, `=`, `g f`, `g n`, `g p`, `g a`, `] g`, `[ g`, `] d` and `[ d`
-  keep their Helix meaning as well; the clipboard keys (`space y Y p P R`)
-  and `space '` are unchanged.
-- Behaviour behind a key is ours and can differ in detail. Known
-  differences are listed in ROADMAP.md under "Helix keymap parity".
+  Direct shortcuts (`space /`, `=`, `g f`, `g n`, `g p`, `g a`, `] g`,
+  `[ g`, `] d`, `[ d`), the clipboard keys (`space y Y p P R`), and
+  `space '` are all bound as well.
+- Full coverage and key conventions are listed in ROADMAP.md under
+  "Default keymap coverage" and in [docs/KEYS.md](docs/KEYS.md).
 
 ### Shell commands
 
@@ -857,12 +848,12 @@ long, so that a key sequence typed straight through never shows it.
 The box is an interface part of its own (`src/editor/info_box.h`): lines
 of a key and what it does, in a frame, against a corner. Plugins will be
 able to show their own. Its look is `ui.popup.info` (the box) and
-`ui.popup.info.key` (the keys), as in Helix themes.
+`ui.popup.info.key` (the keys).
 
 **Known limits:**
 
-- **Keys bound to a feature not written yet are left out**, so a prefix's
-  list can look shorter than Helix's.
+- **Keys bound to a feature not written yet are left out** of a prefix's
+  list.
 - **A prefix of your own says how many keys follow it** unless its table
   names it with `"+name"` (or `:bind ... +name -> Name`).
 - **A list too long for the screen even in columns** shows as many as fit
@@ -1073,8 +1064,7 @@ tree-sitter, and is coloured from it.
   they are counted as characters, and quotes then pair up along one line
   only.
 - **`] f` selects the function**, with the cursor at the end reached
-  first. Whether Helix selects it or only moves to it has not been
-  checked.
+  first.
 - **Conditions in a text-object query** (`#eq?` and the like) are not
   looked at.
 - **The tree keys wait for a parse** if the document has changed since
@@ -1188,9 +1178,8 @@ the current directory only.
 - **One item per matching line**, with the cursor put on the line's
   first match. Lines are shown without their indentation and cut at 300
   bytes.
-- **It starts from the current directory**, as Helix's does, not from
-  the top of the project; and there is no way to give it a directory or
-  a file type.
+- **`space /` searches from the project root and `space s d` from the
+  current directory**; `-g GLOB` restricts which files are searched.
 - **Unsaved changes are not searched**: ripgrep reads the files on disk.
 - **A path of 4 KB or more is passed over.**
 
@@ -1523,8 +1512,7 @@ it, soft wrap counts its width, and selections draw around it.
 
 ### Configuration and plugins
 
-Configuration follows Helix's model rather than Neovim's: it is data, not a
-program.
+Configuration is declarative data rather than an executable script.
 
 - One TOML file, `config.toml`, holds editor settings, keymaps and the
   theme (`src/editor/config.h` shows the format). Languages and their
@@ -1704,8 +1692,8 @@ selection = "#33415e"
   `:config-problems` (which opens the theme file at the line) and by
   `celix --health`, and everything that is right still applies. A theme
   that is not there falls back to the default.
-- The format follows Helix's themes, so one of those is most of the way
-  to working here. `:config-reload` applies a change at once.
+- Theme files are TOML tables mapping syntax scopes and `ui.*` names to
+  styles; `:config-reload` applies a change at once.
 
 **Known limits:**
 
@@ -1733,14 +1721,13 @@ selection = "#33415e"
 - **A misspelt name for source text is not reported**: any dotted name
   may be one a query captures, so `kyword = "red"` is kept and styles
   nothing.
-- **Helix's interface names that have no counterpart here** (`ui.popup`, other `ui.virtual` names, the general `diagnostic`, and so
-  on) are
-  reported as unknown.
+- **Unrecognised `ui.*` interface names** (`ui.popup`, unsupported
+  `ui.virtual` names, a bare `diagnostic`, and so on) are reported as
+  unknown.
 
 ### Licensing
 
-Helix is MPL-2.0. celix takes ideas from it, not code: nothing is copied or
-translated from Helix's source, and its query files are not reused.
+celix is original C11 code written from scratch for this project.
 Highlight queries are nvim-treesitter's (Apache 2.0), vendored unmodified;
 the other tree-sitter queries are written here. The licence of every
 vendored dependency, grammar and query is recorded next to it.

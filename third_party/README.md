@@ -44,8 +44,7 @@ query is theirs (below) and is written for it.
 Under `nvim-treesitter/queries/<language>/`, copied by the build into
 `runtime/queries/<language>/` beside the queries written for celix
 (`runtime/queries/` in the source tree, which win where both have a file).
-The same rules apply: unmodified, licence beside them. None comes from
-Helix.
+The same rules apply: unmodified, licence beside them.
 
 | What | Version | Upstream | Licence | Files taken |
 |---|---|---|---|---|

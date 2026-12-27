@@ -823,7 +823,7 @@ A search of a 4 MiB document therefore costs between one and seven
 milliseconds a keystroke while the pattern is being typed, of which the
 copy is 0.2 ms.
 
-## 2026-12-05: Helix keymap and configuration
+## 2026-12-05: Default keymap and configuration
 
 Machine: Windows 11 Pro, development desktop. MSVC 19.44, release. The
 default keymap grew from about 45 bindings to about 330, and a configuration

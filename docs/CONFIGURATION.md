@@ -158,7 +158,7 @@ A column left out is not drawn, and one named twice is drawn twice.
 The distances count lines, not screen rows: with `soft-wrap` a line's
 continuation rows have no number and do not count. With several selections
 they count from the main one. With `"relative"`, insert mode and the
-windows you are not editing show each line's own number, as Helix does;
+windows you are not editing show each line's own number;
 `"both"` is the same everywhere. The column is as wide as the number of the
 last line needs (three digits at least), the same for every value but
 `"both"`, which takes twice that and a blank, so changing mode or window
@@ -266,9 +266,8 @@ accent = "#ffb454"
 `:theme name` replaces the theme whole, including these changes, until the
 configuration is reloaded.
 
-Themes written for Helix are close to working here: the format is the same
-in most respects. An interface name (`ui.` something) that celix has no
-style for is reported as unknown, with its line.
+An interface name (`ui.` something) that celix has no style for is
+reported as unknown, with its line.
 
 To keep your terminal's own background under the default theme:
 
@@ -510,7 +509,6 @@ over `languages.toml`. `editorconfig = false` turns this off.
 
 ## What is not here
 
-- celix is not compatible with Helix's configuration, only close to it.
 - Plugins are not configured here: they are Lua files in a `plugins`
   directory beside `config.toml` (see [PLUGINS.md](PLUGINS.md)), and
   `config.toml` never names one.
