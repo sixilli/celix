@@ -2,6 +2,7 @@
 
 #include <lauxlib.h>
 #include <lua.h>
+#include <stdarg.h>
 
 #include "core/array.h"
 #include "core/decoration.h"
@@ -15,8 +16,33 @@
 // The name of the buffers' metatable in Lua's registry.
 #define API_BUFFER "celix.buffer"
 
+_Noreturn void api_error(lua_State *lua, const char *fmt, ...) {
+    va_list ap;
+    luaL_where(lua, 1);
+    va_start(ap, fmt);
+    lua_pushvfstring(lua, fmt, ap);
+    va_end(ap);
+    lua_concat(lua, 2);
+    lua_error(lua);
+    assert_fail_("lua_error returned", __FILE__, __LINE__);
+}
+
 void api_must(lua_State *lua, Status st) {
-    if (st != CX_OK) luaL_error(lua, "celix: %s", status_name(st));
+    if (st != CX_OK) api_error(lua, "celix: %s", status_name(st));
+}
+
+const char *api_begin_call(const Plugins *p, const char *what) {
+    const char *prev;
+    if (!p->interp.call) return NULL;
+    prev = p->interp.call->api_call;
+    p->interp.call->api_call = what;
+    return prev;
+}
+
+void api_end_call(const Plugins *p, const char *prev) {
+    if (p->interp.call && !p->interp.call->stopped) {
+        p->interp.call->api_call = prev;
+    }
 }
 
 Str api_str(lua_State *lua, int at) {
@@ -28,10 +54,10 @@ Str api_str(lua_State *lua, int at) {
 Plugin *api_caller(lua_State *lua, const Plugins *p, const char *what) {
     Plugin *plugin = p->interp.call ? p->interp.call->owner : NULL;
     if (!plugin) {
-        luaL_error(lua, "%s: only a plugin's code may call it: call it from an entry's setup "
-                        "function", what);
+        api_error(lua, "%s: only a plugin's code may call it: call it from an entry's setup "
+                       "function",
+                  what);
     }
-    p->interp.call->api_call = what;
     return plugin;
 }
 
@@ -57,7 +83,7 @@ static i32 handle_id(lua_State *lua) {
 Buffer *api_check_buffer(lua_State *lua, const Plugins *p, int at) {
     const i32 *handle = luaL_checkudata(lua, at, API_BUFFER);
     Buffer *b = editor_buffer_by_id(p->ed, *handle);
-    if (!b) luaL_error(lua, "buffer %d is closed", (int)*handle);
+    if (!b) api_error(lua, "buffer %d is closed", (int)*handle);
     return b;
 }
 
@@ -84,23 +110,22 @@ static isize check_position(lua_State *lua, Rope text, int at, const char *what)
         lua_pop(lua, 2);
     }
     if (!line_ok || !column_ok) {
-        luaL_error(lua, "%s is a position: { line, column }", what);
-        return 0;
+        api_error(lua, "%s is a position: { line, column }", what);
     }
     if (line < 1 || line > rope_line_count(text)) {
-        luaL_error(lua, "%s: line %d is not in the text (1 to %d)", what, (int)line,
-                   (int)rope_line_count(text));
+        api_error(lua, "%s: line %d is not in the text (1 to %d)", what, (int)line,
+                  (int)rope_line_count(text));
     }
     start = rope_line_to_byte(text, (isize)line - 1);
     end = text_line_end(text, start);
     if (column < 1 || column > end - start + 1) {
-        luaL_error(lua, "%s: column %d is not in line %d (1 to %d)", what, (int)column, (int)line,
-                   (int)(end - start + 1));
+        api_error(lua, "%s: column %d is not in line %d (1 to %d)", what, (int)column, (int)line,
+                  (int)(end - start + 1));
     }
     place = start + (isize)column - 1;
     if (place < end && (rope_byte_at(text, place) & 0xC0U) == 0x80U) {
-        luaL_error(lua, "%s: column %d of line %d is inside a character", what, (int)column,
-                   (int)line);
+        api_error(lua, "%s: column %d of line %d is inside a character", what, (int)column,
+                  (int)line);
     }
     return place;
 }
@@ -120,7 +145,6 @@ void api_push_position(lua_State *lua, Rope text, isize at) {
 
 Arena *api_temp_arena(lua_State *lua, Plugins *p) {
     if (!p->temp_arena.base) api_must(lua, arena_init(&p->temp_arena, MB(32)));
-    arena_reset(&p->temp_arena);
     return &p->temp_arena;
 }
 
@@ -144,15 +168,25 @@ void api_push_text(lua_State *lua, Rope text, isize from, isize to) {
     push_text(lua, text, from, to);
 }
 
-// The optional string field `key` of the table at `at`: `*out` is it, valid
-// while the table is on the stack; empty if it is absent. An error naming
-// `what` if it is something else.
-static void opt_string_field(lua_State *lua, int at, const char *key, const char *what, Str *out) {
+// The optional string field `key` of the table at `at`, copied into `temp`
+// while on the Lua stack so a transient string from `__index` cannot be
+// collected while `*out` is held; empty if absent. Rewinds `tmark` and raises
+// an error naming `what` if it is something else.
+static void opt_string_field(lua_State *lua, Arena *temp, ArenaMark tmark, int at, const char *key,
+                             const char *what, Str *out) {
     int type = lua_getfield(lua, at, key);
+    Status st = CX_OK;
     *out = (Str){0};
-    if (type == LUA_TSTRING) *out = api_str(lua, -1);
+    if (type == LUA_TSTRING) st = str_copy(temp, api_str(lua, -1), out);
     lua_pop(lua, 1);
-    if (type != LUA_TSTRING && type != LUA_TNIL) luaL_error(lua, "%s: %s is a string", what, key);
+    if (type != LUA_TSTRING && type != LUA_TNIL) {
+        arena_rewind(tmark);
+        api_error(lua, "%s: %s is a string", what, key);
+    }
+    if (st != CX_OK) {
+        arena_rewind(tmark);
+        api_must(lua, st);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -310,11 +344,12 @@ static int by_from(const void *a, const void *b, void *ctx) {
 // replacement at once, in any order, as one undo step. `to` defaults to
 // `from` (an insertion), `text` to "" (a deletion).
 static int buffer_edit(lua_State *lua) {
-    const Plugins *p = lua_touserdata(lua, lua_upvalueindex(1));
+    Plugins *p = lua_touserdata(lua, lua_upvalueindex(1));
     Buffer *b = check_buffer(lua);
     Document *d = &b->doc;
     Arena *scratch = p->ed->scratch;
-    ArenaMark mark;
+    Arena *temp;
+    ArenaMark mark, tmark;
     Transaction t = {0};
     TextEdit *edits;
     isize count, i;
@@ -324,8 +359,11 @@ static int buffer_edit(lua_State *lua) {
     count = (isize)lua_rawlen(lua, 2);
     if (count == 0) return 0;
     edits = lua_newuserdatauv(lua, sizeof(TextEdit) * (usize)count, 0);
+    temp = api_temp_arena(lua, p);
+    tmark = arena_mark(temp);
     for (i = 0; i < count; i++) {
         if (lua_rawgeti(lua, 2, (lua_Integer)i + 1) != LUA_TTABLE) {
+            arena_rewind(tmark);
             return luaL_error(lua, "edit: item %d is { from = pos, to = pos, text = \"...\" }",
                               (int)i + 1);
         }
@@ -336,9 +374,10 @@ static int buffer_edit(lua_State *lua) {
             edits[i].to = check_position(lua, d->text, -1, "edit: to");
         }
         if (edits[i].to < edits[i].from) {
+            arena_rewind(tmark);
             return luaL_error(lua, "edit: item %d ends before it begins", (int)i + 1);
         }
-        opt_string_field(lua, -3, "text", "edit", &edits[i].text);
+        opt_string_field(lua, temp, tmark, -3, "text", "edit", &edits[i].text);
         lua_pop(lua, 3);
     }
     sort_array(edits, count, sizeof(TextEdit), by_from, NULL);
@@ -349,6 +388,7 @@ static int buffer_edit(lua_State *lua) {
     if (st == CX_OK) st = document_apply(d, &t);
     if (st == CX_OK) st = document_commit(d, p->ed->now_ms);
     arena_rewind(mark);
+    arena_rewind(tmark);
     if (st == CX_ERR_INVALID_ARG) return luaL_error(lua, "edit: two edits overlap");
     if (st == CX_ERR_READ_ONLY) return luaL_error(lua, "edit: the buffer is read-only");
     if (st == CX_ERR_BUSY) return luaL_error(lua, "edit: the buffer is still being read");
@@ -366,12 +406,11 @@ static i32 check_namespace(lua_State *lua, const Plugins *p, int at, const char 
         const PluginNamespace *n = &p->namespaces.items[i];
         if (n->ns != ns) continue;
         if (n->plugin != plugin) {
-            luaL_error(lua, "%s: namespace %d is plugin %s's", what, (int)ns, n->plugin->name);
+            api_error(lua, "%s: namespace %d is plugin %s's", what, (int)ns, n->plugin->name);
         }
         return n->ns;
     }
-    luaL_error(lua, "%s: %d is not a namespace (cx.marks.namespace)", what, (int)ns);
-    return 0;
+    api_error(lua, "%s: %d is not a namespace (cx.marks.namespace)", what, (int)ns);
 }
 
 // buf:mark(ns, spec), the spec one of:
@@ -383,9 +422,11 @@ static i32 check_namespace(lua_State *lua, const Plugins *p, int at, const char 
 // `priority` (an integer, default 0) and `drop_deleted` (a boolean: the mark
 // goes when all of its text is deleted).
 static int buffer_mark(lua_State *lua) {
-    const Plugins *p = lua_touserdata(lua, lua_upvalueindex(1));
+    Plugins *p = lua_touserdata(lua, lua_upvalueindex(1));
     Buffer *b = check_buffer(lua);
     Rope text = b->doc.text;
+    Arena *temp;
+    ArenaMark tmark;
     Decoration mark = {0};
     Str style, sign, eol, overlay;
     lua_Integer priority = 0;
@@ -394,12 +435,15 @@ static int buffer_mark(lua_State *lua) {
 
     mark.ns = check_namespace(lua, p, 2, "mark");
     luaL_checktype(lua, 3, LUA_TTABLE);
-    opt_string_field(lua, 3, "style", "mark", &style);
-    opt_string_field(lua, 3, "sign", "mark", &sign);
-    opt_string_field(lua, 3, "eol_text", "mark", &eol);
-    opt_string_field(lua, 3, "overlay", "mark", &overlay);
+    temp = api_temp_arena(lua, p);
+    tmark = arena_mark(temp);
+    opt_string_field(lua, temp, tmark, 3, "style", "mark", &style);
+    opt_string_field(lua, temp, tmark, 3, "sign", "mark", &sign);
+    opt_string_field(lua, temp, tmark, 3, "eol_text", "mark", &eol);
+    opt_string_field(lua, temp, tmark, 3, "overlay", "mark", &overlay);
     if (lua_getfield(lua, 3, "priority") != LUA_TNIL) priority = lua_tointegerx(lua, -1, &ok);
     if (!ok || priority < INT16_MIN || priority > INT16_MAX) {
+        arena_rewind(tmark);
         return luaL_error(lua, "mark: priority is an integer from %d to %d", INT16_MIN, INT16_MAX);
     }
     mark.priority = (i16)priority;
@@ -410,6 +454,7 @@ static int buffer_mark(lua_State *lua) {
         lua_Integer line = 0;
         if (lua_getfield(lua, 3, "line") != LUA_TNIL) line = lua_tointegerx(lua, -1, &ok);
         if (!ok || line < 1 || line > rope_line_count(text)) {
+            arena_rewind(tmark);
             return luaL_error(lua, "mark: line is a line of the text (1 to %d)",
                               (int)rope_line_count(text));
         }
@@ -423,6 +468,7 @@ static int buffer_mark(lua_State *lua) {
         mark.from = mark.to = check_position(lua, text, -1, "mark: at");
     } else {
         if (style.len == 0) {
+            arena_rewind(tmark);
             return luaL_error(lua, "mark: give sign, eol_text or overlay, or a style for a range");
         }
         lua_getfield(lua, 3, "from");
@@ -430,9 +476,13 @@ static int buffer_mark(lua_State *lua) {
         mark.kind = DECORATION_STYLE;
         mark.from = check_position(lua, text, -2, "mark: from");
         mark.to = check_position(lua, text, -1, "mark: to");
-        if (mark.to < mark.from) return luaL_error(lua, "mark: it ends before it begins");
+        if (mark.to < mark.from) {
+            arena_rewind(tmark);
+            return luaL_error(lua, "mark: it ends before it begins");
+        }
     }
     st = decoration_add(&b->doc.decorations, &mark, text.len);
+    arena_rewind(tmark);
     if (st == CX_ERR_INVALID_ARG) return luaL_error(lua, "mark: its text has nothing to draw");
     api_must(lua, st);
     return 0;

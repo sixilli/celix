@@ -111,6 +111,10 @@ Status file_seek(File *f, i64 offset) {
 
 Status file_flush(File *f) {
     ASSERT(f->open);
+#ifdef F_FULLFSYNC
+    if (fcntl((int)f->handle, F_FULLFSYNC) == 0) return CX_OK;
+    if (errno != ENOTSUP && errno != EINVAL) return errno_status(errno);
+#endif
     return fsync((int)f->handle) == 0 ? CX_OK : errno_status(errno);
 }
 
@@ -121,7 +125,7 @@ Status file_flush(File *f) {
 Status file_replace(Arena *scratch, Str from, Str to, Err *err) {
     ArenaMark mark = arena_mark(scratch);
     Str dir = path_dir(to);
-    char *cfrom, *cto, *cdir;
+    char *cfrom = NULL, *cto = NULL, *cdir = NULL;
     int error = 0, sync_error = 0, fd;
     Status st = str_to_cstr(scratch, from, &cfrom);
     if (st == CX_OK) st = str_to_cstr(scratch, to, &cto);
@@ -150,7 +154,7 @@ Status file_replace(Arena *scratch, Str from, Str to, Err *err) {
 Status file_rename(Arena *scratch, Str from, Str to, Err *err) {
     ArenaMark mark = arena_mark(scratch);
     struct stat from_sb, to_sb;
-    char *cfrom, *cto;
+    char *cfrom = NULL, *cto = NULL;
     int error = 0;
     Status st = str_to_cstr(scratch, from, &cfrom);
     if (st == CX_OK) st = str_to_cstr(scratch, to, &cto);
@@ -351,7 +355,7 @@ Status file_id(Arena *scratch, Str path, FileId *out) {
 
 Status file_link(Arena *scratch, Str existing, Str link_path) {
     ArenaMark mark = arena_mark(scratch);
-    char *cexisting, *clink;
+    char *cexisting = NULL, *clink = NULL;
     int error = 0;
     Status st = str_to_cstr(scratch, existing, &cexisting);
     if (st == CX_OK) st = str_to_cstr(scratch, link_path, &clink);
@@ -362,7 +366,7 @@ Status file_link(Arena *scratch, Str existing, Str link_path) {
 
 Status file_symlink(Arena *scratch, Str target, Str link_path) {
     ArenaMark mark = arena_mark(scratch);
-    char *ctarget, *clink;
+    char *ctarget = NULL, *clink = NULL;
     int error = 0;
     Status st = str_to_cstr(scratch, target, &ctarget);
     if (st == CX_OK) st = str_to_cstr(scratch, link_path, &clink);

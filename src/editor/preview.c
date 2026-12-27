@@ -162,7 +162,7 @@ static Status find_file(Editor *ed, Str path, PreviewFile **out) {
 Status preview_render(Editor *ed, Grid *g, i32 x, i32 y, i32 width, i32 height) {
     Preview *pv = &ed->preview;
     const PickerItem *item = picker_selected(&ed->picker);
-    PickerPlace where = {0, {0}, -1};
+    PickerPlace where = {0, {0}, -1, 0};
     Document *d = NULL;
     PreviewFile *f = NULL;
     Buffer *b;
@@ -210,19 +210,40 @@ Status preview_render(Editor *ed, Grid *g, i32 x, i32 y, i32 width, i32 height) 
         // The line is marked as the cursor's line is; the cursor itself is
         // drawn as plain text, as in insert mode.
         TextColumns cols = {ed->tab_width, ed->ambiguous_wide};
-        ViewOptions options = {cols,          true,                 true, line >= 0, NULL, 0,
-                               NULL,          VIEW_WHITESPACE_NONE, 0,    false, NULL, 0,
-                               false, ed->rainbow_brackets};
+        ViewOptions options = {cols,
+                               true,
+                               true,
+                               line >= 0,
+                               NULL,
+                               0,
+                               ed->picker.search,
+                               VIEW_WHITESPACE_NONE,
+                               0,
+                               false,
+                               NULL,
+                               0,
+                               false,
+                               ed->rainbow_brackets};
         View view = {.gutters = &ed->gutters};
         ViewCursor cursor;
         Selection at;
         // A preview that cannot be coloured is drawn plain, and opening the
         // file says why: nothing is said here.
         Status parsed = editor_update_syntax(ed, d, NULL), coloured;
-        TRY(selection_point(ed->scratch, pos, &at));
         if (line >= 0) {
+            isize end = text_line_end(text, pos);
+            if (where.column > 0) {
+                pos = text_cluster_start(text, pos + where.column < end ? pos + where.column : end);
+            }
             view_align(&view, d, pos, inner_height / 2, inner_width, cols, false);
+            if (where.column > 0) {
+                view_scroll_to(&view, d, pos, inner_width, inner_height, cols, 0, false);
+                if (view.left_column > 0) {
+                    view_center_column(&view, d, pos, inner_width, cols);
+                }
+            }
         }
+        TRY(selection_point(ed->scratch, pos, &at));
         TRY(view_render(&view, d, &at, &ed->theme, ed->scratch, options, g, x + 1, y + 1,
                         inner_width, inner_height, &cursor, &coloured));
         (void)parsed;

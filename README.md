@@ -4,10 +4,13 @@ A modal, selection-first terminal text editor in C, in the spirit of Helix:
 multiple selections, tree-sitter, LSP, and sensible defaults out of the box.
 Configured with one TOML file, extended with Lua plugins.
 
-Status: an early but working editor. `celix file` opens a file in the
-terminal, edits it with multiple selections and an undo tree, and saves it.
-Syntax highlighting, language servers, configuration files, plugins and most
-commands are still to come; [ROADMAP.md](ROADMAP.md) has the detail.
+Status: feature-complete pre-release (`v0.1` candidate). `celix` edits
+with multiple selections, persistent undo and crash recovery, tree-sitter
+syntax highlighting and text objects (with 18 languages bundled in release
+archives), LSP diagnostics/completions/hover/rename/formatting, live
+project search and glob-aware file picking, git diff/blame, TOML
+configuration with themes, and a Lua 5.4 plugin runtime with seven proof
+plugins in `examples/`. See [ROADMAP.md](ROADMAP.md) for the full list.
 
 This file records project-level decisions. Code-level rules live in
 [AGENTS.md](AGENTS.md). Planned features are in [ROADMAP.md](ROADMAP.md).
@@ -122,8 +125,9 @@ Grammars are distributed the way Helix does it:
 - Each grammar is a shared library, loaded the first time a file of that
   language is opened. None are linked into the binary, so the executable
   stays small and startup does not pay for languages that are not used.
-- Release packages are to ship prebuilt grammars for each platform, so
-  that users need no C compiler. *(There are no release packages yet.)*
+- Release packages ship prebuilt grammars for all 18 built-in languages
+  for each platform (alongside their upstream licences under
+  `licenses/grammars/`), so users need no C compiler out of the box.
 - Installing one is never automatic. Opening a file whose language has no
   grammar says so once, with the command that gets it; nothing is fetched
   until that command is given. A grammar is code the editor runs, and
@@ -223,11 +227,10 @@ kept apart from the grammar.
 
 **Known limits:**
 
-- **They have been seen working on Windows only** (all but tsx): fetched and
-  built from the list as it stands (about 30 seconds for all of them), loaded
-  with nothing left out of their queries, and a sample of each parsed and
-  coloured (`CELIX_TEST_GRAMMARS=1`, see `tests/syntax/test_grammars.c`).
-  On Linux only C has been run.
+- **Verified on Windows and Linux** (all 18 languages): fetched, built,
+  loaded with nothing left out of their queries, and tested for highlights,
+  text objects, indents, locals and Markdown layers (`CELIX_TEST_GRAMMARS=1`,
+  see `tests/syntax/test_grammars.c`). macOS builds and packages in CI.
 - **Nested languages are layers**: the code in a Markdown fence, the
   script in an HTML page and the like are parsed with their own grammar,
   where the language's `injections.scm` (vendored from nvim-treesitter)
@@ -359,15 +362,12 @@ inlay hints keep their own stores. Status line segments set by code
 
 Undo history:
 
-- History is kept in memory up to a limit (1 GB per document, not yet
-  configurable). When a new step does not fit, the whole tree is dropped
-  and started again from the text before that step, with the step as its
-  one revision; the message line says once that older undo steps were
-  discarded. The edit itself always succeeds. Dropping only the oldest
-  revisions of a tree would need renumbering and re-rooting its branches,
-  which was judged not worth it for a limit this large.
-- Later: instead of dropping, spill old revisions to an append-only log on
-  disk. The same log gives persistent undo and crash recovery.
+- History is kept in memory up to a configurable limit (`undo-memory-limit`,
+  1 GB per document by default). When a new step does not fit, older
+  revisions spill to an append-only log on disk (`undo-file`), which also
+  provides persistent undo and crash recovery; if no log is enabled, the
+  in-memory tree is trimmed and the message line notes that older undo
+  steps were discarded. The edit itself always succeeds.
 
 ### Errors
 
@@ -1343,14 +1343,13 @@ it, soft wrap counts its width, and selections draw around it.
 - **A server has 20 seconds to answer anything**, the greeting and the
   request to shut down included; a question given up on is cancelled in
   the server. The limit is not a setting yet.
-- **Diagnostics for files that are not open are dropped**, so there is
-  no list for the whole project. A report that arrives after edits the
-  server has not yet seen is assumed to be about the text it was last
-  sent, and carried through the edits since.
-- **What is shown of a diagnostic** is its severity, place, message and
-  source; its code, related places and tags ("unnecessary",
-  "deprecated") are not. The underline is plain: terminals' curly and
-  coloured underlines are not used yet.
+- **Diagnostics cover both open buffers and the workspace** (`space d`
+  for the current file, `space D` for every open and closed file reported
+  by servers), including severity, code, source, related places
+  (`space d r`), unnecessary/deprecated tags, inline text
+  (`inline-diagnostics`), and coloured curly/dotted underlines. A report
+  that arrives after edits the server has not yet seen is carried through
+  the edits since.
 - **Not shown at all**: the server's log messages and progress reports
   (indexing), and its requests to show documents or apply edits, which
   are refused. Requests to register capabilities are agreed to and
@@ -1926,19 +1925,24 @@ is installed.
 
 The `package` target (CPack) makes the release archive of that tree in
 `build/<preset>/package/`: `celix-<version>-<system>-<processor>`, a zip
-on Windows and a tar.gz elsewhere, with its SHA-256 beside it. The
+on Windows and a tar.gz elsewhere, with its SHA-256 beside it. Running
+`--target package-grammars` beforehand fetches, builds, verifies and
+stages all 18 built-in grammars (and their upstream licences under
+`licenses/grammars/`) so the archive includes them automatically; without
+it, a local `package` build stays offline and carries C only. The
 Windows archive is the MSVC release build (`tools\msvc.cmd cmake --build
---preset msvc-release --target package`), which imports only KERNEL32.
-The Linux archive links only the C library dynamically and needs the
-glibc it was built with or a newer one: built on Ubuntu 22.04 that is
-glibc 2.34. A fully static build is not offered, because grammars are
-loaded with `dlopen`. The archives carry the grammar for C only; the
-others are installed by the user (`celix --grammar install`).
+--preset msvc-release --target package-grammars` then `--target package`),
+which imports only KERNEL32. The Linux release archive is built via
+`tools/linux_glibc_cc.sh` (`zig cc -target x86_64-linux-gnu.2.28`),
+linking only the C library dynamically with a `glibc 2.28` floor (RHEL 8,
+Debian 10, Ubuntu 20.04 and newer). A fully static build is not offered,
+because grammars are loaded with `dlopen`.
 
 `tools/install_check.sh` copies an installed tree, or an unpacked
 archive, somewhere else and runs it there with an empty home directory:
-`--version`, `--health` (which must load the installed C grammar and
-report nothing broken) and `--exit-when-ready` on a C file.
+`--version`, `--health` (which must load the installed grammars and
+report nothing broken; pass `--all-grammars` to require all 18 languages
+and `licenses/grammars/`) and `--exit-when-ready` on a C file.
 
 ### Continuous integration
 
@@ -1972,9 +1976,10 @@ docs/            pages for people using celix: installing, getting started,
                  setting references
 ```
 
-Reserved, created when they have content: `include/celix/` for a public C
-API (there is none today; the plugin API is Lua), `examples/` for example
-Lua configuration, and
-`third_party/` exists and holds vendored dependencies with their licences,
-including the grammars the build makes (`third_party/grammars/`). The
-build assembles `runtime/` beside the executable.
+`examples/` holds seven proof Lua plugins exercising the plugin API
+(`todo-comments`, `gitsigns`, `file-tree`, `trouble`, `conform-lint`,
+`flash`, `session`), and `third_party/` holds vendored dependencies with
+their licences, including the C grammar the build makes
+(`third_party/grammars/`). The build assembles `runtime/` beside the
+executable. Reserved: `include/celix/` for a future public C API (today
+the plugin API is Lua).

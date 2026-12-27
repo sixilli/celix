@@ -77,6 +77,7 @@ typedef struct PickerPlace {
     i32 buffer_id; // the buffer's id; 0 to go by `path`
     Str path;      // with no buffer: the file, as choosing the item would open it
     isize line;    // from 0: the line shown and marked; -1 for the file's top, unmarked
+    isize column;  // from 0: byte offset in `line` brought into view
 } PickerPlace;
 
 // Says where `item` leads: nowhere if that has gone (a buffer closed since).
@@ -111,6 +112,8 @@ typedef struct PickerPass {
     const PickerMatch *old;
     isize old_count;
     bool same_query;
+    bool external_query;
+    bool glob_terms;
     isize from, to; // the items not looked at for `old`
 } PickerPass;
 
@@ -155,6 +158,9 @@ struct Picker {
     // An item too wide for the list is cut at its start, not its end: set by
     // pickers of paths, whose last steps are what tells them apart.
     bool cut_left;
+    // Words with glob wildcards (`*`, `?`, `[...]`, `{a,b}`) match as path
+    // globs (core/glob.h) rather than fuzzy text: set by file pickers.
+    bool glob_terms;
     // Choosing an item goes nowhere (it runs a command, say), so the keys
     // that open the choice in a new window refuse: set by such pickers. All
     // the others' choices go to a place in the window being edited, which
@@ -163,7 +169,17 @@ struct Picker {
     // Where each item leads, for the preview; set by the pickers whose items
     // are places in files. Without it there is no preview, and no marks.
     PickerPlaceFn place;
+    // Compiled pattern highlighted in the preview pane (ViewOptions.search);
+    // owned by whoever opened the picker, and cleared by picker_begin.
+    Regex *search;
     void *user; // the opener's own context pointer, cleared by picker_begin
+    // When true, items are already filtered by an external search (e.g.
+    // ripgrep in global_search): picker_filter keeps all items in arrival
+    // order instead of fuzzy-filtering by `query`, and draw_item highlights
+    // `external_needle` rather than fuzzy-scattering query bytes.
+    bool external_query;
+    u8 external_needle[PICKER_QUERY_MAX];
+    isize external_needle_len;
 
     // None: an item is one field, its whole text.
     PickerColumn columns[PICKER_COLUMNS_MAX];
@@ -221,6 +237,8 @@ MUST_CHECK Status picker_add_fields(Picker *p, const Str *fields, i64 data);
 Str picker_item_field(const PickerItem *item, isize column);
 // Sets the note. The text is copied.
 MUST_CHECK Status picker_set_note(Picker *p, Str note);
+// Sets the needle highlighted in items when `external_query` is true.
+void picker_set_external_needle(Picker *p, Str needle);
 // Frees the picker's memory. No job of its may be running (picker_running).
 void picker_destroy(Picker *p);
 

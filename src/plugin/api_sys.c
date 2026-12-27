@@ -5,6 +5,7 @@
 #include <float.h>
 #include <lauxlib.h>
 #include <lua.h>
+#include <stdio.h>
 #include <yyjson.h>
 
 #include "core/regex.h"
@@ -29,10 +30,10 @@ static void *json_null_tag(Plugins *p) {
 // cx.json
 // ---------------------------------------------------------------------------
 
-static void push_json_val(lua_State *lua, Plugins *p, yyjson_val *val, int depth) {
+static void push_json_val(lua_State *lua, Plugins *p, ArenaMark mark, yyjson_val *val, int depth) {
     if (depth > JSON_DEPTH_MAX) {
-        luaL_error(lua, "cx.json.decode: nesting deeper than %d", JSON_DEPTH_MAX);
-        return;
+        arena_rewind(mark);
+        api_error(lua, "cx.json.decode: nesting deeper than %d", JSON_DEPTH_MAX);
     }
     luaL_checkstack(lua, 6, "cx.json.decode: nesting too deep");
     switch (yyjson_get_type(val)) {
@@ -64,7 +65,7 @@ static void push_json_val(lua_State *lua, Plugins *p, yyjson_val *val, int depth
         yyjson_val *item;
         lua_createtable(lua, (int)yyjson_arr_size(val), 0);
         yyjson_arr_foreach(val, idx, max, item) {
-            push_json_val(lua, p, item, depth + 1);
+            push_json_val(lua, p, mark, item, depth + 1);
             lua_rawseti(lua, -2, (lua_Integer)idx + 1);
         }
         return;
@@ -75,7 +76,7 @@ static void push_json_val(lua_State *lua, Plugins *p, yyjson_val *val, int depth
         lua_createtable(lua, 0, (int)yyjson_obj_size(val));
         yyjson_obj_foreach(val, idx, max, key, item) {
             lua_pushlstring(lua, yyjson_get_str(key), yyjson_get_len(key));
-            push_json_val(lua, p, item, depth + 1);
+            push_json_val(lua, p, mark, item, depth + 1);
             lua_rawset(lua, -3);
         }
         return;
@@ -86,30 +87,31 @@ static void push_json_val(lua_State *lua, Plugins *p, yyjson_val *val, int depth
     }
 }
 
-void api_json_push_str(lua_State *lua, Plugins *p, Str text) {
+void api_json_push_str(lua_State *lua, Plugins *p, Str json) {
     Arena *temp = api_temp_arena(lua, p);
+    ArenaMark mark = arena_mark(temp);
     yyjson_alc alc;
     yyjson_read_err read_err = {0};
     yyjson_doc *doc;
-    char *copy = arena_push(temp, (usize)text.len + 1, 1);
+    char *copy = arena_push(temp, (usize)json.len + 1, 1);
     if (!copy) {
-        arena_reset(temp);
-        luaL_error(lua, "cx.json.decode: out of memory");
-        return;
+        arena_rewind(mark);
+        api_error(lua, "cx.json.decode: out of memory");
     }
-    if (text.len > 0) memcpy(copy, text.ptr, (usize)text.len);
-    copy[text.len] = '\0';
+    if (json.len > 0) memcpy(copy, json.ptr, (usize)json.len);
+    copy[json.len] = '\0';
     alc = lsp_json_alc(temp);
-    doc = yyjson_read_opts(copy, (size_t)text.len, 0, &alc, &read_err);
+    doc = yyjson_read_opts(copy, (size_t)json.len, 0, &alc, &read_err);
     if (!doc) {
-        arena_reset(temp);
-        luaL_error(lua, "cx.json.decode: %s (byte %llu)",
-                   read_err.msg ? read_err.msg : "invalid JSON",
-                   (unsigned long long)read_err.pos);
-        return;
+        u64 pos = (u64)read_err.pos;
+        char detail[160];
+        snprintf(detail, sizeof detail, "%s (byte %llu)",
+                 read_err.msg ? read_err.msg : "invalid JSON", (unsigned long long)pos);
+        arena_rewind(mark);
+        api_error(lua, "cx.json.decode: %s", detail);
     }
-    push_json_val(lua, p, yyjson_doc_get_root(doc), 0);
-    arena_reset(temp);
+    push_json_val(lua, p, mark, yyjson_doc_get_root(doc), 0);
+    arena_rewind(mark);
 }
 
 // cx.json.decode(str)
@@ -120,39 +122,52 @@ static int api_json_decode(lua_State *lua) {
     return 1;
 }
 
-static yyjson_mut_val *encode_lua_val(lua_State *lua, Plugins *p, yyjson_mut_doc *doc, int idx,
+typedef struct JsonEncodeCtx {
+    Plugins *p;
+    yyjson_mut_doc *doc;
+    ArenaMark mark;
+    const char *prev_call;
+} JsonEncodeCtx;
+
+static void encode_cleanup(const JsonEncodeCtx *ctx) {
+    arena_rewind(ctx->mark);
+    api_end_call(ctx->p, ctx->prev_call);
+}
+
+static yyjson_mut_val *encode_lua_val(lua_State *lua, const JsonEncodeCtx *ctx, int idx,
                                       int depth) {
     int type;
     if (depth > JSON_DEPTH_MAX) {
-        luaL_error(lua, "cx.json.encode: nesting deeper than %d (cyclic table?)", JSON_DEPTH_MAX);
-        return NULL;
+        encode_cleanup(ctx);
+        api_error(lua, "cx.json.encode: nesting deeper than %d (cyclic table?)", JSON_DEPTH_MAX);
     }
     luaL_checkstack(lua, 6, "cx.json.encode: nesting too deep");
     idx = lua_absindex(lua, idx);
     type = lua_type(lua, idx);
     switch (type) {
     case LUA_TNIL:
-        return yyjson_mut_null(doc);
+        return yyjson_mut_null(ctx->doc);
     case LUA_TLIGHTUSERDATA:
-        if (lua_touserdata(lua, idx) == json_null_tag(p)) return yyjson_mut_null(doc);
-        luaL_error(lua, "cx.json.encode: unsupported userdata");
-        return NULL;
+        if (lua_touserdata(lua, idx) == json_null_tag(ctx->p)) return yyjson_mut_null(ctx->doc);
+        encode_cleanup(ctx);
+        api_error(lua, "cx.json.encode: unsupported userdata");
     case LUA_TBOOLEAN:
-        return yyjson_mut_bool(doc, lua_toboolean(lua, idx) != 0);
+        return yyjson_mut_bool(ctx->doc, lua_toboolean(lua, idx) != 0);
     case LUA_TNUMBER:
         if (lua_isinteger(lua, idx)) {
-            return yyjson_mut_sint(doc, (int64_t)lua_tointeger(lua, idx));
-        } else {
+            return yyjson_mut_sint(ctx->doc, (int64_t)lua_tointeger(lua, idx));
+        }
+        {
             double n = (double)lua_tonumber(lua, idx);
             if (!(n >= -DBL_MAX && n <= DBL_MAX)) {
-                luaL_error(lua, "cx.json.encode: NaN and infinity are not valid JSON");
-                return NULL;
+                encode_cleanup(ctx);
+                api_error(lua, "cx.json.encode: NaN and infinity are not valid JSON");
             }
-            return yyjson_mut_real(doc, n);
+            return yyjson_mut_real(ctx->doc, n);
         }
     case LUA_TSTRING: {
         Str s = api_str(lua, idx);
-        return yyjson_mut_strncpy(doc, (const char *)s.ptr, (size_t)s.len);
+        return yyjson_mut_strncpy(ctx->doc, (const char *)s.ptr, (size_t)s.len);
     }
     case LUA_TTABLE: {
         lua_Integer count = 0, max_int = 0, i;
@@ -166,8 +181,8 @@ static yyjson_mut_val *encode_lua_val(lua_State *lua, Plugins *p, yyjson_mut_doc
                 lua_Integer k = lua_tointeger(lua, -2);
                 if (k < 1) {
                     lua_pop(lua, 2);
-                    luaL_error(lua, "cx.json.encode: array index must be >= 1");
-                    return NULL;
+                    encode_cleanup(ctx);
+                    api_error(lua, "cx.json.encode: array index must be >= 1");
                 }
                 has_int = true;
                 count++;
@@ -176,78 +191,93 @@ static yyjson_mut_val *encode_lua_val(lua_State *lua, Plugins *p, yyjson_mut_doc
                 has_str = true;
             } else {
                 lua_pop(lua, 2);
-                luaL_error(lua, "cx.json.encode: table keys must be strings or integers");
-                return NULL;
+                encode_cleanup(ctx);
+                api_error(lua, "cx.json.encode: table keys must be strings or integers");
             }
             lua_pop(lua, 1);
         }
         if (has_int && has_str) {
-            luaL_error(lua, "cx.json.encode: table mixes integer and string keys");
-            return NULL;
+            encode_cleanup(ctx);
+            api_error(lua, "cx.json.encode: table mixes integer and string keys");
         }
         if (has_int) {
             if (max_int != count) {
-                luaL_error(lua, "cx.json.encode: sparse array cannot be encoded as JSON");
-                return NULL;
+                encode_cleanup(ctx);
+                api_error(lua, "cx.json.encode: sparse array cannot be encoded as JSON");
             }
-            out = yyjson_mut_arr(doc);
-            if (!out) luaL_error(lua, "cx.json.encode: out of memory");
+            out = yyjson_mut_arr(ctx->doc);
+            if (!out) {
+                encode_cleanup(ctx);
+                api_error(lua, "cx.json.encode: out of memory");
+            }
             for (i = 1; i <= count; i++) {
                 yyjson_mut_val *v;
                 lua_rawgeti(lua, idx, i);
-                v = encode_lua_val(lua, p, doc, -1, depth + 1);
+                v = encode_lua_val(lua, ctx, -1, depth + 1);
                 lua_pop(lua, 1);
                 if (!yyjson_mut_arr_append(out, v)) {
-                    luaL_error(lua, "cx.json.encode: out of memory");
+                    encode_cleanup(ctx);
+                    api_error(lua, "cx.json.encode: out of memory");
                 }
             }
             return out;
         }
         // Empty table or string-keyed table encodes as a JSON object.
-        out = yyjson_mut_obj(doc);
-        if (!out) luaL_error(lua, "cx.json.encode: out of memory");
+        out = yyjson_mut_obj(ctx->doc);
+        if (!out) {
+            encode_cleanup(ctx);
+            api_error(lua, "cx.json.encode: out of memory");
+        }
         lua_pushnil(lua);
         while (lua_next(lua, idx) != 0) {
             Str k = api_str(lua, -2);
-            yyjson_mut_val *jk = yyjson_mut_strncpy(doc, (const char *)k.ptr, (size_t)k.len);
-            yyjson_mut_val *jv = encode_lua_val(lua, p, doc, -1, depth + 1);
+            yyjson_mut_val *jk = yyjson_mut_strncpy(ctx->doc, (const char *)k.ptr, (size_t)k.len);
+            yyjson_mut_val *jv = encode_lua_val(lua, ctx, -1, depth + 1);
             lua_pop(lua, 1);
             if (!jk || !yyjson_mut_obj_add(out, jk, jv)) {
-                luaL_error(lua, "cx.json.encode: out of memory");
+                encode_cleanup(ctx);
+                api_error(lua, "cx.json.encode: out of memory");
             }
         }
         return out;
     }
-    default:
-        luaL_error(lua, "cx.json.encode: cannot encode %s", luaL_typename(lua, idx));
-        return NULL;
+    default: {
+        const char *tname = luaL_typename(lua, idx);
+        encode_cleanup(ctx);
+        api_error(lua, "cx.json.encode: cannot encode %s", tname);
+    }
     }
 }
 
 void api_json_encode_value(lua_State *lua, Plugins *p, int idx) {
     Arena *temp = api_temp_arena(lua, p);
+    ArenaMark mark = arena_mark(temp);
     yyjson_alc alc = lsp_json_alc(temp);
     yyjson_mut_doc *doc = yyjson_mut_doc_new(&alc);
     yyjson_mut_val *root;
     yyjson_write_err write_err = {0};
+    JsonEncodeCtx ctx;
+    const char *prev;
     char *json;
     size_t len = 0;
 
     if (!doc) {
-        arena_reset(temp);
-        luaL_error(lua, "cx.json.encode: out of memory");
-        return;
+        arena_rewind(mark);
+        api_error(lua, "cx.json.encode: out of memory");
     }
-    root = encode_lua_val(lua, p, doc, idx, 0);
+    prev = api_begin_call(p, "cx.json.encode");
+    ctx = (JsonEncodeCtx){p, doc, mark, prev};
+    root = encode_lua_val(lua, &ctx, idx, 0);
+    api_end_call(p, prev);
     yyjson_mut_doc_set_root(doc, root);
     json = yyjson_mut_write_opts(doc, 0, &alc, &len, &write_err);
     if (!json) {
-        arena_reset(temp);
-        luaL_error(lua, "cx.json.encode: %s", write_err.msg ? write_err.msg : "write failed");
-        return;
+        const char *msg = write_err.msg ? write_err.msg : "write failed";
+        arena_rewind(mark);
+        api_error(lua, "cx.json.encode: %s", msg);
     }
     lua_pushlstring(lua, json, len);
-    arena_reset(temp);
+    arena_rewind(mark);
 }
 
 // cx.json.encode(val)
@@ -383,6 +413,7 @@ static int regex_method_find_all(lua_State *lua) {
 static int api_regex_escape(lua_State *lua) {
     Plugins *p = lua_touserdata(lua, lua_upvalueindex(1));
     Arena *temp;
+    ArenaMark mark;
     StrBuf buf;
     Str literal, out;
     Status st;
@@ -390,15 +421,16 @@ static int api_regex_escape(lua_State *lua) {
     luaL_checkstring(lua, 1);
     literal = api_str(lua, 1);
     temp = api_temp_arena(lua, p);
+    mark = arena_mark(temp);
     strbuf_init(&buf, temp);
     st = regex_escape(&buf, literal);
     if (st != CX_OK) {
-        arena_reset(temp);
+        arena_rewind(mark);
         api_must(lua, st);
     }
     out = strbuf_str(&buf);
     lua_pushlstring(lua, (const char *)out.ptr, (size_t)out.len);
-    arena_reset(temp);
+    arena_rewind(mark);
     return 1;
 }
 
@@ -420,6 +452,7 @@ static int push_fs_err(lua_State *lua, Status st, const Err *err) {
 static int api_fs_read(lua_State *lua) {
     Plugins *p = lua_touserdata(lua, lua_upvalueindex(1));
     Arena *temp;
+    ArenaMark mark;
     Str path, out = {0};
     Err err = {0};
     Status st;
@@ -427,13 +460,14 @@ static int api_fs_read(lua_State *lua) {
     luaL_checkstring(lua, 1);
     path = api_str(lua, 1);
     temp = api_temp_arena(lua, p);
+    mark = arena_mark(temp);
     st = file_read_all(temp, path, MB(16), &out, &err);
     if (st != CX_OK) {
-        arena_reset(temp);
+        arena_rewind(mark);
         return push_fs_err(lua, st, &err);
     }
     lua_pushlstring(lua, (const char *)out.ptr, (size_t)out.len);
-    arena_reset(temp);
+    arena_rewind(mark);
     return 1;
 }
 
@@ -441,6 +475,7 @@ static int api_fs_read(lua_State *lua) {
 static int api_fs_write(lua_State *lua) {
     Plugins *p = lua_touserdata(lua, lua_upvalueindex(1));
     Arena *temp;
+    ArenaMark mark;
     Str path, text;
     Err err = {0};
     Status st;
@@ -450,8 +485,9 @@ static int api_fs_write(lua_State *lua) {
     path = api_str(lua, 1);
     text = api_str(lua, 2);
     temp = api_temp_arena(lua, p);
+    mark = arena_mark(temp);
     st = file_write_replacing(temp, path, text, &err);
-    arena_reset(temp);
+    arena_rewind(mark);
     if (st != CX_OK) return push_fs_err(lua, st, &err);
     lua_pushboolean(lua, 1);
     return 1;
@@ -461,6 +497,7 @@ static int api_fs_write(lua_State *lua) {
 static int api_fs_stat(lua_State *lua) {
     Plugins *p = lua_touserdata(lua, lua_upvalueindex(1));
     Arena *temp;
+    ArenaMark mark;
     Str path;
     FileStat fs = {0};
     Status st;
@@ -468,8 +505,9 @@ static int api_fs_stat(lua_State *lua) {
     luaL_checkstring(lua, 1);
     path = api_str(lua, 1);
     temp = api_temp_arena(lua, p);
+    mark = arena_mark(temp);
     st = file_stat(temp, path, &fs);
-    arena_reset(temp);
+    arena_rewind(mark);
     if (st != CX_OK) return push_fs_err(lua, st, NULL);
     lua_createtable(lua, 0, 4);
     lua_pushinteger(lua, (lua_Integer)fs.size);
@@ -487,14 +525,16 @@ static int api_fs_stat(lua_State *lua) {
 static int api_fs_exists(lua_State *lua) {
     Plugins *p = lua_touserdata(lua, lua_upvalueindex(1));
     Arena *temp;
+    ArenaMark mark;
     Str path;
     bool ok;
 
     luaL_checkstring(lua, 1);
     path = api_str(lua, 1);
     temp = api_temp_arena(lua, p);
+    mark = arena_mark(temp);
     ok = file_exists(temp, path) || dir_exists(temp, path);
-    arena_reset(temp);
+    arena_rewind(mark);
     lua_pushboolean(lua, ok);
     return 1;
 }
@@ -508,6 +548,7 @@ static int compare_dir_entries(const void *a, const void *b, void *ctx) {
 static int api_fs_list(lua_State *lua) {
     Plugins *p = lua_touserdata(lua, lua_upvalueindex(1));
     Arena *temp;
+    ArenaMark mark;
     Str dir;
     DirList list = {0};
     Err err = {0};
@@ -517,9 +558,10 @@ static int api_fs_list(lua_State *lua) {
     luaL_checkstring(lua, 1);
     dir = api_str(lua, 1);
     temp = api_temp_arena(lua, p);
+    mark = arena_mark(temp);
     st = dir_read(temp, dir, &list, &err);
     if (st != CX_OK) {
-        arena_reset(temp);
+        arena_rewind(mark);
         return push_fs_err(lua, st, &err);
     }
     if (list.len > 1) {
@@ -537,7 +579,7 @@ static int api_fs_list(lua_State *lua) {
         lua_setfield(lua, -2, "is_link");
         lua_rawseti(lua, -2, (lua_Integer)i + 1);
     }
-    arena_reset(temp);
+    arena_rewind(mark);
     return 1;
 }
 
@@ -545,14 +587,16 @@ static int api_fs_list(lua_State *lua) {
 static int api_fs_mkdir(lua_State *lua) {
     Plugins *p = lua_touserdata(lua, lua_upvalueindex(1));
     Arena *temp;
+    ArenaMark mark;
     Str path;
     Status st;
 
     luaL_checkstring(lua, 1);
     path = api_str(lua, 1);
     temp = api_temp_arena(lua, p);
+    mark = arena_mark(temp);
     st = dir_create_all(temp, path);
-    arena_reset(temp);
+    arena_rewind(mark);
     if (st != CX_OK) return push_fs_err(lua, st, NULL);
     lua_pushboolean(lua, 1);
     return 1;
@@ -562,14 +606,17 @@ static int api_fs_mkdir(lua_State *lua) {
 static int api_fs_remove(lua_State *lua) {
     Plugins *p = lua_touserdata(lua, lua_upvalueindex(1));
     Arena *temp;
+    ArenaMark mark;
     Str path;
     Status st;
 
     luaL_checkstring(lua, 1);
     path = api_str(lua, 1);
     temp = api_temp_arena(lua, p);
-    st = dir_exists(temp, path) ? dir_remove(temp, path) : file_remove(temp, path);
-    arena_reset(temp);
+    mark = arena_mark(temp);
+    st = !file_is_link(temp, path) && dir_exists(temp, path) ? dir_remove(temp, path)
+                                                             : file_remove(temp, path);
+    arena_rewind(mark);
     if (st != CX_OK) return push_fs_err(lua, st, NULL);
     lua_pushboolean(lua, 1);
     return 1;
@@ -579,14 +626,15 @@ static int api_fs_remove(lua_State *lua) {
 static int api_fs_cwd(lua_State *lua) {
     Plugins *p = lua_touserdata(lua, lua_upvalueindex(1));
     Arena *temp = api_temp_arena(lua, p);
+    ArenaMark mark = arena_mark(temp);
     Str cwd = {0};
     Status st = os_cwd(temp, &cwd);
     if (st != CX_OK) {
-        arena_reset(temp);
+        arena_rewind(mark);
         return push_fs_err(lua, st, NULL);
     }
     lua_pushlstring(lua, (const char *)cwd.ptr, (size_t)cwd.len);
-    arena_reset(temp);
+    arena_rewind(mark);
     return 1;
 }
 
@@ -601,13 +649,11 @@ static u32 check_register_name(lua_State *lua, int idx, const char *what) {
     luaL_checkstring(lua, idx);
     name = api_str(lua, idx);
     if (name.len == 0) {
-        luaL_error(lua, "%s: register name must be a single character", what);
-        return 0;
+        api_error(lua, "%s: register name must be a single character", what);
     }
     d = utf8_decode(name, 0);
     if (!d.valid || d.len != name.len) {
-        luaL_error(lua, "%s: register name must be a single character", what);
-        return 0;
+        api_error(lua, "%s: register name must be a single character", what);
     }
     return d.codepoint;
 }
@@ -646,21 +692,27 @@ static int api_registers_set(lua_State *lua) {
     if (lua_type(lua, 2) == LUA_TTABLE) {
         isize count = (isize)lua_rawlen(lua, 2), i;
         Arena *temp = api_temp_arena(lua, p);
+        ArenaMark mark = arena_mark(temp);
         Str *values = ARENA_ARRAY(temp, Str, count > 0 ? count : 1);
         if (!values) {
-            arena_reset(temp);
+            arena_rewind(mark);
             return luaL_error(lua, "cx.registers.set: out of memory");
         }
         for (i = 0; i < count; i++) {
             if (lua_rawgeti(lua, 2, (lua_Integer)i + 1) != LUA_TSTRING) {
-                arena_reset(temp);
+                lua_pop(lua, 1);
+                arena_rewind(mark);
                 return luaL_error(lua, "cx.registers.set: item %d is a string", (int)i + 1);
             }
-            values[i] = api_str(lua, -1);
+            st = str_copy(temp, api_str(lua, -1), &values[i]);
             lua_pop(lua, 1);
+            if (st != CX_OK) {
+                arena_rewind(mark);
+                api_must(lua, st);
+            }
         }
         st = registers_set(&p->ed->registers, cp, values, count);
-        arena_reset(temp);
+        arena_rewind(mark);
         api_must(lua, st);
         return 0;
     }
@@ -677,8 +729,7 @@ static ClipboardKind check_clipboard_kind(lua_State *lua, int idx, const char *w
     Str k = api_str(lua, idx);
     if (str_eq(k, S("system"))) return CLIPBOARD_SYSTEM;
     if (str_eq(k, S("primary"))) return CLIPBOARD_PRIMARY;
-    luaL_error(lua, "%s: kind must be \"system\" or \"primary\"", what);
-    return CLIPBOARD_SYSTEM;
+    api_error(lua, "%s: kind must be \"system\" or \"primary\"", what);
 }
 
 // cx.clipboard.get([kind])
@@ -686,15 +737,16 @@ static int api_clipboard_get(lua_State *lua) {
     Plugins *p = lua_touserdata(lua, lua_upvalueindex(1));
     ClipboardKind kind = check_clipboard_kind(lua, 1, "cx.clipboard.get");
     Arena *temp = api_temp_arena(lua, p);
+    ArenaMark mark = arena_mark(temp);
     Str out = {0};
     Err err = {0};
     Status st = clipboard_get(temp, kind, &out, &err);
     if (st != CX_OK) {
-        arena_reset(temp);
+        arena_rewind(mark);
         return push_fs_err(lua, st, &err);
     }
     lua_pushlstring(lua, (const char *)out.ptr, (size_t)out.len);
-    arena_reset(temp);
+    arena_rewind(mark);
     return 1;
 }
 
@@ -704,6 +756,7 @@ static int api_clipboard_set(lua_State *lua) {
     Str text;
     ClipboardKind kind;
     Arena *temp;
+    ArenaMark mark;
     Err err = {0};
     Status st;
 
@@ -711,8 +764,9 @@ static int api_clipboard_set(lua_State *lua) {
     text = api_str(lua, 1);
     kind = check_clipboard_kind(lua, 2, "cx.clipboard.set");
     temp = api_temp_arena(lua, p);
+    mark = arena_mark(temp);
     st = clipboard_set(temp, kind, text, &err);
-    arena_reset(temp);
+    arena_rewind(mark);
     if (st != CX_OK) return push_fs_err(lua, st, &err);
     lua_pushboolean(lua, 1);
     return 1;

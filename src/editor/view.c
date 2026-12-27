@@ -21,8 +21,10 @@
 
 // The columns one column of the gutter (ViewGutter) takes beside `d`, its
 // line numbers as `numbers` says; for a file still being read, as many as
-// the whole file will want.
-static i32 gutter_columns(const Document *d, ViewGutter kind, ViewNumbers numbers) {
+// the whole file will want. With `reserve_signs`, VIEW_GUTTER_SIGNS keeps its
+// column even when `d` holds no signs yet.
+static i32 gutter_columns(const Document *d, ViewGutter kind, ViewNumbers numbers,
+                          bool reserve_signs) {
     isize lines = d->load ? file_load_lines_expected(d->load, rope_line_count(d->text))
                           : rope_line_count(d->text);
     i32 digits = 1;
@@ -30,7 +32,7 @@ static i32 gutter_columns(const Document *d, ViewGutter kind, ViewNumbers number
     case VIEW_GUTTER_DIAGNOSTICS:
     case VIEW_GUTTER_SPACER: return 1;
     case VIEW_GUTTER_DIFF: return d->diff.column ? 1 : 0;
-    case VIEW_GUTTER_SIGNS: return d->decorations.signs > 0 ? 1 : 0;
+    case VIEW_GUTTER_SIGNS: return d->decorations.signs > 0 || reserve_signs ? 1 : 0;
     case VIEW_GUTTER_LINE_NUMBERS: break;
     }
     while (lines >= 10) {
@@ -48,7 +50,8 @@ static i32 view_gutter_width(const View *v, const Document *d, i32 width) {
     i32 total = 0, i;
     if (!v->gutters) return 0;
     for (i = 0; i < v->gutters->count; i++) {
-        total += gutter_columns(d, v->gutters->items[i], v->gutters->numbers);
+        total += gutter_columns(d, v->gutters->items[i], v->gutters->numbers,
+                                v->gutters->reserve_signs);
     }
     return width - total >= GUTTER_TEXT_MIN ? total : 0;
 }
@@ -815,7 +818,7 @@ static Status draw_gutter(ViewFrame *f, i32 y, isize line, isize cursor_line) {
     i32 x = f->x, i;
     for (i = 0; i < gutters->count; i++) {
         ViewGutter kind = gutters->items[i];
-        i32 columns = gutter_columns(f->d, kind, gutters->numbers);
+        i32 columns = gutter_columns(f->d, kind, gutters->numbers, gutters->reserve_signs);
         if (kind == VIEW_GUTTER_DIAGNOSTICS) {
             DiagnosticSeverity worst = diagnostics_worst_in(&f->d->diagnostics, start, next);
             if (worst != DIAGNOSTIC_SEVERITY_COUNT) {

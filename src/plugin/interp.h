@@ -41,6 +41,7 @@ typedef struct InterpCall {
     const char *api_call; // celix API function currently in progress, if any
     u64 start_ns;
     u64 elapsed_ms;
+    u64 last_poll_ms;
     struct InterpCall *parent; // the call this one was made inside; NULL for none
 } InterpCall;
 
@@ -53,6 +54,8 @@ typedef struct Interp {
     u32 soft_ms;
     u32 hard_ms;
     AtomicI32 interrupted; // set by interp_interrupt (e.g. Ctrl-C) to unwind the running call
+    bool (*poll_interrupt)(void *user);
+    void *poll_interrupt_user;
     InterpCall *call;      // the innermost call running; NULL outside Lua
     Log *log;              // where failures and slow calls are written, in full; may be NULL
 } Interp;

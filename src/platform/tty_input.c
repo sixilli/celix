@@ -5,11 +5,14 @@
 #include <uv.h>
 
 #include "platform/loop_internal.h"
+#include "platform/tty_internal.h"
 #include "platform/uv_status.h"
 
 #ifndef SIGWINCH
 #define SIGWINCH 28 // Windows has no such signal; libuv raises this number on a console resize
 #endif
+
+#define TTY_KEPT_CAP 256
 
 struct TtyInput {
     uv_tty_t tty;
@@ -20,6 +23,9 @@ struct TtyInput {
     void *user;
     bool resize_started;
     u8 buffer[4096];
+    u8 kept[TTY_KEPT_CAP];
+    isize kept_len;
+    bool draining;
 };
 
 static void alloc_cb(uv_handle_t *handle, size_t suggested, uv_buf_t *buf) {
@@ -31,6 +37,7 @@ static void alloc_cb(uv_handle_t *handle, size_t suggested, uv_buf_t *buf) {
 static void read_cb(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf) {
     TtyInput *t = stream->data;
     if (nread > 0) {
+        tty_input_drain_kept(t);
         t->on_input(t->user, (Str){(const u8 *)buf->base, (isize)nread});
     } else if (nread < 0) {
         (void)uv_read_stop(stream);
@@ -99,4 +106,20 @@ void tty_input_stop(TtyInput *t) {
         uv_close((uv_handle_t *)&t->resize, NULL);
         t->resize_started = false;
     }
+}
+
+bool tty_input_poll_interrupt(TtyInput *t) {
+    return t && tty_platform_poll_interrupt(t->kept, (isize)sizeof t->kept, &t->kept_len);
+}
+
+void tty_input_drain_kept(TtyInput *t) {
+    u8 buf[TTY_KEPT_CAP];
+    isize len;
+    if (!t || t->draining || t->kept_len == 0) return;
+    t->draining = true;
+    len = t->kept_len;
+    memcpy(buf, t->kept, (usize)len);
+    t->kept_len = 0;
+    t->on_input(t->user, (Str){buf, len});
+    t->draining = false;
 }

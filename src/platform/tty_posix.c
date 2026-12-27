@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -119,4 +120,39 @@ Status tty_write(Str bytes) {
         bytes.len -= written;
     }
     return CX_OK;
+}
+
+bool tty_platform_poll_interrupt(u8 *keep, isize cap, isize *io_kept) {
+    struct pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN};
+    isize i, kept;
+
+    ASSERT(keep != NULL && cap >= 0 && io_kept != NULL && *io_kept >= 0 && *io_kept <= cap);
+    if (*io_kept < cap && poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+        int flags = fcntl(STDIN_FILENO, F_GETFL);
+        if (flags >= 0 && (flags & O_NONBLOCK) != 0) {
+            ssize_t n;
+            do {
+                n = read(STDIN_FILENO, keep + *io_kept, (size_t)(cap - *io_kept));
+            } while (n < 0 && errno == EINTR);
+            if (n > 0) *io_kept += (isize)n;
+        }
+    }
+    kept = *io_kept;
+    for (i = 0; i < kept; i++) {
+        isize seq_len = 0;
+        if (keep[i] == 0x03) {
+            seq_len = 1;
+        } else if (kept - i >= 7 && memcmp(keep + i, "\x1b[99;5u", 7) == 0) {
+            seq_len = 7;
+        } else if (kept - i >= 10 && memcmp(keep + i, "\x1b[27;5;99~", 10) == 0) {
+            seq_len = 10;
+        }
+        if (seq_len > 0) {
+            isize tail = kept - i - seq_len;
+            if (tail > 0) memmove(keep + i, keep + i + seq_len, (usize)tail);
+            *io_kept = kept - seq_len;
+            return true;
+        }
+    }
+    return false;
 }

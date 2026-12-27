@@ -48,6 +48,7 @@ typedef struct RunHandler {
 } RunHandler;
 
 // Counts something wrong with a file or an entry, and logs it.
+static void vproblem(Plugins *p, const char *fmt, va_list ap) VPRINTF_LIKE(2);
 static void vproblem(Plugins *p, const char *fmt, va_list ap) {
     char text[sizeof p->first_problem];
     vsnprintf(text, sizeof text, fmt, ap);
@@ -132,6 +133,7 @@ static const char *const MODE_NAMES[MODE_COUNT] = {
 // leaves it.
 static void finish_enter(Plugins *p, Plugin *plugin, const char *who, const char *what,
                          const InterpCall *call, Status st, const Err *err) {
+    if (!p->interp.call && p->temp_arena.base) arena_reset(&p->temp_arena);
     if (call->slow && plugin && !plugin->told_slow) {
         plugin->told_slow = true;
         if (call->api_call) {
@@ -148,7 +150,10 @@ static void finish_enter(Plugins *p, Plugin *plugin, const char *who, const char
                               what, (int)p->interp.soft_ms);
         }
     }
-    if (st == CX_ERR_TIMEOUT) {
+    if (st == CX_ERR_CANCELLED) {
+        editor_notify(p->ed, MESSAGE_WARNING, "Plugin %s interrupted in %s (%llu ms)", who, what,
+                      (unsigned long long)call->elapsed_ms);
+    } else if (st == CX_ERR_TIMEOUT) {
         if (call->api_call) {
             editor_notify(p->ed, MESSAGE_ERROR,
                           "Plugin %s froze in %s (%s, %llu ms): see :plugin-log", who, what,
@@ -527,7 +532,7 @@ static void bind_plugin_key(lua_State *lua, Plugins *p, const PluginKey *key, co
     Status st = bind_key(p, key, &err);
     if (st != CX_OK) {
         snprintf(reason, sizeof reason, "%s", err.msg[0] ? err.msg : status_name(st));
-        luaL_error(lua, "%s: %s", what, reason);
+        api_error(lua, "%s: %s", what, reason);
     }
     api_must(lua, ARRAY_PUSH(p->perm, &p->keys, key));
 }
@@ -830,10 +835,7 @@ static void register_entry_triggers(lua_State *lua, Plugins *p, Plugin *plugin, 
     // ft = "lua" | { "lua", "c" }
     count = list_field(lua, p, label, at, "ft");
     plugin->file_types = ARENA_ARRAY(perm, Str, count + 1);
-    if (!plugin->file_types) {
-        luaL_error(lua, "celix: %s", status_name(CX_ERR_OOM));
-        return;
-    }
+    if (!plugin->file_types) api_error(lua, "celix: %s", status_name(CX_ERR_OOM));
     for (i = 1; i <= count; i++) {
         if (lua_rawgeti(lua, -1, (lua_Integer)i) == LUA_TSTRING) {
             api_must(lua, str_copy(perm, api_str(lua, -1),
@@ -985,10 +987,7 @@ static void read_entry(lua_State *lua, const ReadFile *file, int at, isize numbe
     }
 
     plugin = ARENA_NEW(perm, Plugin);
-    if (!plugin) {
-        luaL_error(lua, "celix: %s", status_name(CX_ERR_OOM));
-        return;
-    }
+    if (!plugin) api_error(lua, "celix: %s", status_name(CX_ERR_OOM));
     api_must(lua, str_to_cstr(perm, name, &text));
     plugin->name = text;
     api_must(lua, str_to_cstr(perm, module, &text));

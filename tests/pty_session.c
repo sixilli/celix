@@ -984,7 +984,7 @@ static void session_list(Session *s, Str dir, Str shown) {
 }
 
 static bool session_start(Session *s, Str arguments, i32 cols, i32 rows) {
-    Str args[40], word, cols_text, rows_text;
+    Str args[40], word = {0}, cols_text, rows_text;
     isize n = 0, at = 0;
     ProcessOptions o = {0};
     Err err = {0};

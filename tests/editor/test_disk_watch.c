@@ -324,7 +324,106 @@ static void test_closed_buffer_stops_watch(void) {
     stop_watching(&f);
 }
 
+// Overwrites `path` in place without waiting for the file system clock to tick.
+static bool overwrite_in_place(Arena *a, Str path, Str content) {
+    File file = {0};
+    Status st = file_open(a, path, FILE_CREATE, &file, NULL);
+    if (st == CX_OK) st = file_write(&file, content);
+    file_close(&file);
+    return st == CX_OK;
+}
+
+// A same-length in-place overwrite within the same file-system clock tick is
+// caught by both document_save (CX_ERR_CHANGED) and disk_watch_check_buffer
+// (auto-reload, deduplication on repeat poll, and re-detection on a second
+// distinct same-length overwrite).
+static void test_subtick_same_length_overwrite(void) {
+    static Fixture f;
+    FileStat now = {0};
+    Err err = {0};
+    if (!fixture_start(&f)) return;
+    test_remove_file(&f.check, S(WATCHED));
+    CHECK(test_write_file(&f.check, S(WATCHED), S("hello\n")));
+    command(&f, "o " WATCHED);
+    f.ed.disk_watch_on = true;
+    CHECK(f.ed.doc->disk_hash_known && f.ed.doc->disk_id_known);
+    forget_message(&f);
+
+    CHECK(overwrite_in_place(&f.check, S(WATCHED), S("world\n")));
+    CHECK(file_stat(&f.check, S(WATCHED), &now) == CX_OK);
+    // Align mtime so the test always exercises the same-size same-mtime path.
+    f.ed.doc->disk.mtime_ns = now.mtime_ns;
+    CHECK(document_save(f.ed.doc, &f.check, f.ed.now_ms, false, &err) == CX_ERR_CHANGED);
+    CHECK(disk_watch_check_buffer(&f.ed, f.ed.buffer));
+    CHECK(text_is(&f, "world\n") && document_disk_state(f.ed.doc) == DOCUMENT_DISK_SAME);
+    forget_message(&f);
+    CHECK(!disk_watch_check_buffer(&f.ed, f.ed.buffer));
+
+    // Modified buffer: alert once, deduplicate repeat poll, re-alert on a
+    // second distinct same-length overwrite.
+    press(&f, "i X esc");
+    forget_message(&f);
+    CHECK(overwrite_in_place(&f.check, S(WATCHED), S("third\n")));
+    CHECK(file_stat(&f.check, S(WATCHED), &now) == CX_OK);
+    f.ed.doc->disk.mtime_ns = now.mtime_ns;
+    CHECK(disk_watch_check_buffer(&f.ed, f.ed.buffer) && asking(&f, "changed on disk"));
+    press(&f, "esc");
+    forget_message(&f);
+    CHECK(!disk_watch_check_buffer(&f.ed, f.ed.buffer) && f.ed.message[0] == 0 &&
+          !f.ed.dialog.box.shown);
+
+    CHECK(overwrite_in_place(&f.check, S(WATCHED), S("forth\n")));
+    CHECK(file_stat(&f.check, S(WATCHED), &now) == CX_OK);
+    f.ed.doc->disk.mtime_ns = now.mtime_ns;
+    f.ed.doc->disk_alert_seen.mtime_ns = now.mtime_ns;
+    CHECK(disk_watch_check_buffer(&f.ed, f.ed.buffer) && asking(&f, "changed on disk"));
+    press(&f, "esc");
+
+    test_remove_file(&f.check, S(WATCHED));
+    fixture_end(&f);
+}
+
+// An atomic replace (file_write_replacing) of the same length within the same
+// clock tick is caught by both document_save and disk_watch_check_buffer, and
+// deduplicated on repeat polls.
+static void test_subtick_same_length_replace(void) {
+    static Fixture f;
+    FileStat now = {0};
+    Err err = {0};
+    if (!fixture_start(&f)) return;
+    test_remove_file(&f.check, S(WATCHED));
+    CHECK(test_write_file(&f.check, S(WATCHED), S("hello\n")));
+    command(&f, "o " WATCHED);
+    f.ed.disk_watch_on = true;
+    forget_message(&f);
+
+    CHECK(file_write_replacing(&f.check, S(WATCHED), S("world\n"), &err) == CX_OK);
+    CHECK(file_stat(&f.check, S(WATCHED), &now) == CX_OK);
+    f.ed.doc->disk.mtime_ns = now.mtime_ns;
+    CHECK(document_save(f.ed.doc, &f.check, f.ed.now_ms, false, &err) == CX_ERR_CHANGED);
+    CHECK(disk_watch_check_buffer(&f.ed, f.ed.buffer));
+    CHECK(text_is(&f, "world\n") && document_disk_state(f.ed.doc) == DOCUMENT_DISK_SAME);
+    forget_message(&f);
+    CHECK(!disk_watch_check_buffer(&f.ed, f.ed.buffer));
+
+    press(&f, "i X esc");
+    forget_message(&f);
+    CHECK(file_write_replacing(&f.check, S(WATCHED), S("again\n"), &err) == CX_OK);
+    CHECK(file_stat(&f.check, S(WATCHED), &now) == CX_OK);
+    f.ed.doc->disk.mtime_ns = now.mtime_ns;
+    CHECK(disk_watch_check_buffer(&f.ed, f.ed.buffer) && asking(&f, "changed on disk"));
+    press(&f, "esc");
+    forget_message(&f);
+    CHECK(!disk_watch_check_buffer(&f.ed, f.ed.buffer) && f.ed.message[0] == 0 &&
+          !f.ed.dialog.box.shown);
+
+    test_remove_file(&f.check, S(WATCHED));
+    fixture_end(&f);
+}
+
 void test_disk_watch(void) {
+    test_subtick_same_length_overwrite();
+    test_subtick_same_length_replace();
     test_watch_hears_changes();
     test_closed_buffer_stops_watch();
     test_stat_failure_reported_once();

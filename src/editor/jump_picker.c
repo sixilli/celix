@@ -33,7 +33,7 @@ static Status go_to_jump(Editor *ed, const PickerItem *item) {
 static Status place_of_jump(Editor *ed, const PickerItem *item, PickerPlace *out) {
     const Buffer *b = editor_buffer_by_id(ed, (i32)((u64)item->data >> 32));
     isize pos = (isize)((u64)item->data & UINT32_MAX);
-    *out = (PickerPlace){0, {0}, -1};
+    *out = (PickerPlace){0, {0}, -1, 0};
     if (!b) return CX_OK;
     out->buffer_id = b->id;
     out->line = rope_byte_to_line(b->doc.text, pos < b->doc.text.len ? pos : b->doc.text.len);

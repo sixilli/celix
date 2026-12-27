@@ -31,6 +31,12 @@ struct PluginLspReq {
 // Diagnostics
 // ---------------------------------------------------------------------------
 
+typedef struct SetDiagCtx {
+    Plugins *p;
+    ArenaMark mark;
+    const char *prev_call;
+} SetDiagCtx;
+
 static i32 check_diag_namespace(lua_State *lua, const Plugins *p, int at, const char *what) {
     const Plugin *plugin = api_caller(lua, p, what);
     lua_Integer ns = luaL_checkinteger(lua, at);
@@ -39,13 +45,12 @@ static i32 check_diag_namespace(lua_State *lua, const Plugins *p, int at, const 
         const PluginDiagNamespace *n = &p->diag_namespaces.items[i];
         if (n->owner != ns) continue;
         if (n->plugin != plugin) {
-            luaL_error(lua, "%s: namespace %d is plugin %s's", what, (int)ns, n->plugin->name);
+            api_error(lua, "%s: namespace %d is plugin %s's", what, (int)ns, n->plugin->name);
         }
         return n->owner;
     }
-    luaL_error(lua, "%s: %d is not a diagnostic namespace (cx.diagnostics.namespace)", what,
-               (int)ns);
-    return 0;
+    api_error(lua, "%s: %d is not a diagnostic namespace (cx.diagnostics.namespace)", what,
+              (int)ns);
 }
 
 static isize clamped_line_col_offset(Rope text, lua_Integer line, lua_Integer col) {
@@ -57,7 +62,8 @@ static isize clamped_line_col_offset(Rope text, lua_Integer line, lua_Integer co
     return start + clamped_col - 1;
 }
 
-static isize diag_pos_offset(lua_State *lua, Rope text, int at, const char *what) {
+static isize diag_pos_offset(lua_State *lua, const SetDiagCtx *ctx, Rope text, int at,
+                             const char *what) {
     lua_Integer line = 0, col = 0;
     int line_ok = 0, col_ok = 0;
     at = lua_absindex(lua, at);
@@ -69,26 +75,29 @@ static isize diag_pos_offset(lua_State *lua, Rope text, int at, const char *what
         lua_pop(lua, 2);
     }
     if (!line_ok || !col_ok) {
-        luaL_error(lua, "%s: expected { line, col }", what);
-        return 0;
+        arena_rewind(ctx->mark);
+        api_end_call(ctx->p, ctx->prev_call);
+        api_error(lua, "%s: expected { line, col }", what);
     }
     return clamped_line_col_offset(text, line, col);
 }
 
-static DiagnosticSeverity parse_severity(lua_State *lua, int at) {
+static DiagnosticSeverity parse_severity(lua_State *lua, const SetDiagCtx *ctx, int at) {
     Str s;
     if (lua_isnil(lua, at)) return DIAGNOSTIC_ERROR;
     if (lua_type(lua, at) != LUA_TSTRING) {
-        luaL_error(lua, "set_diagnostics: severity must be a string");
-        return DIAGNOSTIC_ERROR;
+        arena_rewind(ctx->mark);
+        api_end_call(ctx->p, ctx->prev_call);
+        api_error(lua, "set_diagnostics: severity must be a string");
     }
     s = api_str(lua, at);
     if (str_eq(s, S("error"))) return DIAGNOSTIC_ERROR;
     if (str_eq(s, S("warning"))) return DIAGNOSTIC_WARNING;
     if (str_eq(s, S("info"))) return DIAGNOSTIC_INFO;
     if (str_eq(s, S("hint"))) return DIAGNOSTIC_HINT;
-    luaL_error(lua, "set_diagnostics: unknown severity '%.*s'", (int)s.len, (const char *)s.ptr);
-    return DIAGNOSTIC_ERROR;
+    arena_rewind(ctx->mark);
+    api_end_call(ctx->p, ctx->prev_call);
+    api_error(lua, "set_diagnostics: unknown severity '%s'", lua_tostring(lua, at));
 }
 
 static void push_diagnostics(lua_State *lua, const Buffer *b) {
@@ -168,6 +177,9 @@ static int buffer_set_diagnostics(lua_State *lua) {
     i32 owner = check_diag_namespace(lua, p, 2, "set_diagnostics");
     isize count, i;
     Arena *temp;
+    ArenaMark mark;
+    const char *prev;
+    SetDiagCtx ctx;
     Diagnostic *arr;
     Rope text = b->doc.text;
     Status st;
@@ -184,29 +196,33 @@ static int buffer_set_diagnostics(lua_State *lua) {
     }
 
     temp = api_temp_arena(lua, p);
+    mark = arena_mark(temp);
     arr = ARENA_ARRAY(temp, Diagnostic, count);
     if (!arr) {
-        arena_reset(temp);
+        arena_rewind(mark);
         return luaL_error(lua, "set_diagnostics: out of memory");
     }
     memset(arr, 0, (usize)count * sizeof *arr);
 
+    prev = api_begin_call(p, "buf:set_diagnostics");
+    ctx = (SetDiagCtx){p, mark, prev};
     for (i = 0; i < count; i++) {
         Str msg = {0}, source = {0}, code = {0};
         int ftype, stype, ctype;
 
         if (lua_rawgeti(lua, 3, (lua_Integer)i + 1) != LUA_TTABLE) {
             lua_pop(lua, 1);
-            arena_reset(temp);
+            arena_rewind(mark);
+            api_end_call(p, prev);
             return luaL_error(lua, "set_diagnostics: item %d must be a table", (int)i + 1);
         }
 
         ftype = lua_getfield(lua, -1, "from");
         if (ftype != LUA_TNIL) {
-            arr[i].from = diag_pos_offset(lua, text, -1, "set_diagnostics: from");
+            arr[i].from = diag_pos_offset(lua, &ctx, text, -1, "set_diagnostics: from");
             lua_pop(lua, 1);
             if (lua_getfield(lua, -1, "to") != LUA_TNIL) {
-                arr[i].to = diag_pos_offset(lua, text, -1, "set_diagnostics: to");
+                arr[i].to = diag_pos_offset(lua, &ctx, text, -1, "set_diagnostics: to");
             } else {
                 arr[i].to = arr[i].from;
             }
@@ -221,7 +237,8 @@ static int buffer_set_diagnostics(lua_State *lua) {
             lua_pop(lua, 1);
             if (!ok) {
                 lua_pop(lua, 1);
-                arena_reset(temp);
+                arena_rewind(mark);
+                api_end_call(p, prev);
                 return luaL_error(lua, "set_diagnostics: item %d needs 'from' or 'line'",
                                   (int)i + 1);
             }
@@ -229,7 +246,8 @@ static int buffer_set_diagnostics(lua_State *lua) {
                 col = lua_tointegerx(lua, -1, &ok);
                 if (!ok) {
                     lua_pop(lua, 2);
-                    arena_reset(temp);
+                    arena_rewind(mark);
+                    api_end_call(p, prev);
                     return luaL_error(lua, "set_diagnostics: item %d 'col' must be an integer",
                                       (int)i + 1);
                 }
@@ -239,7 +257,8 @@ static int buffer_set_diagnostics(lua_State *lua) {
                 end_col = lua_tointegerx(lua, -1, &ok);
                 if (!ok) {
                     lua_pop(lua, 2);
-                    arena_reset(temp);
+                    arena_rewind(mark);
+                    api_end_call(p, prev);
                     return luaL_error(lua, "set_diagnostics: item %d 'end_col' must be an integer",
                                       (int)i + 1);
                 }
@@ -252,19 +271,21 @@ static int buffer_set_diagnostics(lua_State *lua) {
         if (arr[i].to < arr[i].from) arr[i].to = arr[i].from;
 
         lua_getfield(lua, -1, "severity");
-        arr[i].severity = parse_severity(lua, -1);
+        arr[i].severity = parse_severity(lua, &ctx, -1);
         lua_pop(lua, 1);
 
         if (lua_getfield(lua, -1, "message") != LUA_TSTRING) {
             lua_pop(lua, 2);
-            arena_reset(temp);
+            arena_rewind(mark);
+            api_end_call(p, prev);
             return luaL_error(lua, "set_diagnostics: item %d needs a string 'message'", (int)i + 1);
         }
         st = str_copy(temp, api_str(lua, -1), &msg);
         lua_pop(lua, 1);
         if (st != CX_OK) {
             lua_pop(lua, 1);
-            arena_reset(temp);
+            arena_rewind(mark);
+            api_end_call(p, prev);
             api_must(lua, st);
         }
 
@@ -274,7 +295,8 @@ static int buffer_set_diagnostics(lua_State *lua) {
             lua_pop(lua, 1);
             if (st != CX_OK) {
                 lua_pop(lua, 1);
-                arena_reset(temp);
+                arena_rewind(mark);
+                api_end_call(p, prev);
                 api_must(lua, st);
             }
         } else if (stype == LUA_TNIL) {
@@ -282,7 +304,8 @@ static int buffer_set_diagnostics(lua_State *lua) {
             source = str_from_cstr(plugin->name);
         } else {
             lua_pop(lua, 2);
-            arena_reset(temp);
+            arena_rewind(mark);
+            api_end_call(p, prev);
             return luaL_error(lua, "set_diagnostics: item %d 'source' must be a string",
                               (int)i + 1);
         }
@@ -293,14 +316,16 @@ static int buffer_set_diagnostics(lua_State *lua) {
             lua_pop(lua, 1);
             if (st != CX_OK) {
                 lua_pop(lua, 1);
-                arena_reset(temp);
+                arena_rewind(mark);
+                api_end_call(p, prev);
                 api_must(lua, st);
             }
         } else if (ctype == LUA_TNIL) {
             lua_pop(lua, 1);
         } else {
             lua_pop(lua, 2);
-            arena_reset(temp);
+            arena_rewind(mark);
+            api_end_call(p, prev);
             return luaL_error(lua, "set_diagnostics: item %d 'code' must be a string", (int)i + 1);
         }
 
@@ -316,7 +341,8 @@ static int buffer_set_diagnostics(lua_State *lua) {
             }
             if (st != CX_OK) {
                 lua_pop(lua, 1);
-                arena_reset(temp);
+                arena_rewind(mark);
+                api_end_call(p, prev);
                 api_must(lua, st);
             }
             arr[i].message = strbuf_str(&full);
@@ -325,9 +351,10 @@ static int buffer_set_diagnostics(lua_State *lua) {
         }
         lua_pop(lua, 1); // item table
     }
+    api_end_call(p, prev);
 
     st = diagnostics_set(&b->doc.diagnostics, owner, arr, count, text.len);
-    arena_reset(temp);
+    arena_rewind(mark);
     api_must(lua, st);
     editor_raise(p->ed, (EditorEvent){.kind = EDITOR_EVENT_DIAGNOSTICS_CHANGED, .buffer = b->id});
     editor_wake(p->ed);
@@ -355,6 +382,7 @@ static int buffer_uri(lua_State *lua) {
     Plugins *p = lua_touserdata(lua, lua_upvalueindex(1));
     const Buffer *b = api_check_buffer(lua, p, 1);
     Arena *temp;
+    ArenaMark mark;
     Str uri = {0};
     Status st;
 
@@ -363,18 +391,19 @@ static int buffer_uri(lua_State *lua) {
         return 1;
     }
     temp = api_temp_arena(lua, p);
+    mark = arena_mark(temp);
     st = language_servers_buffer_uri(temp, p->ed, b, &uri);
     if (st == CX_ERR_NOT_FOUND) {
-        arena_reset(temp);
+        arena_rewind(mark);
         lua_pushnil(lua);
         return 1;
     }
     if (st != CX_OK) {
-        arena_reset(temp);
+        arena_rewind(mark);
         api_must(lua, st);
     }
     lua_pushlstring(lua, uri.len > 0 ? (const char *)uri.ptr : "", (size_t)uri.len);
-    arena_reset(temp);
+    arena_rewind(mark);
     return 1;
 }
 
@@ -483,6 +512,7 @@ static int buffer_lsp_request(lua_State *lua) {
     Str method, params_json = {0}, server_name = {0};
     u64 timeout_ms = 0;
     int opts_idx = 0, cb_idx = 0;
+    bool has_server = false;
     bool has_params = false;
     bool has_callback = false;
     i32 cb_ref = LUA_NOREF;
@@ -523,8 +553,10 @@ static int buffer_lsp_request(lua_State *lua) {
             luaL_argcheck(lua, lua_type(lua, -1) == LUA_TSTRING, opts_idx,
                           "server must be a string");
             server_name = api_str(lua, -1);
+            has_server = true;
+        } else {
+            lua_pop(lua, 1);
         }
-        lua_pop(lua, 1);
         if (lua_getfield(lua, opts_idx, "timeout_ms") != LUA_TNIL) {
             int ok = 0;
             lua_Integer ms = lua_tointegerx(lua, -1, &ok);
@@ -580,6 +612,7 @@ static int buffer_lsp_request(lua_State *lua) {
     st = language_servers_request(p->ed, b, server_name, method, params_json, timeout_ms,
                                   on_lsp_raw_reply, req);
     if (has_params) lua_pop(lua, 1);
+    if (has_server) lua_pop(lua, 1);
 
     if (st != CX_OK) {
         req->active = false;

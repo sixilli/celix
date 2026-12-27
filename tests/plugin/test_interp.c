@@ -18,6 +18,17 @@ static int run_source(lua_State *lua) {
     return 0;
 }
 
+typedef struct PollState {
+    int calls;
+    bool trigger;
+} PollState;
+
+static bool on_test_poll(void *user) {
+    PollState *ps = user;
+    ps->calls++;
+    return ps->trigger;
+}
+
 void test_interp(void) {
     static u8 lines[KB(8)];
     static char ok_source[] = "answer = 6 * 7";
@@ -50,6 +61,31 @@ void test_interp(void) {
     CHECK(str_find((Str){log.buf, log.len}, S("stack traceback")) >= 0);
     CHECK(str_find((Str){log.buf, log.len}, S("'deep'")) >= 0);
     CHECK(lua_gettop(in.lua) == 0 && in.call == NULL);
+
+    // poll_interrupt is not called on fast (< 50 ms) calls, is called once a
+    // loop passes 50 ms, unwinds through pcall, and returns CX_ERR_CANCELLED.
+    {
+        static char fast_source[] = "local s = 0; for i = 1, 5000 do s = s + i end";
+        static char loop_source[] = "while true do pcall(function() while true do end end) end";
+        PollState ps = {0, true};
+
+        in.poll_interrupt = on_test_poll;
+        in.poll_interrupt_user = &ps;
+        CHECK(interp_call(&in, &call, run_source, fast_source, &err) == CX_OK);
+        CHECK(ps.calls == 0 && !call.interrupted);
+
+        in.hard_ms = 5000;
+        CHECK(interp_call(&in, &call, run_source, loop_source, &err) == CX_ERR_CANCELLED);
+        CHECK(ps.calls >= 1 && call.interrupted && call.stopped);
+        CHECK(call.elapsed_ms >= 50 && call.elapsed_ms < 5000);
+        CHECK(lua_gettop(in.lua) == 0 && in.call == NULL);
+
+        in.poll_interrupt = NULL;
+        in.poll_interrupt_user = NULL;
+        in.hard_ms = 0;
+        CHECK(interp_call(&in, &call, run_source, ok_source, &err) == CX_OK);
+        CHECK(!call.interrupted && !call.stopped);
+    }
 
     interp_destroy(&in);
     CHECK(in.lua == NULL && in.arena.base == NULL);

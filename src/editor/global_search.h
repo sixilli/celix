@@ -26,6 +26,9 @@
 
 #include "base/base.h"
 #include "core/last_line.h"
+#include "core/regex.h"
+#include "mem/arena.h"
+#include "platform/loop.h"
 #include "platform/process.h"
 
 typedef struct Editor Editor;
@@ -47,8 +50,8 @@ typedef struct GlobalSearchOptions {
 typedef struct GlobalSearch {
     Process *process; // NULL when no search is running
     isize found;
-    // What the paths in the picker are relative to, in the picker's arena;
-    // empty for the current directory.
+    // What the paths in the picker are relative to, in `arena`; empty for
+    // the current directory.
     Str root;
     // Output is cut into pieces anywhere: the start of a line whose end
     // has not come yet is kept here.
@@ -57,6 +60,13 @@ typedef struct GlobalSearch {
     bool overlong; // the line being read is too long, and is being skipped
     // The last line ripgrep printed as an error, to show if it fails.
     LastLine error;
+    Arena arena;      // keeps `root` across picker_clear_items; reserved when first needed
+    Regex regex;      // compiled pattern highlighted in the preview pane; freed on destroy
+    LoopTimer *timer; // debounce timer while typing in the live search window
+    bool live;        // true when opened interactively via global_search_open
+    bool queried;     // true once `queried_buf` reflects the active/completed search
+    u8 queried_buf[256];
+    isize queried_len;
 } GlobalSearch;
 
 // Splits what was typed for a search into its options and its pattern (a
@@ -64,6 +74,14 @@ typedef struct GlobalSearch {
 // in `err`.
 MUST_CHECK Status global_search_parse(Str line, GlobalSearchOptions *out, Str *out_pattern,
                                       Err *err);
+
+// Opens the live global search picker window immediately, searching below the
+// workspace root (`!here`) or the current directory (`here`) as the user types.
+MUST_CHECK Status global_search_open(Editor *ed, bool here);
+
+// Checks whether the open live global search picker's query has changed and
+// schedules or updates the search.
+void global_search_follow(Editor *ed);
 
 // Starts a search for `pattern` in the files below `root` ("." for the
 // current directory), ending any search already running, and opens the
@@ -75,5 +93,8 @@ MUST_CHECK Status global_search_start(Editor *ed, Str pattern, Str root,
 
 // Ends the search if one is running. The results already found stay.
 void global_search_stop(Editor *ed);
+
+// Stops any running search and frees GlobalSearch's own arena.
+void global_search_destroy(Editor *ed);
 
 #endif

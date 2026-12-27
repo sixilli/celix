@@ -39,6 +39,7 @@ struct PluginTask {
     LoopTimer *wait_timer;
     PluginProcess *wait_proc;
     bool active;
+    bool displaced;
     char awaiting[96];
     u64 awaited_ns;
 };
@@ -95,6 +96,7 @@ static void drop_timer(lua_State *lua, PluginTimer *t) {
 static void finish_task(lua_State *lua, PluginTask *task) {
     if (!task->active) return;
     task->active = false;
+    task->displaced = false;
     if (task->wait_timer) {
         loop_timer_cancel(task->wait_timer);
         task->wait_timer = NULL;
@@ -193,7 +195,9 @@ static void on_timer_fire(void *user) {
         t->fn_ref = LUA_NOREF;
     }
     if (plugin->state == PLUGIN_LOADED) {
-        plugins_call_ref(p, plugin, ref, "timer", NULL, NULL);
+        // plugins_call_ref already reports and logs any plugin failure.
+        Status ignored = plugins_call_ref(p, plugin, ref, "timer", NULL, NULL);
+        (void)ignored;
     }
     if (!t->repeat && ref != LUA_NOREF && p->interp.lua) {
         luaL_unref(p->interp.lua, LUA_REGISTRYINDEX, ref);
@@ -445,7 +449,9 @@ static void on_proc_exit(void *user, i64 exit_code, bool killed) {
             return;
         }
         if (cb_ref != LUA_NOREF) {
-            plugins_call_ref(p, plugin, cb_ref, "process", push_proc_result, &res);
+            // plugins_call_ref already reports and logs any plugin failure.
+            Status ignored = plugins_call_ref(p, plugin, cb_ref, "process", push_proc_result, &res);
+            (void)ignored;
             luaL_unref(p->interp.lua, LUA_REGISTRYINDEX, cb_ref);
             arena_destroy(&out_arena);
             plugins_flush_log(p);
@@ -466,7 +472,8 @@ static int api_process(lua_State *lua) {
     PluginProcess *proc = NULL;
     Arena out_arena = {0};
     Str *argv;
-    Str cwd = {0}, stdin_data = {0};
+    Str cwd = {0};
+    int cwd_idx = 0, stdin_idx = 0;
     lua_Integer argc, timeout_ms = PROC_DEFAULT_TIMEOUT_MS, i;
     bool has_stdin = false, has_callback = false;
     i32 cb_ref = LUA_NOREF;
@@ -483,15 +490,17 @@ static int api_process(lua_State *lua) {
         luaL_checktype(lua, 2, LUA_TTABLE);
         if (lua_getfield(lua, 2, "cwd") != LUA_TNIL) {
             luaL_argcheck(lua, lua_type(lua, -1) == LUA_TSTRING, 2, "cwd must be a string");
-            cwd = api_str(lua, -1);
+            cwd_idx = lua_gettop(lua);
+        } else {
+            lua_pop(lua, 1);
         }
-        lua_pop(lua, 1);
         if (lua_getfield(lua, 2, "stdin") != LUA_TNIL) {
             luaL_argcheck(lua, lua_type(lua, -1) == LUA_TSTRING, 2, "stdin must be a string");
-            stdin_data = api_str(lua, -1);
+            stdin_idx = lua_gettop(lua);
             has_stdin = true;
+        } else {
+            lua_pop(lua, 1);
         }
-        lua_pop(lua, 1);
         if (lua_getfield(lua, 2, "timeout_ms") != LUA_TNIL) {
             timeout_ms = luaL_checkinteger(lua, -1);
             luaL_argcheck(lua, timeout_ms >= 0, 2, "timeout_ms must be >= 0");
@@ -539,12 +548,15 @@ static int api_process(lua_State *lua) {
             return luaL_error(lua, "cx.process: %s", status_name(st));
         }
     }
-    if (cwd.len > 0) {
-        st = str_copy(&out_arena, cwd, &cwd);
-        if (st != CX_OK) {
-            arena_destroy(&out_arena);
-            if (cb_ref != LUA_NOREF) luaL_unref(lua, LUA_REGISTRYINDEX, cb_ref);
-            return luaL_error(lua, "cx.process: %s", status_name(st));
+    if (cwd_idx != 0) {
+        Str cwd_view = api_str(lua, cwd_idx);
+        if (cwd_view.len > 0) {
+            st = str_copy(&out_arena, cwd_view, &cwd);
+            if (st != CX_OK) {
+                arena_destroy(&out_arena);
+                if (cb_ref != LUA_NOREF) luaL_unref(lua, LUA_REGISTRYINDEX, cb_ref);
+                return luaL_error(lua, "cx.process: %s", status_name(st));
+            }
         }
     }
 
@@ -590,8 +602,13 @@ static int api_process(lua_State *lua) {
         return 2;
     }
     if (has_stdin) {
-        Status wst = process_write(proc->handle, stdin_data);
-        (void)wst;
+        Status wst = process_write(proc->handle, api_str(lua, stdin_idx));
+        if (wst != CX_OK) {
+            drop_process(lua, proc);
+            lua_pushnil(lua);
+            lua_pushstring(lua, status_name(wst));
+            return 2;
+        }
         process_close_input(proc->handle);
     }
     if (timeout_ms > 0) {
@@ -621,6 +638,7 @@ static int api_process(lua_State *lua) {
 // ---------------------------------------------------------------------------
 
 static void clear_plugin_picker(Plugins *p) {
+    if (p->picker_task && p->picker_task->active) p->picker_task->displaced = true;
     if (p->picker_ref != LUA_NOREF && p->interp.lua) {
         luaL_unref(p->interp.lua, LUA_REGISTRYINDEX, p->picker_ref);
     }
@@ -650,7 +668,7 @@ static Status on_plugin_picker_place(Editor *ed, const PickerItem *item, PickerP
     Plugins *p = ed->picker.user;
     lua_State *lua;
     int top;
-    *out = (PickerPlace){0, {0}, -1};
+    *out = (PickerPlace){0, {0}, -1, 0};
     if (!p || p->picker_ref == LUA_NOREF || !p->interp.lua) return CX_OK;
     lua = p->interp.lua;
     top = lua_gettop(lua);
@@ -714,8 +732,11 @@ static Status on_plugin_picker_accept(Editor *ed, const PickerItem *item) {
         if (cb_type == LUA_TFUNCTION) {
             i32 fn_ref = luaL_ref(p->interp.lua, LUA_REGISTRYINDEX);
             PickChoice c = {ref, item->data};
+            Status ignored;
             lua_pop(p->interp.lua, 1);
-            plugins_call_ref(p, plugin, fn_ref, "picker", push_picked_item, &c);
+            // plugins_call_ref already reports and logs any plugin failure.
+            ignored = plugins_call_ref(p, plugin, fn_ref, "picker", push_picked_item, &c);
+            (void)ignored;
             luaL_unref(p->interp.lua, LUA_REGISTRYINDEX, fn_ref);
             luaL_unref(p->interp.lua, LUA_REGISTRYINDEX, ref);
             plugins_flush_log(p);
@@ -735,7 +756,7 @@ static int api_ui_pick(lua_State *lua) {
     PluginTask *task = NULL;
     bool has_callback = !lua_isnoneornil(lua, 2);
     bool has_place = false;
-    Str title = S("Pick");
+    char title_buf[sizeof p->picker_title] = "Pick";
     lua_Integer count, i;
     Status st;
 
@@ -749,8 +770,13 @@ static int api_ui_pick(lua_State *lua) {
         }
     }
     if (lua_getfield(lua, 1, "title") != LUA_TNIL) {
+        Str title;
+        isize take;
         luaL_argcheck(lua, lua_type(lua, -1) == LUA_TSTRING, 1, "title must be a string");
         title = api_str(lua, -1);
+        take = num_min(title.len, (isize)sizeof title_buf - 1);
+        if (take > 0) memcpy(title_buf, title.ptr, (usize)take);
+        title_buf[take] = '\0';
     }
     lua_pop(lua, 1);
     if (lua_getfield(lua, 1, "items") != LUA_TTABLE) {
@@ -760,11 +786,7 @@ static int api_ui_pick(lua_State *lua) {
     count = (lua_Integer)lua_rawlen(lua, -1);
 
     clear_plugin_picker(p);
-    {
-        isize take = num_min(title.len, (isize)sizeof p->picker_title - 1);
-        memcpy(p->picker_title, title.ptr, (usize)take);
-        p->picker_title[take] = '\0';
-    }
+    memcpy(p->picker_title, title_buf, sizeof p->picker_title);
     st = picker_begin(&p->ed->picker, p->picker_title, on_plugin_picker_accept);
     if (st != CX_OK) {
         lua_pop(lua, 1);
@@ -773,29 +795,28 @@ static int api_ui_pick(lua_State *lua) {
     p->ed->picker.user = p;
 
     for (i = 1; i <= count; i++) {
-        Str text = {0};
         int itype = lua_rawgeti(lua, -1, i);
         if (itype == LUA_TSTRING) {
-            text = api_str(lua, -1);
+            st = picker_add(&p->ed->picker, api_str(lua, -1), i);
+            lua_pop(lua, 1);
         } else if (itype == LUA_TTABLE) {
             if (lua_getfield(lua, -1, "text") != LUA_TSTRING) {
                 lua_pop(lua, 3);
                 return luaL_error(lua, "cx.ui.pick: item %d needs a string text field", (int)i);
             }
-            text = api_str(lua, -1);
+            st = picker_add(&p->ed->picker, api_str(lua, -1), i);
             lua_pop(lua, 1);
-            if (!has_place) {
+            if (st == CX_OK && !has_place) {
                 int bt = lua_getfield(lua, -1, "buffer");
                 int pt = lua_getfield(lua, -2, "path");
                 has_place = bt == LUA_TUSERDATA || pt == LUA_TSTRING;
                 lua_pop(lua, 2);
             }
+            lua_pop(lua, 1);
         } else {
             lua_pop(lua, 2);
             return luaL_error(lua, "cx.ui.pick: item %d must be a string or table", (int)i);
         }
-        st = picker_add(&p->ed->picker, text, i);
-        lua_pop(lua, 1);
         if (st != CX_OK) {
             lua_pop(lua, 1);
             api_must(lua, st);
@@ -874,6 +895,7 @@ static int api_ui_popup(lua_State *lua) {
 }
 
 static void clear_plugin_prompt(Plugins *p) {
+    if (p->prompt_task && p->prompt_task->active) p->prompt_task->displaced = true;
     if (p->prompt_ref != LUA_NOREF && p->interp.lua) {
         luaL_unref(p->interp.lua, LUA_REGISTRYINDEX, p->prompt_ref);
     }
@@ -917,7 +939,9 @@ static Status on_plugin_prompt_accept(Editor *ed, Str line, void *user) {
             return CX_OK;
         }
         if (ref != LUA_NOREF) {
-            plugins_call_ref(p, plugin, ref, "prompt", push_str_arg, &line);
+            // plugins_call_ref already reports and logs any plugin failure.
+            Status ignored = plugins_call_ref(p, plugin, ref, "prompt", push_str_arg, &line);
+            (void)ignored;
             luaL_unref(p->interp.lua, LUA_REGISTRYINDEX, ref);
             plugins_flush_log(p);
             return CX_OK;
@@ -935,23 +959,10 @@ static int api_ui_prompt(lua_State *lua) {
     PluginTask *task = NULL;
     bool has_callback = !lua_isnoneornil(lua, 2);
     Str label = S("input:"), initial = {0};
+    Arena *temp;
+    ArenaMark mark;
     Status st;
 
-    if (lua_type(lua, 1) == LUA_TSTRING) {
-        label = api_str(lua, 1);
-    } else if (!lua_isnoneornil(lua, 1)) {
-        luaL_checktype(lua, 1, LUA_TTABLE);
-        if (lua_getfield(lua, 1, "prompt") != LUA_TNIL) {
-            luaL_argcheck(lua, lua_type(lua, -1) == LUA_TSTRING, 1, "prompt must be a string");
-            label = api_str(lua, -1);
-        }
-        lua_pop(lua, 1);
-        if (lua_getfield(lua, 1, "default") != LUA_TNIL) {
-            luaL_argcheck(lua, lua_type(lua, -1) == LUA_TSTRING, 1, "default must be a string");
-            initial = api_str(lua, -1);
-        }
-        lua_pop(lua, 1);
-    }
     if (has_callback) {
         luaL_checktype(lua, 2, LUA_TFUNCTION);
     } else {
@@ -960,8 +971,49 @@ static int api_ui_prompt(lua_State *lua) {
             return luaL_error(lua, "cx.ui.prompt: pass on_submit or call inside cx.async");
         }
     }
+    temp = api_temp_arena(lua, p);
+    mark = arena_mark(temp);
+    if (lua_type(lua, 1) == LUA_TSTRING) {
+        label = api_str(lua, 1);
+    } else if (!lua_isnoneornil(lua, 1)) {
+        if (lua_type(lua, 1) != LUA_TTABLE) {
+            arena_rewind(mark);
+            return luaL_argerror(lua, 1, "expected string or table");
+        }
+        if (lua_getfield(lua, 1, "prompt") != LUA_TNIL) {
+            if (lua_type(lua, -1) != LUA_TSTRING) {
+                lua_pop(lua, 1);
+                arena_rewind(mark);
+                return luaL_argerror(lua, 1, "prompt must be a string");
+            }
+            st = str_copy(temp, api_str(lua, -1), &label);
+            lua_pop(lua, 1);
+            if (st != CX_OK) {
+                arena_rewind(mark);
+                api_must(lua, st);
+            }
+        } else {
+            lua_pop(lua, 1);
+        }
+        if (lua_getfield(lua, 1, "default") != LUA_TNIL) {
+            if (lua_type(lua, -1) != LUA_TSTRING) {
+                lua_pop(lua, 1);
+                arena_rewind(mark);
+                return luaL_argerror(lua, 1, "default must be a string");
+            }
+            st = str_copy(temp, api_str(lua, -1), &initial);
+            lua_pop(lua, 1);
+            if (st != CX_OK) {
+                arena_rewind(mark);
+                api_must(lua, st);
+            }
+        } else {
+            lua_pop(lua, 1);
+        }
+    }
     clear_plugin_prompt(p);
     st = command_open_plugin_prompt(p->ed, label, initial, on_plugin_prompt_accept, p);
+    arena_rewind(mark);
     api_must(lua, st);
     p->prompt_plugin = plugin;
     p->prompt_generation = p->ed->prompt_generation;
@@ -977,6 +1029,7 @@ static int api_ui_prompt(lua_State *lua) {
 }
 
 static void clear_plugin_menu(Plugins *p) {
+    if (p->menu_task && p->menu_task->active) p->menu_task->displaced = true;
     if (p->menu_ref != LUA_NOREF && p->interp.lua) {
         luaL_unref(p->interp.lua, LUA_REGISTRYINDEX, p->menu_ref);
     }
@@ -1017,8 +1070,11 @@ static Status on_plugin_menu_accept(Editor *ed, const MenuItem *item) {
         if (cb_type == LUA_TFUNCTION) {
             i32 fn_ref = luaL_ref(p->interp.lua, LUA_REGISTRYINDEX);
             PickChoice c = {ref, item->data};
+            Status ignored;
             lua_pop(p->interp.lua, 1);
-            plugins_call_ref(p, plugin, fn_ref, "menu", push_picked_item, &c);
+            // plugins_call_ref already reports and logs any plugin failure.
+            ignored = plugins_call_ref(p, plugin, fn_ref, "menu", push_picked_item, &c);
+            (void)ignored;
             luaL_unref(p->interp.lua, LUA_REGISTRYINDEX, fn_ref);
             luaL_unref(p->interp.lua, LUA_REGISTRYINDEX, ref);
             plugins_flush_log(p);
@@ -1068,23 +1124,21 @@ static int api_ui_menu(lua_State *lua) {
     }
     p->ed->menu.user = p;
     for (i = 1; i <= count; i++) {
-        Str text = {0};
         int itype = lua_rawgeti(lua, -1, i);
         if (itype == LUA_TSTRING) {
-            text = api_str(lua, -1);
+            st = menu_add(&p->ed->menu, api_str(lua, -1), (Str){0}, i);
+            lua_pop(lua, 1);
         } else if (itype == LUA_TTABLE) {
             if (lua_getfield(lua, -1, "text") != LUA_TSTRING) {
                 lua_pop(lua, 3);
                 return luaL_error(lua, "cx.ui.menu: item %d needs a string text field", (int)i);
             }
-            text = api_str(lua, -1);
-            lua_pop(lua, 1);
+            st = menu_add(&p->ed->menu, api_str(lua, -1), (Str){0}, i);
+            lua_pop(lua, 2);
         } else {
             lua_pop(lua, 2);
             return luaL_error(lua, "cx.ui.menu: item %d must be a string or table", (int)i);
         }
-        st = menu_add(&p->ed->menu, text, (Str){0}, i);
-        lua_pop(lua, 1);
         if (st != CX_OK) {
             lua_pop(lua, 1);
             api_must(lua, st);
@@ -1222,9 +1276,23 @@ void api_async_drop(Plugins *p, const Plugin *plugin) {
 
 bool api_async_tick(Plugins *p) {
     bool ran = false;
+    isize i;
+    for (i = 0; i < p->tasks.len; i++) {
+        PluginTask *task = p->tasks.items[i];
+        if (!task->active || !task->displaced) continue;
+        task->displaced = false;
+        if (p->interp.lua && lua_checkstack(task->co, 2)) {
+            lua_pushnil(task->co);
+            resume_task(task, "cancelled", 1);
+        } else if (p->interp.lua) {
+            finish_task(p->interp.lua, task);
+        }
+        ran = true;
+    }
     if (p->picker_ref != LUA_NOREF &&
         (p->ed->mode != MODE_PICKER || p->ed->picker.generation != p->picker_generation)) {
         PluginTask *task = p->picker_task;
+        p->picker_task = NULL;
         clear_plugin_picker(p);
         if (task && task->active && p->interp.lua) {
             if (lua_checkstack(task->co, 2)) {
@@ -1239,6 +1307,7 @@ bool api_async_tick(Plugins *p) {
     if ((p->prompt_ref != LUA_NOREF || p->prompt_task) &&
         (p->ed->mode != MODE_PROMPT || p->ed->prompt_generation != p->prompt_generation)) {
         PluginTask *task = p->prompt_task;
+        p->prompt_task = NULL;
         clear_plugin_prompt(p);
         if (task && task->active && p->interp.lua) {
             if (lua_checkstack(task->co, 2)) {
@@ -1252,6 +1321,7 @@ bool api_async_tick(Plugins *p) {
     }
     if (p->menu_ref != LUA_NOREF && (!p->ed->menu.shown || p->ed->menu.user != p)) {
         PluginTask *task = p->menu_task;
+        p->menu_task = NULL;
         clear_plugin_menu(p);
         if (task && task->active && p->interp.lua) {
             if (lua_checkstack(task->co, 2)) {

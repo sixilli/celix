@@ -845,7 +845,7 @@ static Status go_to_config_problem(Editor *ed, const PickerItem *item) {
 static Status place_of_config_problem(Editor *ed, const PickerItem *item, PickerPlace *out) {
     const ConfigProblem *p = &ed->config.items[item->data];
     *out = (PickerPlace){0, p->file.len > 0 ? p->file : ed->config.path,
-                         p->line > 0 ? (isize)p->line - 1 : -1};
+                         p->line > 0 ? (isize)p->line - 1 : -1, 0};
     return CX_OK;
 }
 

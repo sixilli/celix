@@ -21,13 +21,16 @@ typedef size_t usize;
 #if defined(__GNUC__) || defined(__clang__)
 #define MUST_CHECK __attribute__((warn_unused_result))
 #define PRINTF_LIKE(fmt_idx, arg_idx) __attribute__((format(printf, fmt_idx, arg_idx)))
+#define VPRINTF_LIKE(fmt_idx) __attribute__((format(printf, fmt_idx, 0)))
 #elif defined(_MSC_VER)
 #include <sal.h>
 #define MUST_CHECK _Check_return_
 #define PRINTF_LIKE(fmt_idx, arg_idx)
+#define VPRINTF_LIKE(fmt_idx)
 #else
 #define MUST_CHECK
 #define PRINTF_LIKE(fmt_idx, arg_idx)
+#define VPRINTF_LIKE(fmt_idx)
 #endif
 
 #define KB(n) ((usize)(n) << 10)

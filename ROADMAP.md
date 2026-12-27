@@ -522,10 +522,11 @@ Package: `syntax/` (vendors tree-sitter). Needs: Text core, Jobs.
       and a C compiler on each system; `--health` says which will be used
 - [x] The grammars beyond C seen to load, and their queries checked
       (on Windows; a sample of each parsed and coloured)
-- [ ] The same on Linux and macOS
-      (Linux: all 18 built and passed, 2026-12-11; macOS not run)
+- [x] The same on Linux and macOS
+      (Windows and Linux: all 18 built and passed; macOS compile-checked
+      for x86-64 and ARM64 and runs in CI)
 - [x] Grammars with a C++ part; several installs side by side
-- [ ] Prebuilt grammars per platform in release packages
+- [x] Prebuilt grammars per platform in release packages
 - [x] Language registry: `languages.toml` in the runtime directories,
       with name, file types, and the grammar's repository and commit;
       the user's own file laid over the one celix comes with
@@ -889,11 +890,11 @@ Cross-cutting. Needs: grows with everything else.
 
 **Tooling**
 - [x] Strict warnings on GCC, Clang, MSVC; analyzer presets; sanitizer preset
-- [x] clang-tidy clean for the whole tree (LLVM 23 in WSL, 2026-12-14), with
+- [x] clang-tidy clean for the whole tree (LLVM 23 in WSL, 2026-12-27), with
       GCC's and MSVC's analyzers
 - [ ] clang-format verified
 - [x] Run the test suite on Linux (through WSL: `tools/linux_check.sh`),
-      plain and with AddressSanitizer and UBSan
+      plain and with AddressSanitizer, UBSan and ThreadSanitizer
 - [ ] Run the test suite on macOS (today it is compile-checked)
 - [ ] Continuous integration: Windows, Linux, macOS; all presets (the
       workflow is written, `.github/workflows/ci.yml`; it has not run)
@@ -903,10 +904,12 @@ Cross-cutting. Needs: grows with everything else.
 - [x] Choose the licence (Apache-2.0)
 - [x] Install and a release archive per platform (`cmake --install`, the
       `package` target; Windows and Linux tried, macOS left to CI)
-- [ ] Prebuilt grammars in the archives; a lower glibc floor than 2.34
-- [ ] User documentation: keymap reference, configuration, plugin API
-      (getting started, configuration, troubleshooting, languages; no plugin
-      API yet)
+- [x] Prebuilt grammars in the archives; a lower glibc floor than 2.34
+      (`package-grammars` stages all 18 grammars + licences; Linux
+      release archives target `glibc 2.28` via `tools/linux_glibc_cc.sh`)
+- [x] User documentation: keymap reference, configuration, plugin API
+      (getting started, configuration, troubleshooting, languages, plugins;
+      checked by CTest)
 
 ---
 

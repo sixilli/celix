@@ -23,6 +23,8 @@ static int api_topline_set(lua_State *lua) {
     Plugins *p = lua_touserdata(lua, lua_upvalueindex(1));
     Plugin *plugin = api_caller(lua, p, "cx.topline.set");
     ToplineItem items[TOPLINE_SPANS_MAX];
+    Arena *temp = NULL;
+    ArenaMark mark = {0};
     isize count = 0, i;
     int arg_type = lua_type(lua, 1);
     Status st;
@@ -37,86 +39,116 @@ static int api_topline_set(lua_State *lua) {
             return luaL_error(lua, "cx.topline.set: at most %d spans", TOPLINE_SPANS_MAX);
         }
         count = (isize)raw_len;
-        for (i = 0; i < count; i++) {
-            int elem_type = lua_rawgeti(lua, 1, (lua_Integer)i + 1);
-            if (elem_type == LUA_TSTRING) {
-                items[i].text = api_str(lua, -1);
-                lua_pop(lua, 1);
-                continue;
-            }
-            if (elem_type != LUA_TTABLE) {
-                return luaL_error(lua, "cx.topline.set: item %d must be a string or table",
-                                  (int)i + 1);
-            }
-            {
-                int tbl = lua_gettop(lua);
-                int ttype = lua_getfield(lua, tbl, "text");
-                if (ttype == LUA_TSTRING) {
-                    items[i].text = api_str(lua, -1);
-                } else if (ttype != LUA_TNIL) {
-                    return luaL_error(lua, "cx.topline.set: span %d text must be a string",
+        if (count > 0) {
+            temp = api_temp_arena(lua, p);
+            mark = arena_mark(temp);
+            for (i = 0; i < count; i++) {
+                int elem_type = lua_rawgeti(lua, 1, (lua_Integer)i + 1);
+                if (elem_type == LUA_TSTRING) {
+                    st = str_copy(temp, api_str(lua, -1), &items[i].text);
+                    lua_pop(lua, 1);
+                    if (st != CX_OK) {
+                        arena_rewind(mark);
+                        api_must(lua, st);
+                    }
+                    continue;
+                }
+                if (elem_type != LUA_TTABLE) {
+                    arena_rewind(mark);
+                    return luaL_error(lua, "cx.topline.set: item %d must be a string or table",
                                       (int)i + 1);
                 }
-                lua_pop(lua, 1);
-
-                ttype = lua_getfield(lua, tbl, "style");
-                if (ttype == LUA_TSTRING) {
-                    items[i].style = api_str(lua, -1);
-                } else if (ttype != LUA_TNIL) {
-                    return luaL_error(lua, "cx.topline.set: span %d style must be a string",
-                                      (int)i + 1);
-                }
-                lua_pop(lua, 1);
-
-                ttype = lua_getfield(lua, tbl, "right");
-                if (ttype == LUA_TBOOLEAN) {
-                    items[i].right = lua_toboolean(lua, -1) != 0;
-                } else if (ttype != LUA_TNIL) {
-                    return luaL_error(lua, "cx.topline.set: span %d right must be a boolean",
-                                      (int)i + 1);
-                }
-                lua_pop(lua, 1);
-
-                ttype = lua_getfield(lua, tbl, "align");
-                if (ttype == LUA_TSTRING) {
-                    Str align = api_str(lua, -1);
-                    if (str_eq(align, S("right"))) {
-                        items[i].right = true;
-                    } else if (str_eq(align, S("left"))) {
-                        items[i].right = false;
+                {
+                    int tbl = lua_gettop(lua);
+                    int ttype = lua_getfield(lua, tbl, "text");
+                    if (ttype == LUA_TSTRING) {
+                        st = str_copy(temp, api_str(lua, -1), &items[i].text);
+                        lua_pop(lua, 1);
+                        if (st != CX_OK) {
+                            arena_rewind(mark);
+                            api_must(lua, st);
+                        }
+                    } else if (ttype != LUA_TNIL) {
+                        arena_rewind(mark);
+                        return luaL_error(lua, "cx.topline.set: span %d text must be a string",
+                                          (int)i + 1);
                     } else {
+                        lua_pop(lua, 1);
+                    }
+
+                    ttype = lua_getfield(lua, tbl, "style");
+                    if (ttype == LUA_TSTRING) {
+                        st = str_copy(temp, api_str(lua, -1), &items[i].style);
+                        lua_pop(lua, 1);
+                        if (st != CX_OK) {
+                            arena_rewind(mark);
+                            api_must(lua, st);
+                        }
+                    } else if (ttype != LUA_TNIL) {
+                        arena_rewind(mark);
+                        return luaL_error(lua, "cx.topline.set: span %d style must be a string",
+                                          (int)i + 1);
+                    } else {
+                        lua_pop(lua, 1);
+                    }
+
+                    ttype = lua_getfield(lua, tbl, "right");
+                    if (ttype == LUA_TBOOLEAN) {
+                        items[i].right = lua_toboolean(lua, -1) != 0;
+                    } else if (ttype != LUA_TNIL) {
+                        arena_rewind(mark);
+                        return luaL_error(lua, "cx.topline.set: span %d right must be a boolean",
+                                          (int)i + 1);
+                    }
+                    lua_pop(lua, 1);
+
+                    ttype = lua_getfield(lua, tbl, "align");
+                    if (ttype == LUA_TSTRING) {
+                        Str align = api_str(lua, -1);
+                        if (str_eq(align, S("right"))) {
+                            items[i].right = true;
+                        } else if (str_eq(align, S("left"))) {
+                            items[i].right = false;
+                        } else {
+                            arena_rewind(mark);
+                            return luaL_error(lua,
+                                              "cx.topline.set: span %d align must be \"left\" or "
+                                              "\"right\"",
+                                              (int)i + 1);
+                        }
+                    } else if (ttype != LUA_TNIL) {
+                        arena_rewind(mark);
                         return luaL_error(lua,
                                           "cx.topline.set: span %d align must be \"left\" or "
                                           "\"right\"",
                                           (int)i + 1);
                     }
-                } else if (ttype != LUA_TNIL) {
-                    return luaL_error(lua,
-                                      "cx.topline.set: span %d align must be \"left\" or \"right\"",
-                                      (int)i + 1);
-                }
-                lua_pop(lua, 1);
+                    lua_pop(lua, 1);
 
-                ttype = lua_getfield(lua, tbl, "buffer");
-                if (ttype != LUA_TNIL) {
-                    i32 bid = 0;
-                    if (api_test_buffer(lua, -1, &bid)) {
-                        items[i].buffer_id = bid;
-                    } else if (ttype == LUA_TNUMBER && lua_isinteger(lua, -1)) {
-                        lua_Integer v = lua_tointeger(lua, -1);
-                        if (v < 0 || v > INT32_MAX) {
-                            return luaL_error(lua, "cx.topline.set: span %d buffer id out of range",
+                    ttype = lua_getfield(lua, tbl, "buffer");
+                    if (ttype != LUA_TNIL) {
+                        i32 bid = 0;
+                        if (api_test_buffer(lua, -1, &bid)) {
+                            items[i].buffer_id = bid;
+                        } else if (ttype == LUA_TNUMBER && lua_isinteger(lua, -1)) {
+                            lua_Integer v = lua_tointeger(lua, -1);
+                            if (v < 0 || v > INT32_MAX) {
+                                arena_rewind(mark);
+                                return luaL_error(lua,
+                                                  "cx.topline.set: span %d buffer id out of range",
+                                                  (int)i + 1);
+                            }
+                            items[i].buffer_id = (i32)v;
+                        } else {
+                            arena_rewind(mark);
+                            return luaL_error(lua,
+                                              "cx.topline.set: span %d buffer must be a buffer "
+                                              "handle or integer id",
                                               (int)i + 1);
                         }
-                        items[i].buffer_id = (i32)v;
-                    } else {
-                        return luaL_error(lua,
-                                          "cx.topline.set: span %d buffer must be a buffer handle "
-                                          "or integer id",
-                                          (int)i + 1);
                     }
+                    lua_pop(lua, 2); // buffer field + span table
                 }
-                lua_pop(lua, 2); // buffer field + span table
             }
         }
     } else {
@@ -124,6 +156,7 @@ static int api_topline_set(lua_State *lua) {
     }
 
     st = topline_set(p->ed, str_from_cstr(plugin->name), count > 0 ? items : NULL, count);
+    if (temp) arena_rewind(mark);
     if (st == CX_ERR_ENCODING) return luaL_error(lua, "cx.topline.set: text is not valid UTF-8");
     if (st == CX_ERR_INVALID_ARG) {
         return luaL_error(lua, "cx.topline.set: invalid topline owner or style over %d bytes",
@@ -215,16 +248,22 @@ static void format_lua_key(lua_State *lua, int key_idx, const char *prefix,
     }
 }
 
+typedef struct SchemaCtx {
+    Plugins *p;
+    const Plugin *plugin;
+    const char *prev_call;
+} SchemaCtx;
+
 // Pushes a deep copy of the value at `idx` (copying nested tables up to
 // SCHEMA_DEPTH_MAX levels; non-tables are pushed as-is).
-static void push_deep_copy(lua_State *lua, int idx, int depth) {
+static void push_deep_copy(lua_State *lua, const SchemaCtx *ctx, int idx, int depth) {
     if (!lua_istable(lua, idx)) {
         lua_pushvalue(lua, idx);
         return;
     }
     if (depth >= SCHEMA_DEPTH_MAX) {
-        luaL_error(lua, "cx.options: default table nesting exceeds %d", SCHEMA_DEPTH_MAX);
-        return;
+        api_end_call(ctx->p, ctx->prev_call);
+        api_error(lua, "cx.options: default table nesting exceeds %d", SCHEMA_DEPTH_MAX);
     }
     luaL_checkstack(lua, 6, "cx.options: stack overflow");
     idx = lua_absindex(lua, idx);
@@ -232,7 +271,7 @@ static void push_deep_copy(lua_State *lua, int idx, int depth) {
     lua_pushnil(lua);
     while (lua_next(lua, idx) != 0) {
         lua_pushvalue(lua, -2);
-        push_deep_copy(lua, -2, depth + 1);
+        push_deep_copy(lua, ctx, -2, depth + 1);
         lua_rawset(lua, -5);
         lua_pop(lua, 1);
     }
@@ -255,18 +294,18 @@ static bool value_matches_type(lua_State *lua, int val_idx, Str expected_type, b
     return false;
 }
 
-static int validate_table(lua_State *lua, Plugins *p, const Plugin *plugin, int schema_idx,
-                          int opts_idx, const char *prefix, int depth);
+static int validate_table(lua_State *lua, const SchemaCtx *ctx, int schema_idx, int opts_idx,
+                          const char *prefix, int depth);
 
 // Pushes the fallback default for schema entry `spec_idx` (with nested
 // `fields_idx`, 0 if none) onto `lua`. Returns true if a non-nil value was
 // pushed, false if nothing was pushed.
-static bool push_default_value(lua_State *lua, Plugins *p, const Plugin *plugin, int spec_idx,
-                               int fields_idx, const char *full_key, int depth) {
+static bool push_default_value(lua_State *lua, const SchemaCtx *ctx, int spec_idx, int fields_idx,
+                               const char *full_key, int depth) {
     int def_type = lua_getfield(lua, spec_idx, "default");
     if (fields_idx != 0) {
         int def_opts = def_type == LUA_TTABLE ? lua_gettop(lua) : 0;
-        validate_table(lua, p, plugin, fields_idx, def_opts, full_key, depth + 1);
+        validate_table(lua, ctx, fields_idx, def_opts, full_key, depth + 1);
         lua_remove(lua, -2); // remove spec.default below validated table
         return true;
     }
@@ -274,17 +313,20 @@ static bool push_default_value(lua_State *lua, Plugins *p, const Plugin *plugin,
         lua_pop(lua, 1);
         return false;
     }
-    push_deep_copy(lua, -1, 0);
+    push_deep_copy(lua, ctx, -1, 0);
     lua_remove(lua, -2); // remove spec.default below copy
     return true;
 }
 
-static int validate_table(lua_State *lua, Plugins *p, const Plugin *plugin, int schema_idx,
-                          int opts_idx, const char *prefix, int depth) {
+static int validate_table(lua_State *lua, const SchemaCtx *ctx, int schema_idx, int opts_idx,
+                          const char *prefix, int depth) {
+    Plugins *p = ctx->p;
+    const Plugin *plugin = ctx->plugin;
     int out_idx;
     bool has_opts;
 
     if (depth >= SCHEMA_DEPTH_MAX) {
+        api_end_call(p, ctx->prev_call);
         return luaL_error(lua, "cx.options: schema nesting exceeds %d", SCHEMA_DEPTH_MAX);
     }
     luaL_checkstack(lua, 12, "cx.options: stack overflow");
@@ -318,6 +360,7 @@ static int validate_table(lua_State *lua, Plugins *p, const Plugin *plugin, int 
 
         format_lua_key(lua, key_idx, prefix, full_key);
         if (!lua_istable(lua, spec_idx)) {
+            api_end_call(p, ctx->prev_call);
             return luaL_error(lua, "cx.options: schema for '%s' must be a table", full_key);
         }
 
@@ -328,6 +371,7 @@ static int validate_table(lua_State *lua, Plugins *p, const Plugin *plugin, int 
             } else if (ftype == LUA_TNIL) {
                 lua_pop(lua, 1);
             } else {
+                api_end_call(p, ctx->prev_call);
                 return luaL_error(lua, "cx.options: schema '%s'.fields must be a table", full_key);
             }
         }
@@ -350,14 +394,16 @@ static int validate_table(lua_State *lua, Plugins *p, const Plugin *plugin, int 
             } else if (ttype == LUA_TNIL) {
                 if (fields_idx != 0) expected = S("table");
             } else {
+                api_end_call(p, ctx->prev_call);
                 return luaL_error(lua, "cx.options: schema '%s'.type must be a string", full_key);
             }
             if (expected.len > 0) {
                 bool known = true;
                 if (!value_matches_type(lua, val_idx, expected, &known)) {
                     if (!known) {
-                        return luaL_error(lua, "cx.options: schema '%s' has unknown type '%.*s'",
-                                          full_key, (int)expected.len, (const char *)expected.ptr);
+                        api_end_call(p, ctx->prev_call);
+                        return luaL_error(lua, "cx.options: schema '%s' has unknown type '%s'",
+                                          full_key, lua_tostring(lua, -1));
                     }
                     report_opt_problem(p, plugin, "option '%s' expects %.*s, got %s", full_key,
                                        (int)expected.len, (const char *)expected.ptr,
@@ -383,6 +429,7 @@ static int validate_table(lua_State *lua, Plugins *p, const Plugin *plugin, int 
                         valid = false;
                     }
                 } else if (etype != LUA_TNIL) {
+                    api_end_call(p, ctx->prev_call);
                     return luaL_error(lua, "cx.options: schema '%s'.enum must be a table",
                                       full_key);
                 }
@@ -400,6 +447,7 @@ static int validate_table(lua_State *lua, Plugins *p, const Plugin *plugin, int 
                         valid = false;
                     }
                 } else if (mtype != LUA_TNIL) {
+                    api_end_call(p, ctx->prev_call);
                     return luaL_error(lua, "cx.options: schema '%s'.min must be a number",
                                       full_key);
                 }
@@ -415,6 +463,7 @@ static int validate_table(lua_State *lua, Plugins *p, const Plugin *plugin, int 
                             valid = false;
                         }
                     } else if (xtype != LUA_TNIL) {
+                        api_end_call(p, ctx->prev_call);
                         return luaL_error(lua, "cx.options: schema '%s'.max must be a number",
                                           full_key);
                     }
@@ -425,14 +474,14 @@ static int validate_table(lua_State *lua, Plugins *p, const Plugin *plugin, int 
 
         if (present && valid) {
             if (fields_idx != 0 && lua_istable(lua, val_idx)) {
-                validate_table(lua, p, plugin, fields_idx, val_idx, full_key, depth + 1);
+                validate_table(lua, ctx, fields_idx, val_idx, full_key, depth + 1);
             } else {
                 lua_pushvalue(lua, val_idx);
             }
             lua_pushvalue(lua, key_idx);
             lua_pushvalue(lua, -2);
             lua_rawset(lua, out_idx);
-        } else if (push_default_value(lua, p, plugin, spec_idx, fields_idx, full_key, depth)) {
+        } else if (push_default_value(lua, ctx, spec_idx, fields_idx, full_key, depth)) {
             lua_pushvalue(lua, key_idx);
             lua_pushvalue(lua, -2);
             lua_rawset(lua, out_idx);
@@ -445,13 +494,19 @@ static int validate_table(lua_State *lua, Plugins *p, const Plugin *plugin, int 
 
 int api_validate_opts(lua_State *lua, Plugins *p, const Plugin *plugin, int schema_idx,
                       int opts_idx) {
-    int opts_abs = 0;
+    int opts_abs = 0, res;
+    const char *prev;
+    SchemaCtx ctx;
     schema_idx = lua_absindex(lua, schema_idx);
     if (opts_idx != 0) {
         opts_abs = lua_absindex(lua, opts_idx);
         if (!lua_istable(lua, opts_abs)) opts_abs = 0;
     }
-    return validate_table(lua, p, plugin, schema_idx, opts_abs, "", 0);
+    prev = api_begin_call(p, "cx.options");
+    ctx = (SchemaCtx){p, plugin, prev};
+    res = validate_table(lua, &ctx, schema_idx, opts_abs, "", 0);
+    api_end_call(p, prev);
+    return res;
 }
 
 // cx.options(schema [, opts]): validates `opts` (defaulting to the calling

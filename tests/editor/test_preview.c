@@ -15,7 +15,7 @@ static const char *const ENTRIES[] = {
 // for none).
 static Status place_of_path(Editor *ed, const PickerItem *item, PickerPlace *out) {
     (void)ed;
-    *out = (PickerPlace){0, item->text, (isize)item->data};
+    *out = (PickerPlace){0, item->text, (isize)item->data, 0};
     return CX_OK;
 }
 

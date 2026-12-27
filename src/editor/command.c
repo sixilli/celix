@@ -34,7 +34,6 @@
 #include "editor/palette.h"
 #include "editor/search.h"
 #include "editor/shell.h"
-#include "editor/workspace.h"
 #include "platform/clipboard.h"
 #include "platform/file.h"
 #include "platform/os.h"
@@ -1252,10 +1251,10 @@ static Status cmd_remove_selections(const CommandContext *cc) {
     return open_prompt(cc->ed, PROMPT_REMOVE);
 }
 static Status cmd_global_search(const CommandContext *cc) {
-    return open_prompt(cc->ed, PROMPT_GLOBAL_SEARCH);
+    return global_search_open(cc->ed, false);
 }
 static Status cmd_global_search_in_current_directory(const CommandContext *cc) {
-    return open_prompt(cc->ed, PROMPT_GLOBAL_SEARCH_HERE);
+    return global_search_open(cc->ed, true);
 }
 static Status cmd_shell_pipe(const CommandContext *cc) {
     return open_prompt(cc->ed, PROMPT_SHELL_PIPE);
@@ -1273,26 +1272,6 @@ static Status cmd_shell_keep_pipe(const CommandContext *cc) {
     return open_prompt(cc->ed, PROMPT_SHELL_KEEP);
 }
 
-// Starts the global search typed as `line`, in the project that holds the
-// current directory, or in the current directory itself if `here`. A line
-// that cannot be understood is said so in the message line.
-static Status accept_global_search(Editor *ed, Str line, bool here) {
-    GlobalSearchOptions options;
-    Str pattern, root = S("."), cwd;
-    Err err = {0};
-
-    if (global_search_parse(line, &options, &pattern, &err) != CX_OK) {
-        editor_message(ed, true, "%s", err.msg);
-        return CX_OK;
-    }
-    if (!here) {
-        TRY(os_cwd(ed->scratch, &cwd));
-        TRY(workspace_root(ed->scratch, ed->scratch, cwd, &root));
-        if (str_eq(root, cwd)) root = S(".");
-    }
-    return global_search_start(ed, pattern, root, &options);
-}
-
 // Runs the line, which is kept in its kind's history first.
 static Status cmd_prompt_accept(const CommandContext *cc) {
     Editor *ed = cc->ed;
@@ -1302,8 +1281,7 @@ static Status cmd_prompt_accept(const CommandContext *cc) {
     switch (ed->prompt_kind) {
     case PROMPT_COMMAND: return typed_command_run(ed, line);
     case PROMPT_GLOBAL_SEARCH:
-    case PROMPT_GLOBAL_SEARCH_HERE:
-        return accept_global_search(ed, line, ed->prompt_kind == PROMPT_GLOBAL_SEARCH_HERE);
+    case PROMPT_GLOBAL_SEARCH_HERE: return CX_OK;
     case PROMPT_RENAME: return language_servers_rename(ed, line);
     case PROMPT_SHELL_PIPE: return shell_run(ed, SHELL_REPLACE, line);
     case PROMPT_SHELL_PIPE_TO: return shell_run(ed, SHELL_IGNORE, line);
@@ -1544,7 +1522,7 @@ static Status find_completions(Editor *ed) {
         // The first word after :bind or :unbind is a mode; in :bind, the
         // first after a "->" or ";" is a command.
         isize from = before.len, at = split, words = 0;
-        Str previous = {0}, next;
+        Str previous = {0}, next = {0};
         while (from > split && before.ptr[from - 1] != ' ') from--;
         typed = (Str){before.ptr + from, before.len - from};
         ed->complete_from = from;
@@ -3757,7 +3735,7 @@ static Status accept_diagnostic(Editor *ed, const PickerItem *item) {
 static Status place_of_diagnostic(Editor *ed, const PickerItem *item, PickerPlace *out) {
     const Buffer *b = editor_buffer_by_id(ed, (i32)((u64)item->data >> 32));
     isize at = (isize)((u64)item->data & UINT32_MAX);
-    *out = (PickerPlace){0, {0}, -1};
+    *out = (PickerPlace){0, {0}, -1, 0};
     if (!b) return CX_OK;
     out->buffer_id = b->id;
     out->line = rope_byte_to_line(b->doc.text, num_min(at, b->doc.text.len));
@@ -4018,7 +3996,7 @@ static Status show_picked_buffer(Editor *ed, const PickerItem *item) {
 // A buffer, at the line of its cursor.
 static Status place_of_buffer(Editor *ed, const PickerItem *item, PickerPlace *out) {
     const Buffer *b = editor_buffer_by_id(ed, (i32)item->data);
-    *out = (PickerPlace){0, {0}, -1};
+    *out = (PickerPlace){0, {0}, -1, 0};
     if (!b) return CX_OK;
     out->buffer_id = b->id;
     out->line = rope_byte_to_line(b->doc.text, selection_primary(&b->doc.selection).head);

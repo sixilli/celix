@@ -6,6 +6,7 @@
 
 #include "platform/file.h"
 #include "platform/job.h"
+#include "platform/os.h"
 
 #include "editor_fixture.h"
 
@@ -1057,6 +1058,116 @@ static void test_picker_marks(void) {
     fixture_end(&f);
 }
 
+#define GLOB_TREE "celix_picker_glob"
+
+static const char *const GLOB_ENTRIES[] = {
+    GLOB_TREE "/",
+    GLOB_TREE "/.celix/",
+    GLOB_TREE "/cmd/",
+    GLOB_TREE "/cmd/server/",
+    GLOB_TREE "/internal/",
+    GLOB_TREE "/internal/auth/",
+    GLOB_TREE "/main.go=package main\n",
+    GLOB_TREE "/go.mod=module example\n",
+    GLOB_TREE "/README.md=hello\n",
+    GLOB_TREE "/cmd/server/handler.go=package server\n",
+    GLOB_TREE "/cmd/server/handler_test.go=package server\n",
+    GLOB_TREE "/internal/auth/token.go=package auth\n",
+};
+
+// File picker glob patterns: typing `*.go` character by character, combining
+// globs with fuzzy terms, brace/path globs, highlighting `.go`, background
+// filtering parity, and leaving non-file pickers literal.
+static void test_file_picker_globs(void) {
+    static Picker p, plain;
+    static Fixture f; // too big for the stack
+    static const char *const PATHS[] = {
+        "README.md",
+        "go.mod",
+        "main.go",
+        "cmd/server/handler.go",
+        "cmd/server/handler_test.go",
+        "internal/auth/token.go",
+        "notes/main.gob",
+    };
+    Arena scratch;
+    Grid g;
+    Theme theme = theme_default();
+    ViewCursor cursor = {0, 0, false};
+    Str cwd;
+    Err err = {0};
+    usize i;
+    i32 x;
+    bool saw_dot = false, saw_g = false, saw_o = false;
+
+    CHECK(arena_init(&scratch, MB(1)) == CX_OK);
+    CHECK(picker_begin(&p, "Files", never_called) == CX_OK);
+    p.glob_terms = true;
+    for (i = 0; i < ARRAY_COUNT(PATHS); i++) {
+        CHECK(picker_add(&p, str_from_cstr(PATHS[i]), (i64)i) == CX_OK);
+    }
+
+    // Typing `*.go` one character at a time must not get stuck at 0 matches
+    // after `*.` and `*.g` match nothing.
+    CHECK(query(&p, "*") && p.match_count == 7);
+    CHECK(query(&p, "*.") && p.match_count == 0);
+    CHECK(query(&p, "*.g") && p.match_count == 0);
+    CHECK(query(&p, "*.go") && p.match_count == 4 && selected_is(&p, "main.go"));
+
+    // Mixed glob + fuzzy word works in either order and ranks by fuzzy score.
+    CHECK(query(&p, "*.go auth") && p.match_count == 1 && selected_is(&p, "internal/auth/token.go"));
+    CHECK(query(&p, "auth *.go") && p.match_count == 1 && selected_is(&p, "internal/auth/token.go"));
+    CHECK(query(&p, "*_test.go") && p.match_count == 1 &&
+          selected_is(&p, "cmd/server/handler_test.go"));
+    CHECK(query(&p, "server/*.go") && p.match_count == 2);
+    CHECK(query(&p, "/*.go") && p.match_count == 1 && selected_is(&p, "main.go"));
+    CHECK(query(&p, "*.{go,mod}") && p.match_count == 5);
+
+    // Drawing highlights the non-`*` matched suffix (".go") in picker_match.
+    CHECK(query(&p, "*.go") && grid_init(&g, &scratch, 50, 10) == CX_OK);
+    CHECK(picker_render(&p, &theme, &scratch, &g, 0, 0, 50, 10, &cursor) == CX_OK);
+    for (x = 2; x < 48; x++) {
+        const Cell *c = grid_cell_const(&g, x, 3);
+        Str t = grid_cell_text(&g, c);
+        bool hit = c->style.fg == theme.picker_match.fg &&
+                   (c->style.attrs & theme.picker_match.attrs) == theme.picker_match.attrs;
+        if (str_eq(t, S(".")) && hit) saw_dot = true;
+        if (str_eq(t, S("g")) && hit) saw_g = true;
+        if (str_eq(t, S("o")) && hit) saw_o = true;
+    }
+    CHECK(saw_dot && saw_g && saw_o);
+
+    // Without glob_terms (non-file pickers), `*` stays a literal fuzzy char.
+    CHECK(picker_begin(&plain, "Plain", never_called) == CX_OK);
+    CHECK(picker_add(&plain, S("main.go"), 0) == CX_OK);
+    CHECK(picker_add(&plain, S("*star.go"), 1) == CX_OK);
+    CHECK(query(&plain, "*.go") && plain.match_count == 1 && selected_is(&plain, "*star.go"));
+
+    picker_destroy(&plain);
+    picker_destroy(&p);
+    arena_destroy(&scratch);
+
+    // End-to-end through `space f f`: typing `*.go` lists only Go files and
+    // choosing one opens it.
+    if (!fixture_start(&f)) return;
+    CHECK(test_make_tree(&f.check, GLOB_ENTRIES, ARRAY_COUNT(GLOB_ENTRIES)));
+    CHECK(os_cwd(&f.perm, &cwd) == CX_OK);
+    CHECK(os_chdir(&f.check, S(GLOB_TREE), &err) == CX_OK);
+
+    press(&f, "space f f");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.glob_terms && f.ed.picker.count == 6);
+    type(&f, "*.go");
+    CHECK(picker_filter(&f.ed.picker) == CX_OK && f.ed.picker.match_count == 4);
+    type(&f, " token");
+    CHECK(picker_filter(&f.ed.picker) == CX_OK && f.ed.picker.match_count == 1);
+    press(&f, "enter");
+    CHECK(f.ed.mode == MODE_NORMAL && text_is(&f, "package auth\n"));
+
+    CHECK(os_chdir(&f.check, cwd, &err) == CX_OK);
+    CHECK(test_remove_tree(&f.check, GLOB_ENTRIES, ARRAY_COUNT(GLOB_ENTRIES)));
+    fixture_end(&f);
+}
+
 void test_picker(void) {
     test_picker_list();
     test_picker_background();
@@ -1074,4 +1185,5 @@ void test_picker(void) {
     test_picker_between_frames();
     test_picker_open_kept_query();
     test_picker_marks();
+    test_file_picker_globs();
 }

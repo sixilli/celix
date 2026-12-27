@@ -50,6 +50,7 @@ typedef struct ViewGutters {
     ViewGutter items[VIEW_GUTTERS_MAX];
     i32 count;
     ViewNumbers numbers;
+    bool reserve_signs; // keep VIEW_GUTTER_SIGNS reserved even before signs arrive
 } ViewGutters;
 
 // With soft wrap (core/wrap) a line too long for the view goes on in the

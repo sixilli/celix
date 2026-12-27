@@ -31,24 +31,14 @@ static bool has_item(const Fixture *f, const char *want) {
 
 static void test_global_search_without(void) {
     static Fixture f; // too big for the stack
-    // The key opens a line to type the pattern on; nothing is shown at
-    // work in the document while it is typed, and escape leaves.
+    // With no event loop there is nothing to run a search on: the key
+    // immediately reports that and stays in normal mode.
     if (!start_with(&f, "needle one\nneedle two\n")) return;
     press(&f, "space /");
-    CHECK(f.ed.mode == MODE_PROMPT && f.ed.prompt_kind == PROMPT_GLOBAL_SEARCH);
-    type(&f, "two");
-    CHECK(sel_is(&f, "0-1"));
-    press(&f, "esc");
-    CHECK(f.ed.mode == MODE_NORMAL && sel_is(&f, "0-1"));
-    // With no event loop there is nothing to run a search on.
-    press(&f, "space /");
-    type(&f, "needle");
-    press(&f, "enter");
-    CHECK(f.ed.mode == MODE_NORMAL && message_text(&f, "not available"));
-    // Nothing typed: nothing happens.
+    CHECK(f.ed.mode == MODE_NORMAL && message_text(&f, "not available") && sel_is(&f, "0-1"));
     f.ed.message[0] = 0;
-    press(&f, "space / enter");
-    CHECK(f.ed.mode == MODE_NORMAL && f.ed.message[0] == 0);
+    press(&f, "space s d");
+    CHECK(f.ed.mode == MODE_NORMAL && message_text(&f, "not available") && sel_is(&f, "0-1"));
     fixture_end(&f);
 }
 
@@ -276,10 +266,12 @@ static void test_global_search_arguments(void) {
     press(&f, "esc");
     CHECK(os_chdir(&f.check, S(FAKE_ROOT "/sub"), &err) == CX_OK);
 
-    // From the key for the project: the search runs at the project's top.
+    // From the key for the project: opens the live picker immediately and runs
+    // at the project's top as the user types.
     press(&f, "space /");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 0 &&
+          strcmp(f.ed.picker.title, "Global search") == 0);
     type(&f, "-F -g *.c -g !sub/* needle");
-    press(&f, "enter");
     CHECK(loop_run(f.loop) == CX_OK);
     CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 1 &&
           str_eq(f.ed.picker.items[0].text, S("hit.txt:1: found")));
@@ -289,23 +281,277 @@ static void test_global_search_arguments(void) {
                      "--fixed-strings\n--glob\n*.c\n--glob\n!sub/*\n--regexp\nneedle\n.\n"));
     press(&f, "esc");
 
-    // From the key for here: in the directory the editor is in, as a pattern.
+    // From the key for here: opens immediately in the directory the editor is in.
     press(&f, "space s d");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 0 &&
+          strcmp(f.ed.picker.title, "Search directory") == 0);
     type(&f, "needle");
-    press(&f, "enter");
     CHECK(loop_run(f.loop) == CX_OK && f.ed.mode == MODE_PICKER);
     CHECK(file_holds(&f, "fake_rg_args.txt", "--smart-case\n--engine=auto\n"));
     CHECK(file_holds(&f, "fake_rg_args.txt", "--regexp\nneedle\n.\n"));
     press(&f, "esc");
 
+    // A malformed option keeps the picker open and explains the problem in the note.
     press(&f, "space /");
     type(&f, "-g");
-    press(&f, "enter");
-    CHECK(f.ed.mode == MODE_NORMAL && message_text(&f, "-g needs a glob"));
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 0);
+    CHECK(str_to_cstr(&f.check, f.ed.picker.note, &c) == CX_OK);
+    CHECK(strstr(c, "-g needs a glob") != NULL);
+    press(&f, "esc");
 
     CHECK(os_chdir(&f.check, cwd, &err) == CX_OK);
     CHECK(os_env_set(&f.check, S("PATH"), saved_path, &err) == CX_OK);
     CHECK(test_remove_tree(&f.check, FAKE_TREE, ARRAY_COUNT(FAKE_TREE)));
+    fixture_end(&f);
+}
+
+#define LIVE_ROOT "celix_search_live"
+
+static const char *const LIVE_TREE[] = {
+    LIVE_ROOT "/",
+    LIVE_ROOT "/.celix/",
+    LIVE_ROOT "/sub/",
+    LIVE_ROOT "/one.txt=first line\n\tthe needle is here\nlast line\n",
+    LIVE_ROOT "/sub/two.txt=nothing\nnothing\nnothing\na Needle, and another needle\n",
+    LIVE_ROOT "/three.txt=no such thing in here\n",
+};
+
+// Interactive live search: typing searches as you type, errors and empty
+// results keep the picker open with a note, and choosing opens the match and
+// remembers the pattern for `n`.
+static void test_global_search_live(void) {
+    static Fixture f; // too big for the stack
+    Str rg, cwd;
+    Err err = {0};
+    char *c;
+
+    if (!start_with(&f, "here to begin with\n")) return;
+    if (os_find_program(&f.check, S("rg" CX_EXE_SUFFIX), &rg) != CX_OK) {
+        fixture_end(&f);
+        return;
+    }
+    if (!fixture_attach_loop(&f, NULL, NULL)) return;
+    editor_resize(&f.ed, 70, 14);
+    CHECK(test_make_tree(&f.check, LIVE_TREE, ARRAY_COUNT(LIVE_TREE)));
+    CHECK(os_cwd(&f.perm, &cwd) == CX_OK);
+    CHECK(os_chdir(&f.check, S(LIVE_ROOT), &err) == CX_OK);
+
+    // Opens immediately with no matches until something is typed.
+    press(&f, "space /");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 0 &&
+          strcmp(f.ed.picker.title, "Global search") == 0);
+
+    // A malformed regex keeps the picker open with ripgrep's error in the note.
+    type(&f, "needle(");
+    CHECK(loop_run(f.loop) == CX_OK);
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 0 && f.ed.picker.note.len > 0);
+    CHECK(str_to_cstr(&f.check, f.ed.picker.note, &c) == CX_OK);
+    CHECK(strstr(c, "searching") == NULL && strstr(c, "no matches") == NULL);
+
+    // Backspacing the '(' fixes the regex and populates both matches live.
+    press(&f, "backspace");
+    CHECK(loop_run(f.loop) == CX_OK);
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 2);
+    CHECK(has_item(&f, "one.txt:2: the needle is here"));
+    CHECK(has_item(&f, "sub" "/" "two.txt:4: a Needle, and another needle") ||
+          has_item(&f, "sub\\two.txt:4: a Needle, and another needle"));
+    {
+        Grid g;
+        ViewCursor cursor = {0, 0, false};
+        CHECK(draw(&f, &g, &cursor) && row_has(&g, 1, "Global search") && row_has(&g, 1, "2/2"));
+    }
+
+    // No matches keeps the picker open and says so in the note.
+    press(&f, "C-l");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 0);
+    type(&f, "no_such_zqx");
+    CHECK(loop_run(f.loop) == CX_OK);
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 0);
+    CHECK(str_to_cstr(&f.check, f.ed.picker.note, &c) == CX_OK);
+    CHECK(strstr(c, "(no matches)") != NULL);
+
+    // Clearing, typing a match and pressing enter opens the file at the exact
+    // column and remembers the pattern for `n`.
+    press(&f, "C-l");
+    type(&f, "another n");
+    CHECK(loop_run(f.loop) == CX_OK);
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 1);
+    press(&f, "enter");
+    CHECK(f.ed.mode == MODE_NORMAL && f.ed.buffer_count == 2);
+    CHECK(f.ed.doc->path.len > 7 &&
+          memcmp(f.ed.doc->path.ptr + f.ed.doc->path.len - 7, "two.txt", 7) == 0);
+    CHECK(sel_is(&f, "38-39"));
+    press(&f, "g g n");
+    CHECK(sel_is(&f, "38-47"));
+
+    CHECK(os_chdir(&f.check, cwd, &err) == CX_OK);
+    CHECK(test_remove_tree(&f.check, LIVE_TREE, ARRAY_COUNT(LIVE_TREE)));
+    fixture_end(&f);
+}
+
+#define PREVIEW_ROOT "celix_search_preview"
+
+static const char *const PREVIEW_TREE[] = {
+    PREVIEW_ROOT "/",
+    PREVIEW_ROOT "/.celix/",
+    PREVIEW_ROOT "/sub/",
+    PREVIEW_ROOT "/one.txt=first line\n\tthe needle is here\nlast line\n",
+    PREVIEW_ROOT "/sub/two.txt=nothing\nnothing\nnothing\na Needle, and another needle\n",
+    PREVIEW_ROOT "/meta.txt=val = a+b(c) + 1\n",
+    PREVIEW_ROOT "/long.txt="
+                 "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                 "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                 " far_target tail\n",
+};
+
+// Draws once to kick off any asynchronous preview read, runs the loop until
+// the preview is loaded, and draws again so the rendered cells show the file.
+static bool draw_preview(Fixture *f, Grid *g) {
+    ViewCursor cursor = {0, 0, false};
+    if (!draw(f, g, &cursor)) return false;
+    if (loop_run(f->loop) != CX_OK) return false;
+    return draw(f, g, &cursor);
+}
+
+// Moves the picker selection to the item whose text contains `part`.
+static bool select_item_with(Fixture *f, const char *part) {
+    isize i;
+    if (picker_filter(&f->ed.picker) != CX_OK) return false;
+    for (i = 0; i < f->ed.picker.match_count; i++) {
+        const PickerItem *item = picker_selected(&f->ed.picker);
+        char *c;
+        if (item && str_to_cstr(&f->check, item->text, &c) == CX_OK && strstr(c, part)) return true;
+        press(f, "down");
+    }
+    return false;
+}
+
+// Finds `text` (single-cell ASCII characters) in the right-hand preview pane
+// (`x >= min_x`), writing its top-left cell to `*out_x`, `*out_y`.
+static bool preview_find_span(const Grid *g, i32 min_x, const char *text, i32 *out_x, i32 *out_y) {
+    i32 len = (i32)strlen(text), x, y, k;
+    for (y = 1; y < g->height - 1; y++) {
+        for (x = min_x; x + len <= g->width; x++) {
+            bool ok = true;
+            for (k = 0; k < len; k++) {
+                Str cell = grid_cell_text(g, grid_cell_const(g, x + k, y));
+                if (cell.len != 1 || cell.ptr[0] != (u8)text[k]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                *out_x = x;
+                *out_y = y;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool span_has_style(const Grid *g, i32 x, i32 y, i32 len, Style want) {
+    i32 k;
+    for (k = 0; k < len; k++) {
+        if (!style_eq(grid_cell_const(g, x + k, y)->style, want)) return false;
+    }
+    return true;
+}
+
+// In the space+/ live search window, the right-hand preview pane highlights
+// matches in the theme's search_match style (smart-case, literal -F, and
+// horizontally scrolled into view for matches far along a line).
+static void test_global_search_preview(void) {
+    static Fixture f; // too big for the stack
+    Str rg, cwd;
+    Err err = {0};
+    Grid g;
+    Style line_style, match_on_line;
+    i32 px = 0, py = 0, min_x = 55;
+
+    if (!start_with(&f, "start\n")) return;
+    if (os_find_program(&f.check, S("rg" CX_EXE_SUFFIX), &rg) != CX_OK) {
+        fixture_end(&f);
+        return;
+    }
+    if (!fixture_attach_loop(&f, NULL, NULL)) return;
+    editor_resize(&f.ed, 110, 16);
+    CHECK(test_make_tree(&f.check, PREVIEW_TREE, ARRAY_COUNT(PREVIEW_TREE)));
+    CHECK(os_cwd(&f.perm, &cwd) == CX_OK);
+    CHECK(os_chdir(&f.check, S(PREVIEW_ROOT), &err) == CX_OK);
+
+    line_style = style_over(f.ed.theme.text, f.ed.theme.cursorline);
+    match_on_line = style_over(line_style, f.ed.theme.search_match);
+
+    press(&f, "space /");
+    type(&f, "needle");
+    CHECK(loop_run(f.loop) == CX_OK && f.ed.picker.count == 2);
+
+    // Lowercase smart-case match on one.txt: "needle" highlighted in
+    // search_match over cursorline, surrounding text in cursorline, line 1 plain.
+    CHECK(select_item_with(&f, "one.txt"));
+    CHECK(draw_preview(&f, &g));
+    CHECK(preview_find_span(&g, min_x, "the needle is here", &px, &py));
+    CHECK(span_has_style(&g, px, py, 4, line_style));
+    CHECK(span_has_style(&g, px + 4, py, 6, match_on_line));
+    CHECK(span_has_style(&g, px + 10, py, 8, line_style));
+    CHECK(preview_find_span(&g, min_x, "first line", &px, &py));
+    CHECK(span_has_style(&g, px, py, 10, f.ed.theme.text));
+
+    // On sub/two.txt, lowercase "needle" highlights both "Needle" and "needle".
+    CHECK(select_item_with(&f, "two.txt"));
+    CHECK(draw_preview(&f, &g));
+    CHECK(preview_find_span(&g, min_x, "a Needle, and another needle", &px, &py));
+    CHECK(span_has_style(&g, px, py, 2, line_style));
+    CHECK(span_has_style(&g, px + 2, py, 6, match_on_line));
+    CHECK(span_has_style(&g, px + 8, py, 14, line_style));
+    CHECK(span_has_style(&g, px + 22, py, 6, match_on_line));
+
+    // Uppercase "Needle" makes smart-case sensitive: only "Needle" highlights.
+    press(&f, "C-l");
+    type(&f, "Needle");
+    CHECK(loop_run(f.loop) == CX_OK && f.ed.picker.count == 1);
+    CHECK(draw_preview(&f, &g));
+    CHECK(preview_find_span(&g, min_x, "a Needle, and another needle", &px, &py));
+    CHECK(span_has_style(&g, px + 2, py, 6, match_on_line));
+    CHECK(span_has_style(&g, px + 22, py, 6, line_style));
+
+    // Literal -F query escapes regex metacharacters in the preview highlight.
+    press(&f, "C-l");
+    type(&f, "-F a+b(c)");
+    CHECK(loop_run(f.loop) == CX_OK && f.ed.picker.count == 1);
+    CHECK(draw_preview(&f, &g));
+    CHECK(preview_find_span(&g, min_x, "val = a+b(c) + 1", &px, &py));
+    CHECK(span_has_style(&g, px, py, 6, line_style));
+    CHECK(span_has_style(&g, px + 6, py, 6, match_on_line));
+    CHECK(span_has_style(&g, px + 12, py, 4, line_style));
+
+    // A match far to the right on a long line scrolls horizontally into view
+    // and is highlighted in the preview pane.
+    press(&f, "C-l");
+    type(&f, "far_target");
+    CHECK(loop_run(f.loop) == CX_OK && f.ed.picker.count == 1);
+    CHECK(draw_preview(&f, &g));
+    CHECK(preview_find_span(&g, min_x, "far_target tail", &px, &py));
+    CHECK(span_has_style(&g, px, py, 10, match_on_line));
+    CHECK(span_has_style(&g, px + 10, py, 5, line_style));
+
+    // Closing and reopening with last_picker preserves the preview highlight;
+    // opening another picker clears it.
+    press(&f, "esc");
+    CHECK(f.ed.mode == MODE_NORMAL);
+    press(&f, "space '");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.search != NULL);
+    CHECK(draw_preview(&f, &g));
+    CHECK(preview_find_span(&g, min_x, "far_target tail", &px, &py));
+    CHECK(span_has_style(&g, px, py, 10, match_on_line));
+    press(&f, "esc");
+    press(&f, "space b b");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.search == NULL);
+    press(&f, "esc");
+
+    CHECK(os_chdir(&f.check, cwd, &err) == CX_OK);
+    CHECK(test_remove_tree(&f.check, PREVIEW_TREE, ARRAY_COUNT(PREVIEW_TREE)));
     fixture_end(&f);
 }
 
@@ -315,4 +561,6 @@ void test_global_search(void) {
     test_global_search_arguments();
     test_global_search_results();
     test_global_search_choose();
+    test_global_search_live();
+    test_global_search_preview();
 }

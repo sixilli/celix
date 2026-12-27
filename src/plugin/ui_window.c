@@ -137,7 +137,7 @@ static PluginWindow *check_window(lua_State *lua) {
     const Plugins *p = lua_touserdata(lua, lua_upvalueindex(1));
     const i32 *id = luaL_checkudata(lua, 1, API_WINDOW);
     PluginWindow *w = find_window(p, *id);
-    if (!w) luaL_error(lua, "window is no longer valid");
+    if (!w) api_error(lua, "window is no longer valid");
     return w;
 }
 
@@ -315,7 +315,7 @@ static LayoutRect inner_rect_no_draw(const PluginWindow *w, LayoutRect outer) {
 
 static UiCtx *check_ctx(lua_State *lua) {
     PluginWindow *w = lua_touserdata(lua, lua_upvalueindex(1));
-    if (!w || !w->ctx) luaL_error(lua, "ui methods can only be called inside win:draw");
+    if (!w || !w->ctx) api_error(lua, "ui methods can only be called inside win:draw");
     return w->ctx;
 }
 
@@ -466,7 +466,17 @@ static void compute_column_layout(i32 total_x, i32 total_w, const i32 *specs, i3
 static int ui_columns(lua_State *lua) {
     UiCtx *c = check_ctx(lua);
     i32 specs[WIN_COLS_MAX] = {0};
+    i32 prev_starts[WIN_COLS_MAX] = {0};
+    i32 prev_widths[WIN_COLS_MAX] = {0};
+    bool prev_in_cols = c->in_columns;
+    i32 prev_count = c->col_count;
+    i32 prev_index = c->col_index;
+    i32 prev_x = c->col_x;
+    i32 prev_w = c->col_w;
+    i32 base_x, base_w;
     i32 count = 0, i;
+    const char *prev_api;
+    int rc;
 
     if (lua_type(lua, 1) == LUA_TNUMBER) {
         lua_Integer n = luaL_checkinteger(lua, 1);
@@ -486,22 +496,44 @@ static int ui_columns(lua_State *lua) {
     }
     luaL_checktype(lua, 2, LUA_TFUNCTION);
 
-    compute_column_layout(c->inner.x, c->inner.width, specs, count, c->col_starts, c->col_widths);
+    lua_pushvalue(lua, 2);
+    lua_createtable(lua, 0, 1);
+    lua_pushlightuserdata(lua, c->win);
+    lua_pushcclosure(lua, col_next, 1);
+    lua_setfield(lua, -2, "next");
+
+    if (prev_in_cols) {
+        memcpy(prev_starts, c->col_starts, sizeof prev_starts);
+        memcpy(prev_widths, c->col_widths, sizeof prev_widths);
+        base_x = prev_x;
+        base_w = prev_w;
+    } else {
+        base_x = c->inner.x;
+        base_w = c->inner.width;
+    }
+    compute_column_layout(base_x, base_w, specs, count, c->col_starts, c->col_widths);
     c->in_columns = true;
     c->col_count = count;
     c->col_index = 0;
     c->col_x = c->col_starts[0];
     c->col_w = c->col_widths[0];
 
-    lua_pushvalue(lua, 2);
-    lua_createtable(lua, 0, 1);
-    lua_pushlightuserdata(lua, c->win);
-    lua_pushcclosure(lua, col_next, 1);
-    lua_setfield(lua, -2, "next");
-    lua_call(lua, 1, 0);
+    prev_api = api_begin_call(c->plugins, "ui.columns");
+    rc = lua_pcall(lua, 1, 0, 0);
+    api_end_call(c->plugins, prev_api);
 
-    c->in_columns = false;
-    c->cursor_y++;
+    c->in_columns = prev_in_cols;
+    c->col_count = prev_count;
+    c->col_index = prev_index;
+    c->col_x = prev_x;
+    c->col_w = prev_w;
+    if (prev_in_cols) {
+        memcpy(c->col_starts, prev_starts, sizeof c->col_starts);
+        memcpy(c->col_widths, prev_widths, sizeof c->col_widths);
+    }
+    if (rc != LUA_OK) return lua_error(lua);
+
+    if (!prev_in_cols) c->cursor_y++;
     return 0;
 }
 
@@ -509,12 +541,18 @@ static int ui_columns(lua_State *lua) {
 static int ui_input(lua_State *lua) {
     UiCtx *c = check_ctx(lua);
     PluginWindow *w = c->win;
+    char label_buf[128];
     Str label = {0};
     bool changed;
 
     if (!lua_isnoneornil(lua, 1)) {
         luaL_checktype(lua, 1, LUA_TTABLE);
-        if (lua_getfield(lua, 1, "label") == LUA_TSTRING) label = api_str(lua, -1);
+        if (lua_getfield(lua, 1, "label") == LUA_TSTRING) {
+            Str raw = api_str(lua, -1);
+            isize take = num_min(raw.len, (isize)sizeof label_buf);
+            if (take > 0) memcpy(label_buf, raw.ptr, (usize)take);
+            label = (Str){(const u8 *)label_buf, take};
+        }
         lua_pop(lua, 1);
         if (lua_getfield(lua, 1, "focus") == LUA_TBOOLEAN) {
             w->input_focused = lua_toboolean(lua, -1) != 0;
@@ -655,6 +693,12 @@ static int ui_list(lua_State *lua) {
         Style normal_bg = w->kind == WIN_FLOAT ? c->plugins->ed->theme.popup
                                                : c->plugins->ed->theme.text;
         Style sel_bg = c->plugins->ed->theme.menu_selected;
+        bool prev_in_row = c->in_row;
+        i32 prev_row_x = c->row_x;
+        i32 prev_row_y = c->row_y;
+        i32 prev_row_end_x = c->row_end_x;
+        Style prev_row_bg = c->row_bg;
+        const char *prev_api;
 
         lua_createtable(lua, 0, 1);
         lua_pushlightuserdata(lua, w);
@@ -663,21 +707,32 @@ static int ui_list(lua_State *lua) {
 
         first = w->top;
         last = num_min((isize)count, first + rows - 1);
+        prev_api = api_begin_call(c->plugins, "ui.list");
         for (i = first; i <= last; i++) {
             i32 y = c->inner.y + c->cursor_y + (i32)(i - first);
             bool sel = i == w->selected;
+            int rc;
+            if (sel) grid_fill(c->grid, c->inner.x, y, c->inner.width, 1, sel_bg);
+            lua_pushvalue(lua, 2);
+            lua_pushinteger(lua, (lua_Integer)i);
+            lua_pushvalue(lua, -3); // cell table
             c->in_row = true;
             c->row_x = c->inner.x;
             c->row_y = y;
             c->row_end_x = c->inner.x + c->inner.width;
             c->row_bg = sel ? sel_bg : normal_bg;
-            if (sel) grid_fill(c->grid, c->inner.x, y, c->inner.width, 1, sel_bg);
-            lua_pushvalue(lua, 2);
-            lua_pushinteger(lua, (lua_Integer)i);
-            lua_pushvalue(lua, -3); // cell table
-            lua_call(lua, 2, 0);
-            c->in_row = false;
+            rc = lua_pcall(lua, 2, 0, 0);
+            c->in_row = prev_in_row;
+            c->row_x = prev_row_x;
+            c->row_y = prev_row_y;
+            c->row_end_x = prev_row_end_x;
+            c->row_bg = prev_row_bg;
+            if (rc != LUA_OK) {
+                api_end_call(c->plugins, prev_api);
+                return lua_error(lua);
+            }
         }
+        api_end_call(c->plugins, prev_api);
         lua_pop(lua, 1);
     }
     c->cursor_y += rows;
@@ -698,6 +753,8 @@ static int ui_table(lua_State *lua) {
     i32 ncols, i;
     lua_Integer count;
     i32 avail, rows;
+    Arena *temp;
+    ArenaMark mark;
 
     luaL_checktype(lua, 1, LUA_TTABLE);
     ncols = (i32)lua_rawlen(lua, 1);
@@ -706,19 +763,30 @@ static int ui_table(lua_State *lua) {
     luaL_argcheck(lua, count >= 0, 2, "count must be >= 0");
     luaL_checktype(lua, 3, LUA_TFUNCTION);
 
+    temp = api_temp_arena(lua, c->plugins);
+    mark = arena_mark(temp);
     for (i = 0; i < ncols; i++) {
         int t = lua_rawgeti(lua, 1, (lua_Integer)i + 1);
+        Status st = CX_OK;
         if (t == LUA_TSTRING) {
-            titles[i] = api_str(lua, -1);
+            st = str_copy(temp, api_str(lua, -1), &titles[i]);
         } else if (t == LUA_TTABLE) {
-            if (lua_getfield(lua, -1, "title") == LUA_TSTRING) titles[i] = api_str(lua, -1);
-            lua_pop(lua, 1);
-            if (lua_getfield(lua, -1, "width") == LUA_TNUMBER) {
-                specs[i] = (i32)lua_tointeger(lua, -1);
+            if (lua_getfield(lua, -1, "title") == LUA_TSTRING) {
+                st = str_copy(temp, api_str(lua, -1), &titles[i]);
             }
             lua_pop(lua, 1);
+            if (st == CX_OK) {
+                if (lua_getfield(lua, -1, "width") == LUA_TNUMBER) {
+                    specs[i] = (i32)lua_tointeger(lua, -1);
+                }
+                lua_pop(lua, 1);
+            }
         }
         lua_pop(lua, 1);
+        if (st != CX_OK) {
+            arena_rewind(mark);
+            api_must(lua, st);
+        }
     }
     compute_column_layout(c->inner.x, c->inner.width, specs, ncols, c->table_starts,
                           c->table_widths);
@@ -734,6 +802,7 @@ static int ui_table(lua_State *lua) {
             (void)ignored;
         }
     }
+    arena_rewind(mark);
     c->cursor_y++;
 
     avail = (i32)num_max(0, c->inner.height - c->cursor_y);
@@ -745,26 +814,45 @@ static int ui_table(lua_State *lua) {
                                                : c->plugins->ed->theme.text;
         Style sel_bg = c->plugins->ed->theme.menu_selected;
         isize first = w->top, last = num_min((isize)count, first + rows - 1), row_i;
+        bool prev_in_row = c->in_row;
+        i32 prev_row_x = c->row_x;
+        i32 prev_row_y = c->row_y;
+        i32 prev_row_end_x = c->row_end_x;
+        Style prev_row_bg = c->row_bg;
+        i32 prev_table_col_index = c->table_col_index;
+        const char *prev_api;
 
         lua_createtable(lua, 0, 1);
         lua_pushlightuserdata(lua, w);
         lua_pushcclosure(lua, table_row_cell, 1);
         lua_setfield(lua, -2, "cell");
 
+        prev_api = api_begin_call(c->plugins, "ui.table");
         for (row_i = first; row_i <= last; row_i++) {
             i32 y = c->inner.y + c->cursor_y + (i32)(row_i - first);
             bool sel = row_i == w->selected;
-            c->in_row = true;
-            c->row_y = y;
-            c->row_bg = sel ? sel_bg : normal_bg;
-            c->table_col_index = 0;
+            int rc;
             if (sel) grid_fill(c->grid, c->inner.x, y, c->inner.width, 1, sel_bg);
             lua_pushvalue(lua, 3);
             lua_pushinteger(lua, (lua_Integer)row_i);
             lua_pushvalue(lua, -3);
-            lua_call(lua, 2, 0);
-            c->in_row = false;
+            c->in_row = true;
+            c->row_y = y;
+            c->row_bg = sel ? sel_bg : normal_bg;
+            c->table_col_index = 0;
+            rc = lua_pcall(lua, 2, 0, 0);
+            c->in_row = prev_in_row;
+            c->row_x = prev_row_x;
+            c->row_y = prev_row_y;
+            c->row_end_x = prev_row_end_x;
+            c->row_bg = prev_row_bg;
+            c->table_col_index = prev_table_col_index;
+            if (rc != LUA_OK) {
+                api_end_call(c->plugins, prev_api);
+                return lua_error(lua);
+            }
         }
+        api_end_call(c->plugins, prev_api);
         lua_pop(lua, 1);
     }
     c->cursor_y += rows;
@@ -872,6 +960,11 @@ static int ui_tree(lua_State *lua) {
         Style normal_bg = w->kind == WIN_FLOAT ? c->plugins->ed->theme.popup
                                                : c->plugins->ed->theme.text;
         Style sel_bg = c->plugins->ed->theme.menu_selected;
+        bool prev_in_row = c->in_row;
+        i32 prev_row_x = c->row_x;
+        i32 prev_row_y = c->row_y;
+        i32 prev_row_end_x = c->row_end_x;
+        Style prev_row_bg = c->row_bg;
 
         lua_createtable(lua, 0, 1);
         lua_pushlightuserdata(lua, w);
@@ -885,8 +978,12 @@ static int ui_tree(lua_State *lua) {
             bool sel = i == w->selected;
             bool expandable = false, expanded = false;
             i32 depth;
+            i32 row_x;
+            Style row_bg = sel ? sel_bg : normal_bg;
             Str marker;
             Status ignored;
+            const char *prev_api;
+            int rc;
 
             lua_rawgeti(lua, flat_depths, (lua_Integer)i);
             depth = (i32)lua_tointeger(lua, -1);
@@ -910,27 +1007,36 @@ static int ui_tree(lua_State *lua) {
                 lua_pop(lua, 1);
             }
 
-            c->in_row = true;
-            c->row_x = c->inner.x + depth * 2;
-            c->row_y = y;
-            c->row_end_x = c->inner.x + c->inner.width;
-            c->row_bg = sel ? sel_bg : normal_bg;
+            row_x = c->inner.x + depth * 2;
             if (sel) grid_fill(c->grid, c->inner.x, y, c->inner.width, 1, sel_bg);
             marker = expandable ? (expanded ? S("v ") : S("> ")) : S("  ");
-            if (c->row_x < c->row_end_x) {
+            if (row_x < c->inner.x + c->inner.width) {
                 i32 used = 0;
-                ignored = grid_put_text_within(c->grid, c->row_x, y, c->row_end_x - c->row_x,
-                                               marker, c->row_bg, &used);
+                ignored = grid_put_text_within(c->grid, row_x, y,
+                                               c->inner.x + c->inner.width - row_x, marker, row_bg,
+                                               &used);
                 (void)ignored;
-                c->row_x += used;
+                row_x += used;
             }
             lua_pushvalue(lua, 2);      // row_fn
             lua_pushvalue(lua, -2);     // node
             lua_pushvalue(lua, -4);     // cell table
             lua_pushboolean(lua, expanded);
-            lua_call(lua, 3, 0);
+            c->in_row = true;
+            c->row_x = row_x;
+            c->row_y = y;
+            c->row_end_x = c->inner.x + c->inner.width;
+            c->row_bg = row_bg;
+            prev_api = api_begin_call(c->plugins, "ui.tree");
+            rc = lua_pcall(lua, 3, 0, 0);
+            api_end_call(c->plugins, prev_api);
+            c->in_row = prev_in_row;
+            c->row_x = prev_row_x;
+            c->row_y = prev_row_y;
+            c->row_end_x = prev_row_end_x;
+            c->row_bg = prev_row_bg;
+            if (rc != LUA_OK) return lua_error(lua);
             lua_pop(lua, 1); // node
-            c->in_row = false;
         }
         lua_pop(lua, 1); // cell table
     }
@@ -1072,6 +1178,7 @@ static bool ext_key(Editor *ed, Key key, void *user) {
     PluginWindow *focused = NULL;
     i32 cmd = KEYMAP_NO_COMMAND;
     KeymapStep step;
+    bool was_idle;
     isize i;
 
     if (ed->mode != MODE_NORMAL || ed->key_state != 0 || !p->interp.lua) return false;
@@ -1101,16 +1208,21 @@ static bool ext_key(Editor *ed, Key key, void *user) {
         return true;
     }
 
+    was_idle = focused->key_state == 0;
     step = keymap_step(&focused->keymap, &focused->key_state, key, &cmd);
     if (step == KEYMAP_PENDING) return true;
     if (step == KEYMAP_MATCHED) {
         if (cmd == NAV_UNFOCUS) {
             focused->focused = false;
+            focused->key_state = 0;
             return true;
         }
         focused->pending_cmd = cmd;
         run_window_pass(p, focused, NULL, NULL);
         return true;
+    }
+    if (was_idle && focused->kind == WIN_PANEL && key.mods == 0 && key.code == ':') {
+        return false;
     }
     return true;
 }
@@ -1124,13 +1236,16 @@ static void bind_default_nav(PluginWindow *w) {
         const char *keys;
         i32 cmd;
     } NAV[] = {
-        {"j", NAV_DOWN},         {"down", NAV_DOWN},      {"k", NAV_UP},
-        {"up", NAV_UP},          {"pagedown", NAV_PAGE_DOWN}, {"C-d", NAV_PAGE_DOWN},
-        {"pageup", NAV_PAGE_UP}, {"C-u", NAV_PAGE_UP},    {"g g", NAV_TOP},
-        {"home", NAV_TOP},       {"G", NAV_BOTTOM},       {"end", NAV_BOTTOM},
-        {"tab", NAV_TOGGLE},     {"space", NAV_TOGGLE},   {"h", NAV_LEFT},
-        {"left", NAV_LEFT},      {"l", NAV_RIGHT},        {"right", NAV_RIGHT},
-        {"C-w w", NAV_UNFOCUS},
+        {"j", NAV_DOWN},           {"down", NAV_DOWN},       {"k", NAV_UP},
+        {"up", NAV_UP},            {"pagedown", NAV_PAGE_DOWN}, {"C-d", NAV_PAGE_DOWN},
+        {"pageup", NAV_PAGE_UP},   {"C-u", NAV_PAGE_UP},     {"g g", NAV_TOP},
+        {"home", NAV_TOP},         {"G", NAV_BOTTOM},        {"end", NAV_BOTTOM},
+        {"tab", NAV_TOGGLE},       {"space", NAV_TOGGLE},    {"h", NAV_LEFT},
+        {"left", NAV_LEFT},        {"l", NAV_RIGHT},         {"right", NAV_RIGHT},
+        {"C-w w", NAV_UNFOCUS},    {"C-w C-w", NAV_UNFOCUS}, {"C-w h", NAV_UNFOCUS},
+        {"C-w left", NAV_UNFOCUS}, {"C-w j", NAV_UNFOCUS},   {"C-w down", NAV_UNFOCUS},
+        {"C-w k", NAV_UNFOCUS},    {"C-w up", NAV_UNFOCUS},  {"C-w l", NAV_UNFOCUS},
+        {"C-w right", NAV_UNFOCUS},
     };
     usize i;
     for (i = 0; i < ARRAY_COUNT(NAV); i++) {
@@ -1164,9 +1279,8 @@ static void bind_action_table(lua_State *lua, PluginWindow *w, int table_idx) {
                 Status st = keymap_bind_text(&w->keymap, &w->km_arena, keys, (i32)idx);
                 if (st != CX_OK) {
                     lua_pop(lua, 2);
-                    luaL_error(lua, "cx.ui.window: invalid key sequence for action '%s'",
-                               w->actions[idx].name);
-                    return;
+                    api_error(lua, "cx.ui.window: invalid key sequence for action '%s'",
+                              w->actions[idx].name);
                 }
             }
         }
@@ -1248,21 +1362,55 @@ static int api_ui_window(lua_State *lua) {
     Plugins *p = lua_touserdata(lua, lua_upvalueindex(1));
     Plugin *plugin = api_caller(lua, p, "cx.ui.window");
     PluginWindow *w = NULL;
-    Str id = S("window"), title = {0}, kind = S("float"), side = S("left"), pos = S("center");
+    char id_buf[64] = "window";
+    char title_buf[64] = "";
+    WinKind kind = WIN_FLOAT;
+    PanelSide side = PANEL_SIDE_LEFT;
+    WinFloatPos float_pos = WIN_POS_CENTER;
     i32 size = 28, float_w = 50, float_h = 16;
     i32 *handle;
     isize i;
 
     luaL_checktype(lua, 1, LUA_TTABLE);
-    if (lua_getfield(lua, 1, "id") == LUA_TSTRING) id = api_str(lua, -1);
+    if (lua_getfield(lua, 1, "id") == LUA_TSTRING) {
+        Str raw = api_str(lua, -1);
+        isize take = num_min(raw.len, (isize)sizeof id_buf - 1);
+        if (take > 0) memcpy(id_buf, raw.ptr, (usize)take);
+        id_buf[take] = '\0';
+    }
     lua_pop(lua, 1);
-    if (lua_getfield(lua, 1, "title") == LUA_TSTRING) title = api_str(lua, -1);
+    if (lua_getfield(lua, 1, "title") == LUA_TSTRING) {
+        Str raw = api_str(lua, -1);
+        isize take = num_min(raw.len, (isize)sizeof title_buf - 1);
+        if (take > 0) memcpy(title_buf, raw.ptr, (usize)take);
+        title_buf[take] = '\0';
+    }
     lua_pop(lua, 1);
-    if (lua_getfield(lua, 1, "kind") == LUA_TSTRING) kind = api_str(lua, -1);
+    if (lua_getfield(lua, 1, "kind") == LUA_TSTRING) {
+        if (str_eq(api_str(lua, -1), S("panel"))) kind = WIN_PANEL;
+    }
     lua_pop(lua, 1);
-    if (lua_getfield(lua, 1, "side") == LUA_TSTRING) side = api_str(lua, -1);
+    if (lua_getfield(lua, 1, "side") == LUA_TSTRING) {
+        Str raw = api_str(lua, -1);
+        if (str_eq(raw, S("right"))) {
+            side = PANEL_SIDE_RIGHT;
+        } else if (str_eq(raw, S("bottom"))) {
+            side = PANEL_SIDE_BOTTOM;
+        } else {
+            side = PANEL_SIDE_LEFT;
+        }
+    }
     lua_pop(lua, 1);
-    if (lua_getfield(lua, 1, "position") == LUA_TSTRING) pos = api_str(lua, -1);
+    if (lua_getfield(lua, 1, "position") == LUA_TSTRING) {
+        Str raw = api_str(lua, -1);
+        if (str_eq(raw, S("cursor"))) {
+            float_pos = WIN_POS_CURSOR;
+        } else if (str_eq(raw, S("top_right"))) {
+            float_pos = WIN_POS_TOP_RIGHT;
+        } else {
+            float_pos = WIN_POS_CENTER;
+        }
+    }
     lua_pop(lua, 1);
     if (lua_getfield(lua, 1, "size") == LUA_TNUMBER) size = (i32)lua_tointeger(lua, -1);
     lua_pop(lua, 1);
@@ -1273,7 +1421,7 @@ static int api_ui_window(lua_State *lua) {
 
     for (i = 0; i < p->windows.len; i++) {
         PluginWindow *cand = p->windows.items[i];
-        if (cand->alive && cand->plugin == plugin && str_eq(str_from_cstr(cand->name), id)) {
+        if (cand->alive && cand->plugin == plugin && strcmp(cand->name, id_buf) == 0) {
             w = cand;
             break;
         }
@@ -1298,32 +1446,14 @@ static int api_ui_window(lua_State *lua) {
     w->key_state = 0;
     w->action_count = 0;
     w->pending_cmd = KEYMAP_NO_COMMAND;
-    {
-        isize take = num_min(id.len, (isize)sizeof w->name - 1);
-        memcpy(w->name, id.ptr, (usize)take);
-        w->name[take] = '\0';
-        take = num_min(title.len, (isize)sizeof w->title - 1);
-        if (take > 0) memcpy(w->title, title.ptr, (usize)take);
-        w->title[take] = '\0';
-    }
-    w->kind = str_eq(kind, S("panel")) ? WIN_PANEL : WIN_FLOAT;
-    if (str_eq(side, S("right"))) {
-        w->side = PANEL_SIDE_RIGHT;
-    } else if (str_eq(side, S("bottom"))) {
-        w->side = PANEL_SIDE_BOTTOM;
-    } else {
-        w->side = PANEL_SIDE_LEFT;
-    }
+    memcpy(w->name, id_buf, sizeof w->name);
+    memcpy(w->title, title_buf, sizeof w->title);
+    w->kind = kind;
+    w->side = side;
     w->size = (i32)num_max(4, size);
     w->float_w = (i32)num_max(8, float_w);
     w->float_h = (i32)num_max(4, float_h);
-    if (str_eq(pos, S("cursor"))) {
-        w->float_pos = WIN_POS_CURSOR;
-    } else if (str_eq(pos, S("top_right"))) {
-        w->float_pos = WIN_POS_TOP_RIGHT;
-    } else {
-        w->float_pos = WIN_POS_CENTER;
-    }
+    w->float_pos = float_pos;
 
     api_must(lua, keymap_init(&w->keymap, &w->km_arena));
     bind_default_nav(w);

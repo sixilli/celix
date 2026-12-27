@@ -23,6 +23,7 @@ typedef struct PopupRow {
 static void hide(Popup *p) {
     if (!p->shown) return;
     rope_release(&p->text);
+    if (p->arena.base) arena_destroy(&p->arena);
     *p = (Popup){0};
 }
 
@@ -56,6 +57,41 @@ void popup_settle(Editor *ed) {
 
 Status popup_show(Editor *ed, Str text) {
     return show(ed, &ed->popup, text);
+}
+
+Status popup_show_styled(Editor *ed, Str text, const MarkdownSpan *spans, isize span_count) {
+    ASSERT(span_count >= 0);
+    TRY(show(ed, &ed->popup, text));
+    if (span_count > 0) {
+        usize bytes = (usize)span_count * sizeof(MarkdownSpan);
+        usize reserve = bytes * 2 > KB(16) ? bytes * 2 : KB(16);
+        MarkdownSpan *copy;
+        Status st = arena_init(&ed->popup.arena, reserve);
+        if (st != CX_OK) {
+            hide(&ed->popup);
+            return st;
+        }
+        copy = ARENA_ARRAY(&ed->popup.arena, MarkdownSpan, span_count);
+        if (!copy) {
+            hide(&ed->popup);
+            return CX_ERR_OOM;
+        }
+        memcpy(copy, spans, bytes);
+        ed->popup.spans = copy;
+        ed->popup.span_count = span_count;
+    }
+    return CX_OK;
+}
+
+Status popup_show_markdown(Editor *ed, Str markdown) {
+    ArenaMark mark = arena_mark(ed->scratch);
+    MarkdownDoc doc = {0};
+    Status st = markdown_parse(ed->scratch, markdown, &doc);
+    if (st == CX_OK && doc.text.len > 0) {
+        st = popup_show_styled(ed, doc.text, doc.spans, doc.span_count);
+    }
+    arena_rewind(mark);
+    return st;
 }
 
 Status popup_show_centred(Editor *ed, Str text) {
@@ -125,6 +161,18 @@ static i32 buttons_width(const PopupDialog *d, bool ambiguous_wide) {
         width += (i32)grapheme_str_width(str_from_cstr(d->choices[i].label), ambiguous_wide) + 2;
     }
     return width;
+}
+
+// Looks up a source-text style by name (with optional fallback), clearing its
+// background so laying it over the popup keeps the popup box uniform.
+static Style span_theme_style(const Theme *theme, Str primary, Str fallback) {
+    Style s = {0};
+    if (!theme_style(theme, primary, &s) &&
+        (fallback.len == 0 || !theme_style(theme, fallback, &s))) {
+        return (Style){0};
+    }
+    s.bg = COLOR_DEFAULT;
+    return s;
 }
 
 // Draws `p`, one of the editor's popups, as popup_render and
@@ -227,23 +275,58 @@ static Status render(Editor *ed, Grid *g, ViewCursor at, Popup *p) {
                                strbuf_str(&tail), theme->popup_border);
         }
     }
-    for (k = 0; st == CX_OK && k < p->rows_shown; k++) {
-        PopupRow row = rows.items[p->scroll + k];
-        isize pos = row.from, column = 0;
-        // Tabs and characters with no width of their own are left blank.
-        while (st == CX_OK && pos < row.to) {
-            isize next = num_min(text_next_grapheme(r, pos), row.to);
-            isize columns = text_cluster_columns(r, pos, next, column, cols);
-            u8 buf[64];
-            Str cluster = text_slice(r, pos, next, buf, (isize)sizeof buf);
-            i32 cells = grapheme_width(cluster, cols.ambiguous_wide);
-            bool marked = signature && pos >= p->mark_from && pos < p->mark_to;
-            if (cells > 0 && column + cells <= width) {
-                st = grid_put_cluster(g, x + 1 + PAD + (i32)column, y + 1 + (i32)k, cluster, cells,
-                                      marked ? theme->popup_active : theme->popup);
+    {
+        Style md_heading = {0}, md_code = {0}, md_link = {0}, md_quote = {0};
+        if (!signature && p->span_count > 0) {
+            md_heading = span_theme_style(theme, S("markup.heading"), S("keyword"));
+            md_code = span_theme_style(theme, S("markup.raw"), S("string"));
+            md_link = span_theme_style(theme, S("markup.link.text"), S("function"));
+            md_quote = span_theme_style(theme, S("comment"), S(""));
+        }
+        for (k = 0; st == CX_OK && k < p->rows_shown; k++) {
+            PopupRow row = rows.items[p->scroll + k];
+            isize pos = row.from, column = 0;
+            // Tabs and characters with no width of their own are left blank.
+            while (st == CX_OK && pos < row.to) {
+                isize next = num_min(text_next_grapheme(r, pos), row.to);
+                isize columns = text_cluster_columns(r, pos, next, column, cols);
+                u8 buf[64];
+                Str cluster = text_slice(r, pos, next, buf, (isize)sizeof buf);
+                i32 cells = grapheme_width(cluster, cols.ambiguous_wide);
+                Style style = theme->popup;
+                if (signature && pos >= p->mark_from && pos < p->mark_to) {
+                    style = theme->popup_active;
+                } else if (!signature && p->span_count > 0) {
+                    isize si;
+                    for (si = 0; si < p->span_count; si++) {
+                        const MarkdownSpan *sp = &p->spans[si];
+                        if (pos < sp->from || pos >= sp->to) continue;
+                        switch (sp->kind) {
+                        case MARKDOWN_HEADING:
+                            style = style_over(style, md_heading);
+                            style.attrs |= ATTR_BOLD;
+                            break;
+                        case MARKDOWN_CODE_BLOCK:
+                        case MARKDOWN_CODE_INLINE: style = style_over(style, md_code); break;
+                        case MARKDOWN_BOLD: style.attrs |= ATTR_BOLD; break;
+                        case MARKDOWN_ITALIC: style.attrs |= ATTR_ITALIC; break;
+                        case MARKDOWN_LINK:
+                            style = style_over(style, md_link);
+                            style.attrs |= ATTR_UNDERLINE;
+                            break;
+                        case MARKDOWN_QUOTE:
+                        case MARKDOWN_RULE: style = style_over(style, md_quote); break;
+                        }
+                    }
+                    style.bg = theme->popup.bg;
+                }
+                if (cells > 0 && column + cells <= width) {
+                    st = grid_put_cluster(g, x + 1 + PAD + (i32)column, y + 1 + (i32)k, cluster,
+                                          cells, style);
+                }
+                column += columns;
+                pos = next;
             }
-            column += columns;
-            pos = next;
         }
     }
     if (dialog) {

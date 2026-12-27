@@ -37,6 +37,12 @@ static void on_count(lua_State *lua, lua_Debug *debug) {
     if (!call) return;
     ms = (clock_now_ns() - call->start_ns) / 1000000U;
     call->elapsed_ms = ms;
+    if (ms >= 50 && ms - call->last_poll_ms >= 25 && in->poll_interrupt) {
+        call->last_poll_ms = ms;
+        if (in->poll_interrupt(in->poll_interrupt_user)) {
+            atomic_i32_store(&in->interrupted, 1);
+        }
+    }
     if (atomic_i32_load(&in->interrupted) != 0) {
         call->stopped = true;
         call->interrupted = true;
@@ -132,6 +138,7 @@ Status interp_call(Interp *in, InterpCall *call, InterpBody body, void *arg, Err
     call->interrupted = false;
     call->api_call = NULL;
     call->elapsed_ms = 0;
+    call->last_poll_ms = 0;
     call->parent = in->call;
     call->start_ns = clock_now_ns();
     in->call = call;
@@ -189,6 +196,7 @@ Status interp_resume(Interp *in, lua_State *co, InterpCall *call, int nargs, int
     call->interrupted = false;
     call->api_call = NULL;
     call->elapsed_ms = 0;
+    call->last_poll_ms = 0;
     call->parent = in->call;
     call->start_ns = clock_now_ns();
     in->call = call;

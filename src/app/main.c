@@ -477,6 +477,9 @@ static void after_input(App *app, bool changed) {
     // After the frame, which is what finds a document's language: a plugin
     // that loads for it gets a frame of its own.
     if (plugins_tick(&app->plugins)) fail(app, draw(app));
+    if (!app->editor.quit && app->failure == CX_OK && app->input) {
+        tty_input_drain_kept(app->input);
+    }
 }
 
 static void on_wake_timer(void *user) {
@@ -603,6 +606,11 @@ static void on_shutdown(void *user, i32 signal, const char *name) {
 // hangup would end it.
 static void on_input_end(void *user) {
     on_shutdown(user, 1, "the end of terminal input");
+}
+
+static bool on_poll_interrupt(void *user) {
+    App *app = user;
+    return tty_input_poll_interrupt(app->input);
 }
 
 // ---------------------------------------------------------------------------
@@ -856,6 +864,11 @@ static Status run_editor(App *app, Err *err) {
         if (plugins_start(&app->plugins, &app->editor, &app->perm, NULL, &problem) != CX_OK) {
             editor_message(&app->editor, true, "Plugins are off: %s", problem.msg);
         }
+        if (app->plugins.interp.lua) {
+            app->plugins.interp.poll_interrupt = on_poll_interrupt;
+            app->plugins.interp.poll_interrupt_user = app;
+        }
+        if (app->plugins.list.len == 0) app->editor.gutters.reserve_signs = false;
         prof_mark(app->plugins.interp.lua ? "plugins read" : "no plugins");
         if (app->editor.messages_said != said) {
             st = draw(app);

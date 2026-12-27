@@ -2037,7 +2037,7 @@ static Status accept_workspace_symbol(Editor *ed, const PickerItem *item) {
 
 static Status place_of_item(Editor *ed, const PickerItem *item, PickerPlace *out) {
     LanguageServers *all = &ed->language_servers;
-    *out = (PickerPlace){0, {0}, -1};
+    *out = (PickerPlace){0, {0}, -1, 0};
     if (item->data < 0 || item->data >= all->place_count) return CX_OK;
     out->path = all->places[item->data].path;
     out->line = all->places[item->data].position.line;
@@ -2786,11 +2786,27 @@ Status language_servers_go_to_closed(Editor *ed, const PickerItem *item) {
 Status language_servers_closed_place(Editor *ed, const PickerItem *item, PickerPlace *out) {
     const LanguageServers *all = &ed->language_servers;
     isize at = (isize)(-1 - item->data);
-    *out = (PickerPlace){0, {0}, -1};
+    *out = (PickerPlace){0, {0}, -1, 0};
     if (at >= all->place_count) return CX_OK;
     out->path = all->places[at].path;
     out->line = all->places[at].position.line;
     return CX_OK;
+}
+
+// Trims leading and trailing whitespace from `doc->text`, shifting and
+// clamping `doc->spans` to match and dropping any that become empty.
+static void trim_markdown_doc(MarkdownDoc *doc) {
+    Str trimmed = str_trim(doc->text);
+    isize lead = trimmed.len > 0 ? (isize)(trimmed.ptr - doc->text.ptr) : doc->text.len;
+    isize i, kept = 0;
+    for (i = 0; i < doc->span_count; i++) {
+        isize from = num_max(0, doc->spans[i].from - lead);
+        isize to = num_min(trimmed.len, doc->spans[i].to - lead);
+        if (to <= from) continue;
+        doc->spans[kept++] = (MarkdownSpan){from, to, doc->spans[i].kind};
+    }
+    doc->text = trimmed;
+    doc->span_count = kept;
 }
 
 static void on_hover(void *user, Status st, Str text, bool markdown, Str error) {
@@ -2806,8 +2822,18 @@ static void on_hover(void *user, Status st, Str text, bool markdown, Str error) 
         return;
     }
     mark = arena_mark(ed->scratch);
-    if (st == CX_OK && markdown) st = markdown_to_text(ed->scratch, text, &text);
-    if (st == CX_OK) {
+    if (st == CX_OK && markdown) {
+        MarkdownDoc md = {0};
+        st = markdown_parse(ed->scratch, text, &md);
+        if (st == CX_OK) {
+            trim_markdown_doc(&md);
+            if (md.text.len == 0) {
+                editor_message(ed, false, "No hover information here");
+            } else {
+                st = popup_show_styled(ed, md.text, md.spans, md.span_count);
+            }
+        }
+    } else if (st == CX_OK) {
         text = str_trim(text);
         if (text.len == 0) {
             editor_message(ed, false, "No hover information here");
@@ -2908,21 +2934,45 @@ static void cancel_typing(LanguageServers *all, bool resolving_only) {
     }
 }
 
-// Shows what is said of the completion `item` (its detail, then its
-// documentation, Markdown as its text without code fences) in the popup beside
-// the menu, in place of what was there; nothing if nothing is said.
+// Shows what is said of the completion `item` (its literal detail, then its
+// documentation, parsed and styled when Markdown) in the popup beside the menu,
+// in place of what was there; nothing if nothing is said.
 static Status show_documentation(Editor *ed, const LspCompletionItem *item) {
     ArenaMark mark = arena_mark(ed->scratch);
+    Str detail = str_trim(item->detail);
     Str doc = item->documentation;
+    MarkdownDoc md = {0};
     StrBuf text;
     Status st = CX_OK;
     popup_hide(ed);
-    if (item->markdown) st = markdown_to_text(ed->scratch, doc, &doc);
+    if (detail.len > 0) {
+        st = text_convert_line_breaks(ed->scratch, detail, TEXT_LINE_ENDING_LF, &detail);
+    }
+    if (st == CX_OK && item->markdown) {
+        st = markdown_parse(ed->scratch, doc, &md);
+        if (st == CX_OK) {
+            trim_markdown_doc(&md);
+            doc = md.text;
+        }
+    } else if (st == CX_OK) {
+        doc = str_trim(doc);
+    }
     strbuf_init(&text, ed->scratch);
-    if (st == CX_OK) st = strbuf_append(&text, str_trim(item->detail));
-    if (st == CX_OK && text.len > 0 && str_trim(doc).len > 0) st = strbuf_append(&text, S("\n\n"));
-    if (st == CX_OK) st = strbuf_append(&text, str_trim(doc));
-    if (st == CX_OK && text.len > 0) st = popup_show(ed, strbuf_str(&text));
+    if (st == CX_OK) st = strbuf_append(&text, detail);
+    if (st == CX_OK && text.len > 0 && doc.len > 0) st = strbuf_append(&text, S("\n\n"));
+    if (st == CX_OK && item->markdown && md.span_count > 0) {
+        isize shift = text.len, i;
+        for (i = 0; i < md.span_count; i++) {
+            md.spans[i].from += shift;
+            md.spans[i].to += shift;
+        }
+    }
+    if (st == CX_OK) st = strbuf_append(&text, doc);
+    if (st == CX_OK && text.len > 0) {
+        st = item->markdown && md.span_count > 0
+                 ? popup_show_styled(ed, strbuf_str(&text), md.spans, md.span_count)
+                 : popup_show(ed, strbuf_str(&text));
+    }
     arena_rewind(mark);
     return st;
 }
@@ -4458,7 +4508,7 @@ static Status accept_lens(Editor *ed, const PickerItem *item) {
 static Status place_of_lens(Editor *ed, const PickerItem *item, PickerPlace *out) {
     Buffer *b;
     const CodeLens *lens = picked_lens(ed, item, &b);
-    *out = (PickerPlace){0, {0}, -1};
+    *out = (PickerPlace){0, {0}, -1, 0};
     if (!lens) return CX_OK;
     out->buffer_id = b->id;
     out->line = rope_byte_to_line(b->doc.text, lens->pos);

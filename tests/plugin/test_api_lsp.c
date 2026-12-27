@@ -189,6 +189,94 @@ static void test_diagnostics_api(void) {
     fixture_end(&f);
 }
 
+static void test_diagnostics_reentrant(void) {
+    static const char *const TREE[] = {
+        ROOT "/",
+        ROOT "/reentrant/",
+        ROOT "/reentrant/sample.txt=alpha beta\ngamma delta\nepsilon zeta\neta theta\n",
+    };
+    static const char *const CODE =
+        "local cx = require('celix')\n"
+        "return {\n"
+        "    name = 'diag_reentrant',\n"
+        "    setup = function()\n"
+        "        local ns = cx.diagnostics.namespace('reentrant')\n"
+        "        cx.command('diag_reentrant_check', function()\n"
+        "            local buf = cx.buffer.open('" ROOT "/reentrant/sample.txt')\n"
+        "            local index_calls = 0\n"
+        "            local specs = {\n"
+        "                { from = { 1, 1 }, to = { 1, 6 }, severity = 'error',\n"
+        "                  message = 'first issue', source = 'src_one', code = 'E01' },\n"
+        "                { from = { 2, 1 }, to = { 2, 6 }, severity = 'warning',\n"
+        "                  message = 'second issue', source = 'src_two', code = 'E02' },\n"
+        "                { line = 3, col = 1, end_col = 8, severity = 'info',\n"
+        "                  message = 'third issue', source = 'src_three', code = 'E03' },\n"
+        "                { line = 4, col = 5, end_col = 10, severity = 'hint',\n"
+        "                  message = 'fourth issue', source = 'src_four', code = 'E04' },\n"
+        "            }\n"
+        "            local items = {}\n"
+        "            for i, spec in ipairs(specs) do\n"
+        "                items[i] = setmetatable({}, {\n"
+        "                    __index = function(_, key)\n"
+        "                        index_calls = index_calls + 1\n"
+        "                        local pad = string.rep('z', 96)\n"
+        "                        local dec = cx.json.decode(\n"
+        "                            '{\"n\":' .. i .. ',\"pad\":\"' .. pad .. '\"}'\n"
+        "                        )\n"
+        "                        assert(dec.n == i)\n"
+        "                        assert(cx.fs.exists('" ROOT "/reentrant/sample.txt') == true)\n"
+        "                        local u = buf:uri()\n"
+        "                        assert(type(u) == 'string' and u:sub(1, 7) == 'file://')\n"
+        "                        collectgarbage('collect')\n"
+        "                        local v = spec[key]\n"
+        "                        if key == 'message' then\n"
+        "                            return v .. ' ' .. string.rep(tostring(i), 48)\n"
+        "                        end\n"
+        "                        if type(v) == 'string' then\n"
+        "                            return string.sub(v .. '!', 1, #v)\n"
+        "                        end\n"
+        "                        return v\n"
+        "                    end,\n"
+        "                })\n"
+        "            end\n"
+        "            buf:set_diagnostics(ns, items)\n"
+        "            assert(index_calls >= 16)\n"
+        "            local list = buf:diagnostics()\n"
+        "            assert(#list == 4)\n"
+        "            local expected = {\n"
+        "                { { 1, 1 }, { 1, 6 }, 'error', 'first issue', 'src_one', 'E01' },\n"
+        "                { { 2, 1 }, { 2, 6 }, 'warning', 'second issue', 'src_two', 'E02' },\n"
+        "                { { 3, 1 }, { 3, 8 }, 'info', 'third issue', 'src_three', 'E03' },\n"
+        "                { { 4, 5 }, { 4, 10 }, 'hint', 'fourth issue', 'src_four', 'E04' },\n"
+        "            }\n"
+        "            for i, e in ipairs(expected) do\n"
+        "                local d = list[i]\n"
+        "                assert(d.from[1] == e[1][1] and d.from[2] == e[1][2])\n"
+        "                assert(d.to[1] == e[2][1] and d.to[2] == e[2][2])\n"
+        "                assert(d.severity == e[3])\n"
+        "                assert(d.message == e[4] .. ' ' .. string.rep(tostring(i), 48))\n"
+        "                assert(d.source == e[5])\n"
+        "                assert(d.code == e[6])\n"
+        "            end\n"
+        "            cx.notify('reentrant_ok')\n"
+        "        end)\n"
+        "    end,\n"
+        "}\n";
+    static Fixture f;
+    static Plugins plugins;
+
+    if (!start_with(&f, "scratch\n")) return;
+    CHECK(test_make_tree(&f.check, TREE, ARRAY_COUNT(TREE)));
+    if (start_code(&f, &plugins, "reentrant_plug", "reentrant.lua", str_from_cstr(CODE))) {
+        command(&f, "diag_reentrant_check");
+        CHECK(last_said(&f, "reentrant_ok"));
+        CHECK(f.ed.doc->diagnostics.count == 4);
+    }
+    plugins_destroy(&plugins);
+    CHECK(f.ed.doc->diagnostics.count == 0);
+    fixture_end(&f);
+}
+
 static void test_uri_and_no_server(void) {
     static const char *const TREE[] = {
         ROOT "/",
@@ -326,6 +414,7 @@ void test_api_lsp(void) {
     CHECK(arena_init(&scratch, MB(1)) == CX_OK);
     CHECK(test_remove_all(&scratch, S(ROOT)));
     test_diagnostics_api();
+    test_diagnostics_reentrant();
     test_uri_and_no_server();
     test_lsp_request_good();
     test_lsp_request_error();

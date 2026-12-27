@@ -654,18 +654,46 @@ static void test_language_servers_windows(void) {
     close_probe(&f);
 }
 
+// Finds ASCII `word` on row `y` of `g` and checks that every cell in it has
+// `want_attrs` set, `forbid_attrs` clear, `fg` matching `want_fg` (unless
+// COLOR_DEFAULT), and `bg` matching `want_bg`.
+static bool popup_word_style(const Grid *g, i32 y, const char *word, u32 want_attrs,
+                             u32 forbid_attrs, Color want_fg, Color want_bg) {
+    isize n = (isize)strlen(word);
+    i32 x, k;
+    for (x = 0; x + n <= g->width; x++) {
+        for (k = 0; k < n; k++) {
+            Str t = grid_cell_text(g, grid_cell_const(g, x + k, y));
+            if (t.len != 1 || t.ptr[0] != (u8)word[k]) break;
+        }
+        if (k < n) continue;
+        for (k = 0; k < n; k++) {
+            Style s = grid_cell_const(g, x + k, y)->style;
+            if ((s.attrs & want_attrs) != want_attrs || (s.attrs & forbid_attrs) != 0 ||
+                (want_fg != COLOR_DEFAULT && s.fg != want_fg) || s.bg != want_bg) {
+                return false;
+            }
+        }
+        return true;
+    }
+    fprintf(stderr, "  no \"%s\" on row %d\n", word, (int)y);
+    return false;
+}
+
 // What the thing under the cursor is, in each form the protocol allows.
 static void test_language_servers_hover(void) {
     static Fixture f;
     Waiting w = {0};
     Grid g;
     ViewCursor cursor = {0, 0, false};
+    Style code_style = {0};
     char server[600];
 
     snprintf(server, sizeof server, "language-server = ['%s', 'good']", TEST_LSP_SERVER_PATH);
     if (!open_probe(&f, &w, server)) return;
     f.ed.use_language_servers = true;
     CHECK(await(&f, &w, is_ready) && await(&f, &w, has_two_diagnostics));
+    CHECK(theme_style(&f.ed.theme, S("markup.raw"), &code_style));
 
     // Nothing to say: said so, and no popup.
     f.ed.message[0] = 0;
@@ -676,12 +704,15 @@ static void test_language_servers_hover(void) {
     press(&f, "j K");
     CHECK(await(&f, &w, popup_up) && popup_is(&f, "plain words"));
     CHECK(draw(&f, &g, &cursor) && row_has(&g, 3, "plain words"));
-    // Markdown: as written, but for the lines of its code fences.
+    // Markdown: parsed into plain text with styled spans on the grid.
     press(&f, "j K");
     CHECK(await(&f, &w, popup_up) &&
-          popup_is(&f, "int c;\n\nThe **third** line, which is said of at such length that no "
+          popup_is(&f, "int c;\n\nThe third line, which is said of at such length that no "
                        "popup of eighty columns or fewer holds it in one row."));
-    CHECK(draw(&f, &g, &cursor) && row_has(&g, 4, "int c;") && row_has(&g, 6, "The **third**"));
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 4, "int c;") && row_has(&g, 6, "The third"));
+    CHECK(popup_word_style(&g, 4, "int c;", 0, ATTR_BOLD, code_style.fg, f.ed.theme.popup.bg));
+    CHECK(popup_word_style(&g, 6, "third", ATTR_BOLD, 0, f.ed.theme.popup.fg, f.ed.theme.popup.bg));
+    CHECK(popup_word_style(&g, 6, "The", 0, ATTR_BOLD, f.ed.theme.popup.fg, f.ed.theme.popup.bg));
     close_probe(&f);
 
     // The older forms: a string, code in a language, and a list of both.
@@ -689,8 +720,12 @@ static void test_language_servers_hover(void) {
     if (!open_probe(&f, &w, server)) return;
     f.ed.use_language_servers = true;
     CHECK(await(&f, &w, is_ready) && await(&f, &w, has_two_diagnostics));
+    CHECK(theme_style(&f.ed.theme, S("markup.raw"), &code_style));
     press(&f, "K");
-    CHECK(await(&f, &w, popup_up) && popup_is(&f, "a `string`"));
+    CHECK(await(&f, &w, popup_up) && popup_is(&f, "a string"));
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 2, "a string"));
+    CHECK(popup_word_style(&g, 2, "string", 0, ATTR_BOLD, code_style.fg, f.ed.theme.popup.bg));
+    CHECK(popup_word_style(&g, 2, "a ", 0, ATTR_BOLD, f.ed.theme.popup.fg, f.ed.theme.popup.bg));
     press(&f, "j K");
     CHECK(await(&f, &w, popup_up) && popup_is(&f, "int b;"));
     press(&f, "j K");

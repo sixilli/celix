@@ -9,7 +9,7 @@
 
 // The file an item names, from its top.
 static Status place_of_file(Editor *ed, const PickerItem *item, PickerPlace *out) {
-    *out = (PickerPlace){0, {0}, -1};
+    *out = (PickerPlace){0, {0}, -1, 0};
     if (ed->file_picker.root.len == 0) {
         out->path = item->text;
         return CX_OK;
@@ -222,6 +222,7 @@ Status file_picker_open(Editor *ed, Str from, bool from_workspace_root) {
 
     TRY(picker_begin(&ed->picker, "Open file", open_picked_file));
     ed->picker.cut_left = true;
+    ed->picker.glob_terms = true;
     ed->picker.place = place_of_file;
     // Paths from the current directory open as they stand, and keep their
     // short names; from anywhere else they need the root in front.

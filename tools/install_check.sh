@@ -26,7 +26,15 @@
 #
 # On Windows this runs under Git Bash. Prints what failed and ends with 1,
 # or "installed celix runs from <where>" and 0.
-prefix="${1:?usage: install_check.sh <prefix or unpacked archive>}"
+# With --all-grammars, also requires every built-in language in languages.toml
+# to load (no `missing` line in `celix --health`) and grammar licences to be
+# present under licenses/grammars/.
+all_grammars=0
+if [ "${1:-}" = "--all-grammars" ]; then
+    all_grammars=1
+    shift
+fi
+prefix="${1:?usage: install_check.sh [--all-grammars] <prefix or unpacked archive>}"
 
 work="$(mktemp -d)" || exit 1
 trap 'rm -rf "$work"' EXIT
@@ -71,6 +79,17 @@ fi
 if grep -E '^ +(broken|queries) |languages\.toml:' health.txt; then
     echo "install_check: something installed does not load (the lines above, from celix --health)"
     exit 1
+fi
+if [ "$all_grammars" -eq 1 ]; then
+    if grep -E '^ +missing ' health.txt; then
+        cat health.txt
+        echo "install_check: expected all built-in grammars to be bundled"
+        exit 1
+    fi
+    if [ -z "$(find "$work/moved" -path '*licenses/grammars/*' -type f -print -quit)" ]; then
+        echo "install_check: licenses/grammars is missing from the archive"
+        exit 1
+    fi
 fi
 if ! "$celix" --exit-when-ready check.c; then
     echo "install_check: celix --exit-when-ready failed on a C file"

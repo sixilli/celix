@@ -2766,8 +2766,10 @@ Status lsp_execute_command(LspClient *c, Str action, LspDoneFn fn, void *user) {
     }
     if (!yyjson_is_str(yyjson_obj_get(command, "command"))) return CX_ERR_INVALID_ARG;
     arguments = yyjson_obj_get(command, "arguments");
-    yyjson_mut_obj_add_val(out.doc, out.params, "command",
-                           yyjson_val_mut_copy(out.doc, yyjson_obj_get(command, "command")));
+    if (!yyjson_mut_obj_add_val(out.doc, out.params, "command",
+                                yyjson_val_mut_copy(out.doc, yyjson_obj_get(command, "command")))) {
+        return CX_ERR_OOM;
+    }
     if (arguments && !yyjson_mut_obj_add_val(out.doc, out.params, "arguments",
                                              yyjson_val_mut_copy(out.doc, arguments))) {
         return CX_ERR_OOM;

@@ -50,4 +50,74 @@ void test_glob(void) {
     // A pattern that would take for ever to work through gives up instead.
     CHECK(!m("*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b",
              "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+
+    // Pattern detection.
+    CHECK(!glob_is_pattern(S("main.go")) && !glob_is_pattern(S("src/editor/command.c")));
+    CHECK(!glob_is_pattern(S("foo[bar")) && !glob_is_pattern(S("foo{bar}")) &&
+          !glob_is_pattern(S("foo{a,b")));
+    CHECK(!glob_is_pattern(S("\\*.go")) && !glob_is_pattern(S("a\\?b")) &&
+          !glob_is_pattern(S("\\[a]")) && !glob_is_pattern(S("\\{a,b}")));
+    CHECK(glob_is_pattern(S("*.go")) && glob_is_pattern(S("file?.go")) &&
+          glob_is_pattern(S("*.[ch]")) && glob_is_pattern(S("*.{go,mod}")) &&
+          glob_is_pattern(S("src/{core,editor}/*.c")));
+
+    // Path globs: base-name, root-anchored, sub-path, deep `**`, braces, smart-case, and hits.
+    {
+        i32 score = 99;
+        bool hits[64];
+
+        CHECK(glob_match_path(S("*.go"), S("main.go"), &score, NULL) && score == 0);
+        CHECK(glob_match_path(S("*.go"), S("cmd/server/main.go"), &score, NULL) && score == 0);
+        CHECK(!glob_match_path(S("*.go"), S("go.mod"), &score, NULL));
+        CHECK(!glob_match_path(S("*.go"), S("cmd/server/main.gob"), &score, NULL));
+        CHECK(!glob_match_path(S("*.go"), S("src/go/README.md"), &score, NULL));
+
+        // Leading `/` anchors to the root of the path.
+        CHECK(glob_match_path(S("/*.go"), S("main.go"), &score, NULL) && score == 0);
+        CHECK(!glob_match_path(S("/*.go"), S("cmd/main.go"), &score, NULL));
+        CHECK(glob_match_path(S("/http/*.go"), S("http/a.go"), &score, NULL) && score == 0);
+        CHECK(!glob_match_path(S("/http/*.go"), S("pkg/http/a.go"), &score, NULL));
+
+        // A slash elsewhere matches from the start (score 0) or after any `/` (score -1).
+        CHECK(glob_match_path(S("http/*.go"), S("http/a.go"), &score, NULL) && score == 0);
+        CHECK(glob_match_path(S("http/*.go"), S("pkg/http/a.go"), &score, NULL) && score == -1);
+        CHECK(!glob_match_path(S("http/*.go"), S("pkg/http/v2/a.go"), &score, NULL));
+        CHECK(glob_match_path(S("internal/**/*.go"), S("internal/a.go"), &score, NULL) &&
+              score == 0);
+        CHECK(glob_match_path(S("internal/**/*.go"), S("internal/http/v2/a.go"), &score, NULL) &&
+              score == 0);
+        CHECK(glob_match_path(S("internal/**/*.go"), S("pkg/internal/http/a.go"), &score, NULL) &&
+              score == -1);
+
+        // Brace alternations (including nested and comma-less literals).
+        CHECK(glob_match_path(S("*.{go,mod}"), S("cmd/main.go"), &score, NULL));
+        CHECK(glob_match_path(S("*.{go,mod}"), S("go.mod"), &score, NULL));
+        CHECK(!glob_match_path(S("*.{go,mod}"), S("README.md"), &score, NULL));
+        CHECK(glob_match_path(S("{cmd,pkg}/*.go"), S("cmd/a.go"), &score, NULL) && score == 0);
+        CHECK(glob_match_path(S("{cmd,pkg}/*.go"), S("pkg/b.go"), &score, NULL) && score == 0);
+        CHECK(!glob_match_path(S("{cmd,pkg}/*.go"), S("src/c.go"), &score, NULL));
+        CHECK(glob_match_path(S("*.{a,{b,c}}"), S("x.c"), &score, NULL));
+        CHECK(glob_match_path(S("*{one}.txt"), S("x{one}.txt"), &score, NULL));
+        CHECK(!glob_match_path(S("*{one}.txt"), S("xone.txt"), &score, NULL));
+
+        // Smart case: lowercase folds ASCII case; any uppercase requires exact case.
+        CHECK(glob_match_path(S("*.go"), S("cmd/MAIN.GO"), &score, NULL));
+        CHECK(glob_match_path(S("*.[ch]"), S("src/FOO.C"), &score, NULL));
+        CHECK(!glob_match_path(S("*.GO"), S("cmd/main.go"), &score, NULL));
+        CHECK(glob_match_path(S("*Make*"), S("CMakeLists.txt"), &score, NULL));
+        CHECK(!glob_match_path(S("*Make*"), S("automake.sh"), &score, NULL));
+
+        // Hits mark only non-`*` matched bytes and preserve existing true entries.
+        memset(hits, 0, sizeof hits);
+        hits[0] = true; // e.g. from an earlier fuzzy term
+        CHECK(glob_match_path(S("*.go"), S("cmd/server/main.go"), NULL, hits));
+        CHECK(hits[0] && !hits[1] && !hits[11] && !hits[14]);
+        CHECK(hits[15] && hits[16] && hits[17]); // ".go"
+
+        memset(hits, 0, sizeof hits);
+        CHECK(glob_match_path(S("{src,cmd}/*.{h,go}"), S("cmd/main.go"), NULL, hits));
+        CHECK(hits[0] && hits[1] && hits[2] && hits[3]);     // "cmd/"
+        CHECK(!hits[4] && !hits[5] && !hits[6] && !hits[7]); // "main"
+        CHECK(hits[8] && hits[9] && hits[10]);               // ".go"
+    }
 }

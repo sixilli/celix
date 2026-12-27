@@ -1,4 +1,12 @@
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "platform/file.h"
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 #include "core/path.h"
 #include "test.h"
@@ -79,21 +87,21 @@ void test_file(void) {
 
     // What says whether a file has changed.
     {
-        FileStat stat = {1, 1, true, true};
-        CHECK(file_stat(&a, S(TEST_FILE), &stat) == CX_OK && stat.size == 7 && stat.mtime_ns > 0);
-        CHECK(stat.writable && !stat.is_dir);
-        CHECK(file_stat(&a, S("."), &stat) == CX_OK && stat.is_dir);
-        CHECK(file_stat(&a, S(TEST_FILE_2), &stat) == CX_ERR_NOT_FOUND);
-        CHECK(stat.size == 0 && stat.mtime_ns == 0 && !stat.writable);
+        FileStat fs = {1, 1, true, true};
+        CHECK(file_stat(&a, S(TEST_FILE), &fs) == CX_OK && fs.size == 7 && fs.mtime_ns > 0);
+        CHECK(fs.writable && !fs.is_dir);
+        CHECK(file_stat(&a, S("."), &fs) == CX_OK && fs.is_dir);
+        CHECK(file_stat(&a, S(TEST_FILE_2), &fs) == CX_ERR_NOT_FOUND);
+        CHECK(fs.size == 0 && fs.mtime_ns == 0 && !fs.writable);
     }
 
     // A file that may not be written says so; it cannot be opened for
     // writing, but another file can still be put in its place.
     {
-        FileStat stat;
+        FileStat fs;
         CHECK(test_set_writable(&a, S(TEST_FILE), false));
-        CHECK(file_stat(&a, S(TEST_FILE), &stat) == CX_OK);
-        if (stat.writable) {
+        CHECK(file_stat(&a, S(TEST_FILE), &fs) == CX_OK);
+        if (fs.writable) {
             fprintf(stderr, "  (this user or file system may write a read-only file: "
                             "refusing to is not tested)\n");
         } else {
@@ -103,7 +111,7 @@ void test_file(void) {
         CHECK(file_replace(&a, S(TEST_FILE_2), S(TEST_FILE), &err) == CX_OK);
         CHECK(test_file_is(&a, S(TEST_FILE), S("new")));
         CHECK(test_set_writable(&a, S(TEST_FILE), true));
-        CHECK(file_stat(&a, S(TEST_FILE), &stat) == CX_OK && stat.writable);
+        CHECK(file_stat(&a, S(TEST_FILE), &fs) == CX_OK && fs.writable);
     }
 
     // Reading at the end gives nothing, repeatedly.
@@ -193,7 +201,7 @@ void test_file(void) {
     // what they report. Not tested where this user may not make links.
     {
         Str to;
-        FileStat stat;
+        FileStat fs;
         Status made;
         test_remove_file(&a, S(TEST_LINK));
         test_remove_file(&a, S(TEST_LINK_2));
@@ -210,7 +218,7 @@ void test_file(void) {
             CHECK(file_symlink(&a, S(TEST_FILE), S(TEST_LINK)) == CX_ERR_EXISTS);
             CHECK(file_follow_links(&a, S(TEST_LINK_2), &to) == CX_OK &&
                   str_eq(path_base(to), S(TEST_FILE)) && file_same(&a, to, S(TEST_FILE)));
-            CHECK(file_stat(&a, S(TEST_LINK_2), &stat) == CX_OK && stat.size == 6);
+            CHECK(file_stat(&a, S(TEST_LINK_2), &fs) == CX_OK && fs.size == 6);
             CHECK(file_remove(&a, S(TEST_LINK_2)) == CX_OK);
             CHECK(file_remove(&a, S(TEST_LINK)) == CX_OK);
         }
@@ -269,13 +277,60 @@ void test_file(void) {
     CHECK(file_write_replacing(&a, S("celix_no_such_dir/x"), S("new"), &err) == CX_ERR_NOT_FOUND);
     CHECK(file_remove(&a, S(TEST_FILE)) == CX_OK);
 
+    // file_write_replacing writes through a symlink without clobbering it.
+    {
+        Status made;
+        test_remove_file(&a, S(TEST_LINK));
+        CHECK(test_write_file(&a, S(TEST_FILE), S("before")));
+        made = file_symlink(&a, S(TEST_FILE), S(TEST_LINK));
+        if (made == CX_ERR_ACCESS) {
+            fprintf(stderr, "  (this user may not make symbolic links: writing through one "
+                            "is not tested)\n");
+        } else {
+            CHECK(made == CX_OK);
+            CHECK(file_write_replacing(&a, S(TEST_LINK), S("after"), &err) == CX_OK);
+            CHECK(file_is_link(&a, S(TEST_LINK)));
+            CHECK(test_file_is(&a, S(TEST_FILE), S("after")));
+            CHECK(test_file_is(&a, S(TEST_LINK), S("after")));
+            CHECK(file_remove(&a, S(TEST_LINK)) == CX_OK);
+        }
+        CHECK(file_remove(&a, S(TEST_FILE)) == CX_OK);
+    }
+
+    // file_write_replacing preserves permissions/mode of the existing target.
+    {
+        FileStat fs;
+        bool was_writable = true;
+        CHECK(test_write_file(&a, S(TEST_FILE), S("mode old")));
+#ifndef _WIN32
+        {
+            struct stat sb;
+            if (chmod(TEST_FILE, 0750) == 0 && stat(TEST_FILE, &sb) == 0 &&
+                (sb.st_mode & 07777) == 0750) {
+                CHECK(file_write_replacing(&a, S(TEST_FILE), S("mode new"), &err) == CX_OK);
+                CHECK(test_file_is(&a, S(TEST_FILE), S("mode new")));
+                CHECK(stat(TEST_FILE, &sb) == 0 && (sb.st_mode & 07777) == 0750);
+            }
+        }
+#endif
+        CHECK(test_set_writable(&a, S(TEST_FILE), false));
+        CHECK(file_stat(&a, S(TEST_FILE), &fs) == CX_OK);
+        was_writable = fs.writable;
+        CHECK(file_write_replacing(&a, S(TEST_FILE), S("ro new"), &err) == CX_OK);
+        CHECK(test_file_is(&a, S(TEST_FILE), S("ro new")));
+        CHECK(file_stat(&a, S(TEST_FILE), &fs) == CX_OK);
+        if (!was_writable) CHECK(!fs.writable);
+        CHECK(test_set_writable(&a, S(TEST_FILE), true));
+        CHECK(file_remove(&a, S(TEST_FILE)) == CX_OK);
+    }
+
     // The file functions give back the scratch memory they use.
     {
         usize used = a.used;
-        FileStat stat;
+        FileStat fs;
         CHECK(file_open(&a, S(TEST_FILE_2), FILE_READ, &f, &err) == CX_OK);
         file_close(&f);
-        CHECK(file_stat(&a, S(TEST_FILE_2), &stat) == CX_OK);
+        CHECK(file_stat(&a, S(TEST_FILE_2), &fs) == CX_OK);
         CHECK(file_exists(&a, S(TEST_FILE_2)));
         CHECK(file_replace(&a, S(TEST_FILE_2), S(TEST_FILE), &err) == CX_OK);
         CHECK(file_remove(&a, S(TEST_FILE)) == CX_OK);

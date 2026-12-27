@@ -121,4 +121,10 @@ MUST_CHECK Status tty_input_start(Loop *l, Arena *perm, TtyInputFn on_input,
 // Stops them. The loop must still be alive.
 void tty_input_stop(TtyInput *t);
 
+// Non-blocking check for a pending Ctrl-C in raw terminal input while the
+// event loop is blocked on the main thread. Consumes the Ctrl-C if found,
+// preserving any other input bytes for tty_input_drain_kept.
+bool tty_input_poll_interrupt(TtyInput *t);
+void tty_input_drain_kept(TtyInput *t);
+
 #endif

@@ -38,7 +38,7 @@ static void ensure_syntax(Plugins *p, Buffer *b) {
 
 static Buffer *check_node_buffer(lua_State *lua, const Plugins *p, const LuaSyntaxNode *node) {
     Buffer *b = editor_buffer_by_id(p->ed, node->buf_id);
-    if (!b) luaL_error(lua, "buffer %d is closed", (int)node->buf_id);
+    if (!b) api_error(lua, "buffer %d is closed", (int)node->buf_id);
     return b;
 }
 
@@ -115,16 +115,18 @@ static int node_children(lua_State *lua) {
     bool named = opt_bool(lua, 2, true);
     Buffer *b = check_node_buffer(lua, p, u);
     Arena *temp;
+    ArenaMark mark;
     SyntaxNodeInfo *items = NULL;
     isize count = 0, i;
     Status st;
 
     ensure_syntax(p, b);
     temp = api_temp_arena(lua, p);
+    mark = arena_mark(temp);
     st = syntax_node_children_info(&b->doc.syntax, temp, u->from, u->to, u->depth, named, &items,
                                    &count);
     if (st != CX_OK) {
-        arena_reset(temp);
+        arena_rewind(mark);
         api_must(lua, st);
     }
     lua_createtable(lua, (int)num_min(count, INT_MAX), 0);
@@ -132,7 +134,7 @@ static int node_children(lua_State *lua) {
         push_syntax_node(lua, b->id, &items[i]);
         lua_rawseti(lua, -2, (lua_Integer)i + 1);
     }
-    arena_reset(temp);
+    arena_rewind(mark);
     return 1;
 }
 
@@ -245,6 +247,7 @@ static int buffer_syntax_query(lua_State *lua) {
     isize from_byte = 0, to_byte = 0, count = 0, i;
     SyntaxCapture *captures = NULL;
     Arena *temp;
+    ArenaMark mark;
     Err err = {0};
     Status st;
 
@@ -262,10 +265,11 @@ static int buffer_syntax_query(lua_State *lua) {
 
     ensure_syntax(p, b);
     temp = api_temp_arena(lua, p);
+    mark = arena_mark(temp);
     st = syntax_query_range(&b->doc.syntax, temp, p->ed->scratch, text, query_scm, from_byte,
                             to_byte, &captures, &count, &err);
     if (st != CX_OK) {
-        arena_reset(temp);
+        arena_rewind(mark);
         return luaL_error(lua, "syntax_query: %s", err.msg[0] ? err.msg : status_name(st));
     }
 
@@ -289,7 +293,7 @@ static int buffer_syntax_query(lua_State *lua) {
         lua_setfield(lua, -2, "pattern");
         lua_rawseti(lua, -2, (lua_Integer)i + 1);
     }
-    arena_reset(temp);
+    arena_rewind(mark);
     return 1;
 }
 

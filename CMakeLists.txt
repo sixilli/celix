@@ -803,7 +803,7 @@ add_test(NAME unit COMMAND celix_tests --jobs ${CELIX_TEST_JOBS})
 # A session ends without releasing its memory (src/app/main.c), and what
 # only arenas point to, such as a loaded grammar's compiled regexes, the
 # leak checker takes for lost: under a sanitizer it is not asked.
-foreach(name IN ITEMS lsp first_frame)
+foreach(name IN ITEMS lsp first_frame release_matrix)
   add_test(NAME session-${name}
     COMMAND test_pty_session $<TARGET_FILE:test_pty_host> $<TARGET_FILE:celix>
             ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/tests/sessions/${name}.session
@@ -869,6 +869,10 @@ add_test(NAME reference-keys-is-current
   COMMAND ${CMAKE_COMMAND} -DCELIX=$<TARGET_FILE:celix> -DOPTION=--keys
           -DREFERENCE=${CMAKE_SOURCE_DIR}/docs/KEYS.md
           -P ${CMAKE_SOURCE_DIR}/tools/check_reference.cmake)
+add_test(NAME reference-plugins-is-current
+  COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/src/plugin
+          -DREFERENCE=${CMAKE_SOURCE_DIR}/docs/PLUGINS.md
+          -P ${CMAKE_SOURCE_DIR}/tools/check_plugin_docs.cmake)
 # What the release executable loads before main: anything new is delay-loaded
 # above (with the libuv DLLs) or added here on purpose. Only MSVC delay-loads,
 # and only its release build is what users get. The api-ms-win-* name is an
@@ -985,7 +989,19 @@ endif()
 
 # The runtime directory, from the same sources the build's copy is made of
 # and not from that copy, which may hold what a test or a person put there.
+# Prebuilt grammars staged by `package-grammars` (and their upstream licences)
+# are included automatically when present.
+add_custom_target(package-grammars
+  COMMAND ${CMAKE_COMMAND}
+          -DCELIX_EXE=$<TARGET_FILE:celix>
+          -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
+          -DOUT_DIR=${CMAKE_BINARY_DIR}/package_grammars
+          -P ${CMAKE_SOURCE_DIR}/tools/package_grammars.cmake
+  DEPENDS celix celix_runtime
+  USES_TERMINAL)
 install(TARGETS grammar_c LIBRARY DESTINATION ${CELIX_INSTALL_APP}/runtime/grammars)
+install(DIRECTORY ${CMAKE_BINARY_DIR}/package_grammars/grammars/
+  DESTINATION ${CELIX_INSTALL_APP}/runtime/grammars OPTIONAL)
 install(FILES runtime/languages.toml DESTINATION ${CELIX_INSTALL_APP}/runtime)
 install(FILES ${theme_files} DESTINATION ${CELIX_INSTALL_APP}/runtime/themes)
 foreach(copied IN LISTS query_copies)
@@ -1008,6 +1024,8 @@ foreach(licence IN LISTS third_party_licences)
   get_filename_component(licence_dir ${licence} DIRECTORY)
   install(FILES third_party/${licence} DESTINATION ${CELIX_INSTALL_LICENSES}/${licence_dir})
 endforeach()
+install(DIRECTORY ${CMAKE_BINARY_DIR}/package_grammars/licenses/
+  DESTINATION ${CELIX_INSTALL_LICENSES}/grammars OPTIONAL)
 
 # One archive of what is installed: celix-<version>-<system>-<processor>,
 # a zip on Windows and a tar.gz elsewhere, with its SHA-256 beside it, in

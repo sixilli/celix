@@ -1,5 +1,6 @@
 #include "editor/document.h"
 
+#include "core/hash.h"
 #include "core/num.h"
 #include "core/str.h"
 #include "core/strbuf.h"
@@ -11,8 +12,46 @@
 #include "platform/os.h"
 
 #define DOCUMENT_READ_CHUNK KB(64)
+// Files up to this size are hashed on load/reload/save so a sub-tick rewrite
+// of the same length is still caught by document_check_disk.
+#define DOCUMENT_DISK_HASH_MAX MB(4)
 // The most of a first line that is looked at for a "#!".
 #define DOCUMENT_SHEBANG_MAX 256
+
+// Hashes up to `max_bytes` of the file at `path`. CX_ERR_OVERFLOW if the file
+// is longer than `max_bytes`.
+static Status hash_file(Arena *scratch, Str path, isize max_bytes, u64 *out) {
+    ArenaMark mark = arena_mark(scratch);
+    File file = {0};
+    Hash h = hash_start();
+    u8 *chunk;
+    isize total = 0;
+    Status st;
+
+    *out = 0;
+    st = file_open(scratch, path, FILE_READ, &file, NULL);
+    if (st != CX_OK) {
+        arena_rewind(mark);
+        return st;
+    }
+    chunk = arena_push(scratch, DOCUMENT_READ_CHUNK, 1);
+    if (!chunk) st = CX_ERR_OOM;
+    while (st == CX_OK) {
+        isize n = 0;
+        st = file_read(&file, chunk, DOCUMENT_READ_CHUNK, &n);
+        if (st != CX_OK || n == 0) break;
+        if (n > max_bytes - total) {
+            st = CX_ERR_OVERFLOW;
+            break;
+        }
+        hash_add(&h, (Str){chunk, n});
+        total += n;
+    }
+    file_close(&file);
+    arena_rewind(mark);
+    if (st == CX_OK) *out = hash_end(&h);
+    return st;
+}
 
 Status document_init(Document *d, RopePool *ropes, usize history_size, i64 now_ms) {
     Status st;
@@ -92,6 +131,7 @@ isize document_unchanged_before(const Document *d, u64 since) {
 
 isize document_column(const Document *d, isize pos, TextColumns cols) {
     DocumentColumns *c = d->columns;
+    if (!c) return text_column_at(d->text, pos, cols);
     column_index_forget(&c->index, document_unchanged_before(d, c->changes));
     c->changes = d->changes;
     return column_index_column(&c->index, d->text, pos, cols);
@@ -107,7 +147,12 @@ Status document_load(Document *d, Arena *scratch, Str path, i64 now_ms, Err *err
     RopeBuilder builder;
     File file = {0};
     Rope text = rope_empty(d->ropes);
-    FileStat disk;
+    FileStat disk = {0};
+    FileId id = {0};
+    bool id_known = false;
+    Hash raw_hash = hash_start();
+    isize raw_bytes = 0;
+    bool raw_hash_ok = true;
     Status found;
     Encoding encoding = ENCODING_UTF8;
     bool has_bom = false;
@@ -116,6 +161,8 @@ Status document_load(Document *d, Arena *scratch, Str path, i64 now_ms, Err *err
 
     // The path first, so that a missing file can still be created on save.
     d->disk_known = false;
+    d->disk_id_known = false;
+    d->disk_hash_known = false;
     arena_reset(&d->meta);
     d->uri = (Str){0};
     st = str_copy(&d->meta, path, &d->path);
@@ -125,12 +172,23 @@ Status document_load(Document *d, Arena *scratch, Str path, i64 now_ms, Err *err
     // between, what is recorded is older than what is read, and the next
     // save stops to ask rather than overwriting.
     found = file_stat(scratch, path, &disk);
+    if (found == CX_OK) id_known = file_id(scratch, path, &id) == CX_OK;
     st = file_open(scratch, path, FILE_READ, &file, err);
     if (st == CX_ERR_NOT_FOUND) {
         d->disk_known = true;
         d->disk_exists = false;
+        d->disk_id = (FileId){0};
+        d->disk_id_known = false;
+        d->disk_hash = 0;
+        d->disk_hash_known = false;
+        d->disk_alert = DOCUMENT_DISK_SAME;
+        d->disk_alert_seen_hash = 0;
+        d->disk_alert_seen_hash_known = false;
     }
-    if (st != CX_OK) return st;
+    if (st != CX_OK) {
+        arena_rewind(mark);
+        return st;
+    }
 
     rope_builder_init(&builder, d->ropes);
     chunk = arena_push(scratch, DOCUMENT_READ_CHUNK, 1);
@@ -139,6 +197,14 @@ Status document_load(Document *d, Arena *scratch, Str path, i64 now_ms, Err *err
         isize n = 0;
         st = file_read(&file, chunk, DOCUMENT_READ_CHUNK, &n);
         if (st != CX_OK || n == 0) break;
+        if (raw_hash_ok) {
+            if (n <= (isize)DOCUMENT_DISK_HASH_MAX - raw_bytes) {
+                hash_add(&raw_hash, (Str){chunk, n});
+                raw_bytes += n;
+            } else {
+                raw_hash_ok = false;
+            }
+        }
         st = rope_builder_append(&builder, (Str){chunk, n});
     }
     file_close(&file);
@@ -223,6 +289,13 @@ Status document_load(Document *d, Arena *scratch, Str path, i64 now_ms, Err *err
     d->disk_known = found == CX_OK || found == CX_ERR_NOT_FOUND;
     d->disk_exists = found == CX_OK;
     d->disk = disk;
+    d->disk_id = id_known ? id : (FileId){0};
+    d->disk_id_known = id_known;
+    d->disk_hash = found == CX_OK && raw_hash_ok ? hash_end(&raw_hash) : 0;
+    d->disk_hash_known = found == CX_OK && raw_hash_ok;
+    d->disk_alert = DOCUMENT_DISK_SAME;
+    d->disk_alert_seen_hash = 0;
+    d->disk_alert_seen_hash_known = false;
     {
         // No change leads from the old text to this one, so a parked span
         // can only be kept inside it.
@@ -276,6 +349,11 @@ Status document_set_path(Document *d, Str path) {
     }
     d->saved_revision = -1; // no revision is known to match the new file
     d->disk_known = false;
+    d->disk_id_known = false;
+    d->disk_hash_known = false;
+    d->disk_alert = DOCUMENT_DISK_SAME;
+    d->disk_alert_seen_hash = 0;
+    d->disk_alert_seen_hash_known = false;
     vcs_diff_refetch(&d->diff);
     return CX_OK;
 }
@@ -341,9 +419,19 @@ Status document_uri(Document *d, Arena *scratch, Str *out) {
 Status document_respell_path(Document *d, Str path) {
     isize saved = d->saved_revision;
     bool known = d->disk_known;
+    bool id_known = d->disk_id_known;
+    bool hash_known = d->disk_hash_known;
+    DocumentDiskState alert = d->disk_alert;
+    u64 seen_hash = d->disk_alert_seen_hash;
+    bool seen_hash_known = d->disk_alert_seen_hash_known;
     TRY(document_set_path(d, path));
     d->saved_revision = saved;
     d->disk_known = known;
+    d->disk_id_known = id_known;
+    d->disk_hash_known = hash_known;
+    d->disk_alert = alert;
+    d->disk_alert_seen_hash = seen_hash;
+    d->disk_alert_seen_hash_known = seen_hash_known;
     return CX_OK;
 }
 
@@ -771,7 +859,11 @@ bool document_is_modified(const Document *d) {
 
 Status document_reload(Document *d, Arena *scratch, i64 now_ms, Err *err) {
     ArenaMark mark = arena_mark(scratch);
-    FileStat disk, after = {0};
+    FileStat disk = {0}, after = {0};
+    FileId id = {0};
+    bool id_known = false;
+    u64 raw_hash = 0;
+    bool raw_hash_ok = false;
     Str bytes;
     RopeIter it;
     Str chunk;
@@ -787,6 +879,7 @@ Status document_reload(Document *d, Arena *scratch, i64 now_ms, Err *err) {
     }
     // Looked at before reading, as document_load does.
     found = file_stat(scratch, d->path, &disk);
+    if (found == CX_OK) id_known = file_id(scratch, d->path, &id) == CX_OK;
     st = file_read_all(scratch, d->path, GB(1), &bytes, err);
     if (st != CX_OK) {
         arena_rewind(mark);
@@ -798,6 +891,10 @@ Status document_reload(Document *d, Arena *scratch, i64 now_ms, Err *err) {
         arena_rewind(mark);
         return ERR(err, CX_ERR_BUSY, "'%.*s' is being written; reload it again in a moment",
                    (int)d->path.len, (const char *)d->path.ptr);
+    }
+    if (found == CX_OK && bytes.len <= (isize)DOCUMENT_DISK_HASH_MAX) {
+        raw_hash = hash_bytes(bytes);
+        raw_hash_ok = true;
     }
     if (d->encoding_chosen) {
         Str bom = encoding_bom(d->encoding);
@@ -876,6 +973,13 @@ Status document_reload(Document *d, Arena *scratch, i64 now_ms, Err *err) {
     d->disk_known = found == CX_OK;
     d->disk_exists = found == CX_OK;
     d->disk = disk;
+    d->disk_id = id_known ? id : (FileId){0};
+    d->disk_id_known = id_known;
+    d->disk_hash = raw_hash;
+    d->disk_hash_known = raw_hash_ok;
+    d->disk_alert = DOCUMENT_DISK_SAME;
+    d->disk_alert_seen_hash = 0;
+    d->disk_alert_seen_hash_known = false;
     vcs_diff_refetch(&d->diff);
     if (d->undo_log.path.len > 0 && found == CX_OK) {
         undo_log_saw(&d->undo_log, d->history.current, d->history.len, d->history_drops, &disk,
@@ -888,6 +992,8 @@ Status document_load_begin(Document *d, Str path, FileLoad *load, Err *err) {
     Status st = str_copy(&d->meta, path, &d->path);
     if (st != CX_OK) return ERR(err, st, "cannot remember the path");
     d->disk_known = false;
+    d->disk_id_known = false;
+    d->disk_hash_known = false;
     d->partial = true;
     d->load = load;
     return CX_OK;
@@ -951,6 +1057,13 @@ Status document_load_end(Document *d, bool whole, Encoding encoding, bool bom,
     d->disk_known = true;
     d->disk_exists = true;
     d->disk = *disk;
+    d->disk_id = (FileId){0};
+    d->disk_id_known = false;
+    d->disk_hash = 0;
+    d->disk_hash_known = false;
+    d->disk_alert = DOCUMENT_DISK_SAME;
+    d->disk_alert_seen_hash = 0;
+    d->disk_alert_seen_hash_known = false;
     vcs_diff_refetch(&d->diff);
     return CX_OK;
 }
@@ -960,6 +1073,40 @@ DocumentDiskState document_disk_state(const Document *d) {
                 d->disk_alert_base.size == d->disk.size &&
                 d->disk_alert_base.mtime_ns == d->disk.mtime_ns;
     return same ? d->disk_alert : DOCUMENT_DISK_SAME;
+}
+
+Status document_check_disk(const Document *d, Arena *scratch, const FileStat *now,
+                           bool *out_changed, u64 *out_hash, bool *out_hash_known) {
+    *out_changed = false;
+    *out_hash = 0;
+    *out_hash_known = false;
+    if (!d->disk_exists || now->size != d->disk.size || now->mtime_ns != d->disk.mtime_ns) {
+        *out_changed = true;
+        return CX_OK;
+    }
+    if (d->disk_id_known) {
+        FileId now_id = {0};
+        if (file_id(scratch, d->path, &now_id) == CX_OK &&
+            (now_id.volume != d->disk_id.volume || now_id.index != d->disk_id.index)) {
+            *out_changed = true;
+        }
+    }
+    if (now->size <= (i64)DOCUMENT_DISK_HASH_MAX && (*out_changed || d->disk_hash_known)) {
+        u64 now_hash = 0;
+        Status st = hash_file(scratch, d->path, (isize)DOCUMENT_DISK_HASH_MAX, &now_hash);
+        if (st == CX_OK) {
+            *out_hash = now_hash;
+            *out_hash_known = true;
+            if (d->disk_hash_known && now_hash != d->disk_hash) *out_changed = true;
+        } else if (!*out_changed) {
+            if (st == CX_ERR_OVERFLOW) {
+                *out_changed = true;
+                return CX_OK;
+            }
+            return st;
+        }
+    }
+    return CX_OK;
 }
 
 Status document_tidy(Document *d, Arena *scratch, i64 now_ms, bool trim, bool final_newline) {
@@ -1006,21 +1153,61 @@ static Status encode_text(const Document *d, Arena *scratch, Str *out, Err *err)
 
 // Writes the text of `d` to the open `file`, after the byte order mark if
 // `bom`, and asks for it to be put on the disk: from the rope for UTF-8,
-// else `encoded`, what encode_text made of it.
-static Status write_text(File *file, const Document *d, Str encoded) {
+// else `encoded`, what encode_text made of it. Hashes the raw bytes written
+// when their total does not exceed DOCUMENT_DISK_HASH_MAX.
+static Status write_text(File *file, const Document *d, Str encoded, u64 *out_hash,
+                         bool *out_hash_known) {
+    Hash h = hash_start();
+    isize total = 0;
+    bool hash_ok = true;
     RopeIter it;
     Str chunk;
     isize chunk_start;
-    Status st = d->bom ? file_write(file, encoding_bom(d->encoding)) : CX_OK;
+    Status st = CX_OK;
+
+    *out_hash = 0;
+    *out_hash_known = false;
+    if (d->bom) {
+        Str bom = encoding_bom(d->encoding);
+        st = file_write(file, bom);
+        if (st == CX_OK && hash_ok) {
+            if (bom.len <= (isize)DOCUMENT_DISK_HASH_MAX - total) {
+                hash_add(&h, bom);
+                total += bom.len;
+            } else {
+                hash_ok = false;
+            }
+        }
+    }
     if (d->encoding != ENCODING_UTF8) {
         if (st == CX_OK) st = file_write(file, encoded);
+        if (st == CX_OK && hash_ok) {
+            if (encoded.len <= (isize)DOCUMENT_DISK_HASH_MAX - total) {
+                hash_add(&h, encoded);
+            } else {
+                hash_ok = false;
+            }
+        }
     } else {
         rope_iter_init(&it, d->text, 0);
         while (st == CX_OK && rope_iter_next(&it, &chunk, &chunk_start)) {
             st = file_write(file, chunk);
+            if (st == CX_OK && hash_ok) {
+                if (chunk.len <= (isize)DOCUMENT_DISK_HASH_MAX - total) {
+                    hash_add(&h, chunk);
+                    total += chunk.len;
+                } else {
+                    hash_ok = false;
+                }
+            }
         }
     }
-    return st == CX_OK ? file_flush(file) : st;
+    if (st == CX_OK) st = file_flush(file);
+    if (st == CX_OK && hash_ok) {
+        *out_hash = hash_end(&h);
+        *out_hash_known = true;
+    }
+    return st;
 }
 
 // The temporary file is named after the file, this process and an attempt
@@ -1035,7 +1222,8 @@ static Status write_text(File *file, const Document *d, Str encoded) {
 // `*out_in_place_may_work` is set when the failure was one that writing into
 // the old file could survive: no new file could be made or swapped in.
 static Status save_by_replacing(Document *d, Arena *scratch, Str target, Str encoded,
-                                FileStat *out_disk, bool *out_in_place_may_work, Err *err) {
+                                FileStat *out_disk, u64 *out_hash, bool *out_hash_known,
+                                bool *out_in_place_may_work, Err *err) {
     ArenaMark mark = arena_mark(scratch);
     File file = {0};
     StrBuf temp_name;
@@ -1043,6 +1231,8 @@ static Status save_by_replacing(Document *d, Arena *scratch, Str target, Str enc
     i32 attempt;
     Status st = CX_ERR_EXISTS;
 
+    *out_hash = 0;
+    *out_hash_known = false;
     *out_in_place_may_work = false;
     strbuf_init(&temp_name, scratch);
     for (attempt = 0; st == CX_ERR_EXISTS && attempt < DOCUMENT_SAVE_ATTEMPTS; attempt++) {
@@ -1060,7 +1250,7 @@ static Status save_by_replacing(Document *d, Arena *scratch, Str target, Str enc
         // a file others may read. A new file has the system's defaults.
         st = file_copy_permissions(scratch, target, &file, NULL);
         if (st == CX_ERR_NOT_FOUND) st = CX_OK;
-        if (st == CX_OK) st = write_text(&file, d, encoded);
+        if (st == CX_OK) st = write_text(&file, d, encoded, out_hash, out_hash_known);
         file_close(&file);
         // Asked once the file is closed, and before the swap, which
         // keeps the time: then it is this file's, whoever writes next.
@@ -1099,11 +1289,26 @@ Status document_save_check(const Document *d, Arena *scratch, bool force, Err *e
     arena_rewind(mark);
     if (st != CX_OK || force) return st;
     st = file_stat(scratch, d->path, &disk);
-    arena_rewind(mark);
-    if (st == CX_OK && d->disk_known &&
-        (!d->disk_exists || disk.size != d->disk.size || disk.mtime_ns != d->disk.mtime_ns)) {
-        return ERR(err, CX_ERR_CHANGED, "'%.*s' has changed on disk since it was last read or written",
-                   (int)d->path.len, (const char *)d->path.ptr);
+    if (st == CX_OK && d->disk_known) {
+        bool changed = false;
+        u64 hash = 0;
+        bool hash_known = false;
+        Status check = document_check_disk(d, scratch, &disk, &changed, &hash, &hash_known);
+        (void)hash;
+        (void)hash_known;
+        arena_rewind(mark);
+        if (check != CX_OK && check != CX_ERR_NOT_FOUND) {
+            return ERR(err, check, "cannot look at '%.*s': %s", (int)d->path.len,
+                       (const char *)d->path.ptr, status_name(check));
+        }
+        if (check == CX_OK && changed) {
+            return ERR(err, CX_ERR_CHANGED,
+                       "'%.*s' has changed on disk since it was last read or written",
+                       (int)d->path.len, (const char *)d->path.ptr);
+        }
+        if (check == CX_ERR_NOT_FOUND) st = CX_ERR_NOT_FOUND;
+    } else {
+        arena_rewind(mark);
     }
     if (st == CX_OK && !disk.writable) {
         return ERR(err, CX_ERR_READ_ONLY, "%.*s is read-only", (int)d->path.len,
@@ -1119,6 +1324,10 @@ Status document_save_check(const Document *d, Arena *scratch, bool force, Err *e
 Status document_save(Document *d, Arena *scratch, i64 now_ms, bool force, Err *err) {
     ArenaMark mark = arena_mark(scratch);
     FileStat disk = {0}, now;
+    FileId id = {0};
+    bool id_known = false;
+    u64 written_hash = 0;
+    bool written_hash_known = false;
     Str target = {0}, encoded = {0};
     bool in_place_may_work;
     Status st;
@@ -1143,12 +1352,13 @@ Status document_save(Document *d, Arena *scratch, i64 now_ms, bool force, Err *e
         arena_rewind(mark);
         return st;
     }
-    st = save_by_replacing(d, scratch, target, encoded, &disk, &in_place_may_work, err);
+    st = save_by_replacing(d, scratch, target, encoded, &disk, &written_hash, &written_hash_known,
+                           &in_place_may_work, err);
     if (st != CX_OK && in_place_may_work && file_stat(scratch, d->path, &now) == CX_OK &&
         now.writable) {
         File file = {0};
         st = file_open(scratch, d->path, FILE_CREATE, &file, NULL);
-        if (st == CX_OK) st = write_text(&file, d, encoded);
+        if (st == CX_OK) st = write_text(&file, d, encoded, &written_hash, &written_hash_known);
         file_close(&file);
         if (st == CX_OK) st = file_stat(scratch, d->path, &disk);
         if (st != CX_OK) {
@@ -1161,11 +1371,19 @@ Status document_save(Document *d, Arena *scratch, i64 now_ms, bool force, Err *e
         arena_rewind(mark);
         return st;
     }
+    id_known = file_id(scratch, d->path, &id) == CX_OK;
     arena_rewind(mark);
     d->saved_revision = d->history.current;
     d->disk_known = true;
     d->disk_exists = true;
     d->disk = disk;
+    d->disk_id = id_known ? id : (FileId){0};
+    d->disk_id_known = id_known;
+    d->disk_hash = written_hash;
+    d->disk_hash_known = written_hash_known;
+    d->disk_alert = DOCUMENT_DISK_SAME;
+    d->disk_alert_seen_hash = 0;
+    d->disk_alert_seen_hash_known = false;
     vcs_diff_refetch(&d->diff);
     if (d->undo_dir.len > 0) {
         Status logged = undo_log_follow(&d->undo_log, scratch, d->undo_dir, d->path,

@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <io.h>
 
+#include "core/utf8.h"
 #include "platform/tty_internal.h"
 #include "platform/win32_internal.h"
 
@@ -163,4 +164,96 @@ void tty_platform_write_raw(const u8 *bytes, isize len) {
     DWORD written = 0;
     // One attempt: this runs while the process is dying.
     WriteFile(console_out(), bytes, (DWORD)len, &written, NULL);
+}
+
+static bool match_vt_sequence(const INPUT_RECORD *recs, DWORD got, DWORD start, const char *seq,
+                              DWORD *out_end) {
+    DWORD idx = start;
+    DWORD last = start;
+    isize pos;
+
+    for (pos = 0; seq[pos] != '\0'; pos++) {
+        if (pos > 0) {
+            while (idx < got && recs[idx].EventType == KEY_EVENT &&
+                   !recs[idx].Event.KeyEvent.bKeyDown) {
+                idx++;
+            }
+        }
+        if (idx >= got || recs[idx].EventType != KEY_EVENT || !recs[idx].Event.KeyEvent.bKeyDown ||
+            recs[idx].Event.KeyEvent.uChar.UnicodeChar != (WCHAR)(u8)seq[pos]) {
+            return false;
+        }
+        last = idx;
+        idx++;
+    }
+    *out_end = last;
+    return true;
+}
+
+bool tty_platform_poll_interrupt(u8 *keep, isize cap, isize *io_kept) {
+    HANDLE in = console_in();
+    DWORD total = 0, got = 0, i, cc_start = 0, cc_end = 0;
+    INPUT_RECORD recs[64];
+    bool found = false;
+
+    ASSERT(keep != NULL && cap >= 0 && io_kept != NULL && *io_kept >= 0 && *io_kept <= cap);
+    if (!GetNumberOfConsoleInputEvents(in, &total) || total == 0) return false;
+    if (!PeekConsoleInputW(in, recs, (DWORD)ARRAY_COUNT(recs), &got) || got == 0) return false;
+
+    for (i = 0; i < got; i++) {
+        const KEY_EVENT_RECORD *ke;
+        if (recs[i].EventType != KEY_EVENT) continue;
+        ke = &recs[i].Event.KeyEvent;
+        if (!ke->bKeyDown) continue;
+        if (ke->uChar.UnicodeChar == 0x03 ||
+            ((ke->dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0 &&
+             ke->wVirtualKeyCode == 'C')) {
+            cc_start = i;
+            cc_end = i;
+            found = true;
+            break;
+        }
+        if (ke->uChar.UnicodeChar == 0x1b &&
+            (match_vt_sequence(recs, got, i, "\x1b[99;5u", &cc_end) ||
+             match_vt_sequence(recs, got, i, "\x1b[27;5;99~", &cc_end))) {
+            cc_start = i;
+            found = true;
+            break;
+        }
+    }
+    if (!found) return false;
+
+    {
+        INPUT_RECORD consumed[64];
+        DWORD want = cc_end + 1;
+        DWORD done = 0;
+        DWORD keep_limit;
+
+        while (done < want) {
+            DWORD n = 0;
+            if (!ReadConsoleInputW(in, consumed + done, want - done, &n) || n == 0) break;
+            done += n;
+        }
+        keep_limit = done < cc_start ? done : cc_start;
+        for (i = 0; i < keep_limit; i++) {
+            const KEY_EVENT_RECORD *ke;
+            WCHAR ch;
+            u8 enc[UTF8_MAX_BYTES];
+            isize enc_len = 0;
+            WORD repeat, r;
+
+            if (consumed[i].EventType != KEY_EVENT) continue;
+            ke = &consumed[i].Event.KeyEvent;
+            ch = ke->uChar.UnicodeChar;
+            if (!ke->bKeyDown || ch == 0) continue;
+            if (utf8_encode((u32)ch, enc, &enc_len) != CX_OK) continue;
+            repeat = ke->wRepeatCount > 0 ? ke->wRepeatCount : 1;
+            for (r = 0; r < repeat; r++) {
+                if (*io_kept + enc_len > cap) break;
+                memcpy(keep + *io_kept, enc, (usize)enc_len);
+                *io_kept += enc_len;
+            }
+        }
+    }
+    return true;
 }

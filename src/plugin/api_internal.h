@@ -24,9 +24,17 @@
 
 struct lua_State;
 
+// Raises a formatted Lua error and never returns (unlike luaL_error, which
+// Lua's headers do not mark _Noreturn).
+_Noreturn void api_error(struct lua_State *lua, const char *fmt, ...) PRINTF_LIKE(2, 3);
+
 // Raises a Lua error for a failure on the C side of a function that Lua
 // called.
 void api_must(struct lua_State *lua, Status st);
+
+// Scoped InterpCall.api_call attribution around C API work that re-enters Lua.
+const char *api_begin_call(const Plugins *p, const char *what);
+void api_end_call(const Plugins *p, const char *prev);
 
 // The string at stack index `at`, which is one, as a view valid while it is
 // on the stack.
@@ -70,9 +78,11 @@ struct lua_State *api_task_co(const PluginTask *task);
 void api_task_finish(struct lua_State *lua, PluginTask *task);
 void api_task_resume(PluginTask *task, const char *what, int nargs);
 
-// Lazily initializes and resets `p->temp_arena` (MB(32)), for C functions
-// that need temporary memory without holding an ArenaMark on `ed->scratch`
-// across a Lua call that may raise.
+// Lazily initializes `p->temp_arena` (MB(32)) without resetting it, for C
+// functions that need temporary memory without holding an ArenaMark on
+// `ed->scratch` across a Lua call that may raise. Callers bracket temporary
+// allocations with `arena_mark` / `arena_rewind`, and top-level Lua exits
+// reset `p->temp_arena`.
 Arena *api_temp_arena(struct lua_State *lua, Plugins *p);
 
 // Sets `buffer`, `marks`, `status`, and the core/system APIs in the table at
@@ -137,8 +147,8 @@ void plugins_enter_resume(Plugins *p, Plugin *plugin, struct lua_State *co, cons
 
 // Calls the Lua function referenced by `ref` (in LUA_REGISTRYINDEX) under the
 // plugin's InterpCall allowances. Returns CX_OK on success.
-Status plugins_call_ref(Plugins *p, Plugin *plugin, i32 ref, const char *what,
-                        int (*push_args)(struct lua_State *lua, void *arg), void *arg);
+MUST_CHECK Status plugins_call_ref(Plugins *p, Plugin *plugin, i32 ref, const char *what,
+                                   int (*push_args)(struct lua_State *lua, void *arg), void *arg);
 
 // Ensures `flush_log` is called after async callbacks complete.
 void plugins_flush_log(Plugins *p);

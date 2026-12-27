@@ -2,6 +2,7 @@
 
 #include "core/array.h"
 #include "core/fuzzy.h"
+#include "core/glob.h"
 #include "core/grapheme.h"
 #include "core/sort.h"
 #include "core/str.h"
@@ -30,6 +31,7 @@
 typedef struct QueryTerm {
     Str text;
     isize column;
+    bool is_glob;
 } QueryTerm;
 
 typedef struct Query {
@@ -167,12 +169,19 @@ Status picker_set_note(Picker *p, Str note) {
     return str_copy(&p->arena, note, &p->note);
 }
 
+void picker_set_external_needle(Picker *p, Str needle) {
+    isize len = needle.len > PICKER_QUERY_MAX ? PICKER_QUERY_MAX : needle.len;
+    if (len < 0) len = 0;
+    if (len > 0) memcpy(p->external_needle, needle.ptr, (usize)len);
+    p->external_needle_len = len;
+}
+
 // The words of a query, each with the column it is to be found in. A word
 // `%name` sends the words after it to the first column whose name starts
 // with `name`, if there is one; otherwise it is an ordinary word, as is a
 // `%` alone.
 static void parse_query(const u8 *query, isize len, const PickerColumn *columns,
-                        isize column_count, Query *out) {
+                        isize column_count, bool glob_terms, Query *out) {
     Str text = {query, len};
     isize at = 0, column = -1, c;
     out->count = 0;
@@ -189,8 +198,18 @@ static void parse_query(const u8 *query, isize len, const PickerColumn *columns,
                 continue;
             }
         }
-        out->terms[out->count++] = (QueryTerm){word, column};
+        out->terms[out->count++] = (QueryTerm){word, column, glob_terms && glob_is_pattern(word)};
     }
+}
+
+static bool query_has_glob(Str text, const PickerColumn *columns, isize column_count) {
+    Query q;
+    isize t;
+    parse_query(text.ptr, text.len, columns, column_count, true, &q);
+    for (t = 0; t < q.count; t++) {
+        if (q.terms[t].is_glob) return true;
+    }
+    return false;
 }
 
 // True if `term` matches one of the fields it is to be looked for in, with
@@ -205,7 +224,11 @@ static bool score_term(const QueryTerm *term, const Str *fields, isize field_cou
     for (f = 0; f < field_count; f++) {
         bool looked_in = term->column >= 0 ? f == term->column
                                            : column_count == 0 || columns[f].filter;
-        if (!looked_in || !fuzzy_score(term->text, fields[f], &score)) continue;
+        bool matched;
+        if (!looked_in) continue;
+        matched = term->is_glob ? glob_match_path(term->text, fields[f], &score, NULL)
+                                : fuzzy_score(term->text, fields[f], &score);
+        if (!matched) continue;
         if (*out_field < 0 || score > *out_score) {
             *out_score = score;
             *out_field = f;
@@ -314,16 +337,23 @@ static void plan_pass(const Picker *p, PickerPass *out) {
     // If the query only grew, whatever matches it matched before: each of
     // its words is an old word, an old word with more on the end, or new.
     // So the old matches, and the items that have come since, are all that
-    // need looking at. The exception is a `%` alone at the end, an ordinary
-    // word that may grow into the name of a column and so match more.
-    bool narrowing = p->filtered_len >= 0 && str_starts_with(query, filtered) &&
-                     !(filtered.len > 0 && filtered.ptr[filtered.len - 1] == '%');
+    // need looking at. The exceptions are a `%` alone at the end (which may
+    // grow into a column name) and a glob query (appending to `*.g` to make
+    // `*.go` matches a different set of files).
+    bool same = p->filtered_len >= 0 && str_eq(query, filtered);
+    bool narrowing = same || (p->filtered_len >= 0 && str_starts_with(query, filtered) &&
+                              !(filtered.len > 0 && filtered.ptr[filtered.len - 1] == '%') &&
+                              !(p->glob_terms &&
+                                (query_has_glob(query, p->columns, p->column_count) ||
+                                 query_has_glob(filtered, p->columns, p->column_count))));
     out->items = p->items;
     memcpy(out->columns, p->columns, sizeof out->columns);
     out->column_count = p->column_count;
     memcpy(out->query, query.ptr, (usize)query.len);
     out->query_len = query.len;
-    out->same_query = narrowing && query.len == filtered.len;
+    out->same_query = same;
+    out->external_query = p->external_query;
+    out->glob_terms = p->glob_terms;
     out->old = narrowing ? p->matches : NULL;
     out->old_count = narrowing ? p->match_count : 0;
     out->from = narrowing ? p->filtered_count : 0;
@@ -342,7 +372,21 @@ static Status run_pass(const PickerPass *pass, Arena *arena, Job *job, PickerMat
 
     *out = NULL;
     *out_count = 0;
-    parse_query(pass->query, pass->query_len, pass->columns, pass->column_count, &q);
+    if (pass->external_query) {
+        list = ARENA_ARRAY(arena, PickerMatch, pass->to > 0 ? pass->to : 1);
+        if (!list) return CX_ERR_OOM;
+        for (i = 0; i < pass->to; i++) {
+            list[n++] = (PickerMatch){(i32)i, 0};
+            if (job && (++looked_at & PICKER_CANCEL_MASK) == 0 && job_is_cancelled(job)) {
+                return CX_ERR_CANCELLED;
+            }
+        }
+        *out = list;
+        *out_count = n;
+        return CX_OK;
+    }
+    parse_query(pass->query, pass->query_len, pass->columns, pass->column_count, pass->glob_terms,
+                &q);
     list = ARENA_ARRAY(arena, PickerMatch, pass->old_count + pass->to - pass->from);
     if (!list) return CX_ERR_OOM;
     for (i = 0; i < pass->old_count; i++) {
@@ -641,6 +685,28 @@ static Status draw_text(Grid *g, i32 x, i32 y, i32 width, Str text, const bool *
     return CX_OK;
 }
 
+// Marks every contiguous occurrence of `needle` inside the matched line text
+// of `text` (after ": ", or from the start if absent), using ASCII smart case.
+static void mark_external_hits(Str text, Str needle, bool *hits) {
+    bool case_sensitive = false;
+    isize sep = str_find(text, S(": "));
+    isize start = sep >= 0 ? sep + 2 : 0;
+    isize pos, i;
+
+    for (i = 0; i < needle.len; i++) {
+        if (needle.ptr[i] >= 'A' && needle.ptr[i] <= 'Z') {
+            case_sensitive = true;
+            break;
+        }
+    }
+    for (pos = start; pos + needle.len <= text.len; pos++) {
+        Str slice = {text.ptr + pos, needle.len};
+        bool matched = case_sensitive ? str_eq(slice, needle) : str_eq_ascii_case(slice, needle);
+        if (!matched) continue;
+        for (i = 0; i < needle.len; i++) hits[pos + i] = true;
+    }
+}
+
 // One item, with the letters that matched the query picked out, in the
 // columns `widths` gives when there are columns.
 static Status draw_item(const Picker *p, const Theme *theme, const Query *q, const i32 *widths,
@@ -658,17 +724,32 @@ static Status draw_item(const Picker *p, const Theme *theme, const Query *q, con
     hit.fg = theme->picker_match.fg;
     hit.attrs |= theme->picker_match.attrs;
     grid_fill(g, x, y, width, 1, base);
-    if (q->count > 0 && item->text.len > 0) hits = arena_push_zero(scratch, (usize)item->text.len, 1);
-    for (t = 0; hits && t < q->count; t++) {
-        isize positions[FUZZY_PATTERN_MAX], field = 0, offset;
-        i32 score = 0;
-        if (!score_term(&q->terms[t], fields, field_count, p->columns, p->column_count, &score,
-                        &field) ||
-            !fuzzy_positions(scratch, q->terms[t].text, fields[field], positions)) {
-            continue;
+    if (p->external_query) {
+        if (p->external_needle_len > 0 && item->text.len > 0) {
+            hits = arena_push_zero(scratch, (usize)item->text.len, 1);
+            if (hits) {
+                mark_external_hits(item->text, (Str){p->external_needle, p->external_needle_len},
+                                   hits);
+            }
         }
-        offset = fields[field].ptr - item->text.ptr;
-        for (i = 0; i < q->terms[t].text.len; i++) hits[offset + positions[i]] = true;
+    } else {
+        if (q->count > 0 && item->text.len > 0) {
+            hits = arena_push_zero(scratch, (usize)item->text.len, 1);
+        }
+        for (t = 0; hits && t < q->count; t++) {
+            isize positions[FUZZY_PATTERN_MAX], field = 0, offset;
+            i32 score = 0;
+            if (!score_term(&q->terms[t], fields, field_count, p->columns, p->column_count, &score,
+                            &field)) {
+                continue;
+            }
+            offset = fields[field].ptr - item->text.ptr;
+            if (q->terms[t].is_glob) {
+                glob_match_path(q->terms[t].text, fields[field], NULL, hits + offset);
+            } else if (fuzzy_positions(scratch, q->terms[t].text, fields[field], positions)) {
+                for (i = 0; i < q->terms[t].text.len; i++) hits[offset + positions[i]] = true;
+            }
+        }
     }
     if (p->column_count == 0) {
         TRY(draw_text(g, x, y, width, item->text, hits, p->cut_left, base, hit));
@@ -741,7 +822,7 @@ Status picker_render(Picker *p, const Theme *theme, Arena *scratch, Grid *g, i32
         }
         list_y++;
     }
-    parse_query(p->query.buf, p->query.len, p->columns, p->column_count, &q);
+    parse_query(p->query.buf, p->query.len, p->columns, p->column_count, p->glob_terms, &q);
     for (row = 0; row < rows && p->top + row < p->match_count; row++) {
         const PickerItem *item = &p->items[p->matches[p->top + row].item];
         i32 row_y = list_y + (i32)row;

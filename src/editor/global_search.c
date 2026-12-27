@@ -10,10 +10,14 @@
 #include "editor/cursor.h"
 #include "editor/editor.h"
 #include "editor/search.h"
+#include "editor/workspace.h"
+#include "platform/loop.h"
 #include "platform/os.h"
 
 // How much of a matching line is shown.
 #define RESULT_TEXT_MAX 300
+// Debounce delay before spawning ripgrep while typing in live global search.
+#define GLOBAL_SEARCH_DELAY_MS 30
 
 // --- Choosing a result --------------------------------------------------------
 
@@ -24,25 +28,56 @@ static i64 pack(isize path_len, isize line, isize column) {
     return (i64)(((u64)line << 32) | ((u64)column << 16) | (u64)path_len);
 }
 
-// The file of a result, from the top of the search, and its line.
+// The file of a result, from the top of the search, and its line and column.
 static Status place_of_result(Editor *ed, const PickerItem *item, PickerPlace *out) {
     u64 packed = (u64)item->data;
-    Str path = {item->text.ptr, (isize)(packed & 0xFFFF)};
+    Str path = {item->text.ptr, (isize)(packed & 0xFFFF)}, joined;
+    isize column = (isize)((packed >> 16) & 0xFFFF);
     isize line = (isize)(packed >> 32);
-    *out = (PickerPlace){0, {0}, line > 0 ? line - 1 : 0};
+    *out = (PickerPlace){0, {0}, -1, 0};
     if (ed->global_search.root.len == 0) {
-        out->path = path;
-        return CX_OK;
+        joined = path;
+    } else {
+        TRY(path_join(ed->scratch, ed->global_search.root, path, &joined));
     }
-    return path_join(ed->scratch, ed->global_search.root, path, &out->path);
+    *out = (PickerPlace){0, joined, line > 0 ? line - 1 : 0, column > 0 ? column - 1 : 0};
+    return CX_OK;
+}
+
+// Remembers `pattern` as the editor's search pattern so `n` and `N` find it
+// in the opened file.
+static Status remember_pattern(Editor *ed, Str pattern, bool literal) {
+    if (literal) {
+        ArenaMark mark = arena_mark(ed->scratch);
+        StrBuf escaped;
+        Status st;
+        strbuf_init(&escaped, ed->scratch);
+        st = regex_escape(&escaped, pattern);
+        if (st == CX_OK) st = search_remember(ed, strbuf_str(&escaped));
+        arena_rewind(mark);
+        return st;
+    }
+    return search_remember(ed, pattern);
 }
 
 static Status open_result(Editor *ed, const PickerItem *item) {
-    isize column = (isize)(((u64)item->data >> 16) & 0xFFFF), line, pos, end;
+    isize line, pos, end;
     PickerPlace place;
     Range where;
     Rope text;
 
+    if (ed->global_search.live) {
+        GlobalSearchOptions options;
+        Str pattern;
+        if (global_search_parse(line_edit_text(&ed->picker.query), &options, &pattern, NULL) ==
+                CX_OK &&
+            pattern.len > 0) {
+            // Best effort: remembering the pattern for `n`/`N` must not stop
+            // opening the chosen result.
+            Status ignored = remember_pattern(ed, pattern, options.literal);
+            (void)ignored;
+        }
+    }
     TRY(place_of_result(ed, item, &place));
     TRY(editor_go_to_file(ed, place.path));
     // The file may have changed since it was searched: as near as can be.
@@ -50,11 +85,39 @@ static Status open_result(Editor *ed, const PickerItem *item) {
     line = place.line > text.newlines ? text.newlines : place.line;
     pos = rope_line_to_byte(text, line);
     end = text_line_end(text, pos);
-    pos += column > 0 ? column - 1 : 0;
-    if (pos > end) pos = end;
+    pos = text_cluster_start(text, pos + place.column < end ? pos + place.column : end);
     // The character there, as a cursor is outside insert mode.
     where = cursor_widen(text, range_point(pos));
     return editor_select(ed, &where, 1, 0);
+}
+
+static void clear_preview_search(Editor *ed) {
+    GlobalSearch *g = &ed->global_search;
+    if (ed->picker.search == &g->regex) ed->picker.search = NULL;
+    regex_destroy(&g->regex);
+}
+
+// Compiles `pattern` for highlighting matches in the preview pane, using the
+// same smart-case and literal rules that ripgrep runs with. A pattern that
+// cannot be compiled leaves the preview unhighlighted without failing.
+static void set_preview_search(Editor *ed, Str pattern, bool literal) {
+    GlobalSearch *g = &ed->global_search;
+    ArenaMark mark;
+    Str source = pattern;
+    Status st = CX_OK;
+
+    clear_preview_search(ed);
+    if (pattern.len == 0) return;
+    mark = arena_mark(ed->scratch);
+    if (literal) {
+        StrBuf escaped;
+        strbuf_init(&escaped, ed->scratch);
+        st = regex_escape(&escaped, pattern);
+        source = strbuf_str(&escaped);
+    }
+    if (st == CX_OK) st = regex_compile(source, REGEX_SMART_CASE, &g->regex, NULL);
+    arena_rewind(mark);
+    if (st == CX_OK && g->regex.code) ed->picker.search = &g->regex;
 }
 
 // True while the picker on screen is the one showing this search.
@@ -136,11 +199,12 @@ static const char *unsaved_note(const Editor *ed, char *buf, usize cap) {
 
 // The search is over, for whatever reason: say so in the picker.
 static void finish(Editor *ed, const char *note) {
-    char unsaved[64], text[128];
+    char unsaved[64], text[256];
+    const char *tail;
     Status st;
     if (!picker_is_ours(ed)) return;
-    snprintf(text, sizeof text, "%s%s%s", note, note[0] ? " " : "",
-             unsaved_note(ed, unsaved, sizeof unsaved));
+    tail = unsaved_note(ed, unsaved, sizeof unsaved);
+    snprintf(text, sizeof text, "%s%s%s", note, note[0] && tail[0] ? " " : "", tail);
     st = picker_set_note(&ed->picker, str_from_cstr(text));
     // Out of memory for a note: it is left as it was.
     (void)st;
@@ -197,6 +261,20 @@ static void on_exit(void *user, i64 exit_code, bool killed) {
     g->process = NULL;
     // ripgrep ends with 0 if it found something, 1 if it found nothing,
     // and 2 if something went wrong, which it has then explained.
+    if (g->live) {
+        if (killed) {
+            finish(ed, "(stopped)");
+        } else if (exit_code != 0 && exit_code != 1 && g->found == 0) {
+            const char *why = last_line_text(&g->error);
+            finish(ed, why[0] ? why : "(pattern error)");
+        } else if (g->found == 0) {
+            finish(ed, "(no matches)");
+        } else {
+            finish(ed, "");
+        }
+        editor_wake(ed);
+        return;
+    }
     if (killed) {
         finish(ed, "(stopped)");
     } else if (exit_code != 0 && exit_code != 1 && g->found == 0) {
@@ -216,14 +294,80 @@ static void on_exit(void *user, i64 exit_code, bool killed) {
 
 // --- Starting and stopping ------------------------------------------------------
 
+static Status store_root(GlobalSearch *g, Str root) {
+    if (!g->arena.base) TRY(arena_init(&g->arena, KB(64)));
+    arena_reset(&g->arena);
+    g->root = (Str){0};
+    if (!str_eq(root, S("."))) TRY(str_copy(&g->arena, root, &g->root));
+    return CX_OK;
+}
+
+static Status spawn_rg(Editor *ed, Str pattern, const GlobalSearchOptions *options, Err *err) {
+    GlobalSearch *g = &ed->global_search;
+    ArenaMark mark = arena_mark(ed->scratch);
+    ProcessOptions spawn = {0};
+    Str args[24];
+    isize n = 0, i;
+    Status st;
+
+    args[n++] = ed->health.path[HEALTH_RG];
+    args[n++] = S("--null"); // a NUL after the path: it may hold a colon itself
+    args[n++] = S("--line-number");
+    args[n++] = S("--column");
+    args[n++] = S("--no-heading");
+    args[n++] = S("--color=never");
+    args[n++] = S("--smart-case");
+    // The editor's own patterns are PCRE2's. ripgrep's usual engine reads
+    // nearly all of them the same way, and is faster; with this it turns
+    // to PCRE2, if it was built with it, for a pattern the usual one
+    // cannot read (look-around, back-references).
+    args[n++] = S("--engine=auto");
+    args[n++] = S("--max-columns=1000"); // lines longer than this are not worth showing
+    if (options && options->literal) args[n++] = S("--fixed-strings");
+    for (i = 0; options && i < options->glob_count; i++) {
+        args[n++] = S("--glob");
+        args[n++] = options->globs[i];
+    }
+    args[n++] = S("--regexp"); // so that a pattern starting with '-' is still a pattern
+    args[n++] = pattern;
+    args[n++] = S("."); // named, or ripgrep would read its standard input
+    spawn.args = args;
+    spawn.arg_count = n;
+    spawn.cwd = g->root.len > 0 ? g->root : S(".");
+    spawn.on_stdout = on_output;
+    spawn.on_stderr = on_error_output;
+    spawn.on_exit = on_exit;
+    spawn.user = ed;
+
+    g->found = 0;
+    g->partial_len = 0;
+    g->overlong = false;
+    g->error = (LastLine){0};
+    st = process_spawn(ed->loop, ed->scratch, &spawn, &g->process, err);
+    arena_rewind(mark);
+    return st;
+}
+
 // Also says "(stopped)" in the picker that was showing the search, which
 // the user may reopen with what had come so far.
 void global_search_stop(Editor *ed) {
     GlobalSearch *g = &ed->global_search;
+    if (g->timer) {
+        loop_timer_cancel(g->timer);
+        g->timer = NULL;
+    }
     if (!g->process) return;
     process_abandon(g->process);
     g->process = NULL;
     finish(ed, "(stopped)");
+}
+
+void global_search_destroy(Editor *ed) {
+    GlobalSearch *g = &ed->global_search;
+    global_search_stop(ed);
+    clear_preview_search(ed);
+    if (g->arena.base) arena_destroy(&g->arena);
+    *g = (GlobalSearch){0};
 }
 
 Status global_search_parse(Str line, GlobalSearchOptions *out, Str *out_pattern, Err *err) {
@@ -256,12 +400,165 @@ Status global_search_parse(Str line, GlobalSearchOptions *out, Str *out_pattern,
     }
 }
 
+static void run_live_query(Editor *ed) {
+    GlobalSearch *g = &ed->global_search;
+    GlobalSearchOptions options;
+    Str query = line_edit_text(&ed->picker.query), pattern;
+    Err err = {0};
+    Status st;
+
+    if (g->process) {
+        process_abandon(g->process);
+        g->process = NULL;
+    }
+    picker_clear_items(&ed->picker);
+    if (global_search_parse(query, &options, &pattern, &err) != CX_OK) {
+        clear_preview_search(ed);
+        picker_set_external_needle(&ed->picker, (Str){0});
+        finish(ed, err.msg);
+        editor_wake(ed);
+        return;
+    }
+    if (pattern.len == 0) {
+        clear_preview_search(ed);
+        picker_set_external_needle(&ed->picker, (Str){0});
+        finish(ed, "");
+        editor_wake(ed);
+        return;
+    }
+    picker_set_external_needle(&ed->picker, pattern);
+    set_preview_search(ed, pattern, options.literal);
+    st = spawn_rg(ed, pattern, &options, &err);
+    if (st != CX_OK) {
+        finish(ed, err.msg[0] ? err.msg : status_name(st));
+    } else {
+        // Out of memory for a note: the search still runs.
+        Status ignored = picker_set_note(&ed->picker, S("(searching)"));
+        (void)ignored;
+    }
+    editor_wake(ed);
+}
+
+static void on_search_timer(void *user) {
+    Editor *ed = user;
+    GlobalSearch *g = &ed->global_search;
+    if (g->timer) {
+        loop_timer_cancel(g->timer);
+        g->timer = NULL;
+    }
+    if (!picker_is_ours(ed) || !g->live) return;
+    run_live_query(ed);
+}
+
+Status global_search_open(Editor *ed, bool here) {
+    GlobalSearch *g = &ed->global_search;
+    ArenaMark mark;
+    Str root = S(".");
+    Status st;
+
+    global_search_stop(ed);
+    if (!ed->loop) {
+        editor_message(ed, true, "Global search is not available here");
+        return CX_OK;
+    }
+    TRY(editor_probe_health(ed));
+    mark = arena_mark(ed->scratch);
+    if (ed->health.path[HEALTH_RG].len == 0) {
+        StrBuf text;
+        strbuf_init(&text, ed->scratch);
+        st = health_missing_text(HEALTH_RG, &text);
+        if (st == CX_OK) st = popup_show_centred(ed, strbuf_str(&text));
+        arena_rewind(mark);
+        return st;
+    }
+    if (!here) {
+        Str cwd;
+        st = os_cwd(ed->scratch, &cwd);
+        if (st == CX_OK) st = workspace_root(ed->scratch, ed->scratch, cwd, &root);
+        if (st != CX_OK) {
+            arena_rewind(mark);
+            return st;
+        }
+        if (str_eq(root, cwd)) root = S(".");
+    }
+    st = store_root(g, root);
+    arena_rewind(mark);
+    TRY(st);
+
+    TRY(picker_begin(&ed->picker, here ? "Search directory" : "Global search", open_result));
+    clear_preview_search(ed);
+    ed->picker.place = place_of_result;
+    ed->picker.external_query = true;
+    g->live = true;
+    g->queried = true;
+    g->queried_len = 0;
+    g->found = 0;
+    g->partial_len = 0;
+    g->overlong = false;
+    g->error = (LastLine){0};
+    TRY(editor_open_picker(ed, NULL));
+    finish(ed, "");
+    return CX_OK;
+}
+
+void global_search_follow(Editor *ed) {
+    GlobalSearch *g = &ed->global_search;
+    GlobalSearchOptions options;
+    Str query, pattern;
+    Err err = {0};
+    isize copy_len;
+
+    if (!g->live) return;
+    if (!picker_is_ours(ed)) {
+        global_search_stop(ed);
+        return;
+    }
+    query = line_edit_text(&ed->picker.query);
+    if (g->queried && str_eq(query, (Str){g->queried_buf, g->queried_len})) return;
+    copy_len = query.len < (isize)sizeof g->queried_buf ? query.len : (isize)sizeof g->queried_buf;
+    if (copy_len > 0) memcpy(g->queried_buf, query.ptr, (usize)copy_len);
+    g->queried_len = copy_len;
+    g->queried = true;
+
+    if (g->process) {
+        process_abandon(g->process);
+        g->process = NULL;
+    }
+    if (g->timer) {
+        loop_timer_cancel(g->timer);
+        g->timer = NULL;
+    }
+    if (global_search_parse(query, &options, &pattern, &err) != CX_OK) {
+        picker_clear_items(&ed->picker);
+        clear_preview_search(ed);
+        picker_set_external_needle(&ed->picker, (Str){0});
+        finish(ed, err.msg);
+        return;
+    }
+    if (pattern.len == 0) {
+        picker_clear_items(&ed->picker);
+        clear_preview_search(ed);
+        picker_set_external_needle(&ed->picker, (Str){0});
+        finish(ed, "");
+        return;
+    }
+    picker_set_external_needle(&ed->picker, pattern);
+    {
+        // Out of memory for a note: the search still runs.
+        Status ignored = picker_set_note(&ed->picker, S("(searching)"));
+        (void)ignored;
+    }
+    if (ed->loop &&
+        loop_timer_start(ed->loop, GLOBAL_SEARCH_DELAY_MS, 0, on_search_timer, ed, &g->timer,
+                         NULL) == CX_OK) {
+        return;
+    }
+    run_live_query(ed);
+}
+
 Status global_search_start(Editor *ed, Str pattern, Str root, const GlobalSearchOptions *options) {
     GlobalSearch *g = &ed->global_search;
-    ProcessOptions spawn = {0};
-    Str args[24], rg;
     Err err = {0};
-    isize n = 0, i;
     Status st;
 
     global_search_stop(ed);
@@ -271,8 +568,7 @@ Status global_search_start(Editor *ed, Str pattern, Str root, const GlobalSearch
         return CX_OK;
     }
     TRY(editor_probe_health(ed));
-    rg = ed->health.path[HEALTH_RG];
-    if (rg.len == 0) {
+    if (ed->health.path[HEALTH_RG].len == 0) {
         StrBuf text;
         strbuf_init(&text, ed->scratch);
         TRY(health_missing_text(HEALTH_RG, &text));
@@ -280,53 +576,16 @@ Status global_search_start(Editor *ed, Str pattern, Str root, const GlobalSearch
     }
     // What `n` goes by afterwards, so that the match can be found again
     // in the file that is opened.
-    if (options && options->literal) {
-        StrBuf escaped;
-        strbuf_init(&escaped, ed->scratch);
-        TRY(regex_escape(&escaped, pattern));
-        TRY(search_remember(ed, strbuf_str(&escaped)));
-    } else {
-        TRY(search_remember(ed, pattern));
-    }
-
-    args[n++] = rg;
-    args[n++] = S("--null"); // a NUL after the path: it may hold a colon itself
-    args[n++] = S("--line-number");
-    args[n++] = S("--column");
-    args[n++] = S("--no-heading");
-    args[n++] = S("--color=never");
-    args[n++] = S("--smart-case");
-    // The editor's own patterns are PCRE2's. ripgrep's usual engine reads
-    // nearly all of them the same way, and is faster; with this it turns
-    // to PCRE2, if it was built with it, for a pattern the usual one
-    // cannot read (look-around, back-references).
-    args[n++] = S("--engine=auto");
-    args[n++] = S("--max-columns=1000"); // lines longer than this are not worth showing
-    if (options && options->literal) args[n++] = S("--fixed-strings");
-    for (i = 0; options && i < options->glob_count; i++) {
-        args[n++] = S("--glob");
-        args[n++] = options->globs[i];
-    }
-    args[n++] = S("--regexp"); // so that a pattern starting with '-' is still a pattern
-    args[n++] = pattern;
-    args[n++] = S("."); // named, or ripgrep would read its standard input
-    spawn.args = args;
-    spawn.arg_count = n;
-    spawn.cwd = root;
-    spawn.on_stdout = on_output;
-    spawn.on_stderr = on_error_output;
-    spawn.on_exit = on_exit;
-    spawn.user = ed;
+    TRY(remember_pattern(ed, pattern, options && options->literal));
+    TRY(store_root(g, root));
+    g->live = false;
+    g->queried = false;
+    g->queried_len = 0;
 
     TRY(picker_begin(&ed->picker, "Global search", open_result));
     ed->picker.place = place_of_result;
-    g->root = (Str){0};
-    if (!str_eq(root, S("."))) TRY(str_copy(&ed->picker.arena, root, &g->root));
-    g->found = 0;
-    g->partial_len = 0;
-    g->overlong = false;
-    g->error = (LastLine){0};
-    st = process_spawn(ed->loop, ed->scratch, &spawn, &g->process, &err);
+    set_preview_search(ed, pattern, options && options->literal);
+    st = spawn_rg(ed, pattern, options, &err);
     if (st != CX_OK) {
         editor_message(ed, true, "%s", err.msg[0] ? err.msg : status_name(st));
         return CX_OK;

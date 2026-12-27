@@ -199,7 +199,7 @@ static void test_locals_many_same_name(Ctx *ctx) {
     Syntax s;
     Rope text = {0};
     Err err = {0};
-    isize def_pos[FUNCS], use_pos[FUNCS], global_def, global_use;
+    isize def_pos[FUNCS] = {0}, use_pos[FUNCS] = {0}, global_def, global_use;
     SyntaxSpan *spans = NULL;
     LocalsUse *uses = NULL;
     isize count = -1, offset = 0, j;

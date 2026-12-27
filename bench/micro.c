@@ -14,6 +14,7 @@
 #include "core/editorconfig.h"
 #include "core/diff.h"
 #include "core/fuzzy.h"
+#include "core/glob.h"
 #include "core/grapheme.h"
 #include "core/hashmap.h"
 #include "core/history_log.h"
@@ -43,7 +44,6 @@
 #include "editor/command.h"
 #include "editor/diagnostics.h"
 #include "editor/document.h"
-#include "plugin/plugins.h"
 #include "editor/editor.h"
 #include "editor/theme.h"
 #include "editor/view.h"
@@ -601,6 +601,24 @@ static double bench_fuzzy_score(BenchCtx *ctx) {
         i32 score;
         if (!fuzzy_score(S("edcmd"), text, &score)) return -1.0;
         acc += (usize)score;
+    }
+    end = clock_now_ns();
+    g_sink = acc;
+    return (double)(end - start) / (double)N;
+}
+
+static double bench_glob_match_path(BenchCtx *ctx) {
+    enum { N = 200000 };
+    Str text = S("src/editor/some_directory/another_one/command_palette.c");
+    u64 start, end;
+    usize acc = 0;
+    int i;
+    (void)ctx;
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        i32 score;
+        if (!glob_match_path(S("*.{c,h}"), text, &score, NULL)) return -1.0;
+        acc += (usize)(score + 1);
     }
     end = clock_now_ns();
     g_sink = acc;
@@ -2308,6 +2326,29 @@ static double bench_markdown(BenchCtx *ctx) {
     return (double)(end - start) / (double)(N * text.len);
 }
 
+// Per byte of a hover answer parsed into plain text and styled spans.
+static double bench_markdown_parse(BenchCtx *ctx) {
+    enum { N = 20000 };
+    Str text = S("## Heading\n\n```c\nint parse(const char *buffer, size_t length);\n```\n\n"
+                 "Parses **length** bytes of `buffer` with [docs](https://example.org).\n\n"
+                 "> Note: _fast_ path for `snake_case_name`.\n");
+    u64 start, end;
+    usize acc = 0;
+    int i;
+    arena_reset(&ctx->scratch);
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        ArenaMark m = arena_mark(&ctx->scratch);
+        MarkdownDoc doc;
+        if (markdown_parse(&ctx->scratch, text, &doc) != CX_OK) return -1.0;
+        acc += (usize)doc.text.len + (usize)doc.span_count;
+        arena_rewind(m);
+    }
+    end = clock_now_ns();
+    g_sink = acc;
+    return (double)(end - start) / (double)(N * text.len);
+}
+
 // Per byte of a completion's snippet parsed into its text and tab stops.
 static double bench_snippet(BenchCtx *ctx) {
     enum { N = 20000 };
@@ -2582,7 +2623,8 @@ static double bench_theme_scope_for(BenchCtx *ctx) {
 static const ViewGutters BENCH_GUTTERS = {
     {VIEW_GUTTER_DIAGNOSTICS, VIEW_GUTTER_LINE_NUMBERS, VIEW_GUTTER_SPACER},
     3,
-    VIEW_NUMBERS_ABSOLUTE};
+    VIEW_NUMBERS_ABSOLUTE,
+    false};
 
 // One frame of 80x24 drawn 90,000 lines down a document of 100,000 lines
 // with a cursor on each: what the view costs before it reaches the cursors
@@ -2850,7 +2892,8 @@ static double bench_decorations_frame(BenchCtx *ctx) {
     static const ViewGutters GUTTERS = {
         {VIEW_GUTTER_DIAGNOSTICS, VIEW_GUTTER_SIGNS, VIEW_GUTTER_LINE_NUMBERS, VIEW_GUTTER_SPACER},
         4,
-        VIEW_NUMBERS_ABSOLUTE};
+        VIEW_NUMBERS_ABSOLUTE,
+        false};
     static Document d;
     const Theme theme = theme_default();
     const ViewOptions options = {.cols = BENCH_TAB4};
@@ -4036,6 +4079,7 @@ static const struct {
     {"search all \\w+, copied (per byte)", bench_regex_every_copied},
     {"search all \\w+, rope (per byte)", bench_regex_every_rope},
     {"fuzzy score, one path", bench_fuzzy_score},
+    {"glob match, one path", bench_glob_match_path},
     {"picker filter, 50000 paths", bench_picker_filter},
     {"picker typing, 50000 paths", bench_picker_typing},
     {"picker, 200000 paths, 1 letter", bench_picker_worst},
@@ -4098,6 +4142,7 @@ static const struct {
     {"reflow to 72 columns (per byte)", bench_reflow},
     {"take apart a :s command line", bench_substitute_parse},
     {"markdown_to_text, hover answer (per byte)", bench_markdown},
+    {"markdown_parse, hover answer (per byte)", bench_markdown_parse},
     {"snippet_parse, completion snippet (per byte)", bench_snippet},
     {"line breaks LF -> CRLF (per byte)", bench_convert_line_breaks},
     {"autopair typed + closer", bench_autopair},

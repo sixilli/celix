@@ -146,11 +146,17 @@ typedef struct Document {
     bool disk_known;
     bool disk_exists;
     FileStat disk;
+    FileId disk_id;
+    bool disk_id_known;
+    u64 disk_hash;
+    bool disk_hash_known;
     // What the user was last told about the file changing on disk
     // (editor/disk_watch), with `disk` as it was then: a save or a reload
     // changes `disk`, and the telling no longer holds (document_disk_state).
     DocumentDiskState disk_alert;
     FileStat disk_alert_seen; // the file as it was found then
+    u64 disk_alert_seen_hash;
+    bool disk_alert_seen_hash_known;
     FileStat disk_alert_base;
     bool disk_alert_base_exists;
     // The last check could not look at the file (anything but "not there"),
@@ -364,6 +370,15 @@ MUST_CHECK Status document_reload(Document *d, Arena *scratch, i64 now_ms, Err *
 // still holds: DOCUMENT_DISK_SAME once the document has been saved or
 // reloaded since.
 DocumentDiskState document_disk_state(const Document *d);
+
+// Tells whether the file on disk (described by `now`) differs from what `d`
+// last read or wrote: first by existence, size and modification time, then by
+// file identity (atomic replace within one clock tick) and, for files up to
+// DOCUMENT_DISK_HASH_MAX bytes, by a hash of the raw bytes (in-place overwrite
+// of the same length within one tick). Sets `*out_hash` and `*out_hash_known`
+// whenever the file was hashed.
+MUST_CHECK Status document_check_disk(const Document *d, Arena *scratch, const FileStat *now,
+                                      bool *out_changed, u64 *out_hash, bool *out_hash_known);
 
 // Says what language the text is in; NULL for none. If that is a change,
 // the syntax tree is dropped and will be made again when next wanted.

@@ -1,0 +1,54 @@
+# Real-terminal verification matrix: Kitty CSI u keys, bracketed paste, SGR
+# mouse click and scroll, focus notices, soft wrap across a resize, and the
+# file picker's glob matching (`*.go`), with no optional external tools needed.
+size 100 18
+write notes.txt alpha line\nbeta line\ngamma line\n
+write cmd/server/main.go package main\nfunc main() {}\n
+write go.mod module example\n
+start notes.txt
+wait alpha line
+
+# Kitty keyboard protocol CSI u: 'i' (105), insert text, Escape (27), 'u' (117).
+type \e[105;1ukitty_\e[27;1u
+wait kitty_alpha line
+type \e[117;1u
+gone kitty_alpha
+expect alpha line
+
+# Bracketed paste in insert mode and undo.
+type i\e[200~pasted_\e[201~\E
+wait pasted_alpha line
+type u
+gone pasted_alpha
+expect alpha line
+
+# Focus out/in and SGR mouse click on row 2 (beta line).
+type \e[O\e[I\e[<0;10;2M\e[<0;10;2m
+settle 200
+type rX
+wait X
+type u
+settle 200
+
+# Soft wrap across live terminal resize.
+type :set soft-wrap true\r
+settle 200
+size 36 10
+settle 300
+size 100 18
+settle 300
+type :set soft-wrap false\r
+settle 200
+
+# File picker (`space f f`) with glob pattern `*.go`.
+type \sff
+wait Open file
+type *.go
+settle 300
+expect main.go
+refuse go.mod
+type \r
+wait package main
+expect func main()
+type :qa!\r
+end exit 0

@@ -6,8 +6,8 @@ so when one is missing rather than failing.
 
 | Tool | What it is for | Without it |
 |---|---|---|
-| A C compiler | Building grammars, which give syntax colours and text objects for a language | Only C is coloured (its grammar comes with celix) |
-| git | Fetching a grammar's source | The same |
+| A C compiler | Building extra/custom grammars (or building from source); release archives already bundle all 18 built-in grammars | All 18 bundled languages still work from a release archive; source builds only have C |
+| git | Fetching extra/custom grammars and `:plugin-install` | The same |
 | ripgrep (`rg`) | Global search, `space /` | That key says ripgrep is needed |
 | A clipboard tool (Linux only) | The system clipboard | Yanking and pasting stay inside celix |
 | A language server, per language | Diagnostics and go to definition (`] d`, `g d`) | Those keys say no server is running |
@@ -23,7 +23,7 @@ It lists each tool with the path it was found at, or `MISSING`.
 ## Installing celix
 
 celix is installed as one directory: the program, and beside it a `runtime`
-directory with the grammar for C, the queries and the themes. celix finds
+directory with the prebuilt grammars, the queries and the themes. celix finds
 `runtime` from where its own file is, so the directory can be put anywhere
 and moved later, as long as the two stay together.
 
@@ -34,7 +34,7 @@ Each release has one archive per system, and a `.sha256` file for each:
 | System | Archive | Needs |
 |---|---|---|
 | Windows, x86-64 | `celix-<version>-windows-x86_64.zip` | Nothing else: it uses only what Windows has |
-| Linux, x86-64 | `celix-<version>-linux-x86_64.tar.gz` | glibc 2.34 or later (Ubuntu 22.04, Debian 12, Fedora 35, RHEL 9 and newer) |
+| Linux, x86-64 | `celix-<version>-linux-x86_64.tar.gz` | glibc 2.28 or later (Ubuntu 20.04, Debian 10, Fedora 28, RHEL 8 and newer) |
 | macOS, Apple silicon | `celix-<version>-macos-arm64.tar.gz` | Nothing else |
 
 To check a download against its `.sha256` file, in the directory that has
@@ -87,15 +87,16 @@ xattr -d com.apple.quarantine celix-<version>-macos-arm64.tar.gz
 
 **Then, on any system,** `celix --health` shows what was installed and
 what it found: under `syntax`, the second `runtime` line is the installed
-directory, and `grammars` lists `c`.
+directory, and `grammars` lists all 18 bundled languages.
 
 To remove celix, delete what was unpacked. Your own settings are not
 there: they are in `%APPDATA%\celix` on Windows and `~/.config/celix`
 elsewhere.
 
-The archives come with the grammar for C only. The grammars of the other
-languages are installed afterwards, for your user, as "Installing
-grammars" below describes; that needs a C compiler and git.
+The release archives bundle prebuilt grammars for all 18 built-in
+languages (alongside their licences in `licenses/grammars/`), so no C
+compiler is needed for them. Installing additional or custom languages is
+described in "Installing grammars" below and uses a C compiler and git.
 
 ### From source
 

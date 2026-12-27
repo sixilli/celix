@@ -294,7 +294,8 @@ static Status reset_config(Editor *ed, Err *err) {
         {VIEW_GUTTER_DIAGNOSTICS, VIEW_GUTTER_SIGNS, VIEW_GUTTER_DIFF, VIEW_GUTTER_LINE_NUMBERS,
          VIEW_GUTTER_SPACER},
         5,
-        VIEW_NUMBERS_ABSOLUTE};
+        VIEW_NUMBERS_ABSOLUTE,
+        false};
     ed->status_left = (EditorStatusList){
         {EDITOR_STATUS_MODE, EDITOR_STATUS_RECORDING, EDITOR_STATUS_FILE_NAME,
          EDITOR_STATUS_MODIFIED, EDITOR_STATUS_DISK_STATE, EDITOR_STATUS_BUFFER_INDEX,
@@ -426,8 +427,15 @@ Status editor_load_config(Editor *ed, Str path, Err *err) {
         return ERR(err, st, "cannot set up the configuration");
     }
     if (chosen.len == 0) {
+        ed->gutters.reserve_signs = false;
         arena_rewind(mark);
         return CX_OK;
+    }
+    {
+        Str plugins_dir;
+        ed->gutters.reserve_signs =
+            path_join(ed->scratch, path_dir(chosen), S("plugins"), &plugins_dir) == CX_OK &&
+            dir_exists(ed->scratch, plugins_dir);
     }
 
     st = file_read_all(ed->scratch, chosen, (isize)CONFIG_FILE_MAX_BYTES, &text, &read_err);
@@ -666,6 +674,7 @@ void editor_destroy(Editor *ed) {
         loop_turn(ed->loop);
     }
     file_picker_destroy(ed);
+    global_search_destroy(ed);
     popup_hide(ed);
     popup_hide_signature(ed);
     popup_hide_dialog(ed);
@@ -1826,6 +1835,7 @@ static void apply_paste(Editor *ed, Str text) {
     if (input) {
         editor_input_insert(ed, text);
         if (ed->mode == MODE_PROMPT) prompt_changed(ed);
+        if (ed->mode == MODE_PICKER) global_search_follow(ed);
         return;
     }
     st = snippet_session_replace(ed);
@@ -2695,7 +2705,9 @@ void editor_log_flush(Editor *ed) {
 }
 
 static void refresh_picker(Editor *ed) {
-    Status st = match_picker(ed);
+    Status st;
+    global_search_follow(ed);
+    st = match_picker(ed);
     if (st != CX_OK) editor_message(ed, true, "picker: %s", status_name(st));
 }
 
@@ -2966,7 +2978,10 @@ static void handle_key(Editor *ed, Key key) {
     ed->message[0] = 0;
     key = key_normalize(key);
     for (i = (isize)ARRAY_COUNT(LAYERS) - 1; i >= 0; i--) {
-        if (LAYERS[i].key && LAYERS[i].key(ed, key)) return;
+        if (LAYERS[i].key && LAYERS[i].key(ed, key)) {
+            global_search_follow(ed);
+            return;
+        }
     }
 }
 

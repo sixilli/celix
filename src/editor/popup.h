@@ -39,8 +39,10 @@
 
 #include "base/base.h"
 #include "core/grid.h"
+#include "core/markdown.h"
 #include "core/rope.h"
 #include "editor/view.h"
+#include "mem/arena.h"
 
 typedef struct Editor Editor;
 typedef struct CommandContext CommandContext;
@@ -76,6 +78,9 @@ typedef struct Popup {
     const Document *doc;
     isize at;
     bool centred; // drawn in the middle of the windows, not at the cursor
+    Arena arena;  // holds `spans`, reserved only when span_count > 0
+    MarkdownSpan *spans;
+    isize span_count;
 } Popup;
 
 // The most answers a question offers, Cancel not counted, and the longest
@@ -108,6 +113,13 @@ typedef struct PopupDialog {
 // shown there before, scrolled to its start. Any line break in it is taken
 // for one.
 MUST_CHECK Status popup_show(Editor *ed, Str text);
+// Shows `text`, which is not empty and whose lines end in "\n", in the text
+// popup with `spans` (`span_count` of them) styling its byte ranges.
+MUST_CHECK Status popup_show_styled(Editor *ed, Str text, const MarkdownSpan *spans,
+                                    isize span_count);
+// Parses `markdown` (markdown_parse) and shows the result in the text popup,
+// styled by its spans.
+MUST_CHECK Status popup_show_markdown(Editor *ed, Str markdown);
 // The same, centred on the windows.
 MUST_CHECK Status popup_show_centred(Editor *ed, Str text);
 // Asks `question`, which is not empty, in the dialog, in place of any

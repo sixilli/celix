@@ -19,6 +19,9 @@ bool disk_watch_check_buffer(Editor *ed, Buffer *b) {
     DocumentDiskState told, state;
     ArenaMark mark;
     FileStat now = {0};
+    bool changed = false;
+    u64 now_hash = 0;
+    bool hash_known = false;
     Err err = {0};
     Status st;
 
@@ -35,37 +38,63 @@ bool disk_watch_check_buffer(Editor *ed, Buffer *b) {
                        status_name(st));
         return true;
     }
-    d->disk_stat_failed = false;
     if (st == CX_ERR_NOT_FOUND) {
+        d->disk_stat_failed = false;
         if (!d->disk_exists || told == DOCUMENT_DISK_GONE) return false;
         state = DOCUMENT_DISK_GONE;
         now = (FileStat){0};
     } else {
-        if (d->disk_exists && now.size == d->disk.size && now.mtime_ns == d->disk.mtime_ns) {
-            d->disk_alert = DOCUMENT_DISK_SAME;
-            return told != DOCUMENT_DISK_SAME;
-        }
-        if (told == DOCUMENT_DISK_CHANGED && now.size == d->disk_alert_seen.size &&
-            now.mtime_ns == d->disk_alert_seen.mtime_ns) {
+        mark = arena_mark(ed->scratch);
+        st = document_check_disk(d, ed->scratch, &now, &changed, &now_hash, &hash_known);
+        arena_rewind(mark);
+        if (st == CX_ERR_NOT_FOUND) {
+            d->disk_stat_failed = false;
+            if (!d->disk_exists || told == DOCUMENT_DISK_GONE) return false;
+            state = DOCUMENT_DISK_GONE;
+            now = (FileStat){0};
+        } else if (st == CX_ERR_BUSY) {
+            ed->disk_unsettled = true;
             return false;
-        }
-        state = DOCUMENT_DISK_CHANGED;
-        if (ed->auto_reload && !document_is_modified(d)) {
-            st = document_reload(d, ed->scratch, ed->now_ms, &err);
-            if (st == CX_OK) {
-                editor_message(ed, false, "Reloaded '%.*s': changed on disk", (int)name.len,
-                               (const char *)name.ptr);
-                return true;
+        } else if (st != CX_OK) {
+            if (d->disk_stat_failed) return false;
+            d->disk_stat_failed = true;
+            editor_message(ed, true, "Cannot look at '%.*s': %s", (int)name.len,
+                           (const char *)name.ptr, status_name(st));
+            return true;
+        } else {
+            d->disk_stat_failed = false;
+            if (!changed) {
+                d->disk_alert = DOCUMENT_DISK_SAME;
+                d->disk_alert_seen_hash = 0;
+                d->disk_alert_seen_hash_known = false;
+                return told != DOCUMENT_DISK_SAME;
             }
-            if (st == CX_ERR_BUSY) {
-                ed->disk_unsettled = true;
+            if (told == DOCUMENT_DISK_CHANGED && now.size == d->disk_alert_seen.size &&
+                now.mtime_ns == d->disk_alert_seen.mtime_ns &&
+                (!hash_known ||
+                 (d->disk_alert_seen_hash_known && now_hash == d->disk_alert_seen_hash))) {
                 return false;
+            }
+            state = DOCUMENT_DISK_CHANGED;
+            if (ed->auto_reload && !document_is_modified(d)) {
+                st = document_reload(d, ed->scratch, ed->now_ms, &err);
+                if (st == CX_OK) {
+                    editor_message(ed, false, "Reloaded '%.*s': changed on disk", (int)name.len,
+                                   (const char *)name.ptr);
+                    return true;
+                }
+                if (st == CX_ERR_BUSY) {
+                    ed->disk_unsettled = true;
+                    return false;
+                }
             }
         }
     }
 
     d->disk_alert = state;
     d->disk_alert_seen = now;
+    d->disk_alert_seen_hash = now_hash;
+    d->disk_alert_seen_hash_known = hash_known;
     d->disk_alert_base = d->disk;
     d->disk_alert_base_exists = d->disk_exists;
     if (err.code != CX_OK) {

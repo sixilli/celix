@@ -879,7 +879,37 @@ static void test_view_decorations(void) {
     fixture_end(&f);
 }
 
+// With ViewGutters.reserve_signs set, the sign column is kept reserved before
+// any DECORATION_SIGN arrives so adding signs does not shift the text column
+// or change soft-wrap width.
+static void test_view_reserve_signs(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor;
+    Decoration d;
+    i32 wrap_before, wrap_after, ns;
+
+    if (!start_with(&f, "abc def\nxy\n")) return;
+    f.ed.gutters.reserve_signs = true;
+    wrap_before = view_wrap_width(f.ed.view, f.ed.doc, 30);
+    CHECK(wrap_before == 30 - (TEXT_X + 1));
+    CHECK(draw(&f, &g, &cursor) && cell_is(&g, TEXT_X + 1, 0, "a"));
+
+    ns = editor_decoration_namespace(&f.ed);
+    d = (Decoration){.from = 8, .to = 10, .ns = ns, .kind = DECORATION_SIGN, .text = S("S")};
+    CHECK(decoration_add(&f.ed.doc->decorations, &d, 11) == CX_OK);
+    wrap_after = view_wrap_width(f.ed.view, f.ed.doc, 30);
+    CHECK(wrap_after == wrap_before);
+    CHECK(draw(&f, &g, &cursor) && cell_is(&g, TEXT_X + 1, 0, "a") && cell_is(&g, 1, 1, "S"));
+
+    decoration_clear(&f.ed.doc->decorations, ns);
+    CHECK(view_wrap_width(f.ed.view, f.ed.doc, 30) == wrap_before);
+    CHECK(draw(&f, &g, &cursor) && cell_is(&g, TEXT_X + 1, 0, "a"));
+    fixture_end(&f);
+}
+
 void test_view(void) {
+    test_view_reserve_signs();
     test_view_decorations();
     test_view_inline_diagnostics();
     test_view_inlay_hints();

@@ -2,6 +2,7 @@
 
 #include "core/path.h"
 #include "core/strbuf.h"
+#include "platform/file.h"
 #include "platform/os.h"
 #include "platform/process.h"
 
@@ -1015,6 +1016,341 @@ static void test_example_trouble(void) {
     fixture_end(&f);
 }
 
+static void test_displaced_ui_coroutines(void) {
+    static const char *const CODE =
+        "local cx = require('celix')\n"
+        "return {\n"
+        "    name = 'displace',\n"
+        "    setup = function()\n"
+        "        cx.command('pick_first', function()\n"
+        "            cx.async(function()\n"
+        "                local it = cx.ui.pick({ title = 'First', items = { 'a' } })\n"
+        "                cx.notify('pick1=' .. tostring(it))\n"
+        "            end)\n"
+        "        end)\n"
+        "        cx.command('pick_second', function()\n"
+        "            cx.ui.pick({ title = 'Second', items = { 'b' } }, function(it)\n"
+        "                cx.notify('pick2=' .. it)\n"
+        "            end)\n"
+        "        end)\n"
+        "        cx.command('prompt_first', function()\n"
+        "            cx.async(function()\n"
+        "                local line = cx.ui.prompt('P1:')\n"
+        "                cx.notify('prompt1=' .. tostring(line))\n"
+        "            end)\n"
+        "        end)\n"
+        "        cx.command('prompt_second', function()\n"
+        "            cx.ui.prompt('P2:', function(line)\n"
+        "                cx.notify('prompt2=' .. line)\n"
+        "            end)\n"
+        "        end)\n"
+        "        cx.command('menu_first', function()\n"
+        "            cx.async(function()\n"
+        "                local it = cx.ui.menu({ items = { 'm1' } })\n"
+        "                cx.notify('menu1=' .. tostring(it))\n"
+        "            end)\n"
+        "        end)\n"
+        "        cx.command('menu_second', function()\n"
+        "            cx.ui.menu({ items = { 'm2' } }, function(it)\n"
+        "                cx.notify('menu2=' .. it)\n"
+        "            end)\n"
+        "        end)\n"
+        "    end,\n"
+        "}\n";
+    static Fixture f;
+    static Plugins plugins;
+
+    if (!start_with(&f, "text\n")) return;
+    if (start_code(&f, &plugins, "displace", "displace.lua", str_from_cstr(CODE))) {
+        command(&f, "pick_first");
+        CHECK(f.ed.mode == MODE_PICKER);
+        CHECK(run(&f, "pick_second", 0) == CX_OK);
+        CHECK(f.ed.mode == MODE_PICKER);
+        CHECK(plugins_tick(&plugins));
+        CHECK(said(&f, "pick1=nil"));
+        press(&f, "enter");
+        CHECK(last_said(&f, "pick2=b"));
+
+        command(&f, "prompt_first");
+        CHECK(f.ed.mode == MODE_PROMPT);
+        CHECK(run(&f, "prompt_second", 0) == CX_OK);
+        CHECK(f.ed.mode == MODE_PROMPT);
+        CHECK(plugins_tick(&plugins));
+        CHECK(said(&f, "prompt1=nil"));
+        type(&f, "ok");
+        press(&f, "enter");
+        CHECK(last_said(&f, "prompt2=ok"));
+
+        command(&f, "menu_first");
+        CHECK(f.ed.menu.shown);
+        CHECK(run(&f, "menu_second", 0) == CX_OK);
+        CHECK(f.ed.menu.shown);
+        CHECK(plugins_tick(&plugins));
+        CHECK(said(&f, "menu1=nil"));
+        press(&f, "enter");
+        CHECK(last_said(&f, "menu2=m2"));
+
+        command(&f, "plugin-tasks");
+        CHECK(last_said(&f, "No active plugin tasks"));
+    }
+    plugins_destroy(&plugins);
+    fixture_end(&f);
+}
+
+static void test_ui_window_pcall_and_nested_columns(void) {
+    static const char *const CODE =
+        "local cx = require('celix')\n"
+        "return {\n"
+        "    name = 'pcall_win',\n"
+        "    setup = function()\n"
+        "        local win = cx.ui.window({\n"
+        "            id = 'pcall_panel', kind = 'panel', side = 'bottom', size = 12,\n"
+        "            title = 'PcallWin',\n"
+        "        })\n"
+        "        cx.command('open_pcall_win', function()\n"
+        "            win:draw(function(ui)\n"
+        "                local full_w = ui.width()\n"
+        "                local ok1 = pcall(ui.columns, 2, function()\n"
+        "                    ui.text('C1')\n"
+        "                    error('col boom')\n"
+        "                end)\n"
+        "                assert(not ok1 and ui.width() == full_w)\n"
+        "                ui.text('AFTER_COL')\n"
+        "                ui.columns({ 20, 0 }, function(outer)\n"
+        "                    local w1 = ui.width()\n"
+        "                    ui.columns({ 8, 0 }, function(inner)\n"
+        "                        ui.text('IN_L')\n"
+        "                        inner.next()\n"
+        "                        ui.text('IN_R')\n"
+        "                    end)\n"
+        "                    assert(ui.width() == w1)\n"
+        "                    outer.next()\n"
+        "                    ui.text('OUT_R')\n"
+        "                end)\n"
+        "                assert(ui.width() == full_w)\n"
+        "                local ok2 = pcall(ui.list, 3, function(i)\n"
+        "                    if i == 1 then error('list boom') end\n"
+        "                end, { height = 2 })\n"
+        "                assert(not ok2)\n"
+        "                ui.text('AFTER_LIST')\n"
+        "                local ok3 = pcall(ui.table, { 'H1', 'H2' }, 2, function(i)\n"
+        "                    if i == 1 then error('table boom') end\n"
+        "                end)\n"
+        "                assert(not ok3)\n"
+        "                ui.text('AFTER_TABLE')\n"
+        "                local ok4 = pcall(ui.tree, { { id = 'n1', name = 'Root' } }, function()\n"
+        "                    error('tree boom')\n"
+        "                end)\n"
+        "                assert(not ok4)\n"
+        "                ui.text('AFTER_TREE')\n"
+        "            end)\n"
+        "        end)\n"
+        "    end,\n"
+        "}\n";
+    static Fixture f;
+    static Plugins plugins;
+
+    if (!start_with(&f, "text\n")) return;
+    editor_resize(&f.ed, 80, 24);
+    if (start_code(&f, &plugins, "pcall_win", "pcall_win.lua", str_from_cstr(CODE))) {
+        command(&f, "open_pcall_win");
+        CHECK(screen_has(&f, "PcallWin", true));
+        CHECK(screen_has(&f, "AFTER_COL", true));
+        CHECK(screen_has(&f, "IN_L", true) && screen_has(&f, "IN_R", true) &&
+              screen_has(&f, "OUT_R", true));
+        CHECK(screen_has(&f, "AFTER_LIST", true));
+        CHECK(screen_has(&f, "AFTER_TABLE", true));
+        CHECK(screen_has(&f, "AFTER_TREE", true));
+    }
+    plugins_destroy(&plugins);
+    fixture_end(&f);
+}
+
+static void test_panel_focus_keys(void) {
+    static const char *const CODE =
+        "local cx = require('celix')\n"
+        "return {\n"
+        "    name = 'panel_keys',\n"
+        "    setup = function()\n"
+        "        local win = cx.ui.window({\n"
+        "            id = 'side_nav', kind = 'panel', side = 'left', size = 20,\n"
+        "            title = 'SideNav',\n"
+        "        })\n"
+        "        cx.command('open_nav', function()\n"
+        "            win:draw(function(ui)\n"
+        "                ui.text('nav body')\n"
+        "            end)\n"
+        "        end)\n"
+        "        cx.command('panel_ping', function()\n"
+        "            cx.notify('ping_ok focused=' .. tostring(win:focused()))\n"
+        "        end)\n"
+        "        cx.command('nav_focus', function() win:focus() end)\n"
+        "        cx.command('nav_state', function()\n"
+        "            cx.notify('focused=' .. tostring(win:focused()))\n"
+        "        end)\n"
+        "    end,\n"
+        "}\n";
+    static Fixture f;
+    static Plugins plugins;
+
+    if (!start_with(&f, "abc\n")) return;
+    editor_resize(&f.ed, 80, 16);
+    if (start_code(&f, &plugins, "panel_keys", "panel_keys.lua", str_from_cstr(CODE))) {
+        command(&f, "open_nav");
+        CHECK(screen_has(&f, "SideNav", true));
+        command(&f, "panel_ping");
+        CHECK(last_said(&f, "ping_ok focused=true"));
+
+        press(&f, "C-w l");
+        command(&f, "nav_state");
+        CHECK(last_said(&f, "focused=false"));
+        press(&f, "d");
+        CHECK(text_is(&f, "bc\n"));
+
+        command(&f, "nav_focus");
+        command(&f, "nav_state");
+        CHECK(last_said(&f, "focused=true"));
+        press(&f, "C-w h");
+        command(&f, "nav_state");
+        CHECK(last_said(&f, "focused=false"));
+    }
+    plugins_destroy(&plugins);
+    fixture_end(&f);
+}
+
+static void test_fs_remove_dir_symlink(void) {
+    static const char *const TREE[] = {
+        ROOT "/",
+        ROOT "/fs_sym/",
+        ROOT "/fs_sym/target/",
+        ROOT "/fs_sym/target/keep.txt=alive\n",
+    };
+    static const char *const CODE =
+        "local cx = require('celix')\n"
+        "return {\n"
+        "    name = 'fs_sym',\n"
+        "    setup = function()\n"
+        "        cx.command('rm_sym', function()\n"
+        "            local ok, err = cx.fs.remove('" ROOT "/fs_sym/link')\n"
+        "            assert(ok, tostring(err))\n"
+        "            cx.notify('rm_sym ok')\n"
+        "        end)\n"
+        "    end,\n"
+        "}\n";
+    static Fixture f;
+    static Plugins plugins;
+    Status made;
+
+    if (!start_with(&f, "text\n")) return;
+    CHECK(test_make_tree(&f.check, TREE, ARRAY_COUNT(TREE)));
+    made = file_symlink(&f.check, S("target"), S(ROOT "/fs_sym/link"));
+    if (made == CX_ERR_ACCESS) {
+        fprintf(stderr, "  (this user may not make symbolic links: dir symlink remove skipped)\n");
+        fixture_end(&f);
+        return;
+    }
+    CHECK(made == CX_OK);
+    if (made == CX_OK) {
+        if (start_code(&f, &plugins, "fs_sym", "fs_sym.lua", str_from_cstr(CODE))) {
+            command(&f, "rm_sym");
+            CHECK(last_said(&f, "rm_sym ok"));
+            CHECK(!file_is_link(&f.check, S(ROOT "/fs_sym/link")));
+            CHECK(!dir_exists(&f.check, S(ROOT "/fs_sym/link")));
+            CHECK(dir_exists(&f.check, S(ROOT "/fs_sym/target")));
+            CHECK(test_file_is(&f.check, S(ROOT "/fs_sym/target/keep.txt"), S("alive\n")));
+        }
+        plugins_destroy(&plugins);
+    }
+    fixture_end(&f);
+}
+
+static void test_gc_synthesized_strings(void) {
+    static const char *const CODE =
+        "local cx = require('celix')\n"
+        "return {\n"
+        "    name = 'gc_str',\n"
+        "    setup = function()\n"
+        "        cx.command('test_gc_str', function()\n"
+        "            local buf = cx.buffer.current()\n"
+        "            local function synth(prefix, line)\n"
+        "                return setmetatable({}, {\n"
+        "                    __index = function(_, k)\n"
+        "                        collectgarbage('collect')\n"
+        "                        if k == 'from' then return { line, 1 } end\n"
+        "                        if k == 'to' then return { line, 2 } end\n"
+        "                        if k == 'text' then\n"
+        "                            return prefix .. string.rep('z', 128) .. tostring(line)\n"
+        "                        end\n"
+        "                    end,\n"
+        "                })\n"
+        "            end\n"
+        "            buf:edit({ synth('A', 1), synth('B', 2) })\n"
+        "            local lines = buf:lines(1, 2)\n"
+        "            assert(lines[1] == 'A' .. string.rep('z', 128) .. '1')\n"
+        "            assert(lines[2] == 'B' .. string.rep('z', 128) .. '2')\n"
+        "\n"
+        "            local reg_src = setmetatable({}, {\n"
+        "                __index = function(_, k)\n"
+        "                    collectgarbage('collect')\n"
+        "                    return 'REG_' .. string.rep('q', 128) .. tostring(k)\n"
+        "                end,\n"
+        "            })\n"
+        "            cx.registers.set('z', { reg_src[1], reg_src[2] })\n"
+        "            collectgarbage('collect')\n"
+        "            local rv = cx.registers.get('z')\n"
+        "            assert(#rv == 2 and rv[1] == 'REG_' .. string.rep('q', 128) .. '1' and\n"
+        "                   rv[2] == 'REG_' .. string.rep('q', 128) .. '2')\n"
+        "            cx.notify('gc_str ok')\n"
+        "        end)\n"
+        "    end,\n"
+        "}\n";
+    static Fixture f;
+    static Plugins plugins;
+
+    if (!start_with(&f, "x\ny\n")) return;
+    if (start_code(&f, &plugins, "gc_str", "gc_str.lua", str_from_cstr(CODE))) {
+        command(&f, "test_gc_str");
+        CHECK(last_said(&f, "gc_str ok"));
+    }
+    plugins_destroy(&plugins);
+    fixture_end(&f);
+}
+
+static void test_slow_loop_no_stale_api_call(void) {
+    static const char *const CODE =
+        "local cx = require('celix')\n"
+        "return {\n"
+        "    name = 'slow_pure',\n"
+        "    setup = function()\n"
+        "        cx.command('slow_after_api', function()\n"
+        "            cx.marks.namespace('probe')\n"
+        "            cx.status.set('probe', 'ok')\n"
+        "            local n = 0\n"
+        "            while true do n = n + 1 end\n"
+        "        end)\n"
+        "    end,\n"
+        "}\n";
+    static Fixture f;
+    static Plugins plugins;
+    isize i, kept;
+
+    if (!start_with(&f, "text\n")) return;
+    if (start_code(&f, &plugins, "slow_pure", "slow_pure.lua", str_from_cstr(CODE))) {
+        f.ed.plugin_soft_ms = 5;
+        f.ed.plugin_hard_ms = 25;
+        command(&f, "slow_after_api");
+        CHECK(said(&f, "Plugin slow_pure is slow:"));
+        CHECK(logged(&f, "slow_pure", "has run for"));
+        CHECK(!logged(&f, "slow_pure", "(in cx."));
+        kept = num_min(f.ed.messages_said, EDITOR_MESSAGES_KEPT);
+        for (i = 0; i < kept; i++) {
+            CHECK(strstr(f.ed.messages[i].text, "(in cx.") == NULL);
+        }
+    }
+    plugins_destroy(&plugins);
+    fixture_end(&f);
+}
+
 void test_api(void) {
     Arena scratch;
     CHECK(arena_init(&scratch, MB(1)) == CX_OK);
@@ -1040,6 +1376,12 @@ void test_api(void) {
     test_ui_window_widgets();
     test_example_file_tree();
     test_example_trouble();
+    test_displaced_ui_coroutines();
+    test_ui_window_pcall_and_nested_columns();
+    test_panel_focus_keys();
+    test_fs_remove_dir_symlink();
+    test_gc_synthesized_strings();
+    test_slow_loop_no_stale_api_call();
     CHECK(test_remove_all(&scratch, S(ROOT)));
     arena_destroy(&scratch);
 }

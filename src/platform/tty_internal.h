@@ -18,4 +18,8 @@ void tty_guard_disarm(void);
 void tty_platform_write_raw(const u8 *bytes, isize len);
 void tty_platform_restore(const TtyState *state);
 
+// Non-blocking platform check for a pending Ctrl-C on standard input.
+// Appends any non-Ctrl-C bytes read into `keep[0..cap)` updating `*io_kept`.
+bool tty_platform_poll_interrupt(u8 *keep, isize cap, isize *io_kept);
+
 #endif

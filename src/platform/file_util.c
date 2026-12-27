@@ -4,6 +4,7 @@
 
 #include "core/path.h"
 #include "core/strbuf.h"
+#include "platform/os.h"
 
 // Read this much at a time. The size of each read matters: the operating
 // system prepares the whole of the buffer it is offered, so offering
@@ -76,28 +77,55 @@ Status file_read_all(Arena *a, Str path, isize max_bytes, Str *out, Err *err) {
 
 Status file_write_replacing(Arena *scratch, Str path, Str bytes, Err *err) {
     ArenaMark mark = arena_mark(scratch);
+    Str target = {0};
     StrBuf temp;
+    Str temp_path = {0};
     File f = {0};
+    u32 pid = (u32)os_process_id();
+    int attempt;
     Status st;
 
-    strbuf_init(&temp, scratch);
-    st = strbuf_appendf(&temp, "%.*s.celix-tmp", (int)path.len, (const char *)path.ptr);
-    if (st == CX_OK) st = file_open(scratch, strbuf_str(&temp), FILE_CREATE, &f, err);
+    st = file_follow_links(scratch, path, &target);
+    if (st == CX_ERR_NOT_FOUND) {
+        target = path;
+        st = CX_OK;
+    }
     if (st != CX_OK) {
         arena_rewind(mark);
-        return st;
+        return ERR(err, st, "cannot follow the links of '%.*s': %s", (int)path.len,
+                   (const char *)path.ptr, status_name(st));
     }
-    st = file_write(&f, bytes);
+
+    strbuf_init(&temp, scratch);
+    st = CX_ERR_EXISTS;
+    for (attempt = 0; attempt < 32 && st == CX_ERR_EXISTS; attempt++) {
+        strbuf_clear(&temp);
+        st = strbuf_appendf(&temp, "%.*s.celix-%u-%d.tmp", (int)target.len,
+                            (const char *)target.ptr, (unsigned)pid, attempt);
+        if (st == CX_OK) {
+            temp_path = strbuf_str(&temp);
+            st = file_open(scratch, temp_path, FILE_CREATE_NEW, &f, NULL);
+        }
+    }
+    if (st != CX_OK) {
+        arena_rewind(mark);
+        return ERR(err, st, "cannot write '%.*s': %s", (int)path.len, (const char *)path.ptr,
+                   status_name(st));
+    }
+
+    st = file_copy_permissions(scratch, target, &f, NULL);
+    if (st == CX_ERR_NOT_FOUND) st = CX_OK;
+    if (st == CX_OK) st = file_write(&f, bytes);
     if (st == CX_OK) st = file_flush(&f);
     file_close(&f);
     if (st == CX_OK) {
-        st = file_replace(scratch, strbuf_str(&temp), path, err);
+        st = file_replace(scratch, temp_path, target, err);
     } else {
         st = ERR(err, st, "cannot write '%.*s': %s", (int)path.len, (const char *)path.ptr,
                  status_name(st));
     }
     if (st != CX_OK) {
-        Status cleanup = file_remove(scratch, strbuf_str(&temp));
+        Status cleanup = file_remove(scratch, temp_path);
         (void)cleanup;
     }
     arena_rewind(mark);

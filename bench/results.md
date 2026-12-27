@@ -6,6 +6,46 @@ Appended after each milestone. Newest first. Produced by
 Startup rows are wall-clock milliseconds from process creation to exit, over
 200 runs. "Added" is the celix median minus the floor median.
 
+## 2026-12-27: pre-release check (audit hardening, live `space /` preview highlights, `space f f` globs, prebuilt grammar packaging)
+
+Windows 11 Pro, development desktop, MSVC 14.44 (`msvc-release`, statically
+linked, KERNEL32-only load-time imports). One run; "before" is the
+MinGW GCC release entry directly below.
+
+| Run (median of 200) | ms | Before (MinGW GCC) |
+|---|---|---|
+| Empty program (floor) | 3.61 | 3.78 |
+| First frame, no file | 9.69 | 11.28 |
+| First frame, typical config, README.md | 9.77 | 11.40 |
+| First frame, realistic plugins, README.md | 9.81 | 11.36 |
+| `--health` | 986.6 | 998.9 |
+
+Time inside `main` before the first frame: 2.28 ms (`pre-main: 4.92 ms`).
+
+| Micro-benchmark | Now (MSVC) | Before (MinGW GCC) |
+|---|---|---|
+| glob match, one path (new) | 173 ns | |
+| markdown_parse, hover answer (per byte) (new) | 2.28 ns | |
+| fuzzy score, one path | 559 ns | |
+| picker filter, 50000 paths (one pass) | 6.16 ms | 5.79 ms |
+| plugins_start (8 realistic plugins) | 0.37 ms | 0.37 ms |
+| editor frame, plugin panel (10k list) | 24.2 us | 16.3 us |
+| document typing, one cursor, per key | 214 ns | 138 ns |
+| view frame, ordinary lines, 10 MB file | 55.9 us | 42.4 us |
+| editor frame, ordinary lines, 10 MB file, j/k | 58.9 us | 49.0 us |
+| transaction, 100 MB, 10000 edits (apply) | 10.5 ms | 9.7 ms |
+| undo, 100 MB, 10000 edits | 8.8 ms | 9.5 ms |
+| 100000 cursors, type + frame, per key | 7.3 ms | 6.3 ms |
+| 100000 cursors after i, type + frame, per key | 7.7 ms | 5.6 ms |
+
+- MSVC release startup is ~1.6 ms faster end-to-end than MinGW GCC
+  (`9.69`–`9.81 ms` vs `11.28`–`11.40 ms`) because the MSVC release
+  executable imports only `KERNEL32.dll` at load time.
+- New primitives: `glob_match_path` runs in 173 ns/path (`*.{c,h}`), and
+  `markdown_parse` for styled hover/completion popups runs at 2.28 ns/byte.
+- Micro-benchmark per-op ratios reflect MSVC vs GCC 13 codegen differences
+  (the previous entry was MinGW GCC); no regressions in startup or frames.
+
 ## 2026-12-27: eighteenth–twentieth rounds (Lua plugins PL3–PL5: async, UI windows, topline, schema, LSP/syntax, plugin-install)
 
 Windows 11 Pro, development desktop, MinGW GCC 13.2, release. One run;

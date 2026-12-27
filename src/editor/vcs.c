@@ -162,7 +162,7 @@ static Status open_changed(Editor *ed, const PickerItem *item) {
 
 static Status place_of_change(Editor *ed, const PickerItem *item, PickerPlace *out) {
     (void)ed;
-    *out = (PickerPlace){0, {0}, -1};
+    *out = (PickerPlace){0, {0}, -1, 0};
     if (item->data != GIT_CHANGE_DELETED) {
         out->path = (Str){item->text.ptr + 2, item->text.len - 2};
     }
