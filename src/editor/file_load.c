@@ -147,12 +147,15 @@ static void load_done(void *user, bool cancelled) {
     ed->now_ms = (i64)loop_now_ms(ed->loop);
     if (d->selection_changes != load->goto_changes) load->goto_line = 0;
     if (st == CX_OK) st = document_load_piece(d, &load->piece, load->again);
-    if (st == CX_OK && load->goto_line > 0 &&
-        (at_end || d->text.newlines >= load->goto_line)) {
-        Status placed = editor_place_cursor(ed, d, load->goto_line, load->goto_column);
+    if (st == CX_OK && load->goto_line != 0 &&
+        (at_end || (load->goto_line > 0 && d->text.newlines >= load->goto_line))) {
+        isize line = load->goto_line > 0
+                         ? load->goto_line
+                         : rope_byte_to_line(d->text, text_last_line_start(d->text)) + 1;
+        Status placed = editor_place_cursor(ed, d, line, load->goto_column);
         if (placed != CX_OK) {
-            editor_message(ed, true, "cannot move to line %d of the file: %s",
-                           (int)load->goto_line, status_name(placed));
+            editor_message(ed, true, "cannot move to line %d of the file: %s", (int)line,
+                           status_name(placed));
         }
         load->goto_line = 0;
     }
@@ -168,7 +171,7 @@ static void load_done(void *user, bool cancelled) {
         st = document_load_end(d, true, load->encoding, load->bom_len > 0, &load->disk,
                                ed->now_ms);
         if (st == CX_OK && text_is_binary(d->text)) {
-            editor_message_at(ed, MESSAGE_WARNING, "Binary file: %.*s", (int)d->path.len,
+            editor_message_at(ed, MESSAGE_WARNING, "Binary file: '%.*s'", (int)d->path.len,
                               (const char *)d->path.ptr);
         }
         if (st == CX_OK) undo_log_attach(ed, d);
@@ -259,4 +262,9 @@ void file_load_cancel(FileLoad *load) {
 i32 file_load_percent(const FileLoad *load) {
     i64 percent = load->disk.size > 0 ? load->shown_bytes * 100 / load->disk.size : 0;
     return (i32)(percent > 99 ? 99 : percent);
+}
+
+isize file_load_lines_expected(const FileLoad *load, isize lines) {
+    if (load->shown_bytes <= 0 || load->disk.size <= load->shown_bytes) return lines;
+    return (isize)((double)lines * (double)load->disk.size / (double)load->shown_bytes);
 }

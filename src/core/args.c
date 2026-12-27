@@ -64,6 +64,10 @@ Status args_parse(int argc, char **argv, Args *out, Err *err) {
             if (i + 1 >= argc) return ERR(err, CX_ERR_INVALID_ARG, "%s needs fetch, build or install", arg);
             i++;
             out->grammar = str_from_cstr(argv[i]);
+        } else if (strcmp(arg, "--plugin") == 0) {
+            if (i + 1 >= argc) return ERR(err, CX_ERR_INVALID_ARG, "%s needs install", arg);
+            i++;
+            out->plugin = str_from_cstr(argv[i]);
         } else if (strcmp(arg, "--vsplit") == 0) {
             out->split = ARGS_SPLIT_VERTICAL;
         } else if (strcmp(arg, "--hsplit") == 0) {

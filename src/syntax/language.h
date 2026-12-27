@@ -411,6 +411,11 @@ typedef struct LanguageInfo {
 // copied. CX_ERR_OVERFLOW past LANGUAGES_MAX.
 MUST_CHECK Status languages_add(Languages *l, const LanguageInfo *info);
 
+// What is said of `language`, as languages_add takes it, as views into the
+// language: for saying all of it again with some of it changed. Its `id` is
+// the name where nothing else was said.
+LanguageInfo language_info(const Language *language);
+
 // True the first time it is asked of a language that turned out to have
 // no grammar installed: for telling the user so once, not at every frame.
 bool language_note_missing(Language *language);

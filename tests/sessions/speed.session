@@ -1,0 +1,45 @@
+# How long things take, as a person waits for them: each `wait` prints the
+# time from the keys before it to the text being on the screen.
+size 120 40
+write {home}/celix/runtime/languages.toml [c]\nlanguage-server = ['celix-no-such-server']\n
+copy src/editor/command.c command.c
+copy src/editor/language_servers.c language_servers.c
+repeat big.txt 400000 line {i} of a large file with some words in it to search\n
+repeat paste.txt 2000 pasted line {i} with some text\n
+start command.c
+wait editor/command.h
+type ge
+wait default_binding_at
+type gg
+wait editor/command.h
+type /default_binding_at\r
+wait 5328:
+type %sStatus\r
+wait sel
+type cResult\E
+wait command.c [+]
+type u
+gone command.c [+]
+type :o language_servers.c\r
+wait editor/language_servers.h
+type :o big.txt\r
+wait line 1 of
+type ge
+wait line 400000 of
+type gg/line 399999 of\r
+wait 399999:
+type gg
+wait 1:1/
+type %sfile\r
+wait 400000 sel
+type ifoo\E
+wait big.txt [+]
+type u
+gone big.txt [+]
+type ,
+type :set soft-wrap true\r
+wait soft-wrap = true
+type ge
+wait 400000:1/
+type :q!\r
+end exit 0

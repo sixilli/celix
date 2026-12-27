@@ -55,8 +55,9 @@ static bool commit_file(Loop *loop, Arena *a) {
     return test_run_in(loop, a, ROOT, commit, 13);
 }
 
-// An editor 40 by 12 with an event loop, showing `path`; its base is asked
-// for at the first frame and has come back when this returns.
+// An editor 40 by 12 with an event loop, showing `path`, a file in the
+// repository whose first line is "one"; its base is asked for at the first
+// frame and has come back when this returns.
 static bool open_shown(Fixture *f, const char *path) {
     Grid g;
     ViewCursor cursor;
@@ -65,8 +66,10 @@ static bool open_shown(Fixture *f, const char *path) {
     f->ed.use_version_control = true;
     editor_resize(&f->ed, 40, 12);
     CHECK(editor_open(&f->ed, str_from_cstr(path), &err) == CX_OK);
-    // The first frame does not wait for git.
-    CHECK(draw(f, &g, &cursor) && !f->ed.doc->diff.column && f->ed.doc->diff.fetch);
+    // The first frame does not wait for git, and has the column already:
+    // the text is where it will stay when git has answered.
+    CHECK(draw(f, &g, &cursor) && f->ed.doc->diff.fetch && !f->ed.doc->diff.has_base);
+    CHECK(row_is(&g, 0, "    1 one"));
     CHECK(loop_run(f->loop) == CX_OK);
     return true;
 }
@@ -270,8 +273,9 @@ static void test_head_moved(void) {
     fixture_end(&f);
 }
 
-// A file git does not track, one it ignores, and a scratch buffer: no base,
-// no column, and nothing said.
+// A file git does not track, and one it ignores: no base, an empty column
+// kept where the first frame put it, and nothing said. A scratch buffer: no
+// column at all.
 static void test_no_base(void) {
     static const char *const PATHS[] = {ROOT "/untracked.txt", ROOT "/ignored.txt"};
     static Fixture f;
@@ -280,14 +284,14 @@ static void test_no_base(void) {
     for (i = 0; i < ARRAY_COUNT(PATHS); i++) {
         if (!open_shown(&f, PATHS[i])) return;
         CHECK(settle_and_draw(&f, &g));
-        CHECK(!f.ed.doc->diff.has_base && row_is(&g, 0, "   1 one"));
+        CHECK(!f.ed.doc->diff.has_base && row_is(&g, 0, "    1 one"));
         CHECK(f.ed.message[0] == 0);
         fixture_end(&f);
     }
     if (!fixture_start(&f) || !fixture_attach_loop(&f, NULL, NULL)) return;
     f.ed.use_version_control = true;
     CHECK(settle_and_draw(&f, &g));
-    CHECK(!f.ed.doc->diff.has_base);
+    CHECK(!f.ed.doc->diff.has_base && !f.ed.doc->diff.column);
     press(&f, "] g");
     CHECK(message_text(&f, "No changes"));
     press(&f, "space g r");

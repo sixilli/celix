@@ -151,7 +151,7 @@ static void test_movement(void) {
     CHECK(sel_is(&f, "3-4"));
     press(&f, "j");
     CHECK(sel_is(&f, "3-16"));
-    press(&f, "esc");
+    press(&f, "v"); // leaves select mode, keeping the selection
     CHECK(f.ed.mode == MODE_NORMAL && sel_is(&f, "3-16"));
 
     // Reshaping the selection.
@@ -780,12 +780,14 @@ static void test_files_and_quit(void) {
     CHECK(str_eq(f.ed.doc->path, S(EDITOR_FILE "2")) && !document_is_modified(f.ed.doc));
     CHECK(test_file_is(&f.check, S(EDITOR_FILE "2"), S("#saved text\nmore")));
     // A save that fails leaves the editor running, even for :wq.
-    command(&f, "wq no_such_directory_celix/file.txt");
-    CHECK(!f.ed.quit && f.ed.message_is_error);
+    // A directory that is not there is asked about, and here cannot be
+    // made: a file has its name.
+    command(&f, "wq " EDITOR_FILE "2/file.txt");
+    CHECK(!f.ed.quit && asking(&f, "does not exist"));
+    press(&f, "esc");
     // ... and for :wq!, which forces the write, not the leaving.
-    f.ed.message_is_error = false;
-    command(&f, "wq! no_such_directory_celix/other.txt");
-    CHECK(!f.ed.quit && f.ed.message_is_error);
+    command(&f, "wq! " EDITOR_FILE "2/other.txt");
+    CHECK(!f.ed.quit && f.ed.message_is_error && message_text(&f, "cannot make the directory"));
     fixture_end(&f);
 
     // Opening the file that was written.
@@ -912,7 +914,7 @@ static void test_message_line(void) {
     CHECK(strlen(f.ed.message) == EDITOR_MESSAGE_MAX - 1 &&
           strcmp(f.ed.message + strlen(f.ed.message) - 3, "\xE2\x80\xA6") == 0);
     CHECK(draw(&f, &g, &cursor) &&
-          row_is(&g, 7, "xxxxxxxxxx" "xxxxxxxxxx" "xxxxxxxxx" "\xE2\x80\xA6"));
+          row_is(&g, 7, "xxxxx\xE2\x80\xA6xxxxxxxxxxx\xE2\x80\xA6 (:messages)"));
 
     // Each level has its style, and a lower one does not replace a higher
     // one still on the screen (a configuration error, then "New file").
@@ -940,6 +942,67 @@ static void test_message_line(void) {
     CHECK(draw(&f, &g, &cursor) && row_has(&g, 7, "Line full"));
     CHECK(cursor.x < 30 - 30 / 2);
     fixture_end(&f);
+}
+
+// A message names a path below the working directory relative to it, and
+// one below the home directory from "~", wherever the path came from. One
+// still too wide for the row keeps its start and its end, and says where
+// to read the rest; :messages shows it whole when it is chosen.
+static void test_message_paths(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    Str cwd, file = {0}, home_file = {0};
+    char *file_text = NULL, *home_text = NULL, want[80];
+    if (!fixture_start(&f)) return;
+
+    CHECK(os_cwd(&f.check, &cwd) == CX_OK && path_join(&f.check, cwd, S("sub"), &file) == CX_OK);
+    CHECK(path_join(&f.check, file, S("x.c"), &file) == CX_OK);
+    CHECK(str_to_cstr(&f.check, file, &file_text) == CX_OK);
+    f.ed.home = S("/celix-home");
+    CHECK(path_join(&f.check, f.ed.home, S("notes.md"), &home_file) == CX_OK);
+    CHECK(str_to_cstr(&f.check, home_file, &home_text) == CX_OK);
+    editor_message(&f.ed, true, "cannot write '%s': denied, and '%s'", file_text, home_text);
+    snprintf(want, sizeof want, "cannot write 'sub%cx.c': denied, and '~%cnotes.md'", CX_DIR_SEP,
+             CX_DIR_SEP);
+    CHECK(strcmp(f.ed.message, want) == 0);
+    if (strcmp(f.ed.message, want) != 0) fprintf(stderr, "  %s\n", f.ed.message);
+
+    // Cut: what failed, then the cause at the end, then the way to the rest.
+    editor_resize(&f.ed, 80, 8);
+    press(&f, "l");
+    editor_message(&f.ed, true,
+                   "Auto-save: cannot write 'a/very/long/path/that/goes/on/and/on/to/a/file.txt': "
+                   "Permission denied");
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(row_is(&g, 7,
+                 "Auto-save: \xE2\x80\xA6"
+                 "th/that/goes/on/and/on/to/a/file.txt': Permission denied (:messages)"));
+    command(&f, "messages");
+    press(&f, "enter");
+    CHECK(f.ed.mode == MODE_NORMAL && f.ed.popup.shown);
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 2, "error: Auto-save") &&
+          row_has(&g, 3, "Permission denied"));
+    fixture_end(&f);
+}
+
+// A page of the documentation is found where it is installed: here, a page
+// put in "docs" beside the test program, as on Windows.
+static void test_doc_path(void) {
+    Arena a;
+    Str exe, dir, page, path;
+    CHECK(arena_init(&a, MB(1)) == CX_OK);
+    CHECK(os_exe_path(&a, &exe) == CX_OK);
+    CHECK(path_join(&a, path_dir(exe), S("docs"), &dir) == CX_OK);
+    CHECK(path_join(&a, dir, S("celix-doc-probe.md"), &page) == CX_OK);
+    CHECK(dir_create_all(&a, dir) == CX_OK && test_write_file(&a, page, S("x\n")));
+    CHECK(editor_doc_path(&a, S("celix-doc-probe.md"), &path) == CX_OK &&
+          file_same(&a, path, page));
+    CHECK(str_eq(path_base(path), S("celix-doc-probe.md")) && path_is_absolute(path));
+    CHECK(file_remove(&a, page) == CX_OK && dir_remove(&a, dir) == CX_OK);
+    CHECK(editor_doc_path(&a, S("celix-doc-probe.md"), &path) == CX_ERR_NOT_FOUND &&
+          path.len == 0);
+    arena_destroy(&a);
 }
 
 // Notifications: one row each against the top right, newest on top, kept
@@ -1172,6 +1235,8 @@ static void test_hints_over_picker(void) {
 void test_editor(void) {
     test_log_file();
     test_message_line();
+    test_message_paths();
+    test_doc_path();
     test_notifications();
     test_status_line();
     test_status_segments();

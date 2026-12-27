@@ -4,6 +4,8 @@
 #include "editor_fixture.h"
 
 #define INDENT_FILE "celix_test_indent.txt"
+#define VIM_FILE_A "celix_test_vim_a.txt"
+#define VIM_FILE_B "celix_test_vim_b.txt"
 
 // Starts a fixture holding `text`, in normal mode with the cursor on the
 // first character.
@@ -228,7 +230,7 @@ static void test_selection_shapes(void) {
     CHECK(sel_is(&f, "0-6"));
     press(&f, "g g 2 x");
     CHECK(sel_is(&f, "0-6")); // a count: two lines
-    press(&f, "g g l v j j esc");
+    press(&f, "g g l v j j v");
     CHECK(sel_is(&f, "1-8"));
     press(&f, "A-x"); // the whole lines inside it
     CHECK(sel_is(&f, "3-6"));
@@ -1160,12 +1162,15 @@ static void test_escape(void) {
     press(&f, "% esc");
     CHECK(sel_is(&f, "18-19"));
 
-    // From select mode the first press only leaves the mode; the second
-    // drops the selection.
+    // From select mode it leaves the mode and drops the selection at once
+    // (`v` leaves it keeping the selection).
     press(&f, "g g v l l esc");
-    CHECK(f.ed.mode == MODE_NORMAL && sel_is(&f, "0-3"));
+    CHECK(f.ed.mode == MODE_NORMAL && sel_is(&f, "2-3"));
+    // A count in select mode is dropped first, and the mode stays.
+    press(&f, "v h 5 esc");
+    CHECK(f.ed.mode == MODE_SELECT && f.ed.count == 0 && sel_is(&f, "3-1"));
     press(&f, "esc");
-    CHECK(sel_is(&f, "2-3"));
+    CHECK(f.ed.mode == MODE_NORMAL && sel_is(&f, "1-2"));
 
     // Every selection is dropped; the cursors themselves stay.
     press(&f, "g g w C");
@@ -1173,10 +1178,12 @@ static void test_escape(void) {
     press(&f, "esc");
     CHECK(sel_is(&f, "3-4 17-18*"));
 
-    // It still cancels a count and a half-typed key sequence, and neither
-    // of those drops anything.
+    // It still cancels a count, a register and a half-typed key sequence,
+    // and none of those drops anything.
     press(&f, "g g w 5 esc");
-    CHECK(f.ed.count == 0);
+    CHECK(f.ed.count == 0 && sel_is(&f, "0-4"));
+    press(&f, "\" a esc");
+    CHECK(f.ed.register_name == 0 && sel_is(&f, "0-4"));
     press(&f, "g g w g");
     CHECK(f.ed.key_state != 0);
     press(&f, "esc");
@@ -1450,8 +1457,59 @@ static void test_registered_commands(void) {
     fixture_end(&f);
 }
 
+// Vim-style command aliases: :bd, :bd!, :vsp, :e!, and :e! <file>.
+static void test_vim_aliases(void) {
+    static Fixture f; // too big for the stack
+    if (!fixture_start(&f)) return;
+    CHECK(test_write_file(&f.check, S(VIM_FILE_A), S("from disk\n")));
+    CHECK(test_write_file(&f.check, S(VIM_FILE_B), S("other file\n")));
+
+    command(&f, "open " VIM_FILE_A);
+    CHECK(text_is(&f, "from disk\n") && f.ed.buffer_count == 1);
+
+    // :vsp splits vertically.
+    command(&f, "vsp");
+    CHECK(f.ed.layout.window_count == 2);
+    command(&f, "q");
+    CHECK(f.ed.layout.window_count == 1);
+
+    // :e! with no argument reloads from disk, discarding unsaved edits.
+    press(&f, "i");
+    type(&f, "DIRTY");
+    press(&f, "esc");
+    CHECK(text_is(&f, "DIRTYfrom disk\n") && document_is_modified(f.ed.doc));
+    command(&f, "e!");
+    CHECK(text_is(&f, "from disk\n") && !document_is_modified(f.ed.doc));
+
+    // :e! <file> opens the named file.
+    command(&f, "e! " VIM_FILE_B);
+    CHECK(text_is(&f, "other file\n") && f.ed.buffer_count == 2);
+
+    // :bd closes a clean buffer.
+    command(&f, "bd");
+    CHECK(f.ed.buffer_count == 1 && text_is(&f, "from disk\n"));
+
+    // :bd on a modified buffer asks first; :bd! closes it discarding edits.
+    command(&f, "open " VIM_FILE_B);
+    CHECK(f.ed.buffer_count == 2);
+    press(&f, "i");
+    type(&f, "X");
+    press(&f, "esc");
+    CHECK(document_is_modified(f.ed.doc));
+    command(&f, "bd");
+    CHECK(f.ed.dialog.box.shown && f.ed.buffer_count == 2);
+    press(&f, "esc");
+    command(&f, "bd!");
+    CHECK(f.ed.buffer_count == 1 && text_is(&f, "from disk\n"));
+
+    test_remove_file(&f.check, S(VIM_FILE_A));
+    test_remove_file(&f.check, S(VIM_FILE_B));
+    fixture_end(&f);
+}
+
 void test_editor_commands(void) {
     test_registered_commands();
+    test_vim_aliases();
     test_sort_and_reflow();
     test_escape();
     test_yank_and_paste();

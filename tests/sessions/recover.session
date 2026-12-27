@@ -1,0 +1,46 @@
+# Killed in the middle of an edit and opened again; quit and opened again.
+size 76 12
+write notes.txt first line\nsecond line\nthird line\n
+start notes.txt
+wait first
+type Aone\E
+type jAtwo\E
+type :w\r
+wait Wrote
+type jAthree\E
+type ggOunsaved top\E
+settle 300
+# longer than the log's flush
+sleep 2500
+screen before-kill
+kill
+list
+file-is notes.txt first lineone\nsecond linetwo\nthird line\n
+start notes.txt
+wait first
+settle 400
+screen reopened
+type \r
+settle 400
+screen replayed
+type u
+settle 300
+screen one-undone
+type :w\r
+wait Wrote
+type :q\r
+end exit 0
+show notes.txt
+# quit and open again: the history is still there
+start notes.txt
+wait first
+settle 300
+type uuu
+settle 300
+screen undo-after-reopen
+type UUUUUU
+settle 300
+screen redo-after-reopen
+type :q!\r
+end exit 0
+list

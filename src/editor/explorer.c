@@ -172,7 +172,7 @@ static Status attach_listing(Explorer *x, i32 node, const DirList *list, Str sho
     }
     if (st != CX_OK) {
         x->nodes.len = first;
-        return ERR(err, st, "cannot list %.*s: %s", (int)shown.len, (const char *)shown.ptr,
+        return ERR(err, st, "cannot list '%.*s': %s", (int)shown.len, (const char *)shown.ptr,
                    status_name(st));
     }
     x->nodes.items[node].first = (i32)first;
@@ -259,7 +259,7 @@ static Status start_listing(Editor *ed, i32 node, Str rel, Str dir, Str shown, E
     }
     l = pool_alloc_zero(&x->listing_pool);
     if (!l) {
-        return ERR(err, CX_ERR_OOM, "cannot list %.*s: %s", (int)shown.len,
+        return ERR(err, CX_ERR_OOM, "cannot list '%.*s': %s", (int)shown.len,
                    (const char *)shown.ptr, status_name(CX_ERR_OOM));
     }
     l->ed = ed;
@@ -273,7 +273,7 @@ static Status start_listing(Editor *ed, i32 node, Str rel, Str dir, Str shown, E
     if (st == CX_OK) st = str_copy(&l->scratch, dir, &l->dir);
     if (st != CX_OK) {
         listing_free(x, l);
-        return ERR(err, st, "cannot list %.*s: %s", (int)shown.len, (const char *)shown.ptr,
+        return ERR(err, st, "cannot list '%.*s': %s", (int)shown.len, (const char *)shown.ptr,
                    status_name(st));
     }
     st = job_start(ed->loop, listing_work, listing_done, l, &l->job, err);
@@ -469,8 +469,8 @@ static Status choose_path(Editor *ed, Str path, Err *err) {
     TRY(path_normalize(ed->scratch, full, &full));
     shown = editor_display_path(ed, full);
     if (!path_relative(full, x->root, &rel)) {
-        return ERR(err, CX_ERR_NOT_FOUND, "%.*s is not below the explorer's root", (int)shown.len,
-                   (const char *)shown.ptr);
+        return ERR(err, CX_ERR_NOT_FOUND, "'%.*s' is not below the explorer's root",
+                   (int)shown.len, (const char *)shown.ptr);
     }
     while (at < rel.len) {
         isize end = at;
@@ -843,7 +843,7 @@ static Status create(Editor *ed, Str argument, bool force) {
     TRY(resolve(ed, argument, &path));
     shown = editor_display_path(ed, path);
     if (file_exists(ed->scratch, path) || dir_exists(ed->scratch, path)) {
-        editor_message(ed, true, "%.*s already exists", (int)shown.len, (const char *)shown.ptr);
+        editor_message(ed, true, "'%.*s' already exists", (int)shown.len, (const char *)shown.ptr);
         return CX_ERR_EXISTS;
     }
     if (!force) {
@@ -854,13 +854,15 @@ static Status create(Editor *ed, Str argument, bool force) {
     }
     st = dir_create_all(ed->scratch, is_dir ? path : path_dir(path));
     if (st != CX_OK) {
-        st = ERR(&err, st, "cannot create %.*s: %s", (int)shown.len, (const char *)shown.ptr,
+        st = ERR(&err, st, "cannot create '%.*s': %s", (int)shown.len, (const char *)shown.ptr,
                  status_name(st));
     } else if (!is_dir) {
         st = file_open(ed->scratch, path, FILE_CREATE_NEW, &f, &err);
         file_close(&f);
     }
-    if (st == CX_OK) editor_message(ed, false, "Created %.*s", (int)shown.len, (const char *)shown.ptr);
+    if (st == CX_OK) {
+        editor_message(ed, false, "Created '%.*s'", (int)shown.len, (const char *)shown.ptr);
+    }
     return after_change(ed, st, &err, path);
 }
 
@@ -901,7 +903,8 @@ static Status rename_entry(Editor *ed, Str argument, bool force) {
     to_shown = editor_display_path(ed, to);
     if ((file_exists(ed->scratch, to) || dir_exists(ed->scratch, to)) &&
         !file_same(ed->scratch, from, to)) {
-        editor_message(ed, true, "%.*s already exists", (int)to_shown.len, (const char *)to_shown.ptr);
+        editor_message(ed, true, "'%.*s' already exists", (int)to_shown.len,
+                       (const char *)to_shown.ptr);
         return CX_ERR_EXISTS;
     }
     if (!force) {
@@ -940,7 +943,7 @@ static Status rename_entry(Editor *ed, Str argument, bool force) {
         }
     }
     if (st == CX_OK) {
-        editor_message(ed, false, "Renamed %.*s to %.*s", (int)from_shown.len,
+        editor_message(ed, false, "Renamed '%.*s' to '%.*s'", (int)from_shown.len,
                        (const char *)from_shown.ptr, (int)to_shown.len, (const char *)to_shown.ptr);
     }
     return after_change(ed, st, &err, to);
@@ -981,9 +984,10 @@ static void delete_done(void *user, bool cancelled) {
         ArenaMark mark = arena_mark(ed->scratch);
         Status st = d->status;
         if (st == CX_OK) {
-            editor_message(ed, false, "Deleted %.*s", (int)d->shown.len, (const char *)d->shown.ptr);
+            editor_message(ed, false, "Deleted '%.*s'", (int)d->shown.len,
+                           (const char *)d->shown.ptr);
         } else if (d->err.msg[0] == 0) {
-            st = ERR(&d->err, st, "cannot delete %.*s: %s", (int)d->shown.len,
+            st = ERR(&d->err, st, "cannot delete '%.*s': %s", (int)d->shown.len,
                      (const char *)d->shown.ptr, status_name(st));
         }
         // A callback has nobody to hand the failure to: after_change has said it.
@@ -1025,18 +1029,19 @@ static Status delete_entry(Editor *ed, Str argument, bool force) {
     shown = editor_display_path(ed, path);
     for (going = x->deletes; going; going = going->next) {
         if (!path_relative(path, going->path, &within)) continue;
-        editor_message(ed, true, "%.*s is being deleted", (int)shown.len, (const char *)shown.ptr);
+        editor_message(ed, true, "'%.*s' is being deleted", (int)shown.len,
+                       (const char *)shown.ptr);
         return CX_ERR_BUSY;
     }
     is_dir = dir_exists(ed->scratch, path);
     is_link = file_is_link(ed->scratch, path);
     if (!is_dir && !is_link && !file_exists(ed->scratch, path)) {
-        editor_message(ed, true, "%.*s does not exist", (int)shown.len, (const char *)shown.ptr);
+        editor_message(ed, true, "'%.*s' does not exist", (int)shown.len, (const char *)shown.ptr);
         return CX_ERR_NOT_FOUND;
     }
     if (is_dir && !is_link && (path_relative(ed->cwd, path, &within) ||
                                (x->root.len > 0 && path_relative(x->root, path, &within)))) {
-        editor_message(ed, true, "%.*s holds the working directory or the explorer's root",
+        editor_message(ed, true, "'%.*s' holds the working directory or the explorer's root",
                        (int)shown.len, (const char *)shown.ptr);
         return CX_ERR_UNSUPPORTED;
     }
@@ -1080,7 +1085,7 @@ static Status delete_entry(Editor *ed, Str argument, bool force) {
                 pool_free(&x->delete_pool, d);
             }
             if (err.msg[0] == 0) {
-                st = ERR(&err, st, "cannot delete %.*s: %s", (int)shown.len,
+                st = ERR(&err, st, "cannot delete '%.*s': %s", (int)shown.len,
                          (const char *)shown.ptr, status_name(st));
             }
             return said(ed, st, &err);
@@ -1089,7 +1094,7 @@ static Status delete_entry(Editor *ed, Str argument, bool force) {
         d->next = x->deletes;
         x->deletes = d;
         x->jobs_running++;
-        editor_message(ed, false, "Deleting %.*s...", (int)shown.len, (const char *)shown.ptr);
+        editor_message(ed, false, "Deleting '%.*s'...", (int)shown.len, (const char *)shown.ptr);
         return CX_OK;
     }
     if (is_dir && !is_link) {
@@ -1098,12 +1103,12 @@ static Status delete_entry(Editor *ed, Str argument, bool force) {
         st = file_remove(ed->scratch, path);
         if (st != CX_OK && is_dir && is_link) st = dir_remove(ed->scratch, path);
         if (st != CX_OK) {
-            st = ERR(&err, st, "cannot delete %.*s: %s", (int)shown.len, (const char *)shown.ptr,
-                     status_name(st));
+            st = ERR(&err, st, "cannot delete '%.*s': %s", (int)shown.len,
+                     (const char *)shown.ptr, status_name(st));
         }
     }
     if (st == CX_OK) {
-        editor_message(ed, false, "Deleted %.*s", (int)shown.len, (const char *)shown.ptr);
+        editor_message(ed, false, "Deleted '%.*s'", (int)shown.len, (const char *)shown.ptr);
     }
     return after_change(ed, st, &err, (Str){0});
 }

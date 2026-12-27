@@ -54,6 +54,7 @@ typedef struct Menu {
     bool shown;
     MenuFn accept;
     MenuFn selected; // NULL, or told of each item that becomes the selected one
+    void *user;      // the opener's own context pointer, cleared by menu_begin
 
     Arena arena; // the items, their text and `matches`; reserved when first needed
     MenuItem *items;

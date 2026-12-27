@@ -76,9 +76,16 @@ static void test_command_palette(void) {
     int runs = 0;
     if (!start_with(&f, "abc\ndef")) return;
     press(&f, "space ?");
-    CHECK(f.ed.mode == MODE_PICKER && picker_has(&f, "Command palette               space"));
+    CHECK(f.ed.mode == MODE_PICKER && picker_has(&f, "Command palette\x1Fspace"));
     CHECK(!picker_has(&f, "Move left") && !picker_has(&f, "Delete char") &&
           !picker_has(&f, "Not implemented") && !picker_has(&f, "command_palette"));
+    // A command's own words typed in full choose it, however many keys it
+    // has and whatever longer description holds the same words.
+    type(&f, "split down");
+    press(&f, "enter");
+    CHECK(f.ed.layout.window_count == 2);
+    command(&f, "q");
+    press(&f, "space ?");
     type(&f, "Go to last line");
     press(&f, "enter");
     CHECK(f.ed.mode == MODE_NORMAL && selection_primary(&f.ed.doc->selection).head >= 4);
@@ -95,7 +102,7 @@ static void test_command_palette(void) {
     command(&f, "bind normal C-k b -> gone");
     CHECK(command_unregister(&f.ed, S("gone")) == CX_OK);
     press(&f, "space ?");
-    CHECK(picker_has(&f, "Mark this line                C-k a") && picker_has(&f, "To the end") &&
+    CHECK(picker_has(&f, "Mark this line\x1F" "C-k a") && picker_has(&f, "To the end") &&
           !picker_has(&f, "Go to last line") && !picker_has(&f, "Gone again"));
     type(&f, "Mark this");
     press(&f, "enter");
@@ -114,7 +121,7 @@ static void test_command_palette_explorer(void) {
 
     f.ed.panel.shown = true;
     press(&f, "space ?");
-    CHECK(f.ed.mode == MODE_PICKER && picker_has(&f, "Next entry                    down, j"));
+    CHECK(f.ed.mode == MODE_PICKER && picker_has(&f, "Next entry\x1F" "down, j"));
     CHECK(picker_has(&f, "Delete entry") && !picker_has(&f, "Answer yes"));
     fixture_end(&f);
 }
@@ -155,7 +162,7 @@ static void test_goto_file(void) {
 
     press(&f, "g a j");
     press(&f, "g f");
-    CHECK(f.ed.message_is_error && message_text(&f, "No such file: nope.txt") &&
+    CHECK(f.ed.message_is_error && message_text(&f, "No such file: 'nope.txt'") &&
           f.ed.buffer_count == 2 && f.ed.doc->path.len == 0);
     test_remove_file(&f.check, S(GOTO_FILE));
     fixture_end(&f);

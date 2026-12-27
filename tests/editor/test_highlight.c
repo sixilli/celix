@@ -56,16 +56,19 @@ static void test_highlight_frames(void) {
     if (!fixture_start(&f)) return;
     editor_resize(&f.ed, 60, 10);
     CHECK(test_write_file(&f.check, S(PROBE), str_from_cstr(SOURCE)));
+    CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
+    f.ed.syntax_held = true;
     command(&f, "o " PROBE);
 
-    // With no runtime directory nothing is loaded and the text is plain:
-    // this is the editor's state for its first frame.
+    // Held, as for the application's first frame: the document has its
+    // language, nothing is loaded, and the text is plain.
     CHECK(draw(&f, &g, &cursor) && row_has(&g, 2, "return 42;"));
     CHECK(cells_are(&f, &g, TEXT_X + 4, 2, 6, SCOPE_NONE));
-    CHECK(f.ed.doc->syntax.language == NULL && f.ed.languages.arena.base == NULL);
+    CHECK(f.ed.doc->syntax.language != NULL &&
+          f.ed.doc->syntax.language->state == LANGUAGE_UNLOADED);
 
-    // Given one, the next frame has colour.
-    CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
+    // Let go, the next frame has colour.
+    f.ed.syntax_held = false;
     CHECK(draw(&f, &g, &cursor) && f.ed.message[0] == 0);
     CHECK(f.ed.doc->syntax.language != NULL && syntax_is_current(&f.ed.doc->syntax));
     CHECK(cells_are(&f, &g, TEXT_X + 1, 0, 6, SCOPE_COMMENT)); // "/ note": the first is the cursor
@@ -254,8 +257,8 @@ static void test_highlight_long_line(void) {
 }
 
 // A language's `indent.tab-width` sets the tab stops of its files: a tab is
-// drawn to them, and the cursor's column and the column a move down keeps
-// are counted by them.
+// drawn to them, from the first frame on, grammar or none, and the cursor's
+// column and the column a move down keeps are counted by them.
 static void test_highlight_language_tab_width(void) {
     static Fixture f; // too big for the stack
     Grid g;
@@ -265,7 +268,10 @@ static void test_highlight_language_tab_width(void) {
     editor_resize(&f.ed, 60, 10);
     CHECK(test_write_file(&f.check, S(PROBE_JSON), S("\tab\n  xy\n")));
     CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
+    f.ed.syntax_held = true;
     command(&f, "o " PROBE_JSON);
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1   ab"));
+    f.ed.syntax_held = false;
     CHECK(draw(&f, &g, &cursor) && f.ed.doc->syntax.language);
     CHECK(f.ed.tab_width == 4 && editor_tab_width(&f.ed) == 2); // json's
     CHECK(row_is(&g, 0, "   1   ab"));

@@ -1,0 +1,46 @@
+# Search and replace with selections, several cursors, deep undo and redo,
+# registers, yank and paste between buffers, macros.
+size 70 14
+write {home}/celix/runtime/languages.toml [c]\nlanguage-server = ['celix-no-such-server']\n
+write a.c int count = 0;\nint other = count + 1;\nvoid f(void) {\n    count++;\n    if (count > 3) { count = 0; }\n}\n
+write b.txt one two three\nfour five six\n
+start a.c b.txt
+wait count
+type %scount\r
+settle
+type ctotal\E
+settle
+type ,gg
+type xy:bn\r
+wait one two
+type p
+settle
+screen pasted-line
+type gg"ayw
+type w"byw
+type ge"ap"bp
+settle
+screen registers
+type :bp\r
+wait total
+type ggQwdQ
+settle
+screen macro-recorded
+type qq
+settle
+screen macro-replayed-twice
+type mm
+type 3Gf(mm
+settle
+screen match-bracket
+looks
+type :w\r
+wait Wrote
+type :q\r
+settle
+screen q-refused
+type \E:q!\r
+end exit 0
+show a.c
+show b.txt
+list

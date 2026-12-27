@@ -6,6 +6,116 @@ Appended after each milestone. Newest first. Produced by
 Startup rows are wall-clock milliseconds from process creation to exit, over
 200 runs. "Added" is the celix median minus the floor median.
 
+## 2026-12-27: eighteenth–twentieth rounds (Lua plugins PL3–PL5: async, UI windows, topline, schema, LSP/syntax, plugin-install)
+
+Windows 11 Pro, development desktop, MinGW GCC 13.2, release. One run;
+"before" is the seventeenth round's entry below.
+
+| Run (median of 200) | ms | Before |
+|---|---|---|
+| Empty program (floor) | 3.78 | 3.66 |
+| First frame, no file | 11.28 | 11.23 |
+| First frame, typical config, README.md | 11.40 | 11.38 |
+| First frame, realistic plugins, README.md (new) | 11.36 | |
+| `--health` | 998.9 | |
+
+Time inside `main` before the first frame: 2.45 ms.
+
+| Micro-benchmark | Now | Before |
+|---|---|---|
+| editor frame, plugin panel (10k list) (new) | 16.3 us | |
+| plugins_start (8 realistic plugins) (new) | 0.37 ms | |
+| plugins: start, one trivial file | 0.22 ms | |
+| plugins: command, empty Lua fn | 297 ns | |
+| document typing, one cursor, per key | 138 ns | 148 ns |
+| view frame, ordinary lines, 10 MB file | 42.4 us | 44 us |
+| editor frame, ordinary lines, 10 MB file, j/k | 49.0 us | 56 us |
+| picker filter, 50000 paths (one pass) | 5.79 ms | 5.5 ms |
+| transaction, 100 MB, 10000 edits (apply) | 9.7 ms | 7.8 ms |
+| undo, 100 MB, 10000 edits | 9.5 ms | 6.5 ms |
+| 100000 cursors, type + frame, per key | 6.3 ms | 4.5 to 6.5 ms |
+| 100000 cursors after i, type + frame, per key | 5.6 ms | 5.0 to 7.2 ms |
+
+- First-frame startup with 8 realistic plugins configured (11.36 ms) is
+  indistinguishable from ordinary config (11.40 ms): no interpreter starts
+  and no plugin files are read before the first frame.
+- Starting Lua 5.4, opening the full `celix` API, reading 8 realistic
+  plugin entries, binding keys/commands, and loading eager plugins takes
+  0.37 ms (`plugins_start`), and rendering a frame with an immediate-mode
+  plugin panel holding a virtualized 10,000-row list takes 16.3 us.
+- `transaction` and `undo` on 100 MB / 10,000 edits read higher than the
+  seventeenth round (9.7 / 9.5 ms vs 7.8 / 6.5 ms) in this single run,
+  matching earlier noise on Windows (`9.5 ms` in the sixteenth round); no
+  rope or transaction code changed.
+
+## 2026-12-15: seventeenth round (messages, the plugin API, line numbers, `:s`, the first frame)
+
+Windows 11 Pro, development desktop, MinGW GCC 13.2, release. One run;
+"before" is the sixteenth round's entry below.
+
+| Run (median of 200) | ms | Before |
+|---|---|---|
+| Empty program (floor) | 3.66 | 3.71 |
+| First frame, no file | 11.23 | 11.57 |
+| First frame, typical config, README.md | 11.38 | 11.90 |
+
+Time inside `main` before the first frame: 2.0 ms.
+
+| Micro-benchmark | Now | Before |
+|---|---|---|
+| languages.toml read, the built-in list (new) | 0.21 ms | |
+| take apart a :s command line (new) | 87 ns | |
+| 100000 cursors, type + frame, per key | 4.5 to 6.5 ms (four runs) | 4.9 ms |
+| 100000 cursors after i, type + frame, per key | 5.0 to 7.2 ms (four runs) | 5.6 ms |
+| document typing, one cursor, per key | 148 ns | 162 ns |
+| transaction, 100 MB, 10000 edits (apply) | 7.8 ms | 8.9 ms |
+| undo, 100 MB, 10000 edits | 6.5 ms | 8.3 ms |
+| view frame, ordinary lines, 10 MB file | 44 us | 44 us |
+| picker filter, 50000 paths (one pass) | 5.5 ms | 5.3 ms |
+
+- The list of languages is now read before the first frame when a file
+  is named (so that its layout does not change when colour comes); the
+  start-up medians do not show it.
+- Nothing is slower. The two rows for 100,000 cursors read 7.2 and 4.6 ms
+  in the first run and were run three more times: they move that much.
+- From the agent's measurements: loading the C grammar takes 28 ms and
+  parsing `command.c` 23 ms, which is why the first frame stays plain.
+
+## 2026-12-15: sixteenth round (use, the interpreter, packaging, the tests' time)
+
+Windows 11 Pro, development desktop, MinGW GCC 13.2, release. One run on
+a quiet machine; "before" is the fifteenth round's entry below.
+
+| Run (median of 200) | ms | Before |
+|---|---|---|
+| Empty program (floor) | 3.71 | 4.22 |
+| First frame, no file | 11.57 | 12.67 |
+| First frame, typical config, README.md | 11.90 | 13.13 |
+
+Time inside `main` before the first frame: 2.0 ms.
+
+| Micro-benchmark | Now | Before |
+|---|---|---|
+| 100000 cursors, type + frame, per key | 4.9 ms | 4.6 ms |
+| 100000 cursors after i, type + frame, per key | 5.6 ms | 5.0 ms |
+| document typing, one cursor, per key | 162 ns | 141 ns |
+| transaction, 100 MB, 10000 edits (apply) | 8.9 ms | 10.5 ms |
+| undo, 100 MB, 10000 edits | 8.3 ms | 11.3 ms |
+| view frame, ordinary lines, 10 MB file | 44 us | 40 us |
+| picker filter, 50000 paths (one pass) | 5.3 ms | 5.4 ms |
+| heap alloc+free 64B | 0.2 ns | 0.8 ns (MSVC) |
+| lua: create interpreter, close | 38 us | 53 to 73 us (MSVC) |
+| plugins: start, one trivial file | 183 us | 253 to 296 us (MSVC) |
+| plugins: command, empty Lua fn | 203 ns | 277 to 331 ns (MSVC) |
+
+- Start-up and the two 100 MB rows, which read slower in the last entry
+  on a busy machine, are back where they were: that was the run. The
+  interpreter and the package for plugins add nothing to the first frame.
+- Nothing is slower beyond what these rows move between runs (typing
+  with one cursor has read 141, 152, 162 and 185 ns in four entries).
+- The unit tests, not a benchmark but the largest cost of a change:
+  `ctest` takes 13 s for the GCC debug build, where it took about 200.
+
 ## 2026-12-14: the Lua interpreter (PL2)
 
 Windows 11 Pro, development desktop, MSVC 19.44, release, with other

@@ -35,6 +35,8 @@ typedef struct ProcessTree {
 } ProcessTree;
 
 // Before the child is started: sets what must be asked for at that point.
+// On POSIX it also sees that writing to a child that has gone does not end
+// this process (SIGPIPE is ignored from then on).
 void process_tree_prepare(uv_process_options_t *options);
 // Straight after it has started. If the group cannot be made, killing
 // falls back to ending the child alone.

@@ -27,24 +27,34 @@ bool test_read_file(Arena *a, Str path, Str *out) {
     return file_read_all(a, path, (isize)MB(1), out, &err) == CX_OK;
 }
 
+// Writes `content` to `path` until the file's modification time is later
+// than `than`, or once if `than` is NULL. False if a write fails or five
+// seconds pass.
+static bool write_later(Arena *a, Str path, Str content, const FileStat *than) {
+    u64 start = clock_now_ns();
+    while (clock_now_ns() - start < 5000000000ULL) {
+        File f = {0};
+        FileStat now;
+        Err err = {0};
+        bool ok = file_open(a, path, FILE_CREATE, &f, &err) == CX_OK &&
+                  file_write(&f, content) == CX_OK;
+        file_close(&f);
+        if (!ok) return false;
+        if (!than) return true;
+        if (file_stat(a, path, &now) != CX_OK) return false;
+        if (now.mtime_ns > than->mtime_ns) return true;
+    }
+    return false;
+}
+
 bool test_write_file(Arena *a, Str path, Str content) {
-    File f = {0};
-    Err err = {0};
-    bool ok = file_open(a, path, FILE_CREATE, &f, &err) == CX_OK && file_write(&f, content) == CX_OK &&
-              file_flush(&f) == CX_OK;
-    file_close(&f);
-    return ok;
+    FileStat before;
+    return write_later(a, path, content, file_stat(a, path, &before) == CX_OK ? &before : NULL);
 }
 
 bool test_write_file_after(Arena *a, Str path, Str content, Str after) {
-    FileStat before, now;
-    u64 start = clock_now_ns();
-    if (file_stat(a, after, &before) != CX_OK) return false;
-    while (clock_now_ns() - start < 5000000000ULL) {
-        if (!test_write_file(a, path, content) || file_stat(a, path, &now) != CX_OK) return false;
-        if (now.mtime_ns > before.mtime_ns) return true;
-    }
-    return false;
+    FileStat before;
+    return file_stat(a, after, &before) == CX_OK && write_later(a, path, content, &before);
 }
 
 void test_remove_file(Arena *a, Str path) {

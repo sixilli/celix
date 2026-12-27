@@ -62,6 +62,9 @@ typedef struct CommandContext {
     isize count;       // the number typed before the command; 0 if none was
     u32 register_name; // the register chosen with `"` for the command; 0 if none was
     Arena *scratch;    // the editor's scratch arena, reset before every key
+    // What was typed after the name of a registered command run from the
+    // command line (command_run_typed), trimmed; empty when a key ran it.
+    Str argument;
 } CommandContext;
 
 // The context for a command run now: the editor's focus as it stands, and
@@ -104,6 +107,12 @@ isize command_find(Str name);
 //
 // Removing a registered command leaves its id and its keys: they say that
 // there is no such command, until one is registered under the name again.
+//
+// A registered command can also be typed after ":", with what follows its
+// name as an argument (CommandContext.argument). Its name is looked for
+// before the typed commands' names and aliases, so a registered command
+// called as a typed one is (`write`, `w`) takes that typed command's place,
+// as one called as a built-in command takes the built-in's.
 
 // Registers a command. `name` and `doc` are copied into `a`, which also
 // holds what the registry grows by and must live as long as the editor.
@@ -131,9 +140,18 @@ typedef struct CommandInfo {
     const char *doc; // of a replaced built-in, the registered one's; "" for a removed command
     bool available;  // false for a removed command: it has a name and nothing to run
     bool replaced;   // a built-in command whose place a registered one has taken
+    bool registered; // registered at run time (a replaced built-in too), removed or not
 } CommandInfo;
 
 CommandInfo command_info(const Editor *ed, isize id);
+
+// The id of the registered command called `name` that has not been removed,
+// as typed after ":"; -1 if there is none.
+isize command_typed_lookup(const Editor *ed, Str name);
+
+// Runs the registered command with id `id` (command_typed_lookup) with a
+// context made for it now that has `argument`.
+MUST_CHECK Status command_run_typed(Editor *ed, isize id, Str argument);
 
 // Runs the command with id `id` with a context made for it now. A removed
 // command is CX_ERR_NOT_FOUND, with a message.
@@ -186,7 +204,8 @@ isize typed_command_find(Str name);
 bool typed_command_takes_path(isize index);
 
 // Runs a line as typed after the ":" : a command name, optionally followed
-// by an argument, with a context made for it now. An empty line does
+// by an argument, with a context made for it now. The name of a registered
+// command (command_typed_lookup) runs that command. An empty line does
 // nothing. An unknown name is reported in the message line and returns
 // CX_ERR_NOT_FOUND.
 MUST_CHECK Status typed_command_run(Editor *ed, Str line);
@@ -304,6 +323,8 @@ MUST_CHECK Status command_insert_char(Editor *ed, u32 codepoint);
 // line), with the cursor at its end. A command line already open is
 // abandoned first.
 MUST_CHECK Status command_open_prompt(Editor *ed, PromptKind kind, Str text);
+MUST_CHECK Status command_open_plugin_prompt(Editor *ed, Str label, Str initial,
+                                             Status (*accept)(Editor *, Str, void *), void *user);
 
 // After a command in normal or select mode: makes sure every range covers
 // at least one character, as those modes require.

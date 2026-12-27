@@ -2,6 +2,7 @@
 #include "platform/process_internal.h"
 
 #include <signal.h>
+#include <string.h>
 #include <sys/types.h>
 
 #include "base/atomic.h"
@@ -14,9 +15,20 @@
 static AtomicI32 g_groups[PROCESS_TREE_LISTED];
 
 void process_tree_prepare(uv_process_options_t *options) {
+    struct sigaction ignore;
     // libuv's "detached" is setsid() in the child: a new session, and with
     // it a new process group, whose number is the child's own.
     options->flags |= UV_PROCESS_DETACHED;
+    // A child that ends, or closes its input, while it is being written to
+    // must cost a write that fails (process.c closes the input then), not
+    // this process: what SIGPIPE does unless told otherwise is end the
+    // writer, with no handler run and the terminal left as it is. Ignored
+    // from the first child on, for good; libuv gives every child it starts
+    // the default back.
+    memset(&ignore, 0, sizeof ignore);
+    ignore.sa_handler = SIG_IGN;
+    sigemptyset(&ignore.sa_mask);
+    sigaction(SIGPIPE, &ignore, NULL);
 }
 
 void process_tree_attach(ProcessTree *tree, uv_process_t *child) {

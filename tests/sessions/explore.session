@@ -1,0 +1,62 @@
+# The explorer: make, rename, delete; a file open while it is renamed.
+size 90 14
+write {home}/celix/runtime/languages.toml [c]\nlanguage-server = ['celix-no-such-server']\n
+copy src/core/path.c src/core/path.c
+copy src/core/path.h src/core/path.h
+copy src/core/str.h src/core/str.h
+start src/core/path.c
+wait path.h
+type  ee
+wait work
+type jl
+settle 400
+type jl
+settle 400
+type a
+settle 300
+type notes/todo.txt\r
+settle 400
+type y
+settle 600
+screen made
+type \r
+settle 400
+screen opened-new
+type ihello\E
+type :w\r
+wait Wrote
+type  ef
+settle 300
+type r
+settle 300
+screen rename-prompt
+type \x17done.txt\r
+settle 400
+screen rename-asks
+type y
+settle 600
+screen renamed
+type d
+settle 400
+screen delete-asks
+type y
+settle 600
+screen deleted
+type k
+settle 300
+type d
+settle 300
+type y
+settle 600
+screen dir-deleted
+type \E
+type :w\r
+wait The directory src
+screen write-asks
+type y
+wait Wrote
+screen written-again
+file-has src/core/notes/todo.done.txt hello
+type :q!\r
+end exit 0
+list

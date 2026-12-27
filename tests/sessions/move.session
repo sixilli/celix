@@ -1,0 +1,18 @@
+# Moving around a large C file.
+copy src/editor/command.c command.c
+start command.c
+wait command.c
+settle
+screen start
+looks
+type 100G
+settle
+screen 100G
+type ge
+settle
+screen ge
+type gg]p]p
+settle
+screen paragraphs
+type :q\r
+end exit 0

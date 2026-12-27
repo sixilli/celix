@@ -231,6 +231,11 @@ typedef struct Document {
     // How the text differs from the file at git's HEAD (editor/vcs_diff.h).
     // Asked for again whenever the file is read or written here.
     VcsDiff diff;
+    // Coalesced byte span of changes not yet delivered as a buffer_changed
+    // event to plugins. Cleared on load and when the plugin layer drains it.
+    bool dirty_for_events;
+    isize dirty_from;
+    isize dirty_to;
     // How many times the text has changed, and where each of the latest
     // DOCUMENT_CHANGES_KEPT changes began (change n at n % the count): for
     // whoever keeps what it worked out of the text, to tell whether a

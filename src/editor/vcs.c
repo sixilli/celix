@@ -41,14 +41,19 @@ Status vcs_work_tree(Arena *a, Str start, Str *out_root, Str *out_git_dir, Err *
     *out_git_dir = (Str){0};
     while (dir.len > 0) {
         Str dot_git, parent = path_dir(dir);
+        FileStat found;
         st = path_join(a, dir, S(".git"), &dot_git);
         if (st != CX_OK) return st;
-        if (dir_exists(a, dot_git)) {
+        // One question a level: the first frame waits for these
+        // (vcs_diff_sync). What cannot be asked about is not there.
+        st = file_stat(a, dot_git, &found);
+        if (st == CX_ERR_OOM) return st;
+        if (st == CX_OK && found.is_dir) {
             *out_git_dir = dot_git;
             *out_root = dir;
             return CX_OK;
         }
-        if (file_exists(a, dot_git)) {
+        if (st == CX_OK) {
             Str contents, target;
             TRY(file_read_all(a, dot_git, GIT_FILE_MAX, &contents, err));
             st = git_dir_pointer(contents, &target);
@@ -148,7 +153,7 @@ Status vcs_refresh_branch(Editor *ed) {
 static Status open_changed(Editor *ed, const PickerItem *item) {
     Str path = {item->text.ptr + 2, item->text.len - 2};
     if (item->data == GIT_CHANGE_DELETED) {
-        editor_message(ed, true, "%.*s is deleted: the file is gone", (int)path.len,
+        editor_message(ed, true, "'%.*s' is deleted: the file is gone", (int)path.len,
                        (const char *)path.ptr);
         return CX_OK;
     }

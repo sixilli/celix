@@ -41,9 +41,15 @@ typedef struct VcsDiff {
     bool has_base;
     Rope base;
     u64 base_generation; // counts the bases there have been, from 1, to tell a diff of an old one
-    // The diff gutter's column is drawn: there is a base and the
-    // `diff-gutter` setting is on. Settled before every frame.
+    // The diff gutter's column is drawn: the `diff-gutter` setting is on,
+    // and there is a base or the file is in a git work tree. Settled before
+    // every frame. The work tree is found without git, before the first
+    // frame that shows the document, so that the column is there from that
+    // frame on and the text does not move when git answers; a file git turns
+    // out not to track keeps an empty column.
     bool column;
+    bool work_tree_known; // `in_work_tree` has been looked for since the file was last written or read
+    bool in_work_tree;
     // The differences, in `arena`, from the base of generation
     // `hunks_generation` (0 for none yet) of the text as it was at the
     // document's change `hunks_changes` (Document.changes). They are shown
@@ -67,7 +73,8 @@ typedef struct VcsDiffs {
     isize jobs_running; // diffs on worker threads whose results have not come back
 } VcsDiffs;
 
-// Before a frame: settles the gutter column of every document shown, asks
+// Before a frame: settles the gutter column of every document shown (with
+// the loop or without, so for the first frame too), asks
 // for the bases not yet asked for, and asks for a diff of every text changed
 // since it was last diffed. Nothing is started without an event loop, nor
 // with `use_version_control` off, nor for a document whose file is still
@@ -75,7 +82,8 @@ typedef struct VcsDiffs {
 void vcs_diff_sync(Editor *ed);
 
 // The file has been written or read again: its base is asked for again at
-// the next frame (vcs_diff_sync), and the one being fetched is forgotten.
+// the next frame (vcs_diff_sync), and the one being fetched is forgotten;
+// whether it is in a work tree is looked at again then too.
 void vcs_diff_refetch(VcsDiff *v);
 
 // Reads what HEAD is at for each open document whose base has been asked

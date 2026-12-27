@@ -45,7 +45,7 @@ Status file_style_apply(Document *d, Arena *scratch, Err *err) {
             dirs[count] = dir;
             if (editorconfig_is_root(texts[count++])) break;
         } else if (st != CX_ERR_NOT_FOUND && first == CX_OK) {
-            first = ERR(err, st, "cannot read %.*s: %s", (int)file.len, (const char *)file.ptr,
+            first = ERR(err, st, "cannot read '%.*s': %s", (int)file.len, (const char *)file.ptr,
                         status_name(st));
         }
         parent = path_dir(dir);

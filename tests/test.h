@@ -41,7 +41,12 @@ extern int g_test_failures;
 bool test_watch_dir(Arena *a, const char *name, Str *out);
 
 // Reads or writes a whole file (up to 1 MiB when reading), for tests that
-// need to check what is on disk. False on any failure.
+// need to check what is on disk. False on any failure. What is written is
+// there for whoever reads the file next and is not flushed to the drive: no
+// test outlives a power cut, and thousands of flushes were a fifth of a run.
+// A file that was there already is written again and again until its
+// modification time is later than it was (see test_write_file_after), so
+// that whoever knew the old file can tell that this is another.
 bool test_read_file(Arena *a, Str path, Str *out);
 bool test_write_file(Arena *a, Str path, Str content);
 // Writes `content` to `path` again and again until the file's modification
@@ -125,6 +130,7 @@ void test_grapheme(void);
 void test_reflow(void);
 void test_markdown(void);
 void test_regex(void);
+void test_substitute(void);
 void test_rope(void);
 void test_snippet(void);
 void test_sort(void);
@@ -237,8 +243,14 @@ void test_health(void);
 void test_inlay_hints(void);
 void test_code_lens(void);
 void test_semantic_tokens(void);
+void test_topline(void);
 void test_interp(void);
 void test_plugins(void);
+void test_api(void);
+void test_api_lsp(void);
+void test_api_syntax(void);
+void test_plugin_install(void);
+void test_examples_pl5(void);
 void test_fuzz_corpus(void);
 void test_vcs_diff(void);
 void test_pty(void);

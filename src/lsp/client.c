@@ -44,6 +44,7 @@ enum {
     PENDING_PREPARE_CALLS,
     PENDING_INCOMING_CALLS,
     PENDING_OUTGOING_CALLS,
+    PENDING_RAW,
     PENDING_EXIT
 };
 
@@ -152,6 +153,9 @@ static void cancel_pending(LspClient *c) {
         }
         if (p.id != 0 && (p.kind == PENDING_CODE_LENS || p.kind == PENDING_CODE_LENS_RESOLVE)) {
             p.code_lenses(p.user, CX_ERR_CANCELLED, NULL, 0, (Str){0});
+        }
+        if (p.id != 0 && p.kind == PENDING_RAW) {
+            p.raw(p.user, CX_ERR_CANCELLED, (Str){0}, (Str){0});
         }
     }
 }
@@ -327,6 +331,7 @@ static void on_timer(void *user) {
         if (p.kind == PENDING_CODE_LENS || p.kind == PENDING_CODE_LENS_RESOLVE) {
             p.code_lenses(p.user, CX_ERR_TIMEOUT, NULL, 0, (Str){0});
         }
+        if (p.kind == PENDING_RAW) p.raw(p.user, CX_ERR_TIMEOUT, (Str){0}, (Str){0});
     }
 }
 
@@ -1819,6 +1824,22 @@ static void on_response(LspClient *c, yyjson_val *message) {
             answer_code_lenses(c, p, result);
         }
         break;
+    case PENDING_RAW:
+        if (error) {
+            p.raw(p.user, CX_ERR_IO, (Str){0}, error_text);
+        } else if (!result) {
+            p.raw(p.user, CX_OK, S("null"), (Str){0});
+        } else {
+            yyjson_alc alc = lsp_json_alc(&c->incoming);
+            size_t len = 0;
+            char *text = yyjson_val_write_opts(result, 0, &alc, &len, NULL);
+            if (!text) {
+                p.raw(p.user, CX_ERR_OOM, (Str){0}, (Str){0});
+            } else {
+                p.raw(p.user, CX_OK, (Str){(const u8 *)text, (isize)len}, (Str){0});
+            }
+        }
+        break;
     default: // an answer to nothing (given up on, or never asked): passed over
         log_write(c->events.log, LOG_DEBUG, "%s answered question %lld, which nothing waits for",
                   c->name, (long long)yyjson_get_sint(id));
@@ -2783,4 +2804,38 @@ Status lsp_workspace_command(LspClient *c, Str name, Str arguments, LspDoneFn fn
     }
     TRY(send_doc(c, out.doc));
     return remember(c, (LspPending){.id = id, .kind = PENDING_EXECUTE, .done = fn, .user = user});
+}
+
+Status lsp_client_request(LspClient *c, Str method, Str params_json, u64 timeout_ms, LspRawFn cb,
+                          void *user) {
+    yyjson_mut_doc *doc;
+    yyjson_mut_val *root;
+    i64 id;
+    ASSERT(cb != NULL);
+    if (method.len <= 0) return CX_ERR_INVALID_ARG;
+    if (c->state != LSP_READY || !free_pending(c)) return CX_ERR_BUSY;
+    id = ++c->next_id;
+    TRY(start_message(c, &doc, &root));
+    if (!yyjson_mut_obj_add_sint(doc, root, "id", id) ||
+        !yyjson_mut_obj_add_strncpy(doc, root, "method", (const char *)method.ptr,
+                                    (size_t)method.len)) {
+        return CX_ERR_OOM;
+    }
+    if (params_json.len > 0) {
+        yyjson_alc alc = lsp_json_alc(&c->message);
+        yyjson_doc *parsed;
+        yyjson_mut_val *copied;
+        char *copy;
+        TRY(str_to_cstr(&c->message, params_json, &copy));
+        parsed = yyjson_read_opts(copy, (size_t)params_json.len, 0, &alc, NULL);
+        if (!parsed) return CX_ERR_INVALID_ARG;
+        copied = yyjson_val_mut_copy(doc, yyjson_doc_get_root(parsed));
+        if (!copied || !yyjson_mut_obj_add_val(doc, root, "params", copied)) return CX_ERR_OOM;
+    }
+    TRY(send_doc(c, doc));
+    return remember(c, (LspPending){.id = id,
+                                    .kind = PENDING_RAW,
+                                    .raw = cb,
+                                    .user = user,
+                                    .timeout_ms = timeout_ms});
 }

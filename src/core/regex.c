@@ -72,6 +72,7 @@ Status regex_compile(Str pattern, u32 flags, Regex *out, Err *err) {
     (void)jit;
 
     out->code = code;
+    out->empty_matches = (flags & REGEX_EMPTY_MATCHES) != 0;
     out->match = pcre2_match_data_create_from_pattern(code, NULL);
     out->context = pcre2_match_context_create(NULL);
     if (!out->match || !out->context) {
@@ -115,7 +116,8 @@ static int match_bytes(Regex *re, const u8 *subject, isize len, isize start, boo
     pcre2_set_match_limit(re->context, work > UINT32_MAX ? UINT32_MAX : (u32)work);
     return pcre2_match(re->code, len > 0 ? subject : (const u8 *)"", (PCRE2_SIZE)len,
                        (PCRE2_SIZE)start,
-                       PCRE2_NOTEMPTY | (more ? PCRE2_PARTIAL_HARD : PCRE2_PARTIAL_SOFT),
+                       (re->empty_matches ? 0U : PCRE2_NOTEMPTY) |
+                           (more ? PCRE2_PARTIAL_HARD : PCRE2_PARTIAL_SOFT),
                        re->match, re->context);
 }
 
@@ -219,6 +221,20 @@ Status regex_scan_find(RegexScan *s, isize lo, isize hi, isize from, bool *out_f
                     : s->end;
         reach = s->end + num_max(s->first_window, s->end - start);
     }
+}
+
+bool regex_scan_group(const RegexScan *s, i32 group, isize *out_from, isize *out_to) {
+    pcre2_match_data *match = s->re->match;
+    const PCRE2_SIZE *span = pcre2_get_ovector_pointer(match);
+    *out_from = *out_to = 0;
+    if (group < 0 || (u32)group >= pcre2_get_ovector_count(match)) return false;
+    span += (isize)group * 2;
+    if (span[0] == PCRE2_UNSET) return false;
+    *out_from = s->begin + (isize)span[0];
+    *out_to = s->begin + (isize)span[1];
+    // "\K" inside a look-around can put the start after the end.
+    if (*out_from > *out_to) *out_from = *out_to;
+    return true;
 }
 
 Status regex_escape(StrBuf *out, Str literal) {

@@ -5,10 +5,12 @@
 #include "core/number.h"
 #include "core/str.h"
 #include "core/strbuf.h"
+#include "core/substitute.h"
 #include "core/text.h"
 #include "core/utf8.h"
 #include "editor/config.h"
 #include "editor/registers.h"
+#include "editor/search.h"
 #include "editor/shell.h"
 #include "editor/workspace.h"
 #include "platform/clipboard.h"
@@ -46,9 +48,10 @@ static Status command_line(Editor *ed, const char *command, Str argument, Str *o
 // Saves the document, to `path` if one is given. Reports the outcome in the
 // message line either way. Without `force`, a file that is not this
 // document's own, or that another program has changed since it was read, or
-// that may not be written, is not written over: with `ask`, a dialog asks
-// whether to write it all the same (CX_ERR_BUSY), else the message line says
-// to add "!". A file another buffer holds is never taken. `ask` is the
+// that may not be written, is not written over, and a directory that is not
+// there is not made for the file: with `ask`, a dialog asks whether to do it
+// all the same (CX_ERR_BUSY), else the message line says to add "!". A file
+// another buffer holds is never taken. `ask` is the
 // typed command the dialog's answer runs ("write!", "write-quit!"), or
 // NULL to ask nothing.
 static Status save_document(Editor *ed, Str path, bool force, const char *ask) {
@@ -57,6 +60,8 @@ static Status save_document(Editor *ed, Str path, bool force, const char *ask) {
     isize old_saved = ed->doc->saved_revision, old_drops = ed->doc->history_drops;
     bool old_known = ed->doc->disk_known, old_exists = ed->doc->disk_exists;
     FileStat old_disk = ed->doc->disk;
+    Str dir;
+    bool no_dir;
     Status st = CX_OK;
     if (path.len > 0) {
         st = expand_home(ed, path, &path);
@@ -66,7 +71,7 @@ static Status save_document(Editor *ed, Str path, bool force, const char *ask) {
         }
         Buffer *holder = editor_buffer_for_path(ed, path);
         if (holder && holder != ed->buffer) {
-            editor_message(ed, true, "%.*s is already open in another buffer", (int)path.len,
+            editor_message(ed, true, "'%.*s' is already open in another buffer", (int)path.len,
                            (const char *)path.ptr);
             return CX_ERR_EXISTS;
         }
@@ -81,7 +86,7 @@ static Status save_document(Editor *ed, Str path, bool force, const char *ask) {
                 TRY(popup_ask(ed, strbuf_str(&question), &answer, 1));
                 return CX_ERR_BUSY;
             }
-            editor_message(ed, true, "%.*s already exists (add ! to write over it)",
+            editor_message(ed, true, "'%.*s' already exists (add ! to write over it)",
                            (int)path.len, (const char *)path.ptr);
             return CX_ERR_EXISTS;
         }
@@ -95,7 +100,21 @@ static Status save_document(Editor *ed, Str path, bool force, const char *ask) {
         editor_message(ed, true, "cannot use that file name: %s", status_name(st));
         return st;
     }
-    st = document_save_check(ed->doc, ed->scratch, force, &err);
+    dir = path_dir(ed->doc->path);
+    no_dir = dir.len > 0 && !dir_exists(ed->scratch, dir);
+    if (no_dir && !force) {
+        Str named = editor_display_path(ed, dir);
+        st = ERR(&err, CX_ERR_NOT_FOUND, "The directory '%.*s' does not exist", (int)named.len,
+                 (const char *)named.ptr);
+    } else if (no_dir) {
+        st = dir_create_all(ed->scratch, dir);
+        if (st != CX_OK) {
+            Str named = editor_display_path(ed, dir);
+            st = ERR(&err, st, "cannot make the directory '%.*s': %s", (int)named.len,
+                     (const char *)named.ptr, status_name(st));
+        }
+    }
+    if (st == CX_OK) st = document_save_check(ed->doc, ed->scratch, force, &err);
     if (st == CX_OK) {
         st = editor_tidy_for_save(ed, ed->buffer);
         if (st == CX_OK) {
@@ -105,11 +124,13 @@ static Status save_document(Editor *ed, Str path, bool force, const char *ask) {
         }
     }
     if (st != CX_OK) {
-        bool question = ask && (st == CX_ERR_CHANGED || st == CX_ERR_READ_ONLY);
+        bool make_dir = no_dir && !force;
+        bool question = ask && (st == CX_ERR_CHANGED || st == CX_ERR_READ_ONLY || make_dir);
         if (!question) {
             editor_message(ed, true, "%s%s", err.msg,
                            st == CX_ERR_CHANGED     ? " (add ! to write over it)"
                            : st == CX_ERR_READ_ONLY ? " (add ! to write anyway)"
+                           : make_dir               ? " (add ! to make it)"
                                                     : "");
         }
         // A write that failed does not change which file the document
@@ -122,7 +143,9 @@ static Status save_document(Editor *ed, Str path, bool force, const char *ask) {
             ed->doc->disk = old_disk;
         }
         if (question) {
-            PopupAnswer answer = {st == CX_ERR_CHANGED ? S("Write over it") : S("Write anyway"),
+            PopupAnswer answer = {make_dir                 ? S("Make it and write")
+                                  : st == CX_ERR_CHANGED ? S("Write over it")
+                                                         : S("Write anyway"),
                                   {0}};
             TRY(command_line(ed, ask, path, &answer.line));
             TRY(popup_ask(ed, str_from_cstr(err.msg), &answer, 1));
@@ -131,8 +154,9 @@ static Status save_document(Editor *ed, Str path, bool force, const char *ask) {
         return st;
     }
     language_servers_saved(ed, ed->buffer);
+    editor_raise(ed, (EditorEvent){.kind = EDITOR_EVENT_BUFFER_SAVED, .buffer = ed->buffer->id});
     TRY(vcs_refresh_branch(ed));
-    editor_message(ed, false, "Wrote %lld bytes to %.*s%s", (long long)ed->doc->disk.size,
+    editor_message(ed, false, "Wrote %lld bytes to '%.*s'%s", (long long)ed->doc->disk.size,
                    (int)ed->doc->path.len, (const char *)ed->doc->path.ptr,
                    ed->doc->saved_in_place ? " in place (a new file could not replace it)" : "");
     return CX_OK;
@@ -187,7 +211,7 @@ static Status reload_buffer(Editor *ed, Buffer *b, bool force) {
         editor_message(ed, true, "%s", err.msg);
         return st;
     }
-    editor_message(ed, false, "Reloaded %.*s", (int)name.len, (const char *)name.ptr);
+    editor_message(ed, false, "Reloaded '%.*s'", (int)name.len, (const char *)name.ptr);
     return CX_OK;
 }
 
@@ -336,6 +360,11 @@ static Status typed_open(const CommandContext *cc, Str argument) {
         return st;
     }
     return editor_go_to_file(cc->ed, path);
+}
+
+static Status typed_open_force(const CommandContext *cc, Str argument) {
+    if (argument.len == 0) return typed_reload_force(cc, argument);
+    return typed_open(cc, argument);
 }
 
 // Goes to the line the text gives, counting from 1; a line past the end is
@@ -529,11 +558,14 @@ Status command_write_buffer(Editor *ed, Buffer *b, bool force, Err *err) {
         if (st == CX_OK) {
             st = document_save(d, ed->scratch, ed->now_ms, force, err);
         } else {
-            st = ERR(err, st, "cannot tidy %.*s for saving: %s", (int)d->path.len,
+            st = ERR(err, st, "cannot tidy '%.*s' for saving: %s", (int)d->path.len,
                      (const char *)d->path.ptr, status_name(st));
         }
     }
-    if (st == CX_OK) language_servers_saved(ed, b);
+    if (st == CX_OK) {
+        language_servers_saved(ed, b);
+        editor_raise(ed, (EditorEvent){.kind = EDITOR_EVENT_BUFFER_SAVED, .buffer = b->id});
+    }
     return st;
 }
 
@@ -1015,7 +1047,7 @@ static Status typed_cd(const CommandContext *cc, Str argument) {
         if (st == CX_OK) st = path_normalize(ed->scratch, full, &full);
         if (st == CX_OK) st = document_respell_path(d, full);
         if (st != CX_OK) {
-            editor_message(ed, true, "Changed directory, but could not keep the name of %.*s: %s",
+            editor_message(ed, true, "Changed directory, but could not keep the name of '%.*s': %s",
                            (int)d->path.len, (const char *)d->path.ptr, status_name(st));
             return st;
         }
@@ -1127,13 +1159,12 @@ static Status typed_registers(const CommandContext *cc, Str argument) {
 }
 
 static Status accept_message(Editor *ed, const PickerItem *item) {
-    (void)ed;
-    (void)item;
-    return CX_OK;
+    return popup_show(ed, item->text);
 }
 
 // Lists the messages said lately in a picker, the newest first; warnings
-// and errors are marked.
+// and errors are marked. The one chosen is shown whole, wrapped, in the
+// popup: the message line and the picker cut what is too wide for them.
 static Status typed_messages(const CommandContext *cc, Str argument) {
     Editor *ed = cc->ed;
     isize kept = ed->messages_said < EDITOR_MESSAGES_KEPT ? ed->messages_said : EDITOR_MESSAGES_KEPT;
@@ -1168,7 +1199,7 @@ static Status typed_log_open(const CommandContext *cc, Str argument) {
     }
     TRY(st);
     if (!file_exists(ed->scratch, path)) {
-        editor_message(ed, false, "Nothing has been logged in %.*s", (int)path.len,
+        editor_message(ed, false, "Nothing has been logged in '%.*s'", (int)path.len,
                        (const char *)path.ptr);
         return CX_OK;
     }
@@ -1186,7 +1217,7 @@ static Status typed_plugin_log(const CommandContext *cc, Str argument) {
         return CX_OK;
     }
     if (!file_exists(ed->scratch, path)) {
-        editor_message(ed, false, "Nothing has been logged in %.*s", (int)path.len,
+        editor_message(ed, false, "Nothing has been logged in '%.*s'", (int)path.len,
                        (const char *)path.ptr);
         return CX_OK;
     }
@@ -1322,7 +1353,7 @@ static Status typed_move(const CommandContext *cc, Str argument) {
     }
     holder = editor_buffer_for_path(ed, path);
     if (holder || file_exists(cc->scratch, path)) {
-        editor_message(ed, true, "%.*s already exists", (int)path.len, (const char *)path.ptr);
+        editor_message(ed, true, "'%.*s' already exists", (int)path.len, (const char *)path.ptr);
         return CX_ERR_EXISTS;
     }
     if (file_exists(cc->scratch, d->path)) {
@@ -1338,7 +1369,7 @@ static Status typed_move(const CommandContext *cc, Str argument) {
         editor_message(ed, true, "cannot use that file name: %s", status_name(st));
         return st;
     }
-    editor_message(ed, false, "Moved to %.*s", (int)path.len, (const char *)path.ptr);
+    editor_message(ed, false, "Moved to '%.*s'", (int)path.len, (const char *)path.ptr);
     return CX_OK;
 }
 
@@ -1496,6 +1527,11 @@ static Status typed_debug_crash(const CommandContext *cc, Str argument) {
 }
 #endif
 
+static Status typed_substitute(const CommandContext *cc, Str argument) {
+    (void)argument;
+    return search_substitute(cc->ed, S("s"));
+}
+
 static const TypedCommand TYPED_COMMANDS[] = {
     {"write", "w", write_document, "Save, to a file if one is named"},
     {"write!", "w!", write_document_force, "Save, overwriting the file"},
@@ -1507,7 +1543,7 @@ static const TypedCommand TYPED_COMMANDS[] = {
     {"quit!", "q!", typed_quit_force, "Close the window or quit, discarding changes"},
     {"quit-all", "qa", typed_quit_all, "Quit all"},
     {"quit-all!", "qa!", typed_quit_all_force, "Quit all, discarding changes"},
-    {"vsplit", "vs", typed_vsplit, "Split right, on a file if one is named"},
+    {"vsplit", "vs vsp", typed_vsplit, "Split right, on a file if one is named"},
     {"vsplit-new", "vnew", typed_vsplit_new, "Split right, on an empty buffer"},
     {"hsplit", "hs sp", typed_hsplit, "Split down, on a file if one is named"},
     {"hsplit-new", "hnew", typed_hsplit_new, "Split down, on an empty buffer"},
@@ -1518,11 +1554,14 @@ static const TypedCommand TYPED_COMMANDS[] = {
     {"cquit", "cq", typed_cquit, "Quit with an exit code (1 if none)"},
     {"cquit!", "cq!", typed_cquit_force, "Quit with an exit code, discarding changes"},
     {"open", "o edit e", typed_open, "Open the named file"},
+    {"open!", "o! edit! e!", typed_open_force,
+     "Open the named file, or reload this one discarding changes"},
     {"new", "n", typed_new, "Open an empty buffer"},
     {"buffer-next", "bn bnext", typed_buffer_next, "Next buffer"},
     {"buffer-previous", "bp bprev", typed_buffer_previous, "Previous buffer"},
-    {"buffer-close", "bc bclose", typed_buffer_close, "Close this buffer, or the one named"},
-    {"buffer-close!", "bc! bclose!", typed_buffer_close_force,
+    {"buffer-close", "bc bclose bd bdelete", typed_buffer_close,
+     "Close this buffer, or the one named"},
+    {"buffer-close!", "bc! bclose! bd! bdelete!", typed_buffer_close_force,
      "Close the buffer, discarding changes"},
     {"buffer-close-all", "bca bcloseall", typed_buffer_close_all, "Close all buffers"},
     {"buffer-close-all!", "bca! bcloseall!", typed_buffer_close_all_force,
@@ -1595,6 +1634,7 @@ static const TypedCommand TYPED_COMMANDS[] = {
     {"messages", "", typed_messages, "Show recent messages"},
     {"log-open", "", typed_log_open, "Open the log file"},
     {"plugin-log", "", typed_plugin_log, "Open the plugin log"},
+    {"substitute", "s", typed_substitute, "Replace matches on lines"},
     {"pipe", "", typed_pipe, "Replace selections with command output"},
     {"pipe-to", "", typed_pipe_to, "Pipe selections to a command"},
     {"insert-output", "", typed_insert_output, "Insert command output before selections"},
@@ -1623,10 +1663,11 @@ const TypedCommand *typed_command_at(isize index) {
 
 bool typed_command_takes_path(isize index) {
     TypedCommandFn fn = TYPED_COMMANDS[index].fn;
-    return fn == typed_open || fn == write_document || fn == write_document_force ||
-           fn == typed_update || fn == typed_write_quit || fn == typed_write_quit_force ||
-           fn == typed_write_buffer_close ||
-           fn == typed_write_buffer_close_force || fn == typed_move || fn == typed_read || fn == typed_cd || fn == typed_vsplit || fn == typed_hsplit;
+    return fn == typed_open || fn == typed_open_force || fn == write_document ||
+           fn == write_document_force || fn == typed_update || fn == typed_write_quit ||
+           fn == typed_write_quit_force || fn == typed_write_buffer_close ||
+           fn == typed_write_buffer_close_force || fn == typed_move || fn == typed_read ||
+           fn == typed_cd || fn == typed_vsplit || fn == typed_hsplit;
 }
 
 // ---------------------------------------------------------------------------
@@ -1663,6 +1704,9 @@ Status typed_command_run(Editor *ed, Str line) {
     name = str_next_word(line, &split);
     argument = trim((Str){line.ptr + split, line.len - split});
 
+    found = command_typed_lookup(ed, name);
+    if (found >= 0) return command_run_typed(ed, found, argument);
+    if (substitute_is_command(line)) return search_substitute(ed, line);
     found = typed_command_find(name);
     if (found >= 0) {
         TypedCommandFn fn = TYPED_COMMANDS[found].fn;

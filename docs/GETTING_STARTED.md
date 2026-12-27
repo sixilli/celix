@@ -46,9 +46,11 @@ the bottom says which one you are in.
 - `i` goes into insert mode before the selection, `a` after it. `o` opens
   a new line below and goes into insert mode.
 - `esc` goes back. In insert mode it returns to normal mode. In normal
-  mode it shrinks each selection to a single character, the one the cursor
-  is on.
-- `v` turns select mode on and off.
+  and select mode it shrinks each selection to a single character, the one
+  the cursor is on (`;` does the same), and from select mode it also
+  returns to normal mode. With a count or a register typed, or a popup
+  shown, it only drops that.
+- `v` turns select mode on and off; turned off, the selection stays.
 
 Try it. Open a scratch buffer with `celix`, press `i`, type a line, press
 `esc`. You are back in normal mode with the text still there.
@@ -206,8 +208,8 @@ you can keep working, and the message line says when it is done or what
 could not be deleted.
 
 A file you have open that is deleted, or whose directory is, stays open
-with its text, and `:w` writes it again. One that is renamed stays open
-under its new name.
+with its text, and `:w` writes it again, asking first if its directory has
+to be made. One that is renamed stays open under its new name.
 
 The same three actions are typed commands, which take a path from the
 explorer's root: `:explorer-new`, `:explorer-rename` and
@@ -241,6 +243,33 @@ when their buffer closes.
 :reload                 read the file from disk again
 ```
 
+### Replacing text with `:s`
+
+`:s` replaces matches of a pattern, as in Vim:
+
+```
+:s/old/new/             the first "old" on each line the selections touch
+:s/old/new/g            every "old" on those lines
+:%s/old/new/g           every "old" in the file
+:5,10s/old/new/         lines 5 to 10; "." is the cursor's line, "$" the last
+:'<,'>s/old/new/        the lines of the selections, as Vim writes it
+:s#/usr#/opt#g          any punctuation can stand in for "/"
+```
+
+The pattern is the editor's own, the same as for `/` and `s`: Perl-style,
+not Vim's (`(a|b)+`, `\d`, `\bword\b`, no `\v` or `\<`). Case does not
+matter unless the pattern has a capital, as with `/`; the flag `i` ignores
+case and `I` respects it. An empty pattern, `:s//new/`, uses the last
+search, and the pattern of a `:s` becomes the last search, for `n`.
+
+In the replacement, `&` or `\0` is what matched and `\1` to `\9` its
+groups; `\n` is a line break; `\&`, `\\` and `\/` are those characters.
+`:%s/(\w+) (\w+)/\2 \1/` swaps two words; `:%s/^/# /` puts `# ` before every
+line. A `:s` is one change: `u` undoes all of it. The message line says
+"7 substitutions on 3 lines". There is no `c` flag that asks before each
+change: select the matches with `%` then `s`, look, and type the
+replacement with `c`.
+
 Every action has a name you can bind to a key. See
 [CONFIGURATION.md](CONFIGURATION.md).
 
@@ -248,6 +277,8 @@ Every action has a name you can bind to a key. See
 
 - `:w` writes the file. If another program changed the file since celix
   read it, celix asks before writing over it. `:w!` writes without asking.
+  It asks too before making a directory for the file, when the one it
+  belongs in is not there; `:w!` makes it.
 - If another program changes a file while you have it open and you have no
   unsaved changes in it, celix reloads it. If you do have changes, celix
   asks whether to reload or to keep yours.
@@ -324,11 +355,13 @@ The Helix keys for `space /`, `=`, `g f`, `g n`, `g p`, `g a`, `] g`, `[ g`,
 
 Beyond the keys:
 
+- `esc` in select mode drops the selection as well as leaving the mode;
+  `v` leaves it keeping the selection, as `esc` does in Helix.
 - `Z` keeps you in the `z` view keys until you press something else.
 - `] e` and `[ e` go to the next and previous entry of a list, such as an
   argument; `] x` and `[ x` the next and previous markup element.
-- There are no plugins yet. celix is configured with one TOML file, and
-  plugins in Lua are planned.
+- celix is configured with one TOML file, and extended with plugins in
+  Lua, in files of their own: see [PLUGINS.md](PLUGINS.md).
 - Configuration, themes and language files are not compatible with
   Helix's. Themes written for Helix are close to working; see
   [CONFIGURATION.md](CONFIGURATION.md#themes).

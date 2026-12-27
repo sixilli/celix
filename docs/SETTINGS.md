@@ -16,7 +16,7 @@ Each is set under `[editor]` in the configuration file, or for the session with 
 | `history-size` | 1 to 65536 | `1024` | Most memory one buffer's undo history may take, in megabytes; for buffers opened afterwards. |
 | `undo-file` | `true` or `false` | `true` | Keep each file's undo history on disk, for later sessions; for files opened afterwards. |
 | `language-server-timeout` | 1 to 3600 | `20` | Wait for a language server's answer before giving up, in seconds. |
-| `line-number` | `"absolute"`, `"relative"`, `"both"` | `absolute` | What the line number column counts from: the top of the file, the cursor, or both. |
+| `line-number` | `"absolute"`, `"relative"`, `"both"` | `absolute` | Number lines from the top; from the cursor's line, which keeps its own number; or both, in two columns. |
 | `bufferline` | `"multiple"`, `"always"`, `"never"` | `multiple` | When to show the line of open buffers at the top. |
 | `true-color` | `true` or `false` | `false` | Use 24-bit colour even where the terminal does not say it can. |
 | `escape-delay` | 0 to 2000 | `25` | Wait for more of a key sequence after a lone Escape, in milliseconds. |

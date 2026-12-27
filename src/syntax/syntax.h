@@ -310,6 +310,52 @@ typedef enum SyntaxSet {
 MUST_CHECK Status syntax_nodes(const Syntax *s, Arena *a, SyntaxSet set, isize from, isize to,
                                SyntaxSpan **out_spans, isize *out_count);
 
+// --- Node inspection and ad-hoc queries ---------------------------------------
+
+typedef struct SyntaxNodeInfo {
+    const char *type; // tree-sitter node type (static lifetime in grammar)
+    isize from;       // start byte offset
+    isize to;         // end byte offset
+    u32 depth;        // depth from root (0 for root), disambiguates same-span parent/child
+    bool named;       // ts_node_is_named
+    bool has_error;   // ts_node_has_error
+    bool is_missing;  // ts_node_is_missing
+} SyntaxNodeInfo;
+
+typedef struct SyntaxCapture {
+    Str capture;      // capture name from query ("comment", "func.name"), in caller arena
+    const char *type; // captured node's type
+    isize from;       // start byte offset
+    isize to;         // end byte offset
+    u32 pattern;      // 0-based pattern index in query
+} SyntaxCapture;
+
+// The smallest node covering [from, to) (named only if `named_only`), or false
+// if there is no tree. Clamps [from, to] to the tree's byte range; when
+// `from == to` before the end of the tree, inspects the byte at `from`.
+bool syntax_node_at(const Syntax *s, isize from, isize to, bool named_only, SyntaxNodeInfo *out);
+
+// Steps from the node at `(from, to, depth)` (`depth == UINT32_MAX` for the
+// deepest node covering [from, to)) in the direction of `step`. Returns false
+// with `*out` zeroed if there is no tree or no destination node.
+bool syntax_node_step_info(const Syntax *s, SyntaxStep step, isize from, isize to, u32 depth,
+                           bool named_only, SyntaxNodeInfo *out);
+
+// Direct children (named only if `named_only`) of the node at
+// `(from, to, depth)`, allocated in `a`.
+MUST_CHECK Status syntax_node_children_info(const Syntax *s, Arena *a, isize from, isize to,
+                                            u32 depth, bool named_only, SyntaxNodeInfo **out_items,
+                                            isize *out_count);
+
+// Compiles and runs an ad-hoc tree-sitter query `query_scm` over bytes
+// [from, to) of `s->tree`, returning all matching captures in `a`. Evaluates
+// standard predicates (#eq?, #any-of?, #contains?, #match?, #lua-match?,
+// #has-parent?, #has-ancestor?, #kind-eq? and their not- forms). Uses
+// `scratch` and leaves it as it found it.
+MUST_CHECK Status syntax_query_range(Syntax *s, Arena *a, Arena *scratch, Rope text, Str query_scm,
+                                     isize from, isize to, SyntaxCapture **out_items,
+                                     isize *out_count, Err *err);
+
 // --- Text objects -------------------------------------------------------------
 //
 // What a language's text-object query (language.h) says a function, a type,

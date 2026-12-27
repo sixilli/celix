@@ -40,6 +40,12 @@
 # "tidy" is special too: it builds with clang-tidy on our own code
 # (CELIX_CLANG_TIDY) and runs no tests.
 #
+# The unit tests run several test functions at once, as CTest runs them.
+# CELIX_TEST_ONLY holds the arguments of celix_tests that choose some of
+# them (tests/test_main.c), for work on one module:
+#
+#   wsl -- env CELIX_TEST_ONLY="rope =history" bash tools/linux_check.sh debug
+#
 # Ends with 0 if everything was built, every test passed and no sanitizer
 # reported anything; with 1 otherwise, which is what continuous integration
 # goes by (.github/workflows/ci.yml).
@@ -105,9 +111,19 @@ if [ "$built" -ne 0 ]; then
 fi
 [ "$name" = tidy ] && exit 0
 cd "$dir" || exit 1
-# A sanitizer's report can come long before the end: its summary lines
-# are shown wherever they were, then the last of the output.
-$run ./celix_tests > unit.log 2>&1
+# The unit tests as CTest runs them: each test function in a process and
+# a directory of its own, several at once (tests/test_main.c). A
+# sanitizer's report can come long before the end: its summary lines are
+# shown wherever they were, then the last of the output.
+jobs=$((($(nproc) + 1) / 2))
+[ "$jobs" -gt 8 ] && jobs=8
+# Under ThreadSanitizer everything is some ten times slower and the tests
+# that give work a limit in real time (a parse its 500 ms) have less to
+# spare: fewer at once, which costs nothing, the longest test being most
+# of the run.
+[ "$name" = tsan ] && [ "$jobs" -gt 4 ] && jobs=4
+# shellcheck disable=SC2086 # CELIX_TEST_ONLY is a list of words
+$run ./celix_tests --jobs "$jobs" $CELIX_TEST_ONLY > unit.log 2>&1
 failed=$?
 grep -E '^SUMMARY: |Sanitizer: reported' unit.log | sort | uniq -c
 grep -q -E '^SUMMARY: |Sanitizer: reported' unit.log && failed=1

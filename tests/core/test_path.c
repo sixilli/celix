@@ -1,5 +1,6 @@
 #include "core/path.h"
 
+#include "core/str.h"
 #include "test.h"
 
 void test_path(void) {
@@ -82,6 +83,40 @@ void test_path(void) {
     CHECK(!path_relative(S("/a/b"), S(""), &out) && str_eq(out, S("/a/b")));
     if (CX_BACKSLASH_IS_SEP) {
         CHECK(path_relative(S("C:\\Src\\a.c"), S("c:/src"), &out) && str_eq(out, S("a.c")));
+    }
+
+    // Paths in a message, shortened where they start a word.
+    {
+        static const char *const CASES[][2] = {
+            {"cannot write '/w/p/src/a.c': denied", "cannot write 'src/a.c': denied"},
+            {"/h/notes/x.md is gone", "~/notes/x.md is gone"},
+            {"/w/p/a and /h/q/b", "a and ~/q/b"},
+            {"/w/pq/a /w/p /w/p/ x /h", "/w/pq/a /w/p /w/p/ x /h"},
+            {"file:///w/p/a x/w/p/a", "file:///w/p/a x/w/p/a"},
+            {"(/w/p//deep/a.c)", "(deep/a.c)"},
+        };
+        usize i;
+        for (i = 0; i < ARRAY_COUNT(CASES); i++) {
+            u8 buf[64];
+            isize n = (isize)strlen(CASES[i][0]);
+            memcpy(buf, CASES[i][0], (usize)n);
+            n = path_shorten_text(buf, n, S("/w/p"), S("/h/"));
+            CHECK(str_eq((Str){buf, n}, str_from_cstr(CASES[i][1])));
+            if (!str_eq((Str){buf, n}, str_from_cstr(CASES[i][1]))) {
+                fprintf(stderr, "  '%s' gave '%.*s'\n", CASES[i][0], (int)n, (const char *)buf);
+            }
+        }
+        // No root, or one that is the top of everything: nothing is cut.
+        {
+            u8 buf[] = "/w/p/a";
+            CHECK(path_shorten_text(buf, 6, S(""), S("/")) == 6 && memcmp(buf, "/w/p/a", 6) == 0);
+        }
+        if (CX_BACKSLASH_IS_SEP) {
+            u8 buf[] = "'C:\\W\\P\\a.c' and D:\\H\\x";
+            isize n = path_shorten_text(buf, (isize)strlen((const char *)buf), S("c:/w/p"),
+                                        S("d:\\h"));
+            CHECK(str_eq((Str){buf, n}, S("'a.c' and ~\\x")));
+        }
     }
 
     // No doubled separator, and '/' counts as one on every platform.

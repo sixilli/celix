@@ -1,0 +1,52 @@
+# Windows, the file picker, the search of the project, the palette.
+size 100 20
+write {home}/celix/runtime/languages.toml [c]\nlanguage-server = ['celix-no-such-server']\n
+copy src/core/path.c src/core/path.c
+copy src/core/path.h src/core/path.h
+copy src/core/str.c src/core/str.c
+copy src/core/str.h src/core/str.h
+copy src/editor/jumps.c src/editor/jumps.c
+copy README.md README.md
+start src/core/path.c
+wait path.h
+type  ff
+settle 400
+screen file-picker
+type strh
+settle 400
+screen narrowed
+type \r
+wait CELIX_CORE_STR_H
+screen opened
+type  wv
+settle 300
+type  ff
+settle 300
+type jumps\r
+wait jumps.h
+screen vsplit
+type  ws
+settle 300
+type  wh
+settle 300
+screen three-windows
+looks
+type  wo
+settle 300
+type  sg
+settle 400
+type path_join
+settle 1500
+screen global-search
+type \r
+settle 400
+screen global-accepted
+type   
+settle 400
+type split
+settle 400
+screen palette
+type \E
+settle 300
+type :q\r
+end exit 0

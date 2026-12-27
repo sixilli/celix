@@ -187,6 +187,77 @@ static void test_locals_reach(Ctx *ctx) {
     arena_reset(&ctx->scratch);
 }
 
+// Many scopes defining the same variable name: every reference resolves to
+// its own scope's definition accurately, and references stay in sorted order.
+static void test_locals_many_same_name(Ctx *ctx) {
+    enum { FUNCS = 200 };
+    static const char HEAD[] = "int x = 0;\n";
+    static const char MID[] = "x = 1; return ";
+    static const char END[] = "x; }\n";
+    static const char TAIL[] = "int g(void) { return x; }\n";
+    RopeBuilder builder;
+    Syntax s;
+    Rope text = {0};
+    Err err = {0};
+    isize def_pos[FUNCS], use_pos[FUNCS], global_def, global_use;
+    SyntaxSpan *spans = NULL;
+    LocalsUse *uses = NULL;
+    isize count = -1, offset = 0, j;
+    Status st;
+    int i;
+
+    rope_builder_init(&builder, &ctx->pool);
+    global_def = (isize)strlen("int ");
+    st = rope_builder_append(&builder, str_from_cstr(HEAD));
+    offset = (isize)strlen(HEAD);
+    for (i = 0; st == CX_OK && i < FUNCS; i++) {
+        char line[64];
+        int p1 = snprintf(line, sizeof line, "int f%d(void) { int ", i);
+        isize mid_len = (isize)(sizeof MID - 1);
+        isize end_len = (isize)(sizeof END - 1);
+        isize len;
+        CHECK(p1 > 0 && (usize)p1 + (usize)mid_len + (usize)end_len < sizeof line);
+        if (p1 <= 0 || (usize)p1 + (usize)mid_len + (usize)end_len >= sizeof line) break;
+        memcpy(line + p1, MID, (usize)mid_len);
+        memcpy(line + p1 + mid_len, END, (usize)end_len);
+        def_pos[i] = offset + (isize)p1;
+        use_pos[i] = offset + (isize)p1 + mid_len;
+        len = (isize)p1 + mid_len + end_len;
+        st = rope_builder_append(&builder, (Str){(const u8 *)line, len});
+        offset += len;
+    }
+    global_use = offset + (isize)strlen("int g(void) { return ");
+    if (st == CX_OK) st = rope_builder_append(&builder, str_from_cstr(TAIL));
+    CHECK(st == CX_OK && rope_builder_finish(&builder, &text) == CX_OK);
+    CHECK(text.len < LOCALS_REACH);
+
+    syntax_init(&s, ctx->c);
+    CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, 120000, NULL, &err) == CX_OK);
+
+    for (i = 0; i < FUNCS; i++) {
+        CHECK(defined_at(ctx, &s, text, use_pos[i], def_pos[i]));
+        if (i == 0 || i == FUNCS / 2 || i == FUNCS - 1) {
+            CHECK(locals_references(&s, &ctx->scratch, text, use_pos[i], &spans, &count) == CX_OK);
+            CHECK(count == 2 && spans && spans[0].from == def_pos[i] &&
+                  spans[1].from == use_pos[i]);
+        }
+        arena_reset(&ctx->scratch);
+    }
+    CHECK(defined_at(ctx, &s, text, global_use, global_def));
+    CHECK(locals_references(&s, &ctx->scratch, text, global_use, &spans, &count) == CX_OK);
+    CHECK(count == 2 && spans && spans[0].from == global_def && spans[1].from == global_use);
+
+    CHECK(locals_uses(&s, &ctx->scratch, text, 0, text.len, &uses, &count) == CX_OK);
+    CHECK(count == FUNCS + 1 && uses != NULL);
+    for (j = 0; uses && j < count; j++) {
+        CHECK(uses[j].kind == LANGUAGE_LOCAL_VAR);
+    }
+
+    syntax_destroy(&s);
+    rope_release(&text);
+    arena_reset(&ctx->scratch);
+}
+
 void test_locals(void) {
     static Ctx ctx;
     Err err = {0};
@@ -205,6 +276,7 @@ void test_locals(void) {
     if (ctx.c->state == LANGUAGE_READY) {
         test_locals_resolve(&ctx);
         test_locals_reach(&ctx);
+        test_locals_many_same_name(&ctx);
     } else {
         fprintf(stderr, "  the C grammar did not load: %s\n", err.msg);
     }

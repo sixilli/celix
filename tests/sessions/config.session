@@ -1,0 +1,37 @@
+# The configuration: a broken file at start-up and at :config-reload, a
+# key of one's own, a setting changed and put back.
+size 80 12
+write {home}/celix/config.toml [editor]\nscrolloff = 2\nline-number = "relative"\n\n[keys.normal]\n"C-e" = "move_down"\n
+write a.txt one\ntwo\nthree\nfour\nfive\n
+start a.txt
+wait one
+settle 300
+screen configured
+type \x05\x05
+settle 300
+screen own-key
+write {home}/celix/config.toml [editor]\nscrolloff = "many"\nno-such-setting = 1\nline-number = "absolute"\n\n[keys.normal]\n"C-e" = "no_such_command"\n"zz zz" = 4\n
+type :config-reload\r
+settle 500
+screen reload-broken
+type \x05
+settle 300
+screen key-after-broken
+write {home}/celix/config.toml [editor\nscrolloff = 2\n
+type :config-reload\r
+settle 500
+screen reload-unreadable
+type :set scrolloff 99999\r
+settle 300
+screen set-out-of-range
+type :set no-such 1\r
+settle 300
+screen set-unknown
+type :nosuchcommand\r
+settle 300
+screen unknown-command
+type :theme nosuchtheme\r
+settle 300
+screen unknown-theme
+type :q\r
+end exit 0

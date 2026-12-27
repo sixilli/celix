@@ -258,7 +258,7 @@ static bool run_until_wake(Fixture *f, u64 ms) {
     TestTimeout timeout;
     int before = f->wakes;
     if (!test_timeout_start(&timeout, f->loop, ms)) return false;
-    while (f->wakes == before && !timeout.expired) CHECK(loop_run(f->loop) == CX_OK);
+    while (f->wakes == before && !timeout.expired) loop_turn(f->loop);
     test_timeout_cancel(&timeout);
     return f->wakes > before;
 }
@@ -357,14 +357,14 @@ static void test_explorer_delete_job(void) {
     press(&f, "space e e j");
     CHECK(chosen_is(&f, "src"));
     press(&f, "d y");
-    CHECK(f.ed.explorer.jobs_running == 1 && message_text(&f, "Deleting src"));
+    CHECK(f.ed.explorer.jobs_running == 1 && message_text(&f, "Deleting 'src'"));
     CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "Deleting src..."));
     command(&f, "explorer-delete! src/deep");
     CHECK(message_text(&f, "is being deleted"));
     press(&f, "space e f k");
     CHECK(chosen_is(&f, "empty") && f.ed.explorer.jobs_running == 1);
     CHECK(wait_for_listings(&f));
-    CHECK(!dir_exists(&f.check, S("src")) && message_text(&f, "Deleted src"));
+    CHECK(!dir_exists(&f.check, S("src")) && message_text(&f, "Deleted 'src'"));
     CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, ROOT) && chosen_is(&f, "empty"));
 
     command(&f, "explorer-new! gone/sub/");
@@ -373,7 +373,7 @@ static void test_explorer_delete_job(void) {
     CHECK(!f.ed.panel.shown && f.ed.explorer.jobs_running == 1);
     generation = f.ed.explorer.generation;
     CHECK(wait_for_listings(&f));
-    CHECK(!dir_exists(&f.check, S("gone")) && message_text(&f, "Deleted gone"));
+    CHECK(!dir_exists(&f.check, S("gone")) && message_text(&f, "Deleted 'gone'"));
     CHECK(!f.ed.panel.shown && f.ed.explorer.generation == generation);
     end_in_tree(&f, home);
 }

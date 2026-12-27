@@ -1,0 +1,88 @@
+# Text does not move once it is drawn. The first frame that shows a file
+# has every character where the settled screen has it; what comes after it
+# (the colours, git's version of the file, a language server's answers)
+# changes colours and fills blank cells only. `frames` prints each write
+# and notes the first character drawn in each cell; `steady` fails if one
+# has changed. The files are in a repository, so that the diff gutter is
+# there: start-up, a large file, a file larger than is parsed in the
+# foreground, `:o`, the file picker, a split, a file whose language has
+# tab stops of its own; first with no language server (one that is not
+# installed), then with the stand-in (tests/lsp_server.c). On Windows the
+# pseudo-console paints at intervals and can merge two frames that come
+# close together; a pseudo-terminal elsewhere shows every frame.
+size 100 30
+copy src/core/path.c path.c
+copy src/core/str.c str.c
+copy src/editor/command.c command.c
+copy src/editor/view.c view.c
+repeat big.c 12000 int value_{i} = {i}; /* a line of a file too large to parse at once */\n
+write tabs.json {\n\t"a": [\n\t\t1\n\t]\n}\n
+run git init -q
+run git add path.c str.c command.c view.c big.c tabs.json
+run git -c user.name=celix -c user.email=test@example.invalid -c commit.gpgsign=false commit -q -m base
+write {home}/celix/runtime/languages.toml [c]\nfile-types = ["c", "h"]\nlanguage-server = ['celix-no-such-server']\n
+
+frames
+start path.c
+settle 500
+steady 1 28
+frames
+type :o str.c\r
+settle 500
+steady 1 28
+frames
+type :o command.c\r
+settle 500
+steady 1 28
+type \sff
+wait view.c
+type view.c
+settle 300
+frames
+type \r
+settle 500
+steady 1 28
+frames
+type :vsplit big.c\r
+settle 1000
+steady 1 28
+screen all-settled
+type :qa!\r
+end exit 0
+
+frames
+start command.c
+settle 500
+steady 1 28
+type :q!\r
+end exit 0
+
+frames
+start big.c
+settle 1000
+steady 1 28
+type :q!\r
+end exit 0
+
+# A language whose tab stops are not the editor's: its file's tabs are as
+# wide in the first frame as in the second.
+frames
+start tabs.json
+settle 500
+steady 1 28
+type :q!\r
+end exit 0
+
+write {home}/celix/runtime/languages.toml [c]\nfile-types = ["c", "h"]\nlanguage-server = ['{bin}/test_lsp_server{exe}']\n
+frames
+start path.c
+wait E1 W1
+settle 500
+steady 1 28
+frames
+type :o str.c\r
+settle 500
+steady 1 28
+screen with-a-language-server
+type :qa!\r
+end exit 0

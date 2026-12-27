@@ -256,6 +256,7 @@ static void on_diagnostics(void *user, LspClient *c, Str uri, i64 version,
     ignored = diagnostics_set(&b->doc.diagnostics, owner_of(s), list, list ? count : 0,
                               b->doc.text.len);
     (void)ignored;
+    editor_raise(ed, (EditorEvent){.kind = EDITOR_EVENT_DIAGNOSTICS_CHANGED, .buffer = b->id});
     arena_rewind(mark);
     editor_wake(ed);
 }
@@ -592,6 +593,9 @@ static void sync_buffer(Editor *ed, Buffer *b) {
         Str full;
         if (link->opened || s->client.state != LSP_READY) continue;
         if (lsp_did_open(&s->client, uri, bs->language->id, 1, d->text) == CX_OK) {
+            EditorEvent ev = {.kind = EDITOR_EVENT_LSP_ATTACHED, .buffer = b->id};
+            snprintf(ev.detail, sizeof ev.detail, "%s", s->client.name);
+            editor_raise(ed, ev);
             *link = (ServerLink){.server = s, .opened = s->generation, .version = 1};
             if (s->closed.count > 0 && os_full_path(ed->scratch, d->path, &full) == CX_OK &&
                 path_normalize(ed->scratch, full, &full) == CX_OK) {
@@ -2806,7 +2810,7 @@ static void on_hover(void *user, Status st, Str text, bool markdown, Str error) 
     if (st == CX_OK) {
         text = str_trim(text);
         if (text.len == 0) {
-            editor_message(ed, false, "Nothing is said of what is under the cursor");
+            editor_message(ed, false, "No hover information here");
         } else {
             st = popup_show(ed, text);
         }
@@ -3246,7 +3250,7 @@ static void resume_save(Editor *ed, Buffer *b) {
         where = window_showing(ed, b, all->save_window);
         if (!where) {
             Str name = editor_buffer_name(b);
-            editor_message(ed, true, "Not saved: %.*s is not shown any more", (int)name.len,
+            editor_message(ed, true, "Not saved: '%.*s' is not shown any more", (int)name.len,
                            (const char *)name.ptr);
             arena_rewind(mark);
             return;
@@ -3892,8 +3896,9 @@ static Status apply_workspace_edit(Editor *ed, const LanguageServer *s, Status s
         b = editor_buffer_for_path(ed, path);
         link = b ? open_link(&b->server, s) : NULL;
         if (de->version != LSP_VERSION_UNKNOWN && (!link || de->version > link->version)) {
-            st = ERR(err, CX_ERR_INVALID_ARG, "an edit is for a version of %.*s it was not told of",
-                     (int)shown.len, (const char *)shown.ptr);
+            st = ERR(err, CX_ERR_INVALID_ARG,
+                     "an edit is for a version of '%.*s' it was not told of", (int)shown.len,
+                     (const char *)shown.ptr);
             break;
         }
         if (de->version != LSP_VERSION_UNKNOWN &&
@@ -3946,7 +3951,7 @@ static Status apply_workspace_edit(Editor *ed, const LanguageServer *s, Status s
         }
         if (st == CX_ERR_INVALID_ARG) {
             Str shown = editor_display_path(ed, d->path);
-            ERR(err, st, "its edits to %.*s overlap", (int)shown.len, (const char *)shown.ptr);
+            ERR(err, st, "its edits to '%.*s' overlap", (int)shown.len, (const char *)shown.ptr);
         } else if (st != CX_OK) {
             ERR(err, st, "%s", status_name(st));
         }
@@ -4603,4 +4608,31 @@ Status language_servers_log(Editor *ed, Str name) {
     end = cursor_move(ed->doc->text, selection_primary(&ed->doc->selection), ed->doc->text.len,
                       false);
     return editor_select(ed, &end, 1, 0);
+}
+
+Status language_servers_buffer_uri(Arena *a, const Editor *ed, const Buffer *b, Str *out_uri) {
+    Arena *tmp = ed && ed->scratch != a ? ed->scratch : a;
+    ArenaMark mark = arena_mark(tmp);
+    Str full;
+    Status st;
+    *out_uri = (Str){0};
+    if (b->doc.path.len == 0) return CX_ERR_NOT_FOUND;
+    st = os_full_path(tmp, b->doc.path, &full);
+    if (st == CX_OK) st = lsp_uri_from_path(a, full, out_uri);
+    if (tmp != a) arena_rewind(mark);
+    return st;
+}
+
+Status language_servers_request(Editor *ed, Buffer *b, Str server_name_opt, Str method,
+                                Str params_json, u64 timeout_ms, LspRawFn cb, void *user) {
+    isize i;
+    (void)ed;
+    for (i = 0; i < b->server.count; i++) {
+        const ServerLink *link = &b->server.links[i];
+        LanguageServer *s = link->server;
+        if (s->client.state != LSP_READY || link->opened != s->generation) continue;
+        if (server_name_opt.len > 0 && !str_eq(server_name(s), server_name_opt)) continue;
+        return lsp_client_request(&s->client, method, params_json, timeout_ms, cb, user);
+    }
+    return CX_ERR_NOT_FOUND;
 }

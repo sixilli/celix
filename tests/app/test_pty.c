@@ -46,12 +46,13 @@ typedef struct Pty {
     Str dir;
     bool ended;
     bool killed;
+    bool lost; // some of what was written could not be kept
     i64 exit_code;
 } Pty;
 
 static void on_out(void *user, Str bytes) {
     Pty *p = user;
-    CHECK(strbuf_append(&p->out, bytes) == CX_OK);
+    if (strbuf_append(&p->out, bytes) != CX_OK) p->lost = true;
     if (p->want.len > 0 &&
         str_find((Str){p->out.ptr + p->since, p->out.len - p->since}, p->want) >= 0) {
         loop_stop(p->loop);
@@ -60,7 +61,7 @@ static void on_out(void *user, Str bytes) {
 
 static void on_err(void *user, Str bytes) {
     Pty *p = user;
-    CHECK(strbuf_append(&p->report, bytes) == CX_OK);
+    if (strbuf_append(&p->report, bytes) != CX_OK) p->lost = true;
 }
 
 static void on_exit(void *user, i64 exit_code, bool killed) {
@@ -83,7 +84,7 @@ static bool pty_wait(Pty *p, Str want) {
         Str seen = {p->out.ptr + p->since, p->out.len - p->since};
         at = want.len > 0 ? str_find(seen, want) : -1;
         if (at >= 0 || p->ended || limit.expired) break;
-        CHECK(loop_run(p->loop) == CX_OK);
+        loop_turn(p->loop);
     }
     test_timeout_cancel(&limit);
     p->want = (Str){0};
@@ -119,9 +120,9 @@ static bool pty_end(Pty *p, bool ok, const char *want) {
     if (ok) ok = pty_wait(p, (Str){0});
     if (!p->ended) {
         process_kill(p->process);
-        while (!p->ended) CHECK(loop_run(p->loop) == CX_OK);
+        while (!p->ended) loop_turn(p->loop);
     }
-    ok = ok && !p->killed && p->exit_code == 0 &&
+    ok = ok && !p->killed && !p->lost && p->exit_code == 0 &&
          str_find(strbuf_str(&p->report), str_from_cstr(want)) >= 0;
     if (!ok) {
         fprintf(stderr, "test_pty: %.*s: the host said \"%.*s\", wanted \"%s\"\n",

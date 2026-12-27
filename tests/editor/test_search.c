@@ -208,13 +208,13 @@ static void test_search_selection(void) {
     press(&f, "g g e A-* n");
     CHECK(sel_is(&f, "4-7"));
     // Half a word is not made whole.
-    press(&f, "g g v l esc *");
+    press(&f, "g g v l v *");
     CHECK(sel_is(&f, "0-2") && message_text(&f, "'\\bfo'"));
     press(&f, "n");
     CHECK(sel_is(&f, "4-6"));
 
     // What is selected is searched for as text, not as a pattern.
-    press(&f, "g g j v l l esc *");
+    press(&f, "g g j v l l v *");
     CHECK(sel_is(&f, "13-16") && message_text(&f, "a\\.c"));
     press(&f, "n");
     CHECK(sel_is(&f, "21-24")); // "abc" is passed over
@@ -327,6 +327,63 @@ static void test_keep_and_remove(void) {
     fixture_end(&f);
 }
 
+// `:s` as in Vim: on the lines of the selections, or of the range, the first
+// match of each line or with "g" every one; one undo step; what it did said.
+static void test_substitute_command(void) {
+    static Fixture f; // too big for the stack
+    if (!start_with(&f, "foo boo\nfoo\nzoo\n")) return;
+
+    command(&f, "s/o/0/");
+    CHECK(text_is(&f, "f0o boo\nfoo\nzoo\n") && message_text(&f, "1 substitution on 1 line"));
+    CHECK(!f.ed.message_is_error);
+    command(&f, "%s/o/0/g");
+    CHECK(text_is(&f, "f00 b00\nf00\nz00\n") && message_text(&f, "7 substitutions on 3 lines"));
+    press(&f, "u");
+    CHECK(text_is(&f, "f0o boo\nfoo\nzoo\n"));
+    press(&f, "u");
+    // The lines of every selection, whatever part of them is selected.
+    press(&f, "g g l v j v");
+    command(&f, "'<,'>s/o/[&]/g");
+    CHECK(text_is(&f, "f[o][o] b[o][o]\nf[o][o]\nzoo\n"));
+    press(&f, "u");
+    command(&f, "2,3s/(\\w)(o+)/\\2\\1\\n/");
+    CHECK(text_is(&f, "foo boo\noof\n\nooz\n\n"));
+    press(&f, "u");
+    // An empty match: at each line's start, but not on the empty line
+    // after the last line break; and not again just where a match ended.
+    command(&f, "%s/^/# /");
+    CHECK(text_is(&f, "# foo boo\n# foo\n# zoo\n") && message_text(&f, "3 substitutions"));
+    press(&f, "u");
+    command(&f, "3s/o*/-/g");
+    CHECK(text_is(&f, "foo boo\nfoo\n-z-\n"));
+    press(&f, "u");
+    // The last search, when the pattern is empty; letter case by the flags.
+    press(&f, "/");
+    type(&f, "b");
+    press(&f, "enter");
+    command(&f, "s//B/");
+    CHECK(text_is(&f, "foo Boo\nfoo\nzoo\n"));
+    command(&f, "s/B/x/I");
+    command(&f, "s/F/y/i");
+    CHECK(text_is(&f, "yoo xoo\nfoo\nzoo\n"));
+
+    // What fails changes nothing and says why.
+    command(&f, "s/(/x/");
+    CHECK(f.ed.message_is_error && message_text(&f, "Invalid pattern"));
+    command(&f, "s/qqq/x/");
+    CHECK(f.ed.message_is_error && message_text(&f, "No match for 'qqq'"));
+    command(&f, "9s/o/x/");
+    CHECK(f.ed.message_is_error && message_text(&f, "line 9 is past the last line, 3"));
+    CHECK(text_is(&f, "yoo xoo\nfoo\nzoo\n"));
+    fixture_end(&f);
+
+    // A line break is the document's own.
+    if (!start_with(&f, "a b\r\n")) return;
+    command(&f, "s/ /\\n/");
+    CHECK(text_is(&f, "a\r\nb\r\n"));
+    fixture_end(&f);
+}
+
 static void test_search_limits(void) {
     static Fixture f; // too big for the stack
     if (!fixture_start(&f)) return;
@@ -432,9 +489,11 @@ static void test_search_background(void) {
     enum { LINES = 250000, FIRST = 4 + LINES * 5 };
     static Fixture f; // too big for the stack
     static char text[FIRST + 32];
+    static const char HEAD[4] = {'n', 'e', 'e', '\n'};
+    static const char LINE[5] = {'l', 'i', 'n', 'e', '\n'};
     isize i;
-    memcpy(text, "nee\n", 4);
-    for (i = 0; i < LINES; i++) memcpy(text + 4 + i * 5, "line\n", 5);
+    memcpy(text, HEAD, sizeof HEAD);
+    for (i = 0; i < LINES; i++) memcpy(text + 4 + i * 5, LINE, sizeof LINE);
     memcpy(text + FIRST, "needle one\nneedle two\n", 23);
     if (!start_with(&f, text) || !fixture_attach_loop(&f, NULL, NULL)) {
         fixture_end(&f);
@@ -502,6 +561,18 @@ static void test_search_background(void) {
     fixture_end(&f);
 }
 
+static void test_substitute_completion(void) {
+    static Fixture f;
+    if (!start_with(&f, "hello\n")) return;
+    press(&f, ":");
+    type(&f, "sub");
+    press(&f, "tab");
+    CHECK(str_eq(line_edit_text(&f.ed.prompt), S("substitute")));
+    press(&f, "enter");
+    CHECK(message_text(&f, "s needs a pattern: s/pattern/replacement/flags"));
+    fixture_end(&f);
+}
+
 void test_search(void) {
     test_search_background();
     test_search_settings();
@@ -512,5 +583,7 @@ void test_search(void) {
     test_search_selection();
     test_select_and_split();
     test_keep_and_remove();
+    test_substitute_command();
+    test_substitute_completion();
     test_search_limits();
 }

@@ -1,0 +1,59 @@
+# Odds and ends of a day: Ctrl-C as a key, the mouse, focus, a shell
+# command, wide characters, a binary file, a directory named as a file,
+# a place given on the command line.
+size 70 12
+write {home}/celix/runtime/languages.toml [c]\nlanguage-server = ['celix-no-such-server']\n
+write a.c int one;\nint two;\nint three;\nint four;\nint five;\n
+write wide.txt \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e text\ne\xcc\x81 accent\n\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7 family\n\ttab\xe6\x97\xa5\n
+write bin.dat \x00\x01\x02ELF\xff\xfe\x00\x00binary\x00
+write sub/inner.txt inner\n
+start a.c:3:5 wide.txt
+wait three
+settle 300
+screen place
+type \x03
+settle 300
+screen ctrl-c-comments
+type u
+# a click on row 2 column 10, then the wheel down three times
+type \e[<0;10;2M\e[<0;10;2m
+settle 300
+screen clicked
+type \e[<65;10;2M\e[<65;10;2M\e[<65;10;2M
+settle 300
+screen wheeled
+# focus lost and gained
+type \e[O
+settle 200
+type \e[I
+settle 300
+type gg%
+type |
+settle 300
+screen pipe-prompt
+type sort\r
+settle 1500
+screen sorted
+type u
+type :bn\r
+wait family
+screen wide
+type lll
+settle 200
+screen wide-moved
+looks
+type jjjgl
+settle 300
+screen wide-tab
+type :o bin.dat\r
+settle 500
+screen binary
+type :o sub\r
+settle 500
+screen directory
+type :o nosuchdir/x/y.txt\r
+settle 500
+screen no-such-dir
+type :q!\r
+end exit 0
+list

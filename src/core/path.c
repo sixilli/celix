@@ -142,6 +142,39 @@ Str path_around(Str line, isize at) {
     return (Str){line.ptr + from, to - from};
 }
 
+isize path_shorten_text(u8 *text, isize len, Str root, Str home) {
+    isize i = 0, w = 0;
+    u8 prev = 0;
+    while (i < len) {
+        Str at = {text + i, len - i};
+        isize skip = 0;
+        int k;
+        for (k = 0; k < 2 && (i == 0 || (!is_path_byte(prev) && prev != ':')); k++) {
+            Str base = k == 0 ? root : home, rest;
+            isize blen = base.len, j;
+            while (blen > 0 && path_is_sep(base.ptr[blen - 1])) blen--;
+            if (blen == 0 || at.len <= blen || !path_is_sep(at.ptr[blen]) ||
+                !path_relative(at, base, &rest)) {
+                continue;
+            }
+            j = blen;
+            while (j < at.len && path_is_sep(at.ptr[j])) j++;
+            if (j == at.len || !is_path_byte(at.ptr[j])) continue;
+            skip = k == 0 ? j : blen;
+            break;
+        }
+        if (skip > 0) {
+            prev = text[i + skip - 1];
+            if (k == 1) text[w++] = '~';
+            i += skip;
+        } else {
+            prev = text[i];
+            text[w++] = text[i++];
+        }
+    }
+    return w;
+}
+
 Str path_tail(Str path, isize count) {
     isize start = path.len;
     ASSERT(count > 0);

@@ -400,12 +400,12 @@ static bool compile(GrammarInstall *g) {
         if (has_cxx) {
             finish(g, CX_ERR_NOT_FOUND,
                    "%s: part of this grammar is C++, and no C++ compiler was found "
-                   "(c++, g++, clang++, zig, or one named in CXX): see docs/INSTALL.md",
+                   "(c++, g++, clang++, zig, or one named in CXX): celix --health says more",
                    language->name);
         } else {
             finish(g, CX_ERR_NOT_FOUND,
                    "%s: building a grammar needs a C compiler, and none was found "
-                   "(cc, gcc, clang, zig, or one named in CC): see docs/INSTALL.md",
+                   "(cc, gcc, clang, zig, or one named in CC): celix --health says more",
                    language->name);
         }
         return false;

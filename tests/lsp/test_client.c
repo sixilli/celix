@@ -655,9 +655,10 @@ void test_client(void) {
     // --- Progress and log --------------------------------------------------------------
     // Work begun and reported on, as the status line shows it; ended when the
     // server hears of a save. What it logs and writes to its error stream is
-    // kept in the order it comes.
+    // kept in the order it comes. The server may have begun by the time the
+    // client is seen to be ready: nothing is in progress until it has.
     CHECK(start(&c, s, loop, root, "progress", LIMIT_MS) && c.state == LSP_READY);
-    CHECK(lsp_client_progress(&c) == NULL);
+    CHECK(lsp_client_progress(&c) == NULL || s->progresses > 0);
     CHECK(await(s, &s->progresses, 2));
     CHECK(strcmp(s->progress_title, "indexing") == 0 && s->progress_percentage == 42);
     CHECK(strcmp(s->progress_message, "3/7") == 0 && s->progress_ended[0] == 0);

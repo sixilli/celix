@@ -43,6 +43,7 @@
 #include "editor/shell.h"
 #include "editor/snippet_session.h"
 #include "editor/theme.h"
+#include "editor/topline.h"
 #include "editor/vcs.h"
 #include "editor/view.h"
 #include "editor/which_key.h"
@@ -141,7 +142,8 @@ typedef enum PromptKind {
     PROMPT_SHELL_PIPE_TO,       // SHELL_IGNORE
     PROMPT_SHELL_INSERT_OUTPUT, // SHELL_INSERT
     PROMPT_SHELL_APPEND_OUTPUT, // SHELL_APPEND
-    PROMPT_SHELL_KEEP           // SHELL_KEEP
+    PROMPT_SHELL_KEEP,          // SHELL_KEEP
+    PROMPT_PLUGIN               // opened by a plugin (cx.ui.prompt)
 } PromptKind;
 
 // True for the kinds whose line is a pattern applied to the document, and
@@ -158,11 +160,13 @@ typedef enum PromptHistory {
     PROMPT_HISTORY_COMMANDS,
     PROMPT_HISTORY_PATTERNS,
     PROMPT_HISTORY_SHELL,
+    PROMPT_HISTORY_PLUGINS,
     PROMPT_HISTORY_COUNT
 } PromptHistory;
 
 static inline PromptHistory prompt_kind_history(PromptKind kind) {
     if (kind == PROMPT_COMMAND) return PROMPT_HISTORY_COMMANDS;
+    if (kind == PROMPT_PLUGIN) return PROMPT_HISTORY_PLUGINS;
     return kind >= PROMPT_SHELL_PIPE ? PROMPT_HISTORY_SHELL : PROMPT_HISTORY_PATTERNS;
 }
 
@@ -224,6 +228,48 @@ typedef struct CommandRegistry {
         isize cap;
     } replaced;
 } CommandRegistry;
+
+// Events: what happened to the buffers, kept in order for a layer above to
+// act on after the key (plugins: plugin/plugins.h). Nothing is kept until
+// someone listens (editor_listen). The editor raises the first four; the
+// mode is the listener's to watch, as it changes in too many places to raise.
+typedef enum EditorEventKind {
+    EDITOR_EVENT_BUFFER_OPENED,      // a buffer was made: a file opened, a new or a hidden one
+    EDITOR_EVENT_BUFFER_SAVED,       // its text was written to its file
+    EDITOR_EVENT_BUFFER_CLOSED,      // it is gone: `buffer` names no buffer any more
+    EDITOR_EVENT_FILE_TYPE,          // its document's language became known, or changed
+    EDITOR_EVENT_MODE_CHANGED,       // the mode changed: `mode` now, `from` before
+    EDITOR_EVENT_BUFFER_CHANGED,     // text changed since last look: [range_from, range_to)
+    EDITOR_EVENT_SELECTION_CHANGED,  // focused buffer's selection or active buffer changed
+    EDITOR_EVENT_FOCUS_GAINED,       // terminal gained focus
+    EDITOR_EVENT_FOCUS_LOST,         // terminal lost focus
+    EDITOR_EVENT_LSP_ATTACHED,       // a language server opened the buffer: `detail` is its name
+    EDITOR_EVENT_DIAGNOSTICS_CHANGED,// diagnostics for an open buffer were updated
+    EDITOR_EVENT_BEFORE_QUIT,        // the editor is about to quit
+    EDITOR_EVENT_KIND_COUNT
+} EditorEventKind;
+
+typedef struct EditorEvent {
+    EditorEventKind kind;
+    i32 buffer;      // the buffer's id; 0 for mode/focus/quit events
+    Mode mode;       // EDITOR_EVENT_MODE_CHANGED: the mode now, and the one before
+    Mode from;
+    isize range_from;// EDITOR_EVENT_BUFFER_CHANGED: earliest touched byte in current text
+    isize range_to;  // EDITOR_EVENT_BUFFER_CHANGED: end byte of touched span in current text
+    char detail[64]; // EDITOR_EVENT_LSP_ATTACHED: NUL-terminated server name
+} EditorEvent;
+
+// The most events kept between two looks; past it the newest are lost, and
+// counted.
+#define EDITOR_EVENTS_MAX 256
+
+typedef struct EditorEvents {
+    EditorEvent items[EDITOR_EVENTS_MAX]; // a ring: `len` of them from `first`
+    i32 first;
+    i32 len;
+    isize lost;
+    bool on;
+} EditorEvents;
 
 // A key sequence the user bound, by the keymap it is in (a Mode, or one of
 // the KEYMAP_ values).
@@ -514,7 +560,6 @@ struct Editor {
     // Seconds a language server has to answer, for a language that does not
     // say (Language.server_timeout_s). Read when a server is started.
     i32 language_server_timeout_s;
-    ViewNumbers line_numbers; // what the gutter numbers lines by
     EditorBufferline bufferline;
     // The shape of the terminal's cursor in normal, insert and select mode,
     // by Mode. Block means no terminal cursor: the character is drawn in the
@@ -525,13 +570,16 @@ struct Editor {
     // Text columns, counting from 1, drawn in ui.virtual.ruler.
     i32 rulers[EDITOR_RULERS_MAX];
     i32 ruler_count;
-    ViewGutters gutters; // what every window's gutter is made of (View.gutters)
+    // What every window's gutter is made of (View.gutters), and what it
+    // numbers lines by (`line-number`).
+    ViewGutters gutters;
     // The status line's segments: from the left edge, in the middle, and
     // against the right edge.
     EditorStatusList status_left;
     EditorStatusList status_center;
     EditorStatusList status_right;
     Segments segments; // the segments set by code, and their names in the three lists above
+    Topline topline;   // custom top-line spans set by code (editor/topline.h)
     ViewWhitespace whitespace; // which blanks are drawn in ui.virtual.whitespace
     bool rainbow_brackets;     // brackets drawn by depth, in rainbow.1 and up
     bool indent_guides;       // guides in ui.virtual.indent-guide at each indent stop
@@ -612,6 +660,7 @@ struct Editor {
     // The commands registered at run time, which a reload of the
     // configuration leaves alone (editor/command.h).
     CommandRegistry commands;
+    EditorEvents events;
 
     Mode mode;
     Keymap keymaps[KEYMAP_COUNT]; // by Mode, then the others (KEYMAP_POPUP, KEYMAP_MENU)
@@ -637,6 +686,10 @@ struct Editor {
     LineEdit prompt;    // over prompt_buf
     Mode prompt_return; // the mode to go back to
     PromptKind prompt_kind;
+    u64 prompt_generation; // incremented whenever a prompt opens
+    char plugin_prompt_label[64];
+    Status (*plugin_prompt_accept)(Editor *ed, Str line, void *user);
+    void *plugin_prompt_user;
     // The selection and the view from when a pattern's command line was
     // opened: the starting point for showing its effect while it is typed.
     Arena prompt_arena;
@@ -690,6 +743,10 @@ struct Editor {
     Popup signature;    // the signature of the call being typed, above the cursor
     PopupDialog dialog; // a question, in the middle of the screen
     Panel panel;        // the region beside the windows, and its focus
+    PanelMargins ext_margins; // docked panels owned by layers above editor/
+    Status (*ext_ui_draw)(Editor *ed, Grid *g, LayerFrame *f, void *user);
+    bool (*ext_ui_key)(Editor *ed, Key key, void *user);
+    void *ext_ui_user;
     Explorer explorer;  // the tree of files the panel shows
     Shell shell;       // shell commands running, and the `shell` setting
     Menu menu;          // a list at the cursor, in insert mode
@@ -743,6 +800,13 @@ struct Editor {
     // repository it happens to be built in, nor run git there. The commands
     // a user gives (the changed files, blame) do not ask this.
     bool use_version_control;
+    // Set by the application until its first frame is drawn: a document
+    // shown gets its language, and with it the layout the language asks for
+    // (its tab width, its unit of indentation), but no grammar is loaded and
+    // nothing is parsed, which that frame does not wait for (README, Startup
+    // sequence). The frame after it has the colours, and the text where the
+    // first frame put it.
+    bool syntax_held;
 
     // The last find-character movement, for repeating it.
     u32 find_char;
@@ -920,6 +984,13 @@ LayoutRect editor_window_area(const Editor *ed, const Window *w);
 // status line. Nothing changes while not every window is shown.
 void editor_resize_window(Editor *ed, bool across, i32 by);
 
+// Starts or stops keeping events (EditorEvents); stopping drops those kept.
+void editor_listen(Editor *ed, bool on);
+// Keeps `event` for the listener, if there is one.
+void editor_raise(Editor *ed, EditorEvent event);
+// The oldest event kept, taken out into `*out`; false if there is none.
+bool editor_take_event(Editor *ed, EditorEvent *out);
+
 // A namespace for decorations (core/decoration.h) that nobody else has: the
 // number its owner puts in `Decoration.ns` of what it adds to any document's
 // `decorations`, and clears them by.
@@ -1076,6 +1147,9 @@ MUST_CHECK Status editor_probe_health(Editor *ed);
 // moved under the open documents). The first call also records that the
 // terminal reports focus.
 void editor_focus_gained(Editor *ed);
+// Handles the terminal losing focus: runs auto-save and raises focus_lost.
+// Returns whether a frame should be drawn.
+bool editor_focus_lost(Editor *ed);
 // Asks for a frame: for the editor's own modules, from loop callbacks.
 void editor_wake(Editor *ed);
 
@@ -1102,8 +1176,10 @@ void editor_refresh_syntax(Editor *ed, Document *d);
 // Brings the syntax tree of `d` up to date for drawing it, as for a window:
 // its language worked out, and a parse that overruns a frame's budget
 // carried on in the background when there is an event loop. Nothing is done
-// while the file is still being read. What goes wrong is returned and put in
-// `err`, not said.
+// while the file is still being read, and only the language is worked out
+// while `syntax_held` is set. What goes wrong is returned and put in `err`,
+// not said. A language found for a buffer's document that it did not
+// have raises EDITOR_EVENT_FILE_TYPE.
 MUST_CHECK Status editor_update_syntax(Editor *ed, Document *d, Err *err);
 
 // Syntax highlighting is off, and documents are plain text, until there is
@@ -1113,13 +1189,22 @@ MUST_CHECK Status editor_update_syntax(Editor *ed, Document *d, Err *err);
 MUST_CHECK Status editor_add_runtime_dir(Editor *ed, Str dir);
 // Adds the usual ones, in the order they are searched: $CELIX_RUNTIME, the
 // `runtime` directory among the user's configuration, and the one beside
-// the program. Call it after the first frame, not before: highlighting is
-// not needed to show text.
+// the program. The application calls it before its first frame, with
+// `syntax_held` set: the languages decide where text goes (their tab
+// widths), their grammars only its colour.
 MUST_CHECK Status editor_find_runtime(Editor *ed);
 // The usual runtime directories, in that order, in `a`, without looking at
 // whether they exist: those the system gives no place for are left out.
 #define EDITOR_RUNTIME_DIRS 3
 MUST_CHECK Status editor_runtime_dirs(Arena *a, Str out[EDITOR_RUNTIME_DIRS], isize *out_count);
+// Where the page `name` (INSTALL.md) of celix's documentation is, in `a`,
+// written plainly: the first that exists of the places it is installed
+// beside the program (<program's directory>/docs on Windows, ../../share/doc/
+// celix from there elsewhere; see "Installing and packaging" in the README)
+// and the repository a build directory is in (../../docs). CX_ERR_NOT_FOUND
+// if it is in none, as when only the program was copied; or how asking the
+// system for the program's own path failed.
+MUST_CHECK Status editor_doc_path(Arena *a, Str name, Str *out);
 // Says that `theme` has changed, so that what each capture of a highlight
 // query is drawn in is worked out again for it.
 void editor_theme_changed(Editor *ed);

@@ -67,6 +67,18 @@ Str path_tail(Str path, isize count);
 // letters (Windows), so does this. An empty `base` contains nothing.
 bool path_relative(Str path, Str base, Str *out);
 
+// Shortens, in place, every path in the `len` bytes of `text` that lies
+// below `root` or else below `home`, as a person would write it: one below
+// `root` loses `root` and the separators after it ("src/a.c"), one below
+// `home` has `home` replaced by "~" ("~/notes/x.md"). A path counts where it
+// starts a word (the byte before it is not path-like, as path_around has
+// it, and not ':', which keeps URIs whole) and goes on past `root` or
+// `home` to something path-like; `root` or `home` alone stays. Steps are
+// compared as path_relative compares them. An empty `root` or `home`, or
+// one that is only a separator, is not used. Returns the new length, never
+// more than `len`. Neither `root` nor `home` may lie in `text`.
+isize path_shorten_text(u8 *text, isize len, Str root, Str home);
+
 // The run of path-like characters in `line` that holds the byte at `at`, as
 // a view into `line`; empty if that byte is not one. Path-like are ASCII
 // letters and digits, any byte of a multi-byte character, a separator, and

@@ -4,6 +4,7 @@
 
 #include "core/array.h"
 #include "core/num.h"
+#include "core/regex.h"
 #include "core/sort.h"
 #include "core/str.h"
 #include "core/strbuf.h"
@@ -1340,6 +1341,340 @@ Status syntax_nodes(const Syntax *s, Arena *a, SyntaxSet set, isize from, isize 
     *out_spans = spans;
     *out_count = (isize)count;
     return CX_OK;
+}
+
+// --- Node inspection and ad-hoc queries ------------------------------------------
+
+static u32 node_depth(TSNode node) {
+    u32 d = 0;
+    for (node = ts_node_parent(node); !ts_node_is_null(node); node = ts_node_parent(node)) d++;
+    return d;
+}
+
+static void fill_node_info(TSNode node, u32 depth, SyntaxNodeInfo *out) {
+    out->type = ts_node_type(node);
+    out->from = (isize)ts_node_start_byte(node);
+    out->to = (isize)ts_node_end_byte(node);
+    out->depth = depth;
+    out->named = ts_node_is_named(node);
+    out->has_error = ts_node_has_error(node);
+    out->is_missing = ts_node_is_missing(node);
+}
+
+// Locates the exact node at `(from, to, depth)`, or the deepest node covering
+// `[from, to)` when `depth == UINT32_MAX`.
+static TSNode find_node_at_depth(const Syntax *s, isize from, isize to, u32 depth,
+                                 bool named_only) {
+    TSNode root = ts_tree_root_node(s->tree);
+    isize root_end = (isize)ts_node_end_byte(root);
+    TSNode node;
+    u32 cur_depth;
+
+    from = num_clamp(from, 0, root_end);
+    to = num_clamp(to, from, root_end);
+    if (depth == UINT32_MAX) {
+        if (to == from && to < root_end) to = from + 1;
+        return named_only ? ts_node_named_descendant_for_byte_range(root, (u32)from, (u32)to)
+                          : ts_node_descendant_for_byte_range(root, (u32)from, (u32)to);
+    }
+    node = ts_node_descendant_for_byte_range(root, (u32)from, (u32)to);
+    if (ts_node_is_null(node)) return node;
+    cur_depth = node_depth(node);
+    while (cur_depth > depth && !ts_node_is_null(node)) {
+        node = ts_node_parent(node);
+        cur_depth--;
+    }
+    if (cur_depth != depth) return ts_node_parent(root);
+    return node;
+}
+
+bool syntax_node_at(const Syntax *s, isize from, isize to, bool named_only, SyntaxNodeInfo *out) {
+    TSNode node;
+
+    *out = (SyntaxNodeInfo){0};
+    if (!s->tree) return false;
+    node = find_node_at_depth(s, from, to, UINT32_MAX, named_only);
+    if (ts_node_is_null(node)) return false;
+    fill_node_info(node, node_depth(node), out);
+    return true;
+}
+
+bool syntax_node_step_info(const Syntax *s, SyntaxStep step, isize from, isize to, u32 depth,
+                           bool named_only, SyntaxNodeInfo *out) {
+    TSNode node;
+
+    *out = (SyntaxNodeInfo){0};
+    if (!s->tree) return false;
+    node = find_node_at_depth(s, from, to, depth, named_only);
+    if (ts_node_is_null(node)) return false;
+    switch (step) {
+    case SYNTAX_PARENT:
+        node = ts_node_parent(node);
+        if (named_only) {
+            while (!ts_node_is_null(node) && !ts_node_is_named(node)) {
+                node = ts_node_parent(node);
+            }
+        }
+        break;
+    case SYNTAX_FIRST_CHILD:
+        node = named_only ? ts_node_named_child(node, 0) : ts_node_child(node, 0);
+        break;
+    case SYNTAX_NEXT_SIBLING:
+        node = named_only ? ts_node_next_named_sibling(node) : ts_node_next_sibling(node);
+        break;
+    case SYNTAX_PREV_SIBLING:
+        node = named_only ? ts_node_prev_named_sibling(node) : ts_node_prev_sibling(node);
+        break;
+    }
+    if (ts_node_is_null(node)) return false;
+    fill_node_info(node, node_depth(node), out);
+    return true;
+}
+
+Status syntax_node_children_info(const Syntax *s, Arena *a, isize from, isize to, u32 depth,
+                                 bool named_only, SyntaxNodeInfo **out_items, isize *out_count) {
+    TSNode node;
+    SyntaxNodeInfo *items;
+    u32 count, child_depth, i;
+
+    *out_items = NULL;
+    *out_count = 0;
+    if (!s->tree) return CX_OK;
+    node = find_node_at_depth(s, from, to, depth, named_only);
+    if (ts_node_is_null(node)) return CX_OK;
+    count = named_only ? ts_node_named_child_count(node) : ts_node_child_count(node);
+    if (count == 0) return CX_OK;
+    items = ARENA_ARRAY(a, SyntaxNodeInfo, (isize)count);
+    if (!items) return CX_ERR_OOM;
+    child_depth = node_depth(node) + 1;
+    for (i = 0; i < count; i++) {
+        TSNode child = named_only ? ts_node_named_child(node, i) : ts_node_child(node, i);
+        fill_node_info(child, child_depth, &items[i]);
+    }
+    *out_items = items;
+    *out_count = (isize)count;
+    return CX_OK;
+}
+
+static const char *syntax_query_error_name(TSQueryError error) {
+    switch (error) {
+    case TSQueryErrorNone: return "invalid query";
+    case TSQueryErrorSyntax: return "syntax error";
+    case TSQueryErrorNodeType: return "unknown node type";
+    case TSQueryErrorField: return "unknown field name";
+    case TSQueryErrorCapture: return "unknown capture name";
+    case TSQueryErrorStructure: return "impossible pattern structure";
+    case TSQueryErrorLanguage: return "incompatible grammar";
+    }
+    return "invalid query";
+}
+
+static Str syntax_query_string(const TSQuery *query, u32 id) {
+    u32 len = 0;
+    const char *text = ts_query_string_value_for_id(query, id, &len);
+    return (Str){(const u8 *)text, (isize)len};
+}
+
+// Parses one predicate of an ad-hoc query into `out`, allocating its slices in
+// `scratch`. Directives (not ending in '?') are ignored; unknown '?' predicates
+// compile to LANGUAGE_PREDICATE_NEVER.
+static Status parse_adhoc_predicate(Arena *scratch, const TSQuery *query,
+                                    const TSQueryPredicateStep *steps, u32 count,
+                                    LanguagePredicates *out, Err *err) {
+    static const struct {
+        Str name;
+        LanguagePredicateKind kind;
+    } LISTS[] = {{S_INIT("any-of?"), LANGUAGE_PREDICATE_ANY_OF},
+                 {S_INIT("eq?"), LANGUAGE_PREDICATE_ANY_OF},
+                 {S_INIT("contains?"), LANGUAGE_PREDICATE_CONTAINS},
+                 {S_INIT("has-parent?"), LANGUAGE_PREDICATE_HAS_PARENT},
+                 {S_INIT("has-ancestor?"), LANGUAGE_PREDICATE_HAS_ANCESTOR},
+                 {S_INIT("kind-eq?"), LANGUAGE_PREDICATE_KIND_EQ}};
+    LanguagePredicate pred = {0};
+    Str name;
+    u32 i;
+    usize k;
+    bool eq, match, lua, listed = false;
+
+    if (count == 0 || steps[0].type != TSQueryPredicateStepTypeString) return CX_OK;
+    name = syntax_query_string(query, steps[0].value_id);
+    if (name.len > 4 && str_starts_with(name, S("not-"))) {
+        pred.negated = true;
+        name = (Str){name.ptr + 4, name.len - 4};
+    }
+    eq = str_eq(name, S("eq?"));
+    lua = str_eq(name, S("lua-match?"));
+    match = lua || str_eq(name, S("match?"));
+    for (k = 0; k < ARRAY_COUNT(LISTS); k++) {
+        if (!str_eq(name, LISTS[k].name)) continue;
+        pred.kind = LISTS[k].kind;
+        listed = true;
+    }
+    if (!match && !listed) {
+        if (name.len == 0 || name.ptr[name.len - 1] != '?') return CX_OK;
+        pred.kind = LANGUAGE_PREDICATE_NEVER;
+        return ARRAY_PUSH(scratch, out, &pred);
+    }
+    if (count < 3 || steps[1].type != TSQueryPredicateStepTypeCapture) {
+        return ERR(err, CX_ERR_INVALID_ARG, "#%.*s requires a capture and an argument",
+                   (int)name.len, (const char *)name.ptr);
+    }
+    pred.capture = steps[1].value_id;
+    if (eq && count == 3 && steps[2].type == TSQueryPredicateStepTypeCapture) {
+        pred.kind = LANGUAGE_PREDICATE_EQ;
+        pred.other = steps[2].value_id;
+        return ARRAY_PUSH(scratch, out, &pred);
+    }
+    for (i = 2; i < count; i++) {
+        if (steps[i].type != TSQueryPredicateStepTypeString || ((eq || match) && count != 3)) {
+            return ERR(err, CX_ERR_INVALID_ARG, "#%.*s received an unsupported argument",
+                       (int)name.len, (const char *)name.ptr);
+        }
+    }
+    if (match) {
+        Str pattern = syntax_query_string(query, steps[2].value_id);
+        pred.kind = LANGUAGE_PREDICATE_MATCH;
+        if (lua) {
+            StrBuf made;
+            Status st;
+            strbuf_init(&made, scratch);
+            st = regex_from_lua_pattern(&made, pattern);
+            if (st != CX_OK && st != CX_ERR_OOM) {
+                return ERR(err, st, "#lua-match? pattern is invalid: %.*s", (int)pattern.len,
+                           (const char *)pattern.ptr);
+            }
+            TRY(st);
+            pattern = strbuf_str(&made);
+        }
+        TRY(regex_compile(pattern, 0, &pred.regex, err));
+        if (ARRAY_PUSH(scratch, out, &pred) != CX_OK) {
+            regex_destroy(&pred.regex);
+            return CX_ERR_OOM;
+        }
+        return CX_OK;
+    }
+    pred.string_count = (isize)count - 2;
+    pred.strings = ARENA_ARRAY(scratch, Str, pred.string_count);
+    if (!pred.strings) return CX_ERR_OOM;
+    for (i = 2; i < count; i++) pred.strings[i - 2] = syntax_query_string(query, steps[i].value_id);
+    return ARRAY_PUSH(scratch, out, &pred);
+}
+
+typedef ARRAY_OF(SyntaxCapture) SyntaxCaptures;
+
+Status syntax_query_range(Syntax *s, Arena *a, Arena *scratch, Rope text, Str query_scm, isize from,
+                          isize to, SyntaxCapture **out_items, isize *out_count, Err *err) {
+    ArenaMark mark = arena_mark(scratch);
+    TSQuery *query = NULL;
+    TSQueryCursor *cursor = NULL;
+    LanguagePredicates *preds = NULL;
+    u32 pred_count = 0, p, err_off = 0, capture_index = 0;
+    TSQueryError err_type = TSQueryErrorNone;
+    SyntaxCaptures captures = {0};
+    TSNode root;
+    TSQueryMatch match;
+    isize limit, i;
+    Status st = CX_OK;
+
+    *out_items = NULL;
+    *out_count = 0;
+    if (!s->tree || !s->language || !s->language->grammar || query_scm.len == 0) return CX_OK;
+    if (query_scm.len > (isize)UINT32_MAX) {
+        return ERR(err, CX_ERR_INVALID_ARG, "query is too large");
+    }
+
+    query = ts_query_new(s->language->grammar, (const char *)query_scm.ptr, (u32)query_scm.len,
+                         &err_off, &err_type);
+    if (!query) {
+        isize line = 1, col = 1;
+        isize off = num_min((isize)err_off, query_scm.len);
+        for (i = 0; i < off; i++) {
+            if (query_scm.ptr[i] == '\n') {
+                line++;
+                col = 1;
+            } else {
+                col++;
+            }
+        }
+        st = ERR(err, CX_ERR_INVALID_ARG, "query error at line %d, col %d (offset %u): %s",
+                 (int)line, (int)col, (unsigned)err_off, syntax_query_error_name(err_type));
+        goto done;
+    }
+
+    pred_count = ts_query_pattern_count(query);
+    if (pred_count > 0) {
+        preds = arena_push_zero(scratch, sizeof(LanguagePredicates) * (usize)pred_count,
+                                _Alignof(LanguagePredicates));
+        if (!preds) {
+            st = CX_ERR_OOM;
+            goto done;
+        }
+        for (p = 0; p < pred_count; p++) {
+            u32 step_count = 0, start = 0, k;
+            const TSQueryPredicateStep *steps =
+                ts_query_predicates_for_pattern(query, p, &step_count);
+            for (k = 0; k < step_count; k++) {
+                if (steps[k].type != TSQueryPredicateStepTypeDone) continue;
+                st = parse_adhoc_predicate(scratch, query, steps + start, k - start, &preds[p],
+                                           err);
+                if (st != CX_OK) goto done;
+                start = k + 1;
+            }
+        }
+    }
+
+    root = ts_tree_root_node(s->tree);
+    limit = num_min(text.len, (isize)ts_node_end_byte(root));
+    from = num_clamp(from, 0, limit);
+    to = num_clamp(to, from, limit);
+    if (from >= to) goto done;
+
+    cursor = ts_query_cursor_new();
+    if (!cursor) {
+        st = CX_ERR_OOM;
+        goto done;
+    }
+    ts_query_cursor_set_byte_range(cursor, (u32)from, (u32)to);
+    ts_query_cursor_exec(cursor, query, root);
+    while (ts_query_cursor_next_capture(cursor, &match, &capture_index)) {
+        TSQueryCapture cap = match.captures[capture_index];
+        isize cap_from = (isize)ts_node_start_byte(cap.node);
+        isize cap_to = (isize)ts_node_end_byte(cap.node);
+        u32 name_len = 0;
+        const char *name_ptr;
+        SyntaxCapture item = {0};
+
+        if (preds && preds[match.pattern_index].len > 0 &&
+            !syntax_predicates_hold(&preds[match.pattern_index], &match, scratch, text)) {
+            ts_query_cursor_remove_match(cursor, match.id);
+            continue;
+        }
+        if (cap_to == cap_from ? (cap_from < from || cap_from >= to)
+                               : (cap_to <= from || cap_from >= to)) {
+            continue;
+        }
+        name_ptr = ts_query_capture_name_for_id(query, cap.index, &name_len);
+        st = str_copy(a, (Str){(const u8 *)name_ptr, (isize)name_len}, &item.capture);
+        if (st != CX_OK) goto done;
+        item.type = ts_node_type(cap.node);
+        item.from = cap_from;
+        item.to = cap_to;
+        item.pattern = match.pattern_index;
+        st = ARRAY_PUSH(a, &captures, &item);
+        if (st != CX_OK) goto done;
+    }
+
+    *out_items = captures.items;
+    *out_count = captures.len;
+
+done:
+    for (p = 0; preds && p < pred_count; p++) {
+        for (i = 0; i < preds[p].len; i++) regex_destroy(&preds[p].items[i].regex);
+    }
+    if (cursor) ts_query_cursor_delete(cursor);
+    if (query) ts_query_delete(query);
+    arena_rewind(mark);
+    return st;
 }
 
 // --- Text objects ----------------------------------------------------------------

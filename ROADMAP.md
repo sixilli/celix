@@ -773,61 +773,64 @@ no interpreter is started.
       layout (text between characters, lines between lines) come later,
       with soft wrap
 - [x] Status segments that code sets by name (`editor/segments`)
-- [ ] A top line that code sets
+- [x] A top line that code sets (`editor/topline`)
 - [x] Panels docked to a side or the bottom (`editor/panel`)
 - [x] Input to a child process
 
 **Runtime** (PL2)
-- [ ] Lua 5.4 built in with its own allocator and a memory cap
-- [ ] Discovery from the `plugins/` directory: every `.lua` file in name
+- [x] Lua 5.4 built in with its own allocator and a memory cap
+- [x] Discovery from the `plugins/` directory: every `.lua` file in name
       order, each returning one entry or a list; an entry names a plugin,
       its options, its keys and when it loads (a command, a key, a file
-      type, an event); its code is loaded at first use
-- [ ] Error isolation: a failing plugin is reported and disabled, nothing else
-- [ ] Runs on the main thread; async work as coroutines over the event loop
-- [ ] Every entry into plugin code runs under `lua_pcall` and a context
-      naming the plugin and entry point (`Ctx`, section 5)
-- [ ] Instruction-count hook: enforce the context's time allowance and
+      type, an event); its code is loaded at first use (the `event`
+      trigger waits for events, PL3: until then it loads at once)
+- [x] Error isolation: a failing plugin is reported and disabled, nothing else
+- [x] Runs on the main thread; async work as coroutines over the event loop
+- [x] Every entry into plugin code runs under `lua_pcall` and a context
+      naming the plugin and entry point (`InterpCall`; the general `Ctx`
+      of section 5 is not built)
+- [x] Instruction-count hook: enforce the context's time allowance and
       Ctrl-C; capture a Lua stack trace; unwind the call
-- [ ] Soft limit (warn and log once) and hard limit (interrupt), configurable
-- [ ] Task list command: suspended coroutines, what each awaits, for how
+- [x] Soft limit (warn and log once) and hard limit (interrupt), configurable
+- [x] Task list command: suspended coroutines, what each awaits, for how
       long, and its stack
-- [ ] Freeze report: plugin, entry point, API call in progress, elapsed
+- [x] Freeze report: plugin, entry point, API call in progress, elapsed
       time, stack trace; written to the log and shown as a notification
-- [ ] A plugin log, and `:plugin-log`
+- [x] A plugin log, and `:plugin-log`
 - [x] The standard library: all of `io` and `os` (plugins are fully
       trusted, as in Neovim; decided, nothing to restrict)
 
 **API** (one stable, documented surface; generated reference) (PL3 to PL5)
-- [ ] Commands, keys and named groups of keys; a plugin may replace a
-      built-in command or key (named in `--health`), not the built-in
-      interface parts
-- [ ] Buffers: read, edit by one transaction, selections
-- [ ] Events, a fixed documented list: buffer opened, changed (once a
-      frame, with the ranges), saved, closed; mode, selection, focus,
-      language server attached, diagnostics changed, before quit
-- [ ] Marks and status segments from Lua
-- [ ] Timers, processes, the file system, JSON, regex, the clipboard and
+- [x] Commands (typed after `:` too), keys and named groups of keys; a
+      plugin may replace a built-in command or key (named in `--health`),
+      not the built-in interface parts
+- [x] Buffers: read, edit by one transaction, selections, open, new, save, close
+- [x] Events, first set: buffer opened, saved, closed; file type; mode
+- [x] Events, the rest: changed (once a frame, with the ranges),
+      selection, focus, language server attached, diagnostics changed,
+      before quit
+- [x] Marks and status segments from Lua
+- [x] Timers, processes, the file system, JSON, regex, the clipboard and
       registers; coroutines that wait on a process, a timer or a request
-- [ ] Windows, immediate mode: a float or a panel whose draw function
+- [x] Windows, immediate mode: a float or a panel whose draw function
       places widgets (text, list, tree, input, columns, table, separator,
       progress) that the editor lays out, clips and styles; a list calls
       only for the rows on screen; keys are named actions with default
       keys, a keymap per window
-- [ ] The built-in parts whole: pick, prompt, notify, menu
-- [ ] Options a plugin declares, set in its entry's `opts`; a wrong one is
+- [x] The built-in parts whole: pick, prompt, notify, menu
+- [x] Options a plugin declares, set in its entry's `opts`; a wrong one is
       reported with the file and the name
-- [ ] Language servers: requests, and diagnostics as a named source
-- [ ] Syntax: the node at a position, a query over a range
-- [ ] `:plugin-install` and `celix --plugin install`: a git address and an
+- [x] Language servers: requests, and diagnostics as a named source
+- [x] Syntax: the node at a position, a query over a range
+- [x] `:plugin-install` and `celix --plugin install`: a git address and an
       exact commit per plugin; nothing is fetched unasked
-- [ ] An API version from the first release; a plugin says which it was
+- [x] An API version from the first release; a plugin says which it was
       written for, and `--health` names any written for another
 
 **Proofs** (kept in `examples/`, each a test of the API)
-- [ ] todo-comments and gitsigns (after PL3)
-- [ ] A file tree and a trouble-style list (after PL4)
-- [ ] A formatter-and-linter plugin, flash, a session plugin (after PL5)
+- [x] todo-comments and gitsigns (after PL3)
+- [x] A file tree and a trouble-style list (after PL4)
+- [x] A formatter-and-linter plugin, flash, a session plugin (after PL5)
 
 **Out, at least at first:** an embedded terminal; replacing the message
 line or the command line; a remote interface; plugins off the main thread.
@@ -882,7 +885,7 @@ Cross-cutting. Needs: grows with everything else.
       (the 1 GB log row runs when `CELIX_BENCH_HUGE` is set)
 - [x] Frame-time benchmark through the headless harness
 - [x] Startup benchmark with a configuration of ordinary size
-- [ ] Startup benchmark with a realistic plugin set
+- [x] Startup benchmark with a realistic plugin set
 
 **Tooling**
 - [x] Strict warnings on GCC, Clang, MSVC; analyzer presets; sanitizer preset
@@ -892,12 +895,15 @@ Cross-cutting. Needs: grows with everything else.
 - [x] Run the test suite on Linux (through WSL: `tools/linux_check.sh`),
       plain and with AddressSanitizer and UBSan
 - [ ] Run the test suite on macOS (today it is compile-checked)
-- [ ] Continuous integration: Windows, Linux, macOS; all presets *(later)*
+- [ ] Continuous integration: Windows, Linux, macOS; all presets (the
+      workflow is written, `.github/workflows/ci.yml`; it has not run)
 - [x] Third-party licence inventory
 
 **Release**
 - [x] Choose the licence (Apache-2.0)
-- [ ] Packaging per platform, static binaries
+- [x] Install and a release archive per platform (`cmake --install`, the
+      `package` target; Windows and Linux tried, macOS left to CI)
+- [ ] Prebuilt grammars in the archives; a lower glibc floor than 2.34
 - [ ] User documentation: keymap reference, configuration, plugin API
       (getting started, configuration, troubleshooting, languages; no plugin
       API yet)

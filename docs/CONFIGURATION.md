@@ -30,13 +30,17 @@ celix/
   themes/mine.toml
   runtime/languages.toml
   runtime/queries/...
+  plugins/hello.lua
 ```
+
+Plugins are Lua files in `plugins/`; [PLUGINS.md](PLUGINS.md) says how
+to write and use them.
 
 In the editor, `space f c` or `:config-open` opens `config.toml`. If the
 file does not exist yet you get a new buffer by that name, and saving
-writes it. The message line says if the directory is missing, and celix
-does not make it: create it first. `:config-reload` applies your changes
-without restarting.
+writes it. The message line says if the directory is missing; saving then
+asks before making it (`:w!` makes it without asking). `:config-reload`
+applies your changes without restarting.
 
 `celix --health` shows the path it looked at, and what is wrong with the
 file, by line. `celix --config FILE` reads another file in place of
@@ -140,8 +144,26 @@ A column left out is not drawn, and one named twice is drawn twice.
 | `"diagnostics"` | A mark on each line with a diagnostic, for the worst one on it. |
 | `"signs"` | A one-column sign that something attached to the line: a plugin's marker, for example. |
 | `"diff"` | A mark on each line that differs from the last commit. |
-| `"line-numbers"` | The line's number. |
+| `"line-numbers"` | The line's number, or its distance from the cursor's line, as `line-number` says. |
 | `"spacer"` | One blank column. |
+
+`line-number` says what that column counts:
+
+| Value | Shows |
+|---|---|
+| `"absolute"` | Each line's own number, from 1 at the top. The default. |
+| `"relative"` | The cursor's line its own number, in `ui.linenr.selected`; every other line how many lines it is above or below it, so that `5 j` or `5 k` gets there. |
+| `"both"` | Two columns: each line's own number, then its distance from the cursor's line (0 on that line). |
+
+The distances count lines, not screen rows: with `soft-wrap` a line's
+continuation rows have no number and do not count. With several selections
+they count from the main one. With `"relative"`, insert mode and the
+windows you are not editing show each line's own number, as Helix does;
+`"both"` is the same everywhere. The column is as wide as the number of the
+last line needs (three digits at least), the same for every value but
+`"both"`, which takes twice that and a blank, so changing mode or window
+never moves the text. `:set line-number relative` changes it for the
+session; it applies to every window.
 
 `"signs"` and `"diff"` take room only while there is something to show: the
 signs column appears when the document holds its first sign and goes with
@@ -394,20 +416,27 @@ rev = "bb0c898a80644de438e6efe5d88d30bf092935cd"
   `auto-pairs`: the same as the settings of those names, for this language
   only. The language's word wins.
 
-**Naming a language again replaces it whole.** If you only want to change
-its server, repeat everything you want to keep, including `file-types`,
-`source` and `rev`:
+**Naming a language again changes only what you give.** Each key you
+write replaces that key of celix's entry, and every other key keeps
+celix's value. To change only Python's server:
 
 ```toml
 [python]
-file-types = ["py", "pyi"]
-shebangs = ["python"]
-indent = { tab-width = 4, unit = "    " }
-comment-token = "#"
 language-server = ["pylsp"]
-source = "https://github.com/tree-sitter/tree-sitter-python"
-rev = "293fdc02038ee2bf0e2e206711b69c90ac0d413f"
 ```
+
+- A table (`indent`, `block-comment-tokens`, `queries`, `[name.config]`)
+  changes key by key in the same way: `indent = { unit = "\t" }` keeps
+  celix's `tab-width`, and a `[python.config]` table adds to the settings
+  celix gives, or replaces the keys it names.
+- To take a value away, give an empty list: `language-servers = []` leaves
+  the language with no server, `shebangs = []` with no interpreters,
+  `auto-pairs = []` with no pairs. A string is replaced, not taken away;
+  `source = ""` leaves the language with nowhere to get a grammar from.
+- A mistake in any key of the table changes nothing in that language: the
+  problem is reported (`celix --health` lists them) and celix's entry stays
+  as it is.
+- A language celix does not know is new, and has only what you give it.
 
 The entries in celix's own list are in `runtime/languages.toml`, beside the
 executable.
@@ -425,7 +454,6 @@ says how to install the usual ones.
 
 ```toml
 [python]
-# ... the rest of the python entry, as above
 language-server = ["pylsp"]            # the program, then its arguments
 ```
 
@@ -482,8 +510,10 @@ over `languages.toml`. `editorconfig = false` turns this off.
 
 ## What is not here
 
-- There are no plugins yet. celix is not compatible with Helix's
-  configuration, only close to it.
+- celix is not compatible with Helix's configuration, only close to it.
+- Plugins are not configured here: they are Lua files in a `plugins`
+  directory beside `config.toml` (see [PLUGINS.md](PLUGINS.md)), and
+  `config.toml` never names one.
 - `config.toml` takes `[editor]`, `[keys.*]`, `theme` and `[theme]`.
   Anything else at its top level is reported as not something celix can be
   configured with.

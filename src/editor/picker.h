@@ -163,6 +163,7 @@ struct Picker {
     // Where each item leads, for the preview; set by the pickers whose items
     // are places in files. Without it there is no preview, and no marks.
     PickerPlaceFn place;
+    void *user; // the opener's own context pointer, cleared by picker_begin
 
     // None: an item is one field, its whole text.
     PickerColumn columns[PICKER_COLUMNS_MAX];

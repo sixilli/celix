@@ -18,11 +18,12 @@ typedef struct Death {
     i64 exit_code;
     bool killed;
     int exits;
+    bool lost; // some of what it printed could not be kept
 } Death;
 
 static void on_out(void *user, Str bytes) {
     Death *d = user;
-    CHECK(strbuf_append(&d->out, bytes) == CX_OK);
+    if (strbuf_append(&d->out, bytes) != CX_OK) d->lost = true;
 }
 
 static void on_exit(void *user, i64 exit_code, bool killed) {
@@ -57,9 +58,9 @@ static void die(Loop *loop, Arena *a, const char *mode, Death *d, Str *out_dir) 
     o.user = d;
     CHECK(process_spawn(loop, a, &o, NULL, &err) == CX_OK);
     CHECK(test_timeout_start(&limit, loop, 20000));
-    while (d->exits == 0 && !limit.expired) CHECK(loop_run(loop) == CX_OK);
+    while (d->exits == 0 && !limit.expired) loop_turn(loop);
     test_timeout_cancel(&limit);
-    CHECK(d->exits == 1);
+    CHECK(d->exits == 1 && !d->lost);
 }
 
 // True if the file `name` in `dir` holds `want` somewhere.

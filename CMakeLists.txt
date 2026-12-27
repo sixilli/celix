@@ -236,7 +236,10 @@ set_target_properties(tree_sitter PROPERTIES
 if(MSVC)
   target_compile_options(tree_sitter PRIVATE /W0)
 else()
-  target_compile_options(tree_sitter PRIVATE -w)
+  # Optimised in a debug build too: nobody steps through it, and without
+  # that the unit tests spend more time parsing than on anything else. Not
+  # with MSVC, whose debug flags (/RTC1) do not go with optimisation.
+  target_compile_options(tree_sitter PRIVATE -w $<$<CONFIG:Debug>:-O2>)
   # What its own Makefile defines; strict C11 hides POSIX otherwise.
   target_compile_definitions(tree_sitter PRIVATE
     _POSIX_C_SOURCE=200112L _DEFAULT_SOURCE _DARWIN_C_SOURCE)
@@ -269,7 +272,7 @@ function(celix_grammar name)
   if(MSVC)
     target_compile_options(grammar_${name} PRIVATE /W0)
   else()
-    target_compile_options(grammar_${name} PRIVATE -w)
+    target_compile_options(grammar_${name} PRIVATE -w $<$<CONFIG:Debug>:-O2>)
   endif()
   add_dependencies(celix_runtime grammar_${name})
 endfunction()
@@ -396,6 +399,7 @@ set(CELIX_CORE_SOURCES
   src/core/args.c
   src/core/reflow.c
   src/core/regex.c
+  src/core/substitute.c
   src/core/rope.c
   src/core/selection.c
   src/core/snippet.c
@@ -467,16 +471,24 @@ set(CELIX_CORE_SOURCES
   src/editor/shell.c
   src/editor/snippet_session.c
   src/editor/theme.c
+  src/editor/topline.c
   src/editor/typed.c
   src/editor/vcs.c
   src/editor/vcs_diff.c
   src/editor/view.c
-  src/editor/vcs.c
   src/editor/which_key.c
   src/editor/workspace.c
   src/editor/workspace_diagnostics.c
+  src/plugin/api.c
+  src/plugin/api_lsp.c
+  src/plugin/api_syntax.c
+  src/plugin/api_sys.c
+  src/plugin/async.c
   src/plugin/interp.c
-  src/plugin/plugins.c)
+  src/plugin/plugin_install.c
+  src/plugin/plugins.c
+  src/plugin/schema.c
+  src/plugin/ui_window.c)
 set(CELIX_PLATFORM_SOURCES
   src/platform/file_util.c
   src/platform/os_util.c
@@ -601,6 +613,7 @@ add_executable(celix_tests
   tests/core/test_args.c
   tests/core/test_reflow.c
   tests/core/test_regex.c
+  tests/core/test_substitute.c
   tests/core/test_rope.c
   tests/core/test_selection.c
   tests/core/test_snippet.c
@@ -690,7 +703,13 @@ add_executable(celix_tests
   tests/editor/test_inlay_hints.c
   tests/editor/test_code_lens.c
   tests/editor/test_semantic_tokens.c
+  tests/editor/test_topline.c
+  tests/plugin/test_api.c
+  tests/plugin/test_api_lsp.c
+  tests/plugin/test_api_syntax.c
+  tests/plugin/test_examples_pl5.c
   tests/plugin/test_interp.c
+  tests/plugin/test_plugin_install.c
   tests/plugin/test_plugins.c
   tests/app/test_pty.c)
 target_include_directories(celix_tests PRIVATE tests tests/editor .)
@@ -711,7 +730,9 @@ foreach(name IN LISTS CELIX_FUZZ_TARGETS)
     target_link_options(fuzz_${name} PRIVATE -fsanitize=fuzzer)
   endif()
 endforeach()
-target_compile_definitions(celix_tests PRIVATE FUZZ_CORPUS_DIR="${CMAKE_SOURCE_DIR}/fuzz/corpus")
+target_compile_definitions(celix_tests PRIVATE FUZZ_CORPUS_DIR="${CMAKE_SOURCE_DIR}/fuzz/corpus"
+                                               DOCS_DIR="${CMAKE_SOURCE_DIR}/docs"
+                                               EXAMPLES_DIR="${CMAKE_SOURCE_DIR}/examples")
 target_link_libraries(celix_tests PRIVATE celix_core tree_sitter tomlc17 yyjson lua)
 add_dependencies(celix_tests celix_runtime)
 # A program for the process tests to run.
@@ -744,6 +765,12 @@ else()
     _XOPEN_SOURCE=700 _DEFAULT_SOURCE _DARWIN_C_SOURCE)
 endif()
 add_dependencies(celix_tests test_pty_host celix)
+# Runs a scripted session of the editor in that pseudo-terminal and prints
+# the screen (tests/pty_session.c); the scripts are in tests/sessions.
+add_executable(test_pty_session tests/pty_session.c)
+target_link_libraries(test_pty_session PRIVATE celix_core)
+add_dependencies(test_pty_session test_pty_host celix test_lsp_server fake_rg)
+add_dependencies(celix_tests test_pty_session)
 target_compile_definitions(celix_tests PRIVATE
   TEST_PTY_HOST_PATH="$<TARGET_FILE:test_pty_host>"
   TEST_CELIX_PATH="$<TARGET_FILE:celix>"
@@ -753,7 +780,37 @@ target_compile_definitions(celix_tests PRIVATE
   TEST_CRASH_CHILD_PATH="$<TARGET_FILE:test_crash_child>"
   TEST_LSP_SERVER_PATH="$<TARGET_FILE:test_lsp_server>")
 
-add_test(NAME unit COMMAND celix_tests)
+# Every unit test, each test function in a process and a directory of its
+# own, several at once (see tests/test_main.c): half the processors, and
+# eight at most, as other builds and tests are usually going on beside this
+# one and some tests measure time. `celix_tests` alone runs them in one
+# process, one after another, which is what a debugger wants.
+include(ProcessorCount)
+ProcessorCount(celix_processors)
+math(EXPR celix_test_jobs "(${celix_processors} + 1) / 2")
+if(celix_test_jobs GREATER 8)
+  set(celix_test_jobs 8)
+elseif(celix_test_jobs LESS 1)
+  set(celix_test_jobs 1)
+endif()
+set(CELIX_TEST_JOBS ${celix_test_jobs} CACHE STRING "Unit test functions run at once by CTest")
+add_test(NAME unit COMMAND celix_tests --jobs ${CELIX_TEST_JOBS})
+# The sessions that check for themselves what only the built editor in a
+# terminal shows. The others in tests/sessions are for a person to run and
+# read, in the same way:
+#   test_pty_session <test_pty_host> <celix> <source root> <script>
+# from the build directory, where each leaves celix_sessions/<name>.
+# A session ends without releasing its memory (src/app/main.c), and what
+# only arenas point to, such as a loaded grammar's compiled regexes, the
+# leak checker takes for lost: under a sanitizer it is not asked.
+foreach(name IN ITEMS lsp first_frame)
+  add_test(NAME session-${name}
+    COMMAND test_pty_session $<TARGET_FILE:test_pty_host> $<TARGET_FILE:celix>
+            ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/tests/sessions/${name}.session
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  set_tests_properties(session-${name} PROPERTIES SKIP_RETURN_CODE 77
+    ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
+endforeach()
 add_test(NAME structural-rules
   COMMAND ${CMAKE_COMMAND} -DSRC_DIR=${CMAKE_SOURCE_DIR}/src
           -DFUZZ_DIR=${CMAKE_SOURCE_DIR}/fuzz
@@ -795,6 +852,12 @@ add_test(NAME bench-config-is-valid
   COMMAND celix --health --config ${CMAKE_SOURCE_DIR}/bench/config_typical.toml)
 set_tests_properties(bench-config-is-valid PROPERTIES
   FAIL_REGULAR_EXPRESSION "line [0-9]+ ;not present")
+add_test(NAME bench-plugins-config-is-valid
+  COMMAND celix --health --config ${CMAKE_SOURCE_DIR}/bench/plugins_config/config.toml)
+set_tests_properties(bench-plugins-config-is-valid PROPERTIES
+  PASS_REGULAR_EXPRESSION "found +8 in 1 files"
+  FAIL_REGULAR_EXPRESSION "problems|FAILED|SWITCHED OFF"
+  ENVIRONMENT "LOCALAPPDATA=${CMAKE_BINARY_DIR}/bench-plugins-health;XDG_DATA_HOME=${CMAKE_BINARY_DIR}/bench-plugins-health;XDG_STATE_HOME=${CMAKE_BINARY_DIR}/bench-plugins-health")
 add_test(NAME smoke-bad-option COMMAND celix --no-such-option)
 set_tests_properties(smoke-bad-option PROPERTIES WILL_FAIL TRUE)
 # docs/SETTINGS.md and docs/KEYS.md are what celix --settings and --keys print.
@@ -844,6 +907,8 @@ add_custom_target(bench-startup
           --config ${CMAKE_SOURCE_DIR}/tests/data/empty.toml
   COMMAND startup_bench $<TARGET_FILE:celix> --exit-when-ready
           --config ${CMAKE_SOURCE_DIR}/bench/config_typical.toml ${CMAKE_SOURCE_DIR}/README.md
+  COMMAND startup_bench $<TARGET_FILE:celix> --exit-when-ready
+          --config ${CMAKE_SOURCE_DIR}/bench/plugins_config/config.toml ${CMAKE_SOURCE_DIR}/README.md
   COMMAND startup_bench $<TARGET_FILE:celix> --health
           --config ${CMAKE_SOURCE_DIR}/tests/data/empty.toml
   COMMAND celix --startup-time --exit-when-ready
@@ -869,7 +934,7 @@ target_link_libraries(key_probe PRIVATE celix_core)
 
 # clang-tidy on our own targets (see CELIX_CLANG_TIDY above).
 if(CELIX_CLANG_TIDY)
-  set_target_properties(celix_core celix celix_tests test_child test_crash_child test_lsp_server test_pty_host bench_floor
+  set_target_properties(celix_core celix celix_tests test_child test_crash_child test_lsp_server test_pty_host test_pty_session bench_floor
     startup_bench micro_bench key_probe PROPERTIES C_CLANG_TIDY "${CELIX_CLANG_TIDY_COMMAND}")
 endif()
 

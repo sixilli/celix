@@ -670,7 +670,8 @@ static void test_language_servers_hover(void) {
     // Nothing to say: said so, and no popup.
     f.ed.message[0] = 0;
     press(&f, "K");
-    CHECK(await(&f, &w, has_message) && message_text(&f, "Nothing is said") && !f.ed.popup.shown);
+    CHECK(await(&f, &w, has_message) && message_text(&f, "No hover information here") &&
+          !f.ed.popup.shown);
     // Plain text, in a popup below the cursor.
     press(&f, "j K");
     CHECK(await(&f, &w, popup_up) && popup_is(&f, "plain words"));
@@ -1731,7 +1732,7 @@ static void test_language_servers_rename(void) {
     // Edits to a file that is not open overlap: nothing is changed, and the
     // file read for them is closed again.
     rename_at(&f, &w, 11, "old", "x");
-    CHECK(message_text(&f, "nothing changed: its edits to celix_lsp_other.stand overlap"));
+    CHECK(message_text(&f, "nothing changed: its edits to 'celix_lsp_other.stand' overlap"));
     CHECK(f.ed.buffer_count == 1 && text_is(&f, original));
     // A file to be created, and edits for a version older than the text.
     rename_at(&f, &w, 18, "old", "x");

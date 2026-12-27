@@ -46,17 +46,24 @@ static const EditorMessage *keep(Editor *ed, MessageLevel level, const char *fmt
 static void say(Editor *ed, MessageLevel level, const char *fmt, va_list ap) PRINTF_LIKE(3, 0);
 
 // Keeps a message in `messages`, as editor_message says, and returns it; NULL
-// for one that comes to nothing.
+// for one that comes to nothing. This is where every message, and every Err
+// a message passes on, has its paths shortened (path_shorten_text): below
+// the working directory relative to it, below the home directory from "~".
 static const EditorMessage *keep(Editor *ed, MessageLevel level, const char *fmt, va_list ap) {
     EditorMessage *kept = &ed->messages[ed->messages_said % EDITOR_MESSAGES_KEPT];
-    int wanted = vsnprintf(kept->text, sizeof kept->text, fmt, ap);
-    usize len, i;
+    char said[EDITOR_MESSAGE_MAX * 4];
+    int wanted = vsnprintf(said, sizeof said, fmt, ap);
+    usize len = wanted < 0 ? 0 : (usize)wanted < sizeof said ? (usize)wanted : sizeof said - 1;
+    usize i;
 
-    if (wanted < 0) {
-        kept->text[0] = 0;
-    } else if ((usize)wanted >= sizeof kept->text) {
+    len = (usize)path_shorten_text((u8 *)said, (isize)len, ed->cwd, ed->home);
+    if (len < sizeof kept->text) {
+        memcpy(kept->text, said, len);
+        kept->text[len] = 0;
+    } else {
         len = sizeof kept->text - sizeof ELLIPSIS;
-        while (len > 0 && ((u8)kept->text[len] & 0xC0) == 0x80) len--;
+        while (len > 0 && ((u8)said[len] & 0xC0) == 0x80) len--;
+        memcpy(kept->text, said, len);
         memcpy(kept->text + len, ELLIPSIS, sizeof ELLIPSIS);
     }
     for (i = 0; kept->text[i]; i++) {
@@ -273,7 +280,6 @@ static Status reset_config(Editor *ed, Err *err) {
     ed->plugin_hard_ms = DEFAULT_PLUGIN_HARD_MS;
     ed->plugin_memory_mb = DEFAULT_PLUGIN_MEMORY_MB;
     ed->panel.width = PANEL_WIDTH_DEFAULT;
-    ed->line_numbers = VIEW_NUMBERS_ABSOLUTE;
     ed->bufferline = EDITOR_BUFFERLINE_MULTIPLE;
     ed->cursor_shapes[MODE_NORMAL] = CURSOR_BLOCK;
     ed->cursor_shapes[MODE_INSERT] = CURSOR_BAR;
@@ -287,7 +293,8 @@ static Status reset_config(Editor *ed, Err *err) {
     ed->gutters = (ViewGutters){
         {VIEW_GUTTER_DIAGNOSTICS, VIEW_GUTTER_SIGNS, VIEW_GUTTER_DIFF, VIEW_GUTTER_LINE_NUMBERS,
          VIEW_GUTTER_SPACER},
-        5};
+        5,
+        VIEW_NUMBERS_ABSOLUTE};
     ed->status_left = (EditorStatusList){
         {EDITOR_STATUS_MODE, EDITOR_STATUS_RECORDING, EDITOR_STATUS_FILE_NAME,
          EDITOR_STATUS_MODIFIED, EDITOR_STATUS_DISK_STATE, EDITOR_STATUS_BUFFER_INDEX,
@@ -558,7 +565,6 @@ Status editor_init(Editor *ed, Arena *perm, Arena *scratch, Err *err) {
     ed->scrolloff = DEFAULT_SCROLLOFF;
     ed->history_size_mb = DEFAULT_HISTORY_SIZE_MB;
     ed->language_server_timeout_s = DEFAULT_LANGUAGE_SERVER_TIMEOUT_S;
-    ed->line_numbers = VIEW_NUMBERS_ABSOLUTE;
     ed->jump_label_alphabet = S(JUMP_LABEL_ALPHABET_DEFAULT);
     ed->width = 80;
     ed->height = 24;
@@ -759,7 +765,9 @@ Status editor_step_buffer(Editor *ed, isize by) {
 Status editor_new_buffer(Editor *ed) {
     Buffer *b;
     TRY(buffer_create(ed, &b));
-    return editor_show_buffer(ed, b);
+    TRY(editor_show_buffer(ed, b));
+    editor_raise(ed, (EditorEvent){.kind = EDITOR_EVENT_BUFFER_OPENED, .buffer = b->id});
+    return CX_OK;
 }
 
 Status editor_close_buffer(Editor *ed, Buffer *b) {
@@ -775,9 +783,13 @@ Status editor_close_buffer(Editor *ed, Buffer *b) {
         if (!next && ed->buffer_count > 1) {
             next = ed->buffers[at + 1 < ed->buffer_count ? at + 1 : at - 1];
         }
-        if (!next) TRY(buffer_create(ed, &next));
+        if (!next) {
+            TRY(buffer_create(ed, &next));
+            editor_raise(ed, (EditorEvent){.kind = EDITOR_EVENT_BUFFER_OPENED, .buffer = next->id});
+        }
         TRY(editor_show_buffer(ed, next));
     }
+    editor_raise(ed, (EditorEvent){.kind = EDITOR_EVENT_BUFFER_CLOSED, .buffer = b->id});
     buffer_destroy(ed, b);
     return CX_OK;
 }
@@ -822,8 +834,10 @@ static Status show_new_buffer(Editor *ed, Buffer *b, Buffer *replaced, Buffer *l
         buffer_destroy(ed, b);
         return st;
     }
+    editor_raise(ed, (EditorEvent){.kind = EDITOR_EVENT_BUFFER_OPENED, .buffer = b->id});
     if (replaced) {
         ed->window->last_buffer = last_before; // it was never really there
+        editor_raise(ed, (EditorEvent){.kind = EDITOR_EVENT_BUFFER_CLOSED, .buffer = replaced->id});
         buffer_destroy(ed, replaced);
     }
     return CX_OK;
@@ -872,14 +886,15 @@ Status editor_open(Editor *ed, Str path, Err *err) {
         if (err) *err = (Err){0};
         if (parent.len > 0 && !dir_exists(ed->scratch, parent)) {
             editor_message_at(ed, MESSAGE_WARNING,
-                              "New file: %.*s (the directory %.*s does not exist)", (int)path.len,
-                              (const char *)path.ptr, (int)parent.len, (const char *)parent.ptr);
+                              "New file: '%.*s' (the directory '%.*s' does not exist)",
+                              (int)path.len, (const char *)path.ptr, (int)parent.len,
+                              (const char *)parent.ptr);
         } else {
-            editor_message(ed, false, "New file: %.*s", (int)path.len, (const char *)path.ptr);
+            editor_message(ed, false, "New file: '%.*s'", (int)path.len, (const char *)path.ptr);
         }
         st = CX_OK;
     } else if (st == CX_OK && text_is_binary(b->doc.text)) {
-        editor_message_at(ed, MESSAGE_WARNING, "Binary file: %.*s", (int)path.len,
+        editor_message_at(ed, MESSAGE_WARNING, "Binary file: '%.*s'", (int)path.len,
                           (const char *)path.ptr);
     }
     if (st != CX_OK) {
@@ -952,6 +967,7 @@ Status editor_load_hidden(Editor *ed, Str path, Buffer **out, Err *err) {
         return st;
     }
     *out = b;
+    editor_raise(ed, (EditorEvent){.kind = EDITOR_EVENT_BUFFER_OPENED, .buffer = b->id});
     return CX_OK;
 }
 
@@ -1014,6 +1030,29 @@ void editor_resize_window(Editor *ed, bool across, i32 by) {
 
 i32 editor_decoration_namespace(Editor *ed) {
     return ed->decoration_namespaces++;
+}
+
+void editor_listen(Editor *ed, bool on) {
+    ed->events = (EditorEvents){.on = on};
+}
+
+void editor_raise(Editor *ed, EditorEvent event) {
+    EditorEvents *e = &ed->events;
+    if (!e->on) return;
+    if (e->len == EDITOR_EVENTS_MAX) {
+        e->lost++;
+        return;
+    }
+    e->items[(e->first + e->len++) % EDITOR_EVENTS_MAX] = event;
+}
+
+bool editor_take_event(Editor *ed, EditorEvent *out) {
+    EditorEvents *e = &ed->events;
+    if (e->len == 0) return false;
+    *out = e->items[e->first];
+    e->first = (e->first + 1) % EDITOR_EVENTS_MAX;
+    e->len--;
+    return true;
 }
 
 Status editor_split(Editor *ed, bool side_by_side) {
@@ -1261,7 +1300,7 @@ void editor_resize(Editor *ed, i32 width, i32 height) {
 
 // The buffer line is left out where it would leave no row for the text.
 i32 editor_view_top(const Editor *ed) {
-    bool wanted = ed->bufferline == EDITOR_BUFFERLINE_ALWAYS ||
+    bool wanted = topline_active(&ed->topline) || ed->bufferline == EDITOR_BUFFERLINE_ALWAYS ||
                   (ed->bufferline == EDITOR_BUFFERLINE_MULTIPLE && ed->buffer_count > 1);
     return wanted && ed->height > 3 ? 1 : 0;
 }
@@ -2189,6 +2228,9 @@ static Status render_bufferline(Editor *ed, Grid *g, LayerFrame *f) {
 
     (void)f;
     if (editor_view_top(ed) == 0) return CX_OK;
+    if (topline_active(&ed->topline)) {
+        return topline_render(&ed->topline, &ed->theme, ed->ambiguous_wide, g, ed->width);
+    }
     labels = ARENA_ARRAY(ed->scratch, Str, ed->buffer_count);
     starts = ARENA_ARRAY(ed->scratch, i32, ed->buffer_count + 1);
     if (!labels || !starts) return CX_ERR_OOM;
@@ -2256,6 +2298,18 @@ bool editor_handle_mouse(Editor *ed, const InputEvent *e) {
     if (e->action == MOUSE_PRESS) {
         ed->mouse_down = false;
         if (editor_view_top(ed) > 0 && e->row == 0) {
+            if (topline_active(&ed->topline)) {
+                i32 id = topline_buffer_at(&ed->topline, ed->ambiguous_wide, ed->width, e->column);
+                if (id > 0) {
+                    Buffer *b = editor_buffer_by_id(ed, id);
+                    if (b) {
+                        ed->message[0] = 0;
+                        st = editor_show_buffer(ed, b);
+                        settle(ed, st, "buffer");
+                    }
+                }
+                return true;
+            }
             Str *labels = ARENA_ARRAY(ed->scratch, Str, ed->buffer_count);
             i32 *starts = ARENA_ARRAY(ed->scratch, i32, ed->buffer_count + 1);
             i32 left = 0, at;
@@ -2311,8 +2365,8 @@ bool editor_handle_mouse(Editor *ed, const InputEvent *e) {
 }
 
 // What is shown in front of the command line, saying what it is for.
-static Str prompt_label(PromptKind kind) {
-    switch (kind) {
+static Str prompt_label(const Editor *ed) {
+    switch (ed->prompt_kind) {
     case PROMPT_COMMAND: return S(":");
     case PROMPT_SEARCH: return S("search:");
     case PROMPT_SEARCH_BACKWARD: return S("rsearch:");
@@ -2328,8 +2382,53 @@ static Str prompt_label(PromptKind kind) {
     case PROMPT_SHELL_INSERT_OUTPUT: return S("insert-output:");
     case PROMPT_SHELL_APPEND_OUTPUT: return S("append-output:");
     case PROMPT_SHELL_KEEP: return S("keep-pipe:");
+    case PROMPT_PLUGIN:
+        return ed->plugin_prompt_label[0] ? str_from_cstr(ed->plugin_prompt_label) : S("input:");
     }
     return S(":");
+}
+
+#define MESSAGES_HINT " (:messages)"
+
+// `text` as it fits in `limit` columns, in scratch. Text that does not fit
+// and is kept in `messages` (`kept`) keeps its start and its end, which in
+// the messages celix says are what failed and why it failed or what to do,
+// and loses its middle to an ellipsis; then comes MESSAGES_HINT, which says
+// where it can be read whole. The start runs to the first ": " or "; " if
+// that takes no more than half the room, else a third of it. Other text,
+// and any text in a row too narrow for the hint, loses its end.
+static Status fit_message(Editor *ed, Str text, i32 limit, bool kept, Str *out) {
+    bool wide = ed->ambiguous_wide;
+    i32 hint = (i32)(sizeof MESSAGES_HINT - 1), room = limit - hint - 1, head = room / 3;
+    Str start;
+    StrBuf cut;
+    isize i;
+    *out = (Str){0};
+    if (grapheme_str_width(text, wide) <= limit) {
+        *out = text;
+        return CX_OK;
+    }
+    strbuf_init(&cut, ed->scratch);
+    if (!kept || limit < 2 * hint) {
+        TRY(strbuf_append(&cut, grapheme_fit_head(text, limit > 0 ? limit - 1 : 0, wide)));
+        TRY(strbuf_append(&cut, S(ELLIPSIS)));
+        *out = strbuf_str(&cut);
+        return CX_OK;
+    }
+    for (i = 0; i + 1 < text.len; i++) {
+        if ((text.ptr[i] == ':' || text.ptr[i] == ';') && text.ptr[i + 1] == ' ') {
+            isize upto = grapheme_str_width((Str){text.ptr, i + 2}, wide);
+            if (upto <= room / 2) head = (i32)upto;
+            break;
+        }
+    }
+    start = grapheme_fit_head(text, head, wide);
+    TRY(strbuf_append(&cut, start));
+    TRY(strbuf_append(&cut, S(ELLIPSIS)));
+    TRY(strbuf_append(&cut, grapheme_fit_tail(text, room - grapheme_str_width(start, wide), wide)));
+    TRY(strbuf_append(&cut, S(MESSAGES_HINT)));
+    *out = strbuf_str(&cut);
+    return CX_OK;
 }
 
 // The bottom row: the command line while one is being typed, with the
@@ -2340,8 +2439,8 @@ static Status render_bottom(Editor *ed, Grid *g, LayerFrame *f) {
     Style style = ed->message_level == MESSAGE_ERROR     ? ed->theme.message_error
                   : ed->message_level == MESSAGE_WARNING ? ed->theme.message_warning
                                                          : ed->theme.message;
-    StrBuf cut;
-    i32 label = 0, room, note, limit, y = ed->height - 1;
+    bool kept = message.len > 0;
+    i32 label = 0, room, note, y = ed->height - 1;
     isize column;
     if (ed->height <= 2 && ed->mode != MODE_PROMPT) return CX_OK;
     grid_fill(g, 0, y, ed->width, 1, ed->theme.message);
@@ -2370,17 +2469,11 @@ static Status render_bottom(Editor *ed, Grid *g, LayerFrame *f) {
             style = ed->theme.diagnostic[said->severity];
         }
     }
-    limit = ed->mode == MODE_PROMPT ? ed->width / 2 : ed->width;
-    if (grapheme_str_width(message, ed->ambiguous_wide) > limit) {
-        strbuf_init(&cut, ed->scratch);
-        TRY(strbuf_append(&cut, grapheme_fit_head(message, limit > 0 ? limit - 1 : 0,
-                                                  ed->ambiguous_wide)));
-        TRY(strbuf_append(&cut, S(ELLIPSIS)));
-        message = strbuf_str(&cut);
-    }
+    TRY(fit_message(ed, message, ed->mode == MODE_PROMPT ? ed->width / 2 : ed->width, kept,
+                    &message));
     if (ed->mode != MODE_PROMPT) return grid_put_text(g, 0, y, message, style, NULL);
 
-    TRY(grid_put_text(g, 0, y, prompt_label(ed->prompt_kind), ed->theme.message, &label));
+    TRY(grid_put_text(g, 0, y, prompt_label(ed), ed->theme.message, &label));
     room = label < ed->width ? ed->width - label : 1;
     note = (i32)grapheme_str_width(message, ed->ambiguous_wide);
     if (note > 0) room = room > note + 1 ? room - note - 1 : 1;
@@ -2410,13 +2503,7 @@ static Status render_notifications(Editor *ed, Grid *g, LayerFrame *f) {
                                                       : ed->theme.message);
         isize wanted = grapheme_str_width(text, ed->ambiguous_wide) + 2;
         i32 width = (i32)num_min(wanted, limit);
-        if (wanted > limit) {
-            StrBuf cut;
-            strbuf_init(&cut, ed->scratch);
-            TRY(strbuf_append(&cut, grapheme_fit_head(text, limit - 3, ed->ambiguous_wide)));
-            TRY(strbuf_append(&cut, S(ELLIPSIS)));
-            text = strbuf_str(&cut);
-        }
+        TRY(fit_message(ed, text, limit - 2, true, &text));
         grid_fill(g, ed->width - width, top + i, width, 1, style);
         TRY(grid_put_text(g, ed->width - width + 1, top + i, text, style, NULL));
     }
@@ -2424,21 +2511,31 @@ static Status render_notifications(Editor *ed, Grid *g, LayerFrame *f) {
 }
 
 // While a typed command line is being written and its first word names a
-// command: the command's name, its other names and what it does, in a box
-// against the bottom right of the text.
+// command (a registered one first, as typed_command_run looks): the
+// command's name, its other names and what it does, in a box against the
+// bottom right of the text.
 static Status render_command_doc(Editor *ed, Grid *g, LayerFrame *f) {
-    Str line = line_edit_text(&ed->prompt);
+    Str line = line_edit_text(&ed->prompt), word, name;
     isize at = 0, index;
-    const TypedCommand *c;
     InfoRow row;
     (void)f;
     if (ed->mode != MODE_PROMPT || ed->prompt_kind != PROMPT_COMMAND) return CX_OK;
-    index = typed_command_find(str_next_word(line, &at));
-    if (index < 0) return CX_OK;
-    c = typed_command_at(index);
-    row = (InfoRow){str_from_cstr(c->aliases), str_from_cstr(c->doc)};
-    return info_box_render(str_from_cstr(c->name), &row, 1, &ed->theme, ed->scratch, g, 0,
-                           editor_view_top(ed), ed->width, editor_view_height(ed));
+    word = str_next_word(line, &at);
+    index = command_typed_lookup(ed, word);
+    if (index >= 0) {
+        CommandInfo info = command_info(ed, index);
+        name = str_from_cstr(info.name);
+        row = (InfoRow){S(""), str_from_cstr(info.doc)};
+    } else {
+        const TypedCommand *c;
+        index = typed_command_find(word);
+        if (index < 0) return CX_OK;
+        c = typed_command_at(index);
+        name = str_from_cstr(c->name);
+        row = (InfoRow){str_from_cstr(c->aliases), str_from_cstr(c->doc)};
+    }
+    return info_box_render(name, &row, 1, &ed->theme, ed->scratch, g, 0, editor_view_top(ed),
+                           ed->width, editor_view_height(ed));
 }
 
 void editor_attach_loop(Editor *ed, Loop *loop, EditorWakeFn wake, void *user) {
@@ -2472,6 +2569,13 @@ void editor_focus_gained(Editor *ed) {
     explorer_focus_gained(ed);
     st = vcs_refresh_branch(ed);
     if (st != CX_OK) editor_message(ed, true, "Branch not read: %s", status_name(st));
+    editor_raise(ed, (EditorEvent){.kind = EDITOR_EVENT_FOCUS_GAINED});
+}
+
+bool editor_focus_lost(Editor *ed) {
+    bool saved = auto_save_focus_lost(ed);
+    editor_raise(ed, (EditorEvent){.kind = EDITOR_EVENT_FOCUS_LOST});
+    return saved;
 }
 
 void editor_wake(Editor *ed) {
@@ -2504,12 +2608,36 @@ Status editor_runtime_dirs(Arena *a, Str out[EDITOR_RUNTIME_DIRS], isize *out_co
     return st;
 }
 
+Status editor_doc_path(Arena *a, Str name, Str *out) {
+    static const char *const PLACES[] = {"docs", "../../share/doc/celix", "../../docs"};
+    Str exe, dir, path;
+    usize i;
+    *out = (Str){0};
+    TRY(os_exe_path(a, &exe));
+    for (i = 0; i < ARRAY_COUNT(PLACES); i++) {
+        TRY(path_join(a, path_dir(exe), str_from_cstr(PLACES[i]), &dir));
+        TRY(path_join(a, dir, name, &path));
+        TRY(path_normalize(a, path, &path));
+        if (file_exists(a, path)) {
+            *out = path;
+            return CX_OK;
+        }
+    }
+    return CX_ERR_NOT_FOUND;
+}
+
 Status editor_find_runtime(Editor *ed) {
     ArenaMark mark = arena_mark(ed->scratch);
     Str dirs[EDITOR_RUNTIME_DIRS];
     isize count = 0, i;
     Status st = editor_runtime_dirs(ed->scratch, dirs, &count);
-    for (i = 0; st == CX_OK && i < count; i++) st = editor_add_runtime_dir(ed, dirs[i]);
+    for (i = 0; st == CX_OK && i < count; i++) {
+        st = languages_add_runtime_dir(&ed->languages, dirs[i]);
+    }
+    if (st == CX_OK && count > 0) {
+        ed->languages_report = (LanguagesFileReport){0};
+        st = languages_file_load(&ed->languages, ed->scratch, &ed->languages_report);
+    }
     arena_rewind(mark);
     // A list of languages with something wrong in it: the rest of it is
     // in use, and what is wrong is worth one line.
@@ -2573,9 +2701,17 @@ static void refresh_picker(Editor *ed) {
 
 Status editor_update_syntax(Editor *ed, Document *d, Err *err) {
     SyntaxBackground background = {ed->loop, on_background_done, ed};
+    const Language *before = d->syntax.language;
+    isize i;
     if (ed->languages.runtime_dir_count == 0 || d->load) return CX_OK;
     document_set_language(d, d->language_chosen ? d->language_chosen
                                                 : document_detect_language(d, &ed->languages));
+    for (i = 0; d->syntax.language && d->syntax.language != before && i < ed->buffer_count; i++) {
+        if (&ed->buffers[i]->doc != d) continue;
+        editor_raise(ed, (EditorEvent){.kind = EDITOR_EVENT_FILE_TYPE,
+                                       .buffer = ed->buffers[i]->id});
+    }
+    if (ed->syntax_held) return CX_OK;
     return syntax_update(&d->syntax, &ed->languages, ed->scratch, d->text,
                          ed->loop ? PARSE_BUDGET_MS : PARSE_BUDGET_ALONE_MS,
                          ed->loop ? &background : NULL, err);
@@ -2591,10 +2727,12 @@ void editor_refresh_syntax(Editor *ed, Document *d) {
     } else if (problems) {
         editor_message_at(ed, MESSAGE_WARNING, "%s: some of its queries are not used: %s",
                           d->syntax.language->name, problems);
-    } else if (d->syntax.language && language_note_missing(d->syntax.language) &&
-               ed->message[0] == 0) {
-        // A language the editor knows and has no grammar for: say once
-        // how to get it, and not over something else being said.
+    } else if (d->syntax.language &&
+               (d->syntax.language->source[0] || d->syntax.language->path[0]) &&
+               language_note_missing(d->syntax.language) && ed->message[0] == 0) {
+        // A language the editor knows and has no grammar for, whose list
+        // entry says where one is to be had: say once how to get it, and
+        // not over something else being said.
         const char *name = d->syntax.language->name;
         editor_message_at(ed, MESSAGE_WARNING, "No grammar for %s is installed: :grammar-install %s",
                           name, name);
@@ -2637,8 +2775,8 @@ Status editor_install_grammar(Editor *ed, Language *language) {
     parent = path_dir(dir);
     st = parent.len > 0 ? dir_create(ed->scratch, parent) : CX_OK;
     if (st != CX_OK && st != CX_ERR_EXISTS && !dir_exists(ed->scratch, parent)) {
-        editor_message(ed, true, "cannot make %.*s: %s", (int)parent.len, (const char *)parent.ptr,
-                       status_name(st));
+        editor_message(ed, true, "cannot make '%.*s': %s", (int)parent.len,
+                       (const char *)parent.ptr, status_name(st));
         return CX_OK;
     }
     st = grammar_install_start(&ed->grammar_install, ed->loop, &ed->languages, language, dir,
@@ -2680,7 +2818,7 @@ static Status render_windows(Editor *ed, Grid *g, LayerFrame *f) {
     LayoutRect rects[LAYOUT_NODES_MAX];
     bool fits = editor_place_windows(ed, rects), block = mode_has_block_cursor(ed);
     i32 status_rows = ed->height > 2 ? 1 : 0;
-    ViewOptions options = {editor_columns(ed), ed->line_numbers, !block, ed->cursorline, ed->rulers,
+    ViewOptions options = {editor_columns(ed), false, !block, ed->cursorline, ed->rulers,
                            ed->ruler_count, NULL,           ed->whitespace, 0, ed->soft_wrap,
                            NULL,           0,               ed->cursorcolumn, ed->rainbow_brackets};
     bool terminal_cursor = ed->mode == MODE_INSERT || (ed->mode <= MODE_SELECT &&
@@ -2723,8 +2861,10 @@ static Status render_windows(Editor *ed, Grid *g, LayerFrame *f) {
         ViewCursor text_cursor;
         if (!w || r.width == 0) continue;
         o.insert_mode = focused && !block;
+        o.absolute_numbers = !focused || text_mode(ed) == MODE_INSERT;
         o.cursorline = focused && ed->cursorline;
-        o.cursorcolumn = focused && ed->cursorcolumn;        o.cols = document_columns(ed, &w->buffer->doc);
+        o.cursorcolumn = focused && ed->cursorcolumn;
+        o.cols = document_columns(ed, &w->buffer->doc);
         if (ed->indent_guides) o.indent_guides = document_indent_width(ed, &w->buffer->doc);
         if (focused && command_awaits_jump_label(ed)) {
             o.labels = ed->jump_labels;
@@ -2792,13 +2932,23 @@ typedef struct EditorLayer {
 // and in the modes they are drawn in; the text, at the bottom, takes every
 // key by the keymap of the mode, and so has the picker's and the command
 // line's, which are modes.
+static Status ext_ui_render(Editor *ed, Grid *g, LayerFrame *f) {
+    return ed->ext_ui_draw ? ed->ext_ui_draw(ed, g, f, ed->ext_ui_user) : CX_OK;
+}
+
+static bool ext_ui_take_key(Editor *ed, Key key) {
+    return ed->ext_ui_key && ed->ext_ui_key(ed, key, ed->ext_ui_user);
+}
+
 static const EditorLayer LAYERS[] = {
     {render_windows, mode_key},         // the windows and their status lines
     {explorer_render, NULL},            // the panel at the left
+    {ext_ui_render, NULL},              // plugin panels and floats
     {NULL, snippet_key},                // a snippet being filled in
     {menu_render, menu_key},            // completions, code actions
     {NULL, shell_key},                  // shell commands running
     {NULL, explorer_key},               // the explorer while it has the focus
+    {NULL, ext_ui_take_key},            // a focused plugin window
     {popup_render, popup_key},          // the text popup and the signature
     {render_notifications, NULL},       // against the top right
     {render_bufferline, NULL},          // the top row

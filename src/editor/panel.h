@@ -26,6 +26,18 @@ typedef struct Editor Editor;
 #define PANEL_MIN_WIDTH 8
 #define PANEL_WINDOWS_MIN_WIDTH 20
 
+typedef enum PanelSide {
+    PANEL_SIDE_LEFT,
+    PANEL_SIDE_RIGHT,
+    PANEL_SIDE_BOTTOM
+} PanelSide;
+
+typedef struct PanelMargins {
+    i32 left;   // extra columns at left (beside any built-in explorer panel)
+    i32 right;  // columns at right
+    i32 bottom; // rows at bottom (above the command/message line)
+} PanelMargins;
+
 typedef struct Panel {
     bool shown;
     // Keys go to what fills the panel, ahead of the mode's (in normal mode
@@ -36,11 +48,16 @@ typedef struct Panel {
 } Panel;
 
 // The room the windows have, the columns the panel takes while it is shown
-// left out: `width` of them, or fewer where that would leave the windows less
-// than PANEL_WINDOWS_MIN_WIDTH; none if that would leave the panel fewer than
-// PANEL_MIN_WIDTH. `*out_panel`, if not NULL, is the panel's room; all zero
-// where it is not drawn.
+// left out (and any extra margins requested by ext_margins): `width` of them,
+// or fewer where that would leave the windows less than
+// PANEL_WINDOWS_MIN_WIDTH; none if that would leave the panel fewer than
+// PANEL_MIN_WIDTH. `*out_panel`, if not NULL, is the built-in panel's room;
+// all zero where it is not drawn.
 LayoutRect panel_place(const Editor *ed, LayoutRect *out_panel);
+
+// The rectangle carved out for an extra docked panel on `side` (from
+// `ed->ext_margins`), or all zero if none is requested or it does not fit.
+LayoutRect panel_side_rect(const Editor *ed, PanelSide side);
 
 // Draws the panel's edge, its last column, in `style`, and gives the room
 // left inside it in `*out_inside`.

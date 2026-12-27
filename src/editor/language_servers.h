@@ -664,4 +664,17 @@ MUST_CHECK Status language_servers_code_lens_picker(const CommandContext *cc);
 // worth the room.
 Str language_servers_status(Editor *ed, const Buffer *b);
 
+// The file: URI for `b`'s document, allocated in `a`, or CX_ERR_NOT_FOUND if
+// the buffer has no file path. `*out_uri` is empty on failure.
+MUST_CHECK Status language_servers_buffer_uri(Arena *a, const Editor *ed, const Buffer *b,
+                                              Str *out_uri);
+
+// Sends an arbitrary JSON-RPC request `method` with `params_json` (valid JSON
+// text, or empty to omit "params") to the first ready server attached to `b`
+// (matching `server_name_opt` if non-empty). Returns CX_ERR_NOT_FOUND if no
+// matching ready server has `b` open.
+MUST_CHECK Status language_servers_request(Editor *ed, Buffer *b, Str server_name_opt, Str method,
+                                           Str params_json, u64 timeout_ms, LspRawFn cb,
+                                           void *user);
+
 #endif

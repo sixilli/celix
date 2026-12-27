@@ -28,6 +28,7 @@
 #include "core/markdown.h"
 #include "core/motion.h"
 #include "core/reflow.h"
+#include "core/substitute.h"
 #include "core/snippet.h"
 #include "core/encoding.h"
 #include "core/regex.h"
@@ -42,6 +43,7 @@
 #include "editor/command.h"
 #include "editor/diagnostics.h"
 #include "editor/document.h"
+#include "plugin/plugins.h"
 #include "editor/editor.h"
 #include "editor/theme.h"
 #include "editor/view.h"
@@ -724,6 +726,29 @@ static double bench_language_load(BenchCtx *ctx) {
         if (languages_add_runtime_dir(&languages, S(BENCH_RUNTIME_DIR)) != CX_OK ||
             language_load(&languages, c, &ctx->scratch, NULL) != CX_OK ||
             c->state != LANGUAGE_READY) {
+            return -1.0;
+        }
+        languages_destroy(&languages);
+    }
+    end = clock_now_ns();
+    return (double)(end - start) / (double)N;
+}
+
+// Reading the list of languages that comes with the program (languages.toml)
+// into a Languages: what the first frame of a file waits for, to lay the file
+// out as its language says. Per read.
+static double bench_languages_read(BenchCtx *ctx) {
+    enum { N = 50 };
+    static Languages languages;
+    LanguagesFileReport report = {0};
+    u64 start, end;
+    int i;
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        languages_init(&languages);
+        if (languages_add_runtime_dir(&languages, S(BENCH_RUNTIME_DIR)) != CX_OK ||
+            languages_file_load(&languages, &ctx->scratch, &report) != CX_OK ||
+            report.problems != 0) {
             return -1.0;
         }
         languages_destroy(&languages);
@@ -1695,7 +1720,7 @@ static double bench_interp_create(BenchCtx *ctx) {
 // frame (the interpreter, the file read and run, the plugin loaded), or one
 // run of the command, which is the cost of going into Lua and coming back.
 static double bench_plugins(BenchCtx *ctx, bool start_only) {
-    static const PluginsPaths paths = {S_INIT(BENCH_FIXTURE_DIR "/plugins_bench/plugins"), {0}, {0}};
+    static const PluginsPaths DIRS = {S_INIT(BENCH_FIXTURE_DIR "/plugins_bench/plugins"), {0}, {0}};
     static Editor editor;
     static Plugins plugins;
     const int n = start_only ? 100 : 200000;
@@ -1705,8 +1730,8 @@ static double bench_plugins(BenchCtx *ctx, bool start_only) {
     u64 start, end;
     int i;
     arena_reset(&ctx->perm);
-    if (dir_create_all(&ctx->scratch, paths.plugins) != CX_OK ||
-        path_join(&ctx->perm, paths.plugins, S("empty.lua"), &file) != CX_OK ||
+    if (dir_create_all(&ctx->scratch, DIRS.plugins) != CX_OK ||
+        path_join(&ctx->perm, DIRS.plugins, S("empty.lua"), &file) != CX_OK ||
         file_write_replacing(&ctx->scratch, file,
                              S("return { setup = function()\n"
                                "    require('celix').command('bench_empty', function() end)\n"
@@ -1717,12 +1742,12 @@ static double bench_plugins(BenchCtx *ctx, bool start_only) {
     }
     start = clock_now_ns();
     for (i = 0; start_only && i < n; i++) {
-        if (plugins_start(&plugins, &editor, &ctx->perm, &paths, &err) != CX_OK) return -1.0;
+        if (plugins_start(&plugins, &editor, &ctx->perm, &DIRS, &err) != CX_OK) return -1.0;
         if (plugins.list.len != 1 || plugins.list.items[0]->state != PLUGIN_LOADED) return -1.0;
         plugins_destroy(&plugins);
     }
     if (!start_only) {
-        if (plugins_start(&plugins, &editor, &ctx->perm, &paths, &err) != CX_OK) return -1.0;
+        if (plugins_start(&plugins, &editor, &ctx->perm, &DIRS, &err) != CX_OK) return -1.0;
         id = command_lookup(&editor, S("bench_empty"));
         if (id < 0) return -1.0;
         start = clock_now_ns();
@@ -2238,6 +2263,28 @@ static double bench_reflow(BenchCtx *ctx) {
     return (double)(end - start) / (double)(N * para.len);
 }
 
+// Per `:s` command line taken apart, with groups and a line break in its
+// replacement.
+static double bench_substitute_parse(BenchCtx *ctx) {
+    enum { N = 100000 };
+    Str line = S("10,$s/(\\w+)\\s*=\\s*(\\w+)/\\2 = \\1;\\n& \\/\\/ swapped/g");
+    u64 start, end;
+    usize acc = 0;
+    int i;
+    arena_reset(&ctx->scratch);
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        ArenaMark m = arena_mark(&ctx->scratch);
+        Substitute s;
+        if (substitute_parse(&ctx->scratch, line, 0, 100, &s, NULL) != CX_OK) return -1.0;
+        acc += (usize)s.part_count;
+        arena_rewind(m);
+    }
+    end = clock_now_ns();
+    g_sink = acc;
+    return (double)(end - start) / (double)N;
+}
+
 // Per byte of a hover answer whose code fences are dropped.
 static double bench_markdown(BenchCtx *ctx) {
     enum { N = 20000 };
@@ -2533,7 +2580,9 @@ static double bench_theme_scope_for(BenchCtx *ctx) {
 
 // The gutter the views below draw: the editor's, but for the diff's column.
 static const ViewGutters BENCH_GUTTERS = {
-    {VIEW_GUTTER_DIAGNOSTICS, VIEW_GUTTER_LINE_NUMBERS, VIEW_GUTTER_SPACER}, 3};
+    {VIEW_GUTTER_DIAGNOSTICS, VIEW_GUTTER_LINE_NUMBERS, VIEW_GUTTER_SPACER},
+    3,
+    VIEW_NUMBERS_ABSOLUTE};
 
 // One frame of 80x24 drawn 90,000 lines down a document of 100,000 lines
 // with a cursor on each: what the view costs before it reaches the cursors
@@ -2800,7 +2849,8 @@ static double bench_decorations_frame(BenchCtx *ctx) {
     enum { N = 200, TOP = 90000, W = 80, H = 24 };
     static const ViewGutters GUTTERS = {
         {VIEW_GUTTER_DIAGNOSTICS, VIEW_GUTTER_SIGNS, VIEW_GUTTER_LINE_NUMBERS, VIEW_GUTTER_SPACER},
-        4};
+        4,
+        VIEW_NUMBERS_ABSOLUTE};
     static Document d;
     const Theme theme = theme_default();
     const ViewOptions options = {.cols = BENCH_TAB4};
@@ -3862,6 +3912,97 @@ static double bench_selections_typing_kept(BenchCtx *ctx) {
     return bench_selections_typing_how(ctx, true);
 }
 
+// Full editor frame with an open docked immediate-mode plugin panel drawing
+// a virtualized 10,000-item list (only visible rows call Lua). Per frame.
+static double bench_plugin_panel_frame(BenchCtx *ctx) {
+    static const char *const LUA =
+        "local cx = require('celix')\n"
+        "return {\n"
+        "    name = 'bench_panel',\n"
+        "    setup = function()\n"
+        "        local win = cx.ui.window({\n"
+        "            id = 'b', kind = 'panel', side = 'bottom', size = 12, title = 'List',\n"
+        "        })\n"
+        "        win:draw(function(ui)\n"
+        "            ui.list(10000, function(i, cell)\n"
+        "                cell.text('row ' .. i .. ': some sample item text', 'ui.text')\n"
+        "            end)\n"
+        "        end)\n"
+        "    end,\n"
+        "}\n";
+    enum { N = 200, W = 100, H = 40 };
+    static Editor editor;
+    static Plugins plugins;
+    PluginsPaths paths = {S_INIT(BENCH_FIXTURE_DIR "/plugin_panel/plugins"),
+                          S_INIT(BENCH_FIXTURE_DIR "/plugin_panel/installed"),
+                          S_INIT(BENCH_FIXTURE_DIR "/plugin_panel/plugins.log")};
+    Grid grid;
+    ViewCursor cursor;
+    Err err = {0};
+    u64 start, end;
+    int i;
+
+    arena_reset(&ctx->perm);
+    arena_reset(&ctx->scratch);
+    if (dir_create_all(&ctx->scratch, paths.plugins) != CX_OK ||
+        file_write_replacing(&ctx->scratch, S(BENCH_FIXTURE_DIR "/plugin_panel/plugins/p.lua"),
+                             str_from_cstr(LUA), &err) != CX_OK ||
+        editor_init(&editor, &ctx->perm, &ctx->scratch, &err) != CX_OK) {
+        return -1.0;
+    }
+    editor_resize(&editor, W, H);
+    if (grid_init(&grid, &ctx->perm, W, H) != CX_OK ||
+        plugins_start(&plugins, &editor, &ctx->perm, &paths, &err) != CX_OK ||
+        editor_render(&editor, &grid, &cursor) != CX_OK) {
+        plugins_destroy(&plugins);
+        editor_destroy(&editor);
+        return -1.0;
+    }
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        if (editor_render(&editor, &grid, &cursor) != CX_OK) {
+            plugins_destroy(&plugins);
+            editor_destroy(&editor);
+            return -1.0;
+        }
+    }
+    end = clock_now_ns();
+    g_sink = (usize)grid.cells[0].width;
+    plugins_destroy(&plugins);
+    editor_destroy(&editor);
+    return (double)(end - start) / (double)N;
+}
+
+// Starting and tearing down a realistic 8-plugin configuration (2 eager,
+// 6 lazy) from bench/plugins_config/plugins. Per start+destroy.
+static double bench_plugins_realistic(BenchCtx *ctx) {
+    static const PluginsPaths DIRS = {S_INIT(BENCH_REPO_ROOT "/bench/plugins_config/plugins"),
+                                      {0}, {0}};
+    static Editor editor;
+    static Plugins plugins;
+    enum { N = 50 };
+    Err err = {0};
+    u64 start, end;
+    int i;
+
+    arena_reset(&ctx->perm);
+    arena_reset(&ctx->scratch);
+    if (editor_init(&editor, &ctx->perm, &ctx->scratch, &err) != CX_OK) return -1.0;
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        if (plugins_start(&plugins, &editor, &ctx->perm, &DIRS, &err) != CX_OK ||
+            plugins.list.len != 8 || plugins.problems != 0) {
+            plugins_destroy(&plugins);
+            editor_destroy(&editor);
+            return -1.0;
+        }
+        plugins_destroy(&plugins);
+    }
+    end = clock_now_ns();
+    editor_destroy(&editor);
+    return (double)(end - start) / (double)N;
+}
+
 static const struct {
     const char *name;
     BenchFn fn;
@@ -3899,6 +4040,7 @@ static const struct {
     {"picker typing, 50000 paths", bench_picker_typing},
     {"picker, 200000 paths, 1 letter", bench_picker_worst},
     {"language load, C", bench_language_load},
+    {"languages.toml read, the built-in list", bench_languages_read},
     {"first frame, C file, C not loaded", bench_first_frame_unloaded},
     {"parse C, command.c, per byte", bench_parse_source},
     {"parse C, 4 MB file, per byte", bench_parse_large},
@@ -3954,6 +4096,7 @@ static const struct {
     {"undo log flush, one typed character, on the main thread", bench_undo_flush_in_place},
     {"undo log flush, same, flushed by a job (main thread's part)", bench_undo_flush_job},
     {"reflow to 72 columns (per byte)", bench_reflow},
+    {"take apart a :s command line", bench_substitute_parse},
     {"markdown_to_text, hover answer (per byte)", bench_markdown},
     {"snippet_parse, completion snippet (per byte)", bench_snippet},
     {"line breaks LF -> CRLF (per byte)", bench_convert_line_breaks},
@@ -4007,6 +4150,8 @@ static const struct {
      bench_search_huge_backward},
     {"1 GB log, search typed, a pattern, slowest key (CELIX_BENCH_HUGE)",
      bench_search_huge_pattern},
+    {"editor frame, plugin panel (10k list)", bench_plugin_panel_frame},
+    {"plugins_start (8 realistic plugins)", bench_plugins_realistic},
 };
 
 // With an argument, runs only the rows whose names contain it.

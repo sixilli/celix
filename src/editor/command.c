@@ -22,6 +22,7 @@
 #include "core/wrap.h"
 #include "editor/config.h"
 #include "editor/cursor.h"
+#include "editor/file_load.h"
 #include "editor/file_picker.h"
 #include "editor/global_search.h"
 #include "editor/vcs.h"
@@ -45,7 +46,7 @@
 
 CommandContext command_context(Editor *ed) {
     return (CommandContext){ed,        ed->window, ed->buffer,        ed->view,
-                            ed->doc,   ed->count,  ed->register_name, ed->scratch};
+                            ed->doc,   ed->count,  ed->register_name, ed->scratch, {0}};
 }
 
 static isize count_or_one(const CommandContext *cc) {
@@ -267,9 +268,29 @@ static Status jump_move(const CommandContext *cc, TargetFn target) {
     return move_cursors(cc, target);
 }
 
-static Status cmd_goto_file_start(const CommandContext *cc) { return jump_move(cc, target_file_start); }
-static Status cmd_goto_last_line(const CommandContext *cc) { return jump_move(cc, target_last_line); }
-static Status cmd_goto_line(const CommandContext *cc) { return jump_move(cc, target_line_number); }
+// Moves to a line of the file: `line`, FILE_LOAD_LAST_LINE, or 0 for one
+// `target` cannot miss. In a file that is still being read the line may not
+// have come, and the last line is not the file's yet: the cursor is to go
+// there when it has (file_load_goto). Extending a selection is not taken up
+// again like that.
+static Status goto_file_line(const CommandContext *cc, TargetFn target, isize line) {
+    TRY(jump_move(cc, target));
+    if (cc->doc->load) {
+        file_load_goto(cc->doc->load, cc->doc, extending(cc->ed) ? 0 : line, 1);
+    }
+    return CX_OK;
+}
+
+static Status cmd_goto_file_start(const CommandContext *cc) {
+    return goto_file_line(cc, target_file_start, cc->count);
+}
+static Status cmd_goto_last_line(const CommandContext *cc) {
+    return goto_file_line(cc, target_last_line, FILE_LOAD_LAST_LINE);
+}
+static Status cmd_goto_line(const CommandContext *cc) {
+    return goto_file_line(cc, target_line_number,
+                          cc->count > 0 ? cc->count : FILE_LOAD_LAST_LINE);
+}
 static Status cmd_goto_column(const CommandContext *cc) { return move_cursors(cc, target_column); }
 
 // In a context made now: a picker's choice calls this after opening the file
@@ -1130,11 +1151,12 @@ static Status cmd_append_at_line_end(const CommandContext *cc) {
     return enter_insert(cc, INSERT_LINE_END);
 }
 
-// Escape. From insert or select mode it returns to normal mode. Pressed in
-// normal mode, where there is no mode left to leave, it drops the
-// selection (each one shrinks to its cursor) and hides the search matches
-// until the next search. The count typed is used up at once, so that a later
-// step of the same binding has none. Leaving a stay in insert mode that `i`
+// Escape. In normal and select mode with a count or a register given, it
+// drops those and does nothing else. Otherwise it returns to normal mode,
+// and from normal or select mode it drops the selection (each one shrinks
+// to its cursor); in normal mode it also hides the search matches until the
+// next search. The count typed is used up at once, so that a later step of
+// the same binding has none. Leaving a stay in insert mode that `i`
 // or `a` began puts back the selection it began from, if it is still kept
 // (Editor.insert_kept): after `i` with the cursor at its start, after `a`
 // grown by what was typed, so that the cursor is on the last character
@@ -1144,10 +1166,15 @@ static Status cmd_normal_mode(const CommandContext *cc) {
     const Selection *sel = &cc->doc->selection, *kept = &ed->insert_kept.selection;
     Mode left = ed->mode;
     Status st = CX_OK;
+    if ((left == MODE_NORMAL || left == MODE_SELECT) && (ed->count > 0 || ed->register_name)) {
+        ed->count = 0;
+        ed->register_name = 0;
+        return CX_OK;
+    }
     set_mode(ed, MODE_NORMAL);
     ed->count = 0;
-    if (left == MODE_NORMAL) {
-        ed->search_hidden = true;
+    if (left == MODE_NORMAL || left == MODE_SELECT) {
+        if (left == MODE_NORMAL) ed->search_hidden = true;
         return map_ranges(cc, range_collapse, NULL);
     }
     if (left == MODE_INSERT && ed->insert_kept_doc == cc->doc && kept->len == sel->len) {
@@ -1182,6 +1209,7 @@ static Status open_prompt(Editor *ed, PromptKind kind) {
     ed->prompt_return = ed->mode;
     line_edit_clear(&ed->prompt);
     ed->prompt_kind = kind;
+    ed->prompt_generation++;
     ed->prompt_recalled = 0;
     ed->complete_count = 0;
     set_mode(ed, MODE_PROMPT);
@@ -1192,6 +1220,16 @@ Status command_open_prompt(Editor *ed, PromptKind kind, Str text) {
     TRY(open_prompt(ed, kind));
     editor_input_insert(ed, text);
     return CX_OK;
+}
+
+Status command_open_plugin_prompt(Editor *ed, Str label, Str initial,
+                                  Status (*accept)(Editor *, Str, void *), void *user) {
+    isize take = num_min(label.len, (isize)sizeof ed->plugin_prompt_label - 1);
+    if (take > 0) memcpy(ed->plugin_prompt_label, label.ptr, (usize)take);
+    ed->plugin_prompt_label[take] = '\0';
+    ed->plugin_prompt_accept = accept;
+    ed->plugin_prompt_user = user;
+    return command_open_prompt(ed, PROMPT_PLUGIN, initial);
 }
 
 static Status cmd_command_mode(const CommandContext *cc) {
@@ -1272,6 +1310,13 @@ static Status cmd_prompt_accept(const CommandContext *cc) {
     case PROMPT_SHELL_INSERT_OUTPUT: return shell_run(ed, SHELL_INSERT, line);
     case PROMPT_SHELL_APPEND_OUTPUT: return shell_run(ed, SHELL_APPEND, line);
     case PROMPT_SHELL_KEEP: return shell_run(ed, SHELL_KEEP, line);
+    case PROMPT_PLUGIN: {
+        Status (*accept)(Editor *, Str, void *) = ed->plugin_prompt_accept;
+        void *user = ed->plugin_prompt_user;
+        ed->plugin_prompt_accept = NULL;
+        ed->plugin_prompt_user = NULL;
+        return accept ? accept(ed, line, user) : CX_OK;
+    }
     case PROMPT_SEARCH:
     case PROMPT_SEARCH_BACKWARD:
     case PROMPT_SELECT:
@@ -1451,7 +1496,8 @@ static int by_str(const void *a, const void *b, void *ctx) {
 
 // Works out, into the `complete_*` fields, what tab offers for the command
 // line as it stands, from its start to the cursor. In the first word: the
-// names and aliases of the typed commands that start as it does. In the
+// names and aliases of the typed commands, and the names of the registered
+// commands (each name once), that start as it does. In the
 // argument of a command that takes a file: the entries of the directory it
 // names whose names start as its last step does, a directory's with "/"
 // after it; those whose names start with a dot only if that step does. In
@@ -1480,8 +1526,17 @@ static Status find_completions(Editor *ed) {
             for (k = 0; k < 2; k++) {
                 at = 0;
                 while ((name = str_next_word(lists[k], &at)).len > 0) {
-                    if (str_starts_with(name, typed)) TRY(ARRAY_PUSH(a, &found, &name));
+                    if (str_starts_with(name, typed) && command_typed_lookup(ed, name) < 0) {
+                        TRY(ARRAY_PUSH(a, &found, &name));
+                    }
                 }
+            }
+        }
+        for (i = 0; i < command_id_count(ed); i++) {
+            CommandInfo info = command_info(ed, i);
+            Str name = str_from_cstr(info.name);
+            if (info.registered && info.available && str_starts_with(name, typed)) {
+                TRY(ARRAY_PUSH(a, &found, &name));
             }
         }
     } else if (command >= 0 && (command == typed_command_find(S("bind")) ||
@@ -4095,7 +4150,9 @@ static Status cmd_record_macro(const CommandContext *cc) {
 
 // Presses the keys held, as text, in a register. A macro may replay another,
 // up to EDITOR_REPLAY_DEPTH_MAX deep; past that, the whole replay stops with
-// a message, which is how a macro that replays itself ends.
+// a message, which is how a macro that replays itself ends. The register
+// being recorded into is not replayed, and the keys that asked for it are
+// not recorded.
 static Status cmd_replay_macro(const CommandContext *cc) {
     Editor *ed = cc->ed;
     u32 name = cc->register_name ? cc->register_name : REGISTER_MACRO;
@@ -4107,6 +4164,10 @@ static Status cmd_replay_macro(const CommandContext *cc) {
     bool some;
 
     if (ed->macro_recording && name == ed->macro_register) {
+        // The keys that asked (with the two that named the register, if any
+        // did) leave the recording: a macro holding them would replay itself.
+        isize asked = ed->pending_count + (cc->register_name ? 2 : 0);
+        ed->macro.len -= asked < ed->macro.len ? asked : ed->macro.len;
         editor_message(ed, true, "Still recording to %s", register_label(name, label));
         return CX_OK;
     }
@@ -4726,8 +4787,14 @@ static const RegisteredCommand *registered(const Editor *ed, isize id) {
 
 CommandInfo command_info(const Editor *ed, isize id) {
     const RegisteredCommand *c = registered(ed, id);
-    if (!c) return (CommandInfo){COMMANDS[id].name, COMMANDS[id].doc, true, false};
-    return (CommandInfo){c->name, c->doc, c->fn != NULL, c->builtin >= 0};
+    if (!c) return (CommandInfo){COMMANDS[id].name, COMMANDS[id].doc, true, false, false};
+    return (CommandInfo){c->name, c->doc, c->fn != NULL, c->builtin >= 0, true};
+}
+
+isize command_typed_lookup(const Editor *ed, Str name) {
+    isize id = command_lookup(ed, name);
+    const RegisteredCommand *c = id >= 0 ? registered(ed, id) : NULL;
+    return c && c->fn ? id : -1;
 }
 
 // Runs the command with id `id` in the context given.
@@ -4752,6 +4819,12 @@ Status command_run_counted(Editor *ed, isize id, isize count) {
 
 Status command_run(Editor *ed, isize id) {
     CommandContext cc = command_context(ed);
+    return run_in(&cc, id);
+}
+
+Status command_run_typed(Editor *ed, isize id, Str argument) {
+    CommandContext cc = command_context(ed);
+    cc.argument = argument;
     return run_in(&cc, id);
 }
 

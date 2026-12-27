@@ -60,7 +60,8 @@ Status goto_file_open(Editor *ed, GotoFileWhere where) {
         }
     }
     if (missing.len > 0) {
-        editor_message(ed, true, "No such file: %.*s", (int)missing.len, (const char *)missing.ptr);
+        editor_message(ed, true, "No such file: '%.*s'", (int)missing.len,
+                       (const char *)missing.ptr);
     } else if (opened == 0) {
         editor_message(ed, true, "No path under the cursor");
     }

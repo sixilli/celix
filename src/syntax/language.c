@@ -193,6 +193,35 @@ Status languages_add(Languages *l, const LanguageInfo *info) {
     return CX_OK;
 }
 
+LanguageInfo language_info(const Language *language) {
+    return (LanguageInfo){
+        .name = str_from_cstr(language->name),
+        .file_types = str_from_cstr(language->file_types),
+        .source = str_from_cstr(language->source),
+        .rev = str_from_cstr(language->rev),
+        .path = str_from_cstr(language->path),
+        .servers = language->servers,
+        .server_count = language->server_count,
+        .comment_token = language->comment_token,
+        .block_comment_start = language->block_comment_start,
+        .block_comment_end = language->block_comment_end,
+        .file_names = language->file_names,
+        .shebangs = language->shebangs,
+        .id = language->id,
+        .config = language->config,
+        .server_timeout_s = language->server_timeout_s,
+        .indent = language->indent,
+        .format_on_save = language->format_on_save,
+        .insert_final_newline = language->insert_final_newline,
+        .trim_trailing_whitespace = language->trim_trailing_whitespace,
+        .auto_pairs = language->auto_pairs,
+        .auto_pairs_set = language->auto_pairs_set,
+        .queries_source = str_from_cstr(language->queries_source),
+        .queries_rev = str_from_cstr(language->queries_rev),
+        .queries_path = str_from_cstr(language->queries_path),
+    };
+}
+
 bool language_note_missing(Language *language) {
     if (language->state != LANGUAGE_MISSING || language->missing_noted) return false;
     language->missing_noted = true;

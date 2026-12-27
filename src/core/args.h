@@ -20,10 +20,11 @@ typedef struct Args {
     bool exit_when_ready; // for benchmarks: stop once the first frame is up
     bool read_stdin;      // "-" was named: take text from standard input
     Str grammar;          // --grammar's verb: fetch, build or install
+    Str plugin;           // --plugin's verb: install
     Str config;           // a configuration file to use instead of the usual one
     Str log;              // a file to log to instead of the usual one
     i32 verbose;          // how many times -v was given: each makes the log say more
-    char **files;         // the names given, in order (for --grammar, the languages)
+    char **files;         // the names given, in order (for --grammar, the languages; for --plugin, the plugins)
     int file_count;
     i32 line;             // +N: the line to start on in the first file; 0 if not given
     ArgsSplit split;      // of --vsplit and --hsplit, the one given last

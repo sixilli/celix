@@ -33,8 +33,8 @@ typedef struct Ref {
 
 // What the locals query says of [lo, hi): the scopes that reach into it,
 // in order of where they start and then the larger first, each with the
-// scope around it (-1 for the whole file); its definitions, by name and
-// then by where they are; and the references asked for, in order.
+// scope around it (-1 for the whole file); its definitions, by name, owner
+// scope, and then by where they are; and the references asked for, in order.
 typedef struct Scan {
     isize lo;
     isize hi;
@@ -67,6 +67,7 @@ static int compare_defs(const void *a, const void *b, void *ctx) {
     int c = compare_names(x->name, y->name);
     (void)ctx;
     if (c != 0) return c;
+    if (x->owner != y->owner) return x->owner < y->owner ? -1 : 1;
     return x->from < y->from ? -1 : x->from > y->from;
 }
 
@@ -113,8 +114,8 @@ static bool complete(const Scan *scan, isize k) {
     return scan->lo <= from && to <= scan->hi;
 }
 
-// The first definition of `scan` named `name`; def_count if none is.
-static isize first_named(const Scan *scan, Str name) {
+// The contiguous range [out_lo, out_hi) of definitions in `scan` named `name`.
+static void defs_for_name(const Scan *scan, Str name, isize *out_lo, isize *out_hi) {
     isize lo = 0, hi = scan->def_count;
     while (lo < hi) {
         isize mid = lo + (hi - lo) / 2;
@@ -124,20 +125,66 @@ static isize first_named(const Scan *scan, Str name) {
             hi = mid;
         }
     }
-    return lo;
+    *out_lo = lo;
+    hi = scan->def_count;
+    while (lo < hi) {
+        isize mid = lo + (hi - lo) / 2;
+        if (compare_names(scan->defs[mid].name, name) <= 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    *out_hi = lo;
+}
+
+// Within the definitions [lo, hi) of one name, the contiguous subrange
+// [out_lo, out_hi) whose owner is `owner`.
+static void defs_for_owner(const Scan *scan, isize lo, isize hi, isize owner, isize *out_lo,
+                           isize *out_hi) {
+    isize a = lo, b = hi;
+    while (a < b) {
+        isize mid = a + (b - a) / 2;
+        if (scan->defs[mid].owner < owner) {
+            a = mid + 1;
+        } else {
+            b = mid;
+        }
+    }
+    *out_lo = a;
+    b = hi;
+    while (a < b) {
+        isize mid = a + (b - a) / 2;
+        if (scan->defs[mid].owner <= owner) {
+            a = mid + 1;
+        } else {
+            b = mid;
+        }
+    }
+    *out_hi = a;
 }
 
 // The definition that the name `name` at [from, to) stands for, an index
 // into `scan->defs`; -1 if that is not known.
 static isize resolve(const Scan *scan, isize from, isize to, Str name) {
-    isize first = first_named(scan, name), end = first, k = innermost(scan, from, to);
-    while (end < scan->def_count && str_eq(scan->defs[end].name, name)) end++;
+    isize name_lo, name_hi, k = innermost(scan, from, to);
+    defs_for_name(scan, name, &name_lo, &name_hi);
+    if (name_lo == name_hi) return -1;
     for (;;) {
-        isize best = -1, i;
-        for (i = first; i < end; i++) {
-            if (scan->defs[i].owner == k && (best < 0 || scan->defs[i].from <= from)) best = i;
+        isize lo, hi;
+        defs_for_owner(scan, name_lo, name_hi, k, &lo, &hi);
+        if (lo < hi) {
+            isize a = lo, b = hi;
+            while (a < b) {
+                isize mid = a + (b - a) / 2;
+                if (scan->defs[mid].from <= from) {
+                    a = mid + 1;
+                } else {
+                    b = mid;
+                }
+            }
+            return a > lo ? a - 1 : lo;
         }
-        if (best >= 0) return best;
         if (k < 0 || !complete(scan, k)) return -1;
         k = scan->parents[k];
     }
@@ -327,8 +374,9 @@ static Status name_at(Syntax *s, Arena *a, Rope text, isize pos, bool *out_def, 
 
 // Where the definition `at` is in `scan`; -1 if it is not there.
 static isize def_at(const Scan *scan, const Ref *at) {
-    isize i;
-    for (i = first_named(scan, at->name); i < scan->def_count; i++) {
+    isize lo, hi, i;
+    defs_for_name(scan, at->name, &lo, &hi);
+    for (i = lo; i < hi; i++) {
         if (scan->defs[i].from == at->from && scan->defs[i].to == at->to) return i;
     }
     return -1;
@@ -365,7 +413,7 @@ Status locals_references(Syntax *s, Arena *a, Rope text, isize pos, SyntaxSpan *
     Scan found;
     SyntaxSpan *spans;
     bool on_def;
-    isize lo, hi, d, owner, i, r = 0, n = 0;
+    isize lo, hi, d, owner, def_lo, def_hi, i, r = 0, n = 0;
 
     *out_spans = NULL;
     *out_count = 0;
@@ -379,10 +427,11 @@ Status locals_references(Syntax *s, Arena *a, Rope text, isize pos, SyntaxSpan *
     if (!complete(&found, owner)) return CX_OK;
     spans = ARENA_ARRAY(a, SyntaxSpan, found.def_count + found.ref_count + 1);
     if (!spans) return CX_ERR_OOM;
-    // The definitions are in order (they have one name), as are the
-    // references: the two are merged.
-    for (i = 0; i <= found.def_count; i++) {
-        bool last = i == found.def_count;
+    defs_for_owner(&found, 0, found.def_count, owner, &def_lo, &def_hi);
+    // The definitions in `owner` are in order (they have one name and one
+    // owner), as are the references: the two are merged.
+    for (i = def_lo; i <= def_hi; i++) {
+        bool last = i == def_hi;
         for (; r < found.ref_count && (last || found.refs[r].from < found.defs[i].from); r++) {
             const Ref *ref = &found.refs[r];
             isize to = resolve(&found, ref->from, ref->to, ref->name);
@@ -391,8 +440,7 @@ Status locals_references(Syntax *s, Arena *a, Rope text, isize pos, SyntaxSpan *
             }
         }
         // A name defined as two kinds at once is one place.
-        if (!last && found.defs[i].owner == owner &&
-            (n == 0 || spans[n - 1].from != found.defs[i].from)) {
+        if (!last && (n == 0 || spans[n - 1].from != found.defs[i].from)) {
             spans[n++] = (SyntaxSpan){found.defs[i].from, found.defs[i].to};
         }
     }

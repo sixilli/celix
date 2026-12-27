@@ -19,9 +19,12 @@
 // The columns the text must be left with for the gutter to be drawn.
 #define GUTTER_TEXT_MIN 4
 
-// The columns one column of the gutter (ViewGutter) takes beside `d`.
-static i32 gutter_columns(const Document *d, ViewGutter kind) {
-    isize lines = rope_line_count(d->text);
+// The columns one column of the gutter (ViewGutter) takes beside `d`, its
+// line numbers as `numbers` says; for a file still being read, as many as
+// the whole file will want.
+static i32 gutter_columns(const Document *d, ViewGutter kind, ViewNumbers numbers) {
+    isize lines = d->load ? file_load_lines_expected(d->load, rope_line_count(d->text))
+                          : rope_line_count(d->text);
     i32 digits = 1;
     switch (kind) {
     case VIEW_GUTTER_DIAGNOSTICS:
@@ -34,7 +37,8 @@ static i32 gutter_columns(const Document *d, ViewGutter kind) {
         lines /= 10;
         digits++;
     }
-    return digits < GUTTER_MIN_DIGITS ? GUTTER_MIN_DIGITS : digits;
+    if (digits < GUTTER_MIN_DIGITS) digits = GUTTER_MIN_DIGITS;
+    return numbers == VIEW_NUMBERS_BOTH ? 2 * digits + 1 : digits;
 }
 
 // Columns taken by the gutter of `v` beside `d` in a view `width` wide: those
@@ -43,7 +47,9 @@ static i32 gutter_columns(const Document *d, ViewGutter kind) {
 static i32 view_gutter_width(const View *v, const Document *d, i32 width) {
     i32 total = 0, i;
     if (!v->gutters) return 0;
-    for (i = 0; i < v->gutters->count; i++) total += gutter_columns(d, v->gutters->items[i]);
+    for (i = 0; i < v->gutters->count; i++) {
+        total += gutter_columns(d, v->gutters->items[i], v->gutters->numbers);
+    }
     return width - total >= GUTTER_TEXT_MIN ? total : 0;
 }
 
@@ -796,7 +802,8 @@ static isize nearest_indent(Rope text, isize line, isize step, TextColumns cols,
 
 // The gutter of a line, its columns in the order of the view's gutters: the
 // mark of the worst thing said of it; the diff's mark ("▍" for a line added
-// or changed, "▔" for one that lines were removed before); its number; the
+// or changed, "▔" for one that lines were removed before); its number or
+// numbers (ViewNumbers), counted from `cursor_line`; the
 // sign of the decoration drawn over the others that start on it, in the
 // line number's style with the sign's own laid over it.
 // `line` is the line the frame is at (line_start).
@@ -808,7 +815,7 @@ static Status draw_gutter(ViewFrame *f, i32 y, isize line, isize cursor_line) {
     i32 x = f->x, i;
     for (i = 0; i < gutters->count; i++) {
         ViewGutter kind = gutters->items[i];
-        i32 columns = gutter_columns(f->d, kind);
+        i32 columns = gutter_columns(f->d, kind, gutters->numbers);
         if (kind == VIEW_GUTTER_DIAGNOSTICS) {
             DiagnosticSeverity worst = diagnostics_worst_in(&f->d->diagnostics, start, next);
             if (worst != DIAGNOSTIC_SEVERITY_COUNT) {
@@ -836,17 +843,21 @@ static Status draw_gutter(ViewFrame *f, i32 y, isize line, isize cursor_line) {
             arena_rewind(mark);
             TRY(st);
         } else if (kind == VIEW_GUTTER_LINE_NUMBERS) {
-            isize shown = line + 1;
+            isize distance = line > cursor_line ? line - cursor_line : cursor_line - line;
+            Style style = current ? f->theme->line_number_current : f->theme->line_number;
             u8 number[NUMBER_FORMAT_MAX];
             isize number_len;
-            if (f->options.numbers != VIEW_NUMBERS_ABSOLUTE &&
-                !(current && f->options.numbers == VIEW_NUMBERS_BOTH)) {
-                shown = line > cursor_line ? line - cursor_line : cursor_line - line;
+            bool relative = gutters->numbers == VIEW_NUMBERS_RELATIVE &&
+                            !f->options.absolute_numbers && !current;
+            number_len = number_format_i64(relative ? distance : line + 1, number);
+            if (gutters->numbers == VIEW_NUMBERS_BOTH) {
+                i32 half = columns / 2;
+                TRY(grid_put_text(f->g, x + half - (i32)number_len, y, (Str){number, number_len},
+                                  style, NULL));
+                number_len = number_format_i64(distance, number);
             }
-            number_len = number_format_i64(shown, number);
             TRY(grid_put_text(f->g, x + columns - (i32)number_len, y, (Str){number, number_len},
-                              current ? f->theme->line_number_current : f->theme->line_number,
-                              NULL));
+                              style, NULL));
         }
         x += columns;
     }

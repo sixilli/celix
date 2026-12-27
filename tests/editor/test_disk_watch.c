@@ -3,6 +3,7 @@
 #include "editor/disk_watch.h"
 
 #include "core/path.h"
+#include "platform/os.h"
 
 #include "editor_fixture.h"
 
@@ -24,7 +25,7 @@ static void test_unmodified_is_reloaded(void) {
     CHECK(!disk_watch_check_all(&f.ed) && f.ed.message[0] == 0);
     CHECK(test_write_file(&f.check, S(WATCHED), S("one\ntwo\nthree\n")));
     CHECK(disk_watch_check_all(&f.ed));
-    CHECK(!f.ed.message_is_error && message_text(&f, "Reloaded " WATCHED ": changed on disk"));
+    CHECK(!f.ed.message_is_error && message_text(&f, "Reloaded '" WATCHED "': changed on disk"));
     CHECK(text_is(&f, "one\ntwo\nthree\n") && !document_is_modified(f.ed.doc));
     CHECK(document_disk_state(f.ed.doc) == DOCUMENT_DISK_SAME);
 
@@ -51,7 +52,7 @@ static void test_modified_is_left_alone(void) {
 
     CHECK(test_write_file(&f.check, S(WATCHED), S("one\nmore\n")));
     CHECK(disk_watch_check_all(&f.ed));
-    CHECK(asking(&f, WATCHED " changed on disk."));
+    CHECK(asking(&f, "'" WATCHED "' changed on disk."));
     press(&f, "esc");
     CHECK(text_is(&f, "Xone\n") && document_is_modified(f.ed.doc));
     CHECK(document_disk_state(f.ed.doc) == DOCUMENT_DISK_CHANGED);
@@ -98,16 +99,24 @@ static void test_deleted_file(void) {
     static Fixture f;
     Grid g;
     ViewCursor cursor;
+    Str full;
+    StrBuf open;
     if (!fixture_start(&f)) return;
+    strbuf_init(&open, &f.check);
     test_remove_file(&f.check, S(WATCHED));
     CHECK(test_write_file(&f.check, S(WATCHED), S("one\n")));
     command(&f, "o " WATCHED);
     f.ed.disk_watch_on = true;
     forget_message(&f);
 
+    // Not until the file system's clock has moved on: the file saved below
+    // has the size of this one, and with its time too it would be taken for
+    // the one that went.
+    CHECK(test_write_file_after(&f.check, S(WATCHED ".later"), S(""), S(WATCHED)));
+    test_remove_file(&f.check, S(WATCHED ".later"));
     CHECK(file_remove(&f.check, S(WATCHED)) == CX_OK);
     CHECK(disk_watch_check_all(&f.ed));
-    CHECK(message_text(&f, WATCHED " is gone from disk") && text_is(&f, "one\n"));
+    CHECK(message_text(&f, "'" WATCHED "' is gone from disk") && text_is(&f, "one\n"));
     CHECK(document_disk_state(f.ed.doc) == DOCUMENT_DISK_GONE);
     CHECK(draw(&f, &g, &cursor) && row_has(&g, 6, ".txt [gone]"));
 
@@ -119,6 +128,17 @@ static void test_deleted_file(void) {
     CHECK(document_disk_state(f.ed.doc) == DOCUMENT_DISK_SAME);
     forget_message(&f);
     CHECK(!disk_watch_check_all(&f.ed) && f.ed.message[0] == 0);
+
+    // A file opened by its whole name is named as the status line names
+    // it, so that the message's point is not pushed off the row.
+    CHECK(os_full_path(&f.check, S(WATCHED), &full) == CX_OK);
+    command(&f, "bc");
+    CHECK(strbuf_append(&open, S("o ")) == CX_OK && strbuf_append(&open, full) == CX_OK &&
+          strbuf_append_byte(&open, 0) == CX_OK);
+    command(&f, (const char *)open.ptr);
+    CHECK(file_remove(&f.check, S(WATCHED)) == CX_OK);
+    CHECK(disk_watch_check_all(&f.ed));
+    CHECK(str_starts_with(str_from_cstr(f.ed.message), S("'" WATCHED "' is gone from disk")));
 
     test_remove_file(&f.check, S(WATCHED));
     fixture_end(&f);
@@ -227,7 +247,7 @@ static bool run_until_wake(Fixture *f, u64 ms) {
     TestTimeout timeout;
     int before = f->wakes;
     if (!test_timeout_start(&timeout, f->loop, ms)) return false;
-    while (f->wakes == before && !timeout.expired) CHECK(loop_run(f->loop) == CX_OK);
+    while (f->wakes == before && !timeout.expired) loop_turn(f->loop);
     test_timeout_cancel(&timeout);
     return f->wakes > before;
 }
@@ -258,10 +278,12 @@ static void stop_watching(Fixture *f) {
     fixture_end(f);
 }
 
-// Saves as most editors do: a new file renamed over the old one.
+// Saves as most editors do: a new file renamed over the old one, and later
+// by the file system's clock than the one it replaces: a file of the same
+// size and the same time is the same file to the editor.
 static void save_by_rename(Fixture *f, const char *text) {
     Err err = {0};
-    CHECK(test_write_file(&f->check, g_watched_temp, str_from_cstr(text)));
+    CHECK(test_write_file_after(&f->check, g_watched_temp, str_from_cstr(text), g_watched));
     CHECK(file_replace(&f->check, g_watched_temp, g_watched, &err) == CX_OK);
 }
 

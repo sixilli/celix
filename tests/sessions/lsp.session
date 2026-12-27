@@ -1,0 +1,18 @@
+# A language server's answers are drawn when they come, not at the next key:
+# the stand-in server (tests/lsp_server.c), which says nothing unasked.
+size 80 10
+write {home}/celix/runtime/languages.toml [stand]\nfile-types = ["stand"]\nlanguage-server = ['{bin}/test_lsp_server{exe}', 'rename']\n
+write probe.stand int a;\nint b;\nint c;\n4\n5\n6\n7 seven\n8\n
+write celix_lsp_other.stand a b\nint a;\n
+start probe.stand
+wait E1 W1
+type ll
+type  cr
+wait rename to:
+screen asked
+type \x15total\r
+wait Rename: 4 edits in 2 files
+expect int total;
+screen renamed
+type :q!\r
+end exit 0

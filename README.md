@@ -803,9 +803,12 @@ line-number = "absolute"  # the default; or "relative", or "both"
   may be on without scrolling; `z j` and `z k` take the cursor along once
   it is that near an edge.
 - `line-number`: `"absolute"` numbers each line from the top of the file;
-  `"relative"` numbers each by its distance from the cursor's line, which
-  is `0`; `"both"` does the same but gives the cursor's line its own
-  number.
+  `"relative"` gives the cursor's line its own number and every other
+  line its distance from it (in the focused window outside insert mode;
+  elsewhere the numbers are absolute, in a column of the same width, so
+  nothing moves); `"both"` shows two columns, the line's number and its
+  distance, in every window and mode. With several selections the
+  distance is from the primary one.
 
 ### Buffer line
 
@@ -961,8 +964,13 @@ tree-sitter, and is coloured from it.
   however many changes went by. Tests check that a tree kept up to date
   this way colours the text exactly as one parsed from nothing.
 - **Colour is not part of startup.** The first frame is drawn as plain
-  text. Finding the runtime directories, loading the grammar and parsing
-  happen straight after, and the second frame has colour. For this
+  text, but laid out as the coloured one will be: when a file is named,
+  the list of languages is read before it (about 0.3 ms), so the file's
+  tab width and unit of indentation are its language's from the start,
+  and nothing moves when colour comes. Loading the grammar (about 28 ms
+  for C) and parsing happen straight after, and the second frame has
+  colour. `tests/sessions/first_frame.session` fails if a cell's
+  character changes between the two. For this
   repository's largest source file that is about 13 ms later.
 - **Large files are parsed on another thread**, on a snapshot of the
   text. Edits made meanwhile are remembered and the tree is told of them
@@ -1487,7 +1495,10 @@ it, soft wrap counts its width, and selections draw around it.
   or a reload; the diff (`core/diff`, Myers over lines, CRLF and LF lines
   equal) runs on a worker thread a tenth of a second after the last
   change. `diff-gutter = false` under `[editor]` takes the column away.
-  A file git does not know has no column.
+  A file inside a work tree has the column from its first frame (found
+  by looking for `.git` upward, without running git), empty if git does
+  not know the file, so that text never moves when the base arrives; a
+  file outside one, and a scratch buffer, have none.
 - `] g` and `[ g` select the next and previous changed stretch (with a
   count, the count-th), `[ G` and `] G` the first and last.
 - `space g r` puts every changed stretch a selection touches back to what
@@ -1765,10 +1776,12 @@ Startup sequence. The first frame is drawn before the event loop exists:
 
 1. `main` starts the event-loop library's one-time setup on a helper thread
    and carries on without waiting.
-2. The main thread reads the configuration, loads the file and draws the
-   first frame using direct terminal calls only. The frame is plain text.
-3. It then finds the runtime directories, loads the grammar for the file's
-   language, parses, and draws again with colour. (A large file is handed
+2. The main thread reads the configuration, loads the file, reads the
+   list of languages if there is a file (for its layout, not its colour)
+   and draws the first frame using direct terminal calls only. The frame
+   is plain text.
+3. It then loads the grammar for the file's language, parses, and draws
+   again with colour. (A large file is handed
    to a background job instead, once the loop exists.)
 4. Only then does it collect the helper thread, create the loop and start
    waiting for input.
@@ -1868,6 +1881,22 @@ tools\msvc.cmd cmake --preset msvc-release
 tools\msvc.cmd cmake --build --preset msvc-release
 tools\msvc.cmd ctest --preset msvc-release
 ```
+
+### Running some of the tests
+
+`ctest` runs `celix_tests --jobs N`: every test function in a process and
+a directory of its own (`celix_tests_work/<name>`), `CELIX_TEST_JOBS` at
+once (half the processors, eight at most). By itself `celix_tests` runs
+them in one process, one after another, which is what a debugger wants;
+`celix_tests rope =history` runs the functions whose names contain
+`rope` and the one named `history`, `--list` lists them and `--times`
+prints what each took. `tools/linux_check.sh` does the same and takes
+the names in `CELIX_TEST_ONLY`. The total of checks is the same from run
+to run on one system.
+
+`test_pty_session` (`tests/pty_session.c`) runs a script of keys against
+the built editor in a pseudo-terminal and prints the screen as text;
+`tests/sessions/` holds the scripts, of which CTest runs `lsp`.
 
 ### Installing and packaging
 

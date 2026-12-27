@@ -15,7 +15,7 @@ bool disk_watch_check_buffer(Editor *ed, Buffer *b) {
                                           {S_INIT("Keep mine, write over it"), S_INIT("write!")}};
     StrBuf question;
     Document *d = &b->doc;
-    Str name = editor_buffer_name(b);
+    Str name = editor_display_path(ed, editor_buffer_name(b));
     DocumentDiskState told, state;
     ArenaMark mark;
     FileStat now = {0};
@@ -31,7 +31,7 @@ bool disk_watch_check_buffer(Editor *ed, Buffer *b) {
     if (st != CX_OK && st != CX_ERR_NOT_FOUND) {
         if (d->disk_stat_failed) return false;
         d->disk_stat_failed = true;
-        editor_message(ed, true, "Cannot look at %.*s: %s", (int)name.len, (const char *)name.ptr,
+        editor_message(ed, true, "Cannot look at '%.*s': %s", (int)name.len, (const char *)name.ptr,
                        status_name(st));
         return true;
     }
@@ -53,7 +53,7 @@ bool disk_watch_check_buffer(Editor *ed, Buffer *b) {
         if (ed->auto_reload && !document_is_modified(d)) {
             st = document_reload(d, ed->scratch, ed->now_ms, &err);
             if (st == CX_OK) {
-                editor_message(ed, false, "Reloaded %.*s: changed on disk", (int)name.len,
+                editor_message(ed, false, "Reloaded '%.*s': changed on disk", (int)name.len,
                                (const char *)name.ptr);
                 return true;
             }
@@ -71,15 +71,15 @@ bool disk_watch_check_buffer(Editor *ed, Buffer *b) {
     if (err.code != CX_OK) {
         editor_message(ed, true, "%s", err.msg);
     } else if (state == DOCUMENT_DISK_GONE) {
-        editor_message(ed, false, "%.*s is gone from disk; :w writes it again", (int)name.len,
+        editor_message(ed, false, "'%.*s' is gone from disk; :w writes it again", (int)name.len,
                        (const char *)name.ptr);
     } else if (b == ed->buffer && ed->mode == MODE_NORMAL && !ed->dialog.box.shown &&
-               strbuf_appendf(&question, "%.*s changed on disk.", (int)name.len,
+               strbuf_appendf(&question, "'%.*s' changed on disk.", (int)name.len,
                               (const char *)name.ptr) == CX_OK &&
                popup_ask(ed, strbuf_str(&question), CHANGED, (i32)ARRAY_COUNT(CHANGED)) == CX_OK) {
         return true;
     } else {
-        editor_message(ed, false, "%.*s changed on disk; :reload! to take it, :w! to keep yours",
+        editor_message(ed, false, "'%.*s' changed on disk; :reload! to take it, :w! to keep yours",
                        (int)name.len, (const char *)name.ptr);
     }
     return true;

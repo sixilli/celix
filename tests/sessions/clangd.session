@@ -1,0 +1,51 @@
+# A language server that is installed: clangd on a small project.
+size 90 16
+write compile_flags.txt -std=c11\n-I.\n
+write util.h #ifndef UTIL_H\n#define UTIL_H\n// Adds two numbers.\nint util_add(int left, int right);\nint util_twice(int value);\n#endif\n
+write util.c #include "util.h"\n\nint util_add(int left, int right) {\n    return left + right;\n}\n\nint util_twice(int value) {\n    return util_add(value, value);\n}\n
+write main.c #include "util.h"\n\nint main(void) {\n    int total = util_add(1, 2);\n    total = util_twice(total);\n    return total;\n}\n
+start main.c
+wait clangd is ready
+settle 800
+screen ready
+type 4Gfu
+type K
+settle 1500
+screen hover
+type \E
+type gd
+settle 1500
+screen definition
+type \x0f
+settle 500
+screen jumped-back
+type 5GA\r    int broken = util_tw
+settle 2000
+screen completion
+type \t\r
+settle 1500
+screen accepted
+type 3, 4\E
+settle 2500
+screen diagnostics
+type  dd
+settle 800
+screen diagnostics-picker
+type \E
+type 4Gfu
+type  cr
+settle 800
+screen rename-prompt
+type \x15util_sum\r
+settle 2500
+screen renamed
+type :bn\r
+settle 600
+screen other-buffer
+type :wa\r
+settle 800
+type :q!\r
+end exit 0
+show main.c
+show util.c
+show util.h

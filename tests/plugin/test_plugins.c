@@ -1,55 +1,13 @@
 #include "plugin/plugins.h"
 
-#include "core/num.h"
 #include "platform/file.h"
 
-#include "editor_fixture.h"
-#include "test.h"
+#include "plugin_fixture.h"
 
 #define ROOT "plugin_test"
 #define PATHS(name)                                                            \
     {S_INIT(ROOT "/" name "/plugins"), S_INIT(ROOT "/" name "/installed"),     \
      S_INIT(ROOT "/" name "/plugins.log")}
-
-// True if the newest message said, on the message line or not, has `part`.
-static bool last_said(const Fixture *f, const char *part) {
-    const char *text = f->ed.messages_said > 0
-                           ? f->ed.messages[(f->ed.messages_said - 1) % EDITOR_MESSAGES_KEPT].text
-                           : "";
-    bool ok = strstr(text, part) != NULL;
-    if (!ok) fprintf(stderr, "  the last message is \"%s\"\n", text);
-    return ok;
-}
-
-// True if any message kept has `part`.
-static bool said(const Fixture *f, const char *part) {
-    isize i, kept = num_min(f->ed.messages_said, EDITOR_MESSAGES_KEPT);
-    for (i = 0; i < kept; i++) {
-        if (strstr(f->ed.messages[i].text, part)) return true;
-    }
-    fprintf(stderr, "  no message has \"%s\"\n", part);
-    return false;
-}
-
-// Runs the command called `name` with a count of `count`; CX_ERR_NOT_FOUND
-// if there is none.
-static Status run(Fixture *f, const char *name, isize count) {
-    isize id = command_lookup(&f->ed, str_from_cstr(name));
-    return id < 0 ? CX_ERR_NOT_FOUND : command_run_counted(&f->ed, id, count);
-}
-
-static const Plugin *plugin_called(const Plugins *p, const char *name) {
-    isize i;
-    for (i = 0; i < p->list.len; i++) {
-        if (strcmp(p->list.items[i]->name, name) == 0) return p->list.items[i];
-    }
-    return NULL;
-}
-
-static bool state_is(const Plugins *p, const char *name, PluginState state) {
-    const Plugin *plugin = plugin_called(p, name);
-    return plugin && plugin->state == state;
-}
 
 // A plugin of the user's own, with no trigger: it is loaded when the files
 // have been read, and its command is a command like any other.
@@ -70,15 +28,15 @@ static void test_command_runs(void) {
              "    end,\n"
              "}\n",
     };
-    static const PluginsPaths paths = PATHS("run");
-    Fixture f;
-    Plugins plugins;
+    static const PluginsPaths DIRS = PATHS("run");
+    static Fixture f;
+    static Plugins plugins;
     Err err = {0};
     isize id;
 
     if (!start_with(&f, "text\n")) return;
     CHECK(test_make_tree(&f.check, TREE, ARRAY_COUNT(TREE)));
-    CHECK(plugins_start(&plugins, &f.ed, &f.perm, &paths, &err) == CX_OK);
+    CHECK(plugins_start(&plugins, &f.ed, &f.perm, &DIRS, &err) == CX_OK);
     CHECK(plugins.interp.lua != NULL && plugins.files == 1 && plugins.problems == 0);
     CHECK(plugins.list.len == 1 && state_is(&plugins, "hello", PLUGIN_LOADED));
 
@@ -133,16 +91,16 @@ static void test_lazy_loading(void) {
              "end }\n",
         ROOT "/lazy/installed/tree.celix/lua/tree/shared.lua=return { mark = '!' }\n",
     };
-    static const PluginsPaths paths = PATHS("lazy");
-    Fixture f;
-    Plugins plugins;
+    static const PluginsPaths DIRS = PATHS("lazy");
+    static Fixture f;
+    static Plugins plugins;
     Err err = {0};
     StrBuf report;
     isize id;
 
     if (!start_with(&f, "text\n")) return;
     CHECK(test_make_tree(&f.check, TREE, ARRAY_COUNT(TREE)));
-    CHECK(plugins_start(&plugins, &f.ed, &f.perm, &paths, &err) == CX_OK);
+    CHECK(plugins_start(&plugins, &f.ed, &f.perm, &DIRS, &err) == CX_OK);
     CHECK(plugins.list.len == 3 && plugins.problems == 0);
     CHECK(state_is(&plugins, "lazy", PLUGIN_WAITING));
     CHECK(state_is(&plugins, "tree.celix", PLUGIN_WAITING));
@@ -204,15 +162,15 @@ static void test_failures(void) {
              "    { name = 'fine',\n"
              "      setup = function() require('celix').notify('fine loaded') end } }\n",
     };
-    static const PluginsPaths paths = PATHS("fail");
-    Fixture f;
-    Plugins plugins;
+    static const PluginsPaths DIRS = PATHS("fail");
+    static Fixture f;
+    static Plugins plugins;
     Err err = {0};
     Str log;
 
     if (!start_with(&f, "text\n")) return;
     CHECK(test_make_tree(&f.check, TREE, ARRAY_COUNT(TREE)));
-    CHECK(plugins_start(&plugins, &f.ed, &f.perm, &paths, &err) == CX_OK);
+    CHECK(plugins_start(&plugins, &f.ed, &f.perm, &DIRS, &err) == CX_OK);
     CHECK(plugins.files == 5 && plugins.problems == 4);
     CHECK(strstr(plugins.first_problem, "a_syntax.lua") != NULL);
     CHECK(command_lookup(&f.ed, S("stray")) < 0);
@@ -235,10 +193,10 @@ static void test_failures(void) {
 
     // The log has it all, and `:plugin-log` opens it.
     arena_reset(&f.check);
-    CHECK(test_read_file(&f.check, paths.log, &log));
+    CHECK(test_read_file(&f.check, DIRS.log, &log));
     CHECK(str_find(log, S("broken: load:")) >= 0 && str_find(log, S("boom")) >= 0);
     CHECK(str_find(log, S("stack traceback")) >= 0);
-    CHECK(str_find(log, S("only a plugin's code may add a command")) >= 0);
+    CHECK(str_find(log, S("cx.command: only a plugin's code may call it")) >= 0);
     command(&f, "plugin-log");
     CHECK(str_ends_with(f.ed.doc->path, S("plugins.log")));
 
@@ -269,9 +227,9 @@ static void test_time_allowance(void) {
              "    end },\n"
              "}\n",
     };
-    static const PluginsPaths paths = PATHS("time");
-    Fixture f;
-    Plugins plugins;
+    static const PluginsPaths DIRS = PATHS("time");
+    static Fixture f;
+    static Plugins plugins;
     Err err = {0};
     Str log;
     const Plugin *spinner;
@@ -280,10 +238,10 @@ static void test_time_allowance(void) {
     CHECK(test_make_tree(&f.check, TREE, ARRAY_COUNT(TREE)));
     f.ed.plugin_soft_ms = 5;
     f.ed.plugin_hard_ms = 0;
-    CHECK(plugins_start(&plugins, &f.ed, &f.perm, &paths, &err) == CX_OK);
+    CHECK(plugins_start(&plugins, &f.ed, &f.perm, &DIRS, &err) == CX_OK);
     CHECK(state_is(&plugins, "slow", PLUGIN_LOADED) && said(&f, "Plugin slow is slow"));
     arena_reset(&f.check);
-    CHECK(test_read_file(&f.check, paths.log, &log));
+    CHECK(test_read_file(&f.check, DIRS.log, &log));
     CHECK(str_find(log, S("slow: load has run for")) >= 0);
 
     f.ed.plugin_soft_ms = 0;
@@ -329,16 +287,16 @@ static void test_memory_cap(void) {
              "    end },\n"
              "}\n",
     };
-    static const PluginsPaths paths = PATHS("memory");
-    Fixture f;
-    Plugins plugins;
+    static const PluginsPaths DIRS = PATHS("memory");
+    static Fixture f;
+    static Plugins plugins;
     Err err = {0};
 
     if (!start_with(&f, "text\n")) return;
     CHECK(test_make_tree(&f.check, TREE, ARRAY_COUNT(TREE)));
     f.ed.plugin_memory_mb = 8;
     f.ed.plugin_hard_ms = 0;
-    CHECK(plugins_start(&plugins, &f.ed, &f.perm, &paths, &err) == CX_OK);
+    CHECK(plugins_start(&plugins, &f.ed, &f.perm, &DIRS, &err) == CX_OK);
     CHECK(run(&f, "hog_run", 0) == CX_ERR_OOM);
     CHECK(last_said(&f, "hog: out of memory: plugin-memory-limit is 8 MiB"));
     CHECK(plugins.interp.heap.peak > MB(7) && plugins.interp.heap.peak <= MB(8));
@@ -352,14 +310,14 @@ static void test_memory_cap(void) {
 
 // With no plugins directory there is no interpreter and no memory for one.
 static void test_no_directory(void) {
-    static const PluginsPaths paths = PATHS("none");
-    Fixture f;
-    Plugins plugins;
+    static const PluginsPaths DIRS = PATHS("none");
+    static Fixture f;
+    static Plugins plugins;
     Err err = {0};
     StrBuf report;
 
     if (!start_with(&f, "text\n")) return;
-    CHECK(plugins_start(&plugins, &f.ed, &f.perm, &paths, &err) == CX_OK);
+    CHECK(plugins_start(&plugins, &f.ed, &f.perm, &DIRS, &err) == CX_OK);
     CHECK(plugins.interp.lua == NULL && plugins.interp.arena.base == NULL);
     CHECK(!plugins_tick(&plugins));
     command(&f, "plugin-log");
@@ -389,9 +347,9 @@ static void test_file_type(void) {
              "return { name = 'for_c', ft = { 'rust', 'c' },\n"
              "         setup = function() require('celix').notify('for_c loaded') end }\n",
     };
-    static const PluginsPaths paths = PATHS("ft");
-    Fixture f;
-    Plugins plugins;
+    static const PluginsPaths DIRS = PATHS("ft");
+    static Fixture f;
+    static Plugins plugins;
     Err err = {0};
     Grid g;
     ViewCursor cursor;
@@ -399,7 +357,7 @@ static void test_file_type(void) {
     if (!start_with(&f, "text\n")) return;
     CHECK(test_make_tree(&f.check, TREE, ARRAY_COUNT(TREE)));
     CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
-    CHECK(plugins_start(&plugins, &f.ed, &f.perm, &paths, &err) == CX_OK);
+    CHECK(plugins_start(&plugins, &f.ed, &f.perm, &DIRS, &err) == CX_OK);
     CHECK(draw(&f, &g, &cursor) && !plugins_tick(&plugins));
     CHECK(state_is(&plugins, "for_c", PLUGIN_WAITING));
 
@@ -411,11 +369,64 @@ static void test_file_type(void) {
     fixture_end(&f);
 }
 
+// A plugin's command is typed after ":" with its arguments, completed by
+// tab and described in the box while it is typed; the wrong number of
+// arguments is refused. One named as a typed command takes its place, and
+// the report says so.
+static void test_typed_commands(void) {
+    static const char *const TREE[] = {
+        ROOT "/",
+        ROOT "/typed/",
+        ROOT "/typed/plugins/",
+        ROOT "/typed/plugins/typed.lua="
+             "local cx = require('celix')\n"
+             "return { setup = function()\n"
+             "    cx.command('greet_people', { doc = 'Greet people', nargs = '+' }, function(ctx)\n"
+             "        cx.notify(#ctx.args .. ' [' .. ctx.line .. '] ' ..\n"
+             "                  table.concat(ctx.args, ','))\n"
+             "    end)\n"
+             "    cx.command('write', function(ctx) cx.notify('plugin write ' .. ctx.line) end)\n"
+             "end }\n",
+    };
+    static const PluginsPaths DIRS = PATHS("typed");
+    static Fixture f;
+    static Plugins plugins;
+    Err err = {0};
+    StrBuf report;
+
+    if (!start_with(&f, "text\n")) return;
+    editor_resize(&f.ed, 80, 24);
+    CHECK(test_make_tree(&f.check, TREE, ARRAY_COUNT(TREE)));
+    CHECK(plugins_start(&plugins, &f.ed, &f.perm, &DIRS, &err) == CX_OK && plugins.problems == 0);
+
+    command(&f, "greet_people  ann   bob ");
+    CHECK(last_said(&f, "2 [ann   bob] ann,bob"));
+    command(&f, "greet_people");
+    CHECK(last_said(&f, "greet_people takes 1 or more arguments"));
+    command(&f, "write now");
+    CHECK(last_said(&f, "plugin write now"));
+
+    press(&f, ":");
+    type(&f, "greet_p");
+    press(&f, "tab");
+    CHECK(str_eq(line_edit_text(&f.ed.prompt), S("greet_people")));
+    CHECK(screen_has(&f, "Greet people", true));
+    press(&f, "esc");
+
+    strbuf_init(&report, &f.check);
+    CHECK(plugins_report(&plugins, &report) == CX_OK);
+    CHECK(str_find(strbuf_str(&report), S("replaces  the typed command :write")) >= 0);
+
+    plugins_destroy(&plugins);
+    command(&f, "greet_people x");
+    CHECK(last_said(&f, "no such command"));
+    fixture_end(&f);
+}
+
 void test_plugins(void) {
     Arena scratch;
     CHECK(arena_init(&scratch, MB(1)) == CX_OK);
     CHECK(test_remove_all(&scratch, S(ROOT))); // whatever an earlier run left
-    arena_destroy(&scratch);
     test_command_runs();
     test_lazy_loading();
     test_failures();
@@ -423,4 +434,7 @@ void test_plugins(void) {
     test_memory_cap();
     test_no_directory();
     test_file_type();
+    test_typed_commands();
+    CHECK(test_remove_all(&scratch, S(ROOT)));
+    arena_destroy(&scratch);
 }

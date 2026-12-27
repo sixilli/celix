@@ -1,0 +1,65 @@
+# A realistic configuration paired with bench/plugins_config/plugins/,
+# used to benchmark startup with plugins enabled.
+
+[editor]
+tab-width = 4
+cursorline = true
+soft-wrap = false
+bufferline = "multiple"
+statusline-right = ["session_info", "buf_tabs", "diagnostics", "selections", "position", "file-encoding"]
+
+[keys.normal]
+C-s = ":write"
+C-q = ":quit"
+X = "extend_line_below"
+D = ["extend_to_line_bounds", "delete_selection"]
+H = "goto_line_start"
+L = "goto_line_end"
+minus = "collapse_selection"
+g = { a = "select_all", q = ":quit", w = ":write", x = ":write-quit" }
+space = { W = ":write", q = ":quit", x = ":write-quit", r = ":config-reload", u = "undo", U = "redo" }
+
+[keys.select]
+H = "goto_line_start"
+L = "goto_line_end"
+minus = "collapse_selection"
+
+[keys.insert]
+j = { k = "normal_mode" }
+C-s = ":write"
+C-a = "goto_line_start"
+C-e = "goto_line_end"
+
+[keys.prompt]
+C-g = "prompt_cancel"
+
+[theme]
+"ui.background" = { bg = "bg" }
+"ui.text" = "fg"
+"ui.selection" = { bg = "selection" }
+"ui.cursor" = { modifiers = ["reversed"] }
+"ui.cursor.primary" = { fg = "bg", bg = "accent" }
+"ui.linenr" = "faint"
+"ui.linenr.selected" = { fg = "fg", modifiers = ["bold"] }
+"ui.statusline" = { fg = "fg", bg = "selection" }
+"ui.statusline.mode" = { fg = "bg", bg = "accent", modifiers = ["bold"] }
+"ui.message.error" = { fg = "red", modifiers = ["bold"] }
+comment = { fg = "faint", modifiers = ["italic"] }
+keyword = "purple"
+string = "green"
+number = "orange"
+type = "yellow"
+function = "blue"
+
+[theme.palette]
+bg = "#1f2430"
+fg = "#cbccc6"
+faint = "#5c6773"
+selection = "#33415e"
+accent = "#ffcc66"
+red = "#f28779"
+green = "#bae67e"
+yellow = "#ffd580"
+blue = "#73d0ff"
+purple = "#d4bfff"
+orange = "#ffa759"

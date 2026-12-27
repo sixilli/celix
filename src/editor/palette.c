@@ -11,12 +11,13 @@ static Status run_chosen(Editor *ed, const PickerItem *item) {
     return command_run(ed, item->data);
 }
 
-// The doc of a command is padded to this many columns, so that the keys line up.
-#define PALETTE_DOC_COLUMNS 28
 // More single keys in a keymap than this are not looked at.
 #define PALETTE_SINGLE_KEYS_MAX 256
 
+// What a command does and its keys are columns, matched apart: a word typed
+// is then as good a match in a command with many keys as in one with few.
 Status palette_open(const CommandContext *cc) {
+    static const PickerColumn COLUMNS[] = {{"command", true, false}, {"keys", true, false}};
     Editor *ed = cc->ed;
     const Keymap *keymap = &ed->keymaps[ed->mode];
     const KeymapNode *single[PALETTE_SINGLE_KEYS_MAX];
@@ -25,13 +26,15 @@ Status palette_open(const CommandContext *cc) {
     isize i, k;
 
     TRY(picker_begin(&ed->picker, "Commands", run_chosen));
+    picker_set_columns(&ed->picker, COLUMNS, (isize)ARRAY_COUNT(COLUMNS));
     ed->picker.no_place = true;
     for (i = 0; i < command_id_count(ed); i++) {
         CommandInfo c = command_info(ed, i);
         Str name = str_from_cstr(c.name);
         bool left_out = !c.available || str_eq(name, S("no_op")) ||
                         str_eq(name, S("not_implemented"));
-        StrBuf line, keys;
+        StrBuf keys;
+        Str fields[2];
 
         for (k = 0; k < singles; k++) left_out = left_out || single[k]->command == (i32)i;
         if (left_out) continue;
@@ -47,14 +50,9 @@ Status palette_open(const CommandContext *cc) {
             left_out = elsewhere.len > 0;
         }
         if (left_out) continue;
-        strbuf_init(&line, ed->scratch);
-        if (keys.len > 0) {
-            TRY(strbuf_appendf(&line, "%-*s  %.*s", PALETTE_DOC_COLUMNS, c.doc, (int)keys.len,
-                               (const char *)keys.ptr));
-        } else {
-            TRY(strbuf_append(&line, str_from_cstr(c.doc)));
-        }
-        TRY(picker_add(&ed->picker, strbuf_str(&line), i));
+        fields[0] = str_from_cstr(c.doc);
+        fields[1] = strbuf_str(&keys);
+        TRY(picker_add_fields(&ed->picker, fields, i));
     }
     return editor_open_picker(ed, "No commands");
 }

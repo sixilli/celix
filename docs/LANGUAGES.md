@@ -19,7 +19,9 @@ the first is written.
 Your own `languages.toml` lives in your runtime directory (the second one
 `celix --health` lists, `runtime` beside your `config.toml`). It is read
 after the one celix comes with, so it can add languages and change those
-there.
+there. Naming one of celix's languages changes only the keys you give;
+the rest stay as celix has them ([CONFIGURATION.md](CONFIGURATION.md#languages)
+says how tables and empty lists count).
 
 ```toml
 [zig2]

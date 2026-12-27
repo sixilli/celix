@@ -52,6 +52,13 @@ void test_args(void) {
     CHECK(parse("--config", &a, &err) == CX_ERR_INVALID_ARG);
     CHECK(parse("+99999999999", &a, &err) == CX_ERR_INVALID_ARG);
 
+    CHECK(parse("--plugin install", &a, &err) == CX_OK);
+    CHECK(str_eq(a.plugin, S("install")) && a.file_count == 0);
+    CHECK(parse("--plugin install foo bar", &a, &err) == CX_OK);
+    CHECK(str_eq(a.plugin, S("install")) && a.file_count == 2 &&
+          strcmp(a.files[0], "foo") == 0 && strcmp(a.files[1], "bar") == 0);
+    CHECK(parse("--plugin", &a, &err) == CX_ERR_INVALID_ARG);
+
     CHECK(args_split_position(S("src/a.c:12"), &file, &line, &column));
     CHECK(str_eq(file, S("src/a.c")) && line == 12 && column == 0);
     CHECK(args_split_position(S("a.c:12:3"), &file, &line, &column));

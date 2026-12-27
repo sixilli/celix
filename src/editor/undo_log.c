@@ -832,7 +832,7 @@ static bool ask_about_left(Editor *ed) {
     if (st == CX_OK) st = popup_ask(ed, strbuf_str(&question), answers, 2);
     if (st != CX_OK) {
         editor_message_at(ed, MESSAGE_WARNING,
-                          "%.*s: %d edits from a session that ended without saving; "
+                          "'%.*s': %d edits from a session that ended without saving; "
                           ":revision %d replays them",
                           (int)name.len, (const char *)name.ptr, (int)l->left_edits,
                           (int)l->left_revision);
@@ -863,11 +863,11 @@ void undo_log_attach(Editor *ed, Document *d) {
         } else if (found == UNDO_LOG_FOUND_ASIDE) {
             editor_message_at(ed, MESSAGE_WARNING,
                               "The file changed since its undo history was kept; that history "
-                              "is put aside in %.*s" UNDO_LOG_ASIDE,
+                              "is put aside in '%.*s" UNDO_LOG_ASIDE "'",
                               (int)d->undo_log.path.len, (const char *)d->undo_log.path.ptr);
         } else if (found == UNDO_LOG_FOUND_BUSY) {
             editor_message_at(ed, MESSAGE_WARNING,
-                              "%.*s is open in another session: its undo history here is kept "
+                              "'%.*s' is open in another session: its undo history here is kept "
                               "in memory only",
                               (int)name.len, (const char *)name.ptr);
         }
@@ -879,7 +879,7 @@ void undo_log_attach(Editor *ed, Document *d) {
         recovery_path(ed->scratch, d->path, &recovery) == CX_OK &&
         file_exists(ed->scratch, recovery)) {
         editor_message_at(ed, MESSAGE_WARNING,
-                          "Unsaved changes from an earlier session are in %.*s",
+                          "Unsaved changes from an earlier session are in '%.*s'",
                           (int)recovery.len, (const char *)recovery.ptr);
     }
     arena_rewind(mark);
@@ -938,7 +938,7 @@ Status undo_log_set_aside(Editor *ed, Document *d) {
     }
     if (renamed) {
         editor_message(ed, false,
-                       "Undo history started again; the old one is in %.*s" UNDO_LOG_ASIDE,
+                       "Undo history started again; the old one is in '%.*s" UNDO_LOG_ASIDE "'",
                        (int)l->path.len, (const char *)l->path.ptr);
     } else {
         editor_message(ed, false, "Undo history started again");

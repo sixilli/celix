@@ -259,6 +259,51 @@ static void test_view_gutters(void) {
     fixture_end(&f);
 }
 
+// The line-number column. "relative": the primary cursor's line has its own
+// number, in the current line's style, and every other line its distance
+// from it, in lines, not rows; in insert mode and in the windows not being
+// edited, every line has its own number. "both": each line both, in two
+// columns, everywhere.
+static void test_view_line_numbers(void) {
+    static Fixture f; // too big for the stack
+    const Theme *t = &f.ed.theme;
+    Grid g;
+    ViewCursor cursor;
+
+    if (!start_with(&f, "a\nb\nc\nd\ne\n")) return;
+    command(&f, "set line-number relative");
+    press(&f, "j j");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   2 a") && row_is(&g, 2, "   3 c"));
+    CHECK(row_is(&g, 3, "   1 d") && row_is(&g, 4, "   2 e"));
+    CHECK(style_at(&g, 3, 2, t->line_number_current) && style_at(&g, 3, 3, t->line_number));
+    // Moved by a line, the numbers follow; the new primary is what counts.
+    press(&f, "C");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 2, "   1 c") && row_is(&g, 3, "   4 d"));
+    press(&f, ", k");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 2, "   3 c") && row_is(&g, 3, "   1 d"));
+    press(&f, "i");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1 a") && row_is(&g, 3, "   4 d"));
+    press(&f, "esc");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   2 a"));
+    command(&f, "vsplit");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, "   2 a") && row_has(&g, 0, "   1 a"));
+    command(&f, "quit");
+    command(&f, "set line-number both");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1   2 a") && row_is(&g, 2, "   3   0 c"));
+    CHECK(style_at(&g, 7, 2, t->line_number_current) && style_at(&g, 7, 1, t->line_number));
+    press(&f, "i");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 4, "   5   2 e"));
+    fixture_end(&f);
+
+    // A line's continuation rows have no number and count for nothing.
+    if (!start_with(&f, "a\naaaa bbbb cccc dddd eeee ffff gggg\nc\n")) return;
+    command(&f, "set soft-wrap true");
+    command(&f, "set line-number relative");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 1, "   1 aaaa bbbb cccc dddd eeee"));
+    CHECK(row_is(&g, 2, "     \xE2\x86\xAA ffff gggg") && row_is(&g, 3, "   2 c"));
+    fixture_end(&f);
+}
+
 // Spaces, tabs and line breaks drawn as marks: all of them, or only those
 // a line ends with.
 static void test_view_whitespace(void) {
@@ -857,6 +902,7 @@ void test_view(void) {
     test_view_cursorline_and_rulers();
     test_view_cursorcolumn();
     test_view_gutters();
+    test_view_line_numbers();
     test_view_whitespace();
     test_view_indent_guides();
     test_view_matching_bracket();

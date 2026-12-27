@@ -289,6 +289,7 @@ void test_process(void) {
         Str hang[] = {S_INIT("hang")};
         ProcessOptions o = {0};
         Str all[3];
+        const u8 *unread;
         r = (Run){0};
         all[0] = CHILD;
         all[1] = exit3[0];
@@ -300,6 +301,11 @@ void test_process(void) {
         o.user = &r;
         CHECK(process_spawn(loop, &a, &o, &r.process, &err) == CX_OK);
         CHECK(process_write(r.process, S("nobody reads this\n")) == CX_OK);
+        // And more than a pipe holds, so that some of it is still to be
+        // written when the program has gone: that is a write that fails,
+        // not the end of whoever was writing.
+        unread = arena_push_zero(&a, MB(4), 1);
+        CHECK(unread && process_write(r.process, (Str){unread, (isize)MB(4)}) == CX_OK);
         CHECK(loop_run(loop) == CX_OK && r.exits == 1 && r.exit_code == 3);
         CHECK(process_live_count(loop) == 0);
 
@@ -381,8 +387,11 @@ void test_process(void) {
         CHECK(cleanup == CX_OK || cleanup == CX_ERR_NOT_FOUND);
         CHECK(start(&r, loop, &a, (Str){0}, args, 3, &err) == CX_OK);
         // Until the program two levels down is seen to be alive.
-        for (tries = 0; tries < 100 && first.len == 0; tries++) {
-            wait_ms(loop, 50);
+        for (tries = 0; tries < 500 && first.len == 0; tries++) {
+            TestTimeout pause;
+            if (!test_timeout_start(&pause, loop, 10)) break;
+            while (!pause.expired) loop_turn(loop);
+            test_timeout_cancel(&pause);
             if (!test_read_file(&a, beat, &first)) first = (Str){0};
         }
         CHECK(first.len > 0 && r.exits == 0);

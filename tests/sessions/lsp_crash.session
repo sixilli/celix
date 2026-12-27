@@ -1,0 +1,27 @@
+# A language server that dies in the middle of the session (it is told of a
+# save and exits), and is started again.
+size 80 10
+write {home}/celix/runtime/languages.toml [stand]\nfile-types = ["stand"]\nlanguage-server = ['{bin}/test_lsp_server{exe}', 'fragile']\n
+write probe.stand int a;\nint b;\nint c;\n
+start probe.stand
+wait E1 W1
+type ix\E
+type :w\r
+wait Wrote
+settle 1500
+screen after-crash
+type K
+settle 800
+screen hover-after-crash
+type gd
+settle 800
+screen goto-after-crash
+type :lsp-restart\r
+settle 1500
+screen restarted
+type iy\E
+settle 800
+screen edit-after-restart
+type :q!\r
+end exit 0
+list

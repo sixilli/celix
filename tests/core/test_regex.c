@@ -1,6 +1,7 @@
 #include "core/regex.h"
 
 #include "core/str.h"
+#include "core/utf8.h"
 
 #include "test.h"
 
@@ -40,6 +41,10 @@ static void test_regex_matching(void) {
     CHECK(finds("x*", 0, "aaaa", 0, -1, -1));
     CHECK(finds("", 0, "aaaa", 0, -1, -1));
     CHECK(finds("^", 0, "a\nb", 0, -1, -1));
+    // Unless asked for.
+    CHECK(finds("x*", REGEX_EMPTY_MATCHES, "aaxx", 0, 0, 0));
+    CHECK(finds("x*", REGEX_EMPTY_MATCHES, "aaxx", 2, 2, 4));
+    CHECK(finds("^", REGEX_EMPTY_MATCHES, "a\nb", 1, 2, 2));
 
     // Lines: "^" and "$" at every line, whatever ends it; "." stays on one.
     CHECK(finds("^b", 0, "ab\nb", 0, 3, 4));
@@ -288,7 +293,7 @@ static void test_regex_scan_agrees(Arena *a) {
         Regex re;
         RegexScan scan;
         Rope text;
-        bool long_text = round % 10 == 0;
+        bool long_text = round % 10 == 0, empty;
         isize pieces = long_text ? 1500 : 1 + (isize)(test_rand(&rng) % 24);
         isize i, lo, hi, at, to = -1, window;
 
@@ -298,9 +303,15 @@ static void test_regex_scan_agrees(Arena *a) {
             CHECK(strbuf_append(&t, str_from_cstr(PICK(&rng, TEXT_PIECES))) == CX_OK);
         }
         flat = strbuf_str(&t);
+        // Empty matches are compared over valid text searched between
+        // characters only: at an empty match beside a byte that is not UTF-8,
+        // or inside a character, PCRE2 can answer differently in the two.
+        empty = test_rand(&rng) % 3 == 0 && utf8_is_valid(flat);
         CHECK(random_pattern(a, &rng, &pattern) == CX_OK);
-        if (regex_compile(pattern, (test_rand(&rng) % 4) ? 0 : REGEX_CASELESS, &re, NULL) !=
-            CX_OK) {
+        if (regex_compile(pattern,
+                          ((test_rand(&rng) % 4) ? 0U : (u32)REGEX_CASELESS) |
+                              (empty ? (u32)REGEX_EMPTY_MATCHES : 0U),
+                          &re, NULL) != CX_OK) {
             continue;
         }
         if (rope_from_str(&pool, flat, &text) != CX_OK) {
@@ -311,18 +322,23 @@ static void test_regex_scan_agrees(Arena *a) {
         lo = (test_rand(&rng) % 2) ? 0 : (isize)(test_rand(&rng) % (u64)(flat.len + 1));
         hi = (test_rand(&rng) % 2) ? flat.len
                                    : lo + (isize)(test_rand(&rng) % (u64)(flat.len - lo + 1));
+        while (empty && lo > 0 && lo < flat.len && utf8_is_continuation(flat.ptr[lo])) lo--;
+        while (empty && hi > lo && hi < flat.len && utf8_is_continuation(flat.ptr[hi])) hi--;
         window = 1 + (isize)(test_rand(&rng) % (long_text ? 512 : 8));
         regex_scan_init(&scan, &re, a, text, window);
-        for (at = lo; at <= hi; at = to) {
+        for (at = lo; at <= hi;) {
             compared++;
             if (!scan_agrees(&re, &scan, flat, pattern, lo, hi, at, &to)) {
                 disagreements++;
                 break;
             }
             if (to < 0) break;
+            // After an empty match, on from the next character.
+            for (at = to > at ? to : at + 1; at < hi && utf8_is_continuation(flat.ptr[at]);) at++;
         }
         for (i = 0; i < 4 && disagreements < 5; i++) {
             at = lo + (isize)(test_rand(&rng) % (u64)(hi - lo + 1));
+            while (empty && at > lo && utf8_is_continuation(flat.ptr[at])) at--;
             compared++;
             if (!scan_agrees(&re, &scan, flat, pattern, lo, hi, at, &to)) disagreements++;
         }
@@ -364,6 +380,33 @@ static void test_regex_scan_agrees(Arena *a) {
         asked = -1000;
         CHECK(regex_scan_find(&scan, 0, text.len, 0, &found, &from, &to) == CX_OK);
         CHECK(found && from == text.len - 3 && asked > -1000 + 3);
+        regex_destroy(&re);
+        rope_release(&text);
+    }
+
+    // The groups of a match, in the rope, through windows a byte wide; and an
+    // empty match at a line's end, which needs the byte after the window.
+    {
+        Regex re;
+        RegexScan scan;
+        Rope text;
+        bool found = false;
+        isize from = 0, to = 0;
+        CHECK(rope_from_str(&pool, S("zab\ncd"), &text) == CX_OK);
+        CHECK(regex_compile(S("(a)(x)?(b)"), 0, &re, NULL) == CX_OK);
+        regex_scan_init(&scan, &re, a, text, 1);
+        CHECK(regex_scan_find(&scan, 0, text.len, 0, &found, &from, &to) == CX_OK && found);
+        CHECK(regex_scan_group(&scan, 0, &from, &to) && from == 1 && to == 3);
+        CHECK(regex_scan_group(&scan, 3, &from, &to) && from == 2 && to == 3);
+        CHECK(!regex_scan_group(&scan, 2, &from, &to) && from == 0 && to == 0);
+        CHECK(!regex_scan_group(&scan, 9, &from, &to));
+        regex_destroy(&re);
+        CHECK(regex_compile(S("$"), REGEX_EMPTY_MATCHES, &re, NULL) == CX_OK);
+        regex_scan_init(&scan, &re, a, text, 1);
+        CHECK(regex_scan_find(&scan, 0, text.len, 0, &found, &from, &to) == CX_OK);
+        CHECK(found && from == 3 && to == 3);
+        CHECK(regex_scan_find(&scan, 0, text.len, 4, &found, &from, &to) == CX_OK);
+        CHECK(found && from == 6 && to == 6);
         regex_destroy(&re);
         rope_release(&text);
     }

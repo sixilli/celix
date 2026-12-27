@@ -20,7 +20,8 @@ typedef struct Regex Regex;
 // The columns of a view's gutter, drawn left to right in the order a
 // ViewGutters lists them: the mark of the worst diagnostic on a line; its
 // number, right-aligned in as many columns as the last line's number needs
-// (three at least); the diff's mark, which takes a column only while the
+// (three at least), or with VIEW_NUMBERS_BOTH two such numbers a blank apart;
+// the diff's mark, which takes a column only while the
 // document has one (VcsDiff.column); a blank column; the sign of the
 // decoration (core/decoration.h) drawn over the others that start on a line,
 // which takes a column only while the document holds a sign.
@@ -35,9 +36,20 @@ typedef enum ViewGutter {
 // The most columns a gutter can be made of.
 #define VIEW_GUTTERS_MAX 8
 
+// What the gutter numbers lines by: the `line-number` setting. A distance
+// is counted in lines, not rows, from the line of the primary cursor.
+typedef enum ViewNumbers {
+    VIEW_NUMBERS_ABSOLUTE, // each line's own number
+    // The primary cursor's line its own number, every other its distance;
+    // each its own while ViewOptions.absolute_numbers says so.
+    VIEW_NUMBERS_RELATIVE,
+    VIEW_NUMBERS_BOTH // each line its own number and its distance, in two columns
+} ViewNumbers;
+
 typedef struct ViewGutters {
     ViewGutter items[VIEW_GUTTERS_MAX];
     i32 count;
+    ViewNumbers numbers;
 } ViewGutters;
 
 // With soft wrap (core/wrap) a line too long for the view goes on in the
@@ -93,13 +105,6 @@ typedef struct View {
     const ViewGutters *gutters;
 } View;
 
-// What the gutter numbers lines by.
-typedef enum ViewNumbers {
-    VIEW_NUMBERS_ABSOLUTE, // each line's own number
-    VIEW_NUMBERS_RELATIVE, // how far each line is from the cursor's, which is 0
-    VIEW_NUMBERS_BOTH      // the same, but the cursor's line has its own number
-} ViewNumbers;
-
 // Which blanks are drawn as marks in the theme's whitespace: a space as
 // "·", a tab as "→" in its first column, a line break as "⏎".
 typedef enum ViewWhitespace {
@@ -110,7 +115,9 @@ typedef enum ViewWhitespace {
 
 typedef struct ViewOptions {
     TextColumns cols;
-    ViewNumbers numbers;
+    // VIEW_NUMBERS_RELATIVE gives every line its own number, as the editor
+    // has it in insert mode and in the windows not being edited.
+    bool absolute_numbers;
     // In insert mode the cursor is a bar between characters, shown by the
     // terminal's own cursor, rather than a highlighted character.
     bool insert_mode;

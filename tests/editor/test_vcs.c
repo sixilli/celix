@@ -160,7 +160,7 @@ static void test_vcs_repository(Fixture *f) {
     type(f, "gone");
     press(f, "enter");
     CHECK(f->ed.mode == MODE_NORMAL && f->ed.message_is_error);
-    CHECK(message_text(f, "gone.txt is deleted"));
+    CHECK(message_text(f, "'gone.txt' is deleted"));
     CHECK(f->ed.buffer_count == 2);
 
     // Leaving the picker while git runs ends the run.

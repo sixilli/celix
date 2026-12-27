@@ -4,15 +4,19 @@
 
 #include "test.h"
 
-// The JSON a TOML text makes, or "" if it cannot.
-static Status convert(Arena *a, const char *toml, Str *out) {
+// The JSON a TOML text makes laid over `base`, or "" if it cannot.
+static Status convert_over(Arena *a, Str base, const char *toml, Str *out) {
     toml_result_t parsed = toml_parse(toml, (int)strlen(toml));
     Status st;
     *out = (Str){0};
     if (!parsed.ok) return CX_ERR_INVALID_ARG;
-    st = lsp_settings_from_toml(a, parsed.toptab, out);
+    st = lsp_settings_from_toml(a, base, parsed.toptab, out);
     toml_free(parsed);
     return st;
+}
+
+static Status convert(Arena *a, const char *toml, Str *out) {
+    return convert_over(a, (Str){0}, toml, out);
 }
 
 void test_settings(void) {
@@ -35,6 +39,11 @@ void test_settings(void) {
     CHECK(convert(&a, "when = 2024-01-02\n", &json) == CX_ERR_UNSUPPORTED && json.len == 0);
     CHECK(convert(&a, "x = [1, 2024-01-02T10:00:00]\n", &json) == CX_ERR_UNSUPPORTED);
     CHECK(convert(&a, "x = inf\n", &json) == CX_ERR_UNSUPPORTED);
+    // Over settings there already: key by key, objects all the way down.
+    CHECK(convert_over(&a, S("{\"a\":{\"x\":1,\"y\":[1]},\"b\":true,\"c\":{\"k\":1}}"),
+                       "c = 2\n[a]\ny = [2]\nz = 3\n", &json) == CX_OK);
+    CHECK(str_eq(json, S("{\"a\":{\"x\":1,\"y\":[2],\"z\":3},\"b\":true,\"c\":2}")));
+    CHECK(convert_over(&a, S("[1]"), "a = 1\n", &json) == CX_ERR_INVALID_ARG && json.len == 0);
 
     // Sections: a key, a path through objects, none there, all of it.
     alc = lsp_json_alc(&a);

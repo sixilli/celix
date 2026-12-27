@@ -1,0 +1,58 @@
+# What only a terminal does: a very long line, soft wrap, a resize in the
+# middle, keys in a burst, a paste, escape sequences cut in two.
+size 60 12
+repeat long.txt 3000 word{i}\s
+write short.txt first\nsecond line\nthird\nfourth\nfifth\nsixth\nseventh\neighth\nninth\ntenth\neleventh\ntwelfth\n
+start long.txt short.txt
+wait word1
+type gl
+settle 400
+screen long-line-end
+type :set soft-wrap true\r
+settle 400
+screen wrapped-at-end
+type gh
+settle 300
+type :set soft-wrap false\r
+settle 300
+size 100 8
+settle 500
+screen resized-wide
+size 30 6
+settle 500
+screen resized-small
+size 8 3
+settle 500
+screen resized-tiny
+size 1 1
+settle 500
+size 60 12
+settle 500
+screen back
+type :bn\r
+wait second
+# a burst: forty keys in one write
+type jjjjjjjjjjkkkkkkkkkkjjjjjwwwwbbbbxxxxd
+settle 400
+screen burst
+type u
+# a bracketed paste of several lines, in insert mode, and its undo
+type ggi\e[200~pasted one\npasted two\n\ttabbed\n\e[201~
+settle 300
+type \E
+settle 300
+screen pasted
+type u
+settle 300
+screen paste-undone
+# an arrow key cut in two between writes, then an Alt key, then Escape alone
+type \e
+type [B
+settle 300
+type \e
+type OB
+settle 300
+screen arrows-split
+type \E
+type :q!\r
+end exit 0

@@ -207,6 +207,59 @@ static void test_file_load_goto(void) {
         CHECK(selection_primary(&f.ed.doc->selection).anchor == (pass == 0 ? start : 26));
         command(&f, "bc");
     }
+
+    // The same of a line asked for while the file is being read: the last
+    // line is the file's, not that of what had arrived, and a line number
+    // past what had arrived is gone to when it comes.
+    for (pass = 0; pass < 3; pass++) {
+        CHECK(editor_open(&f.ed, S(BIG), &err) == CX_OK && f.ed.doc->load);
+        while (f.ed.doc->load && f.ed.doc->text.len == 0) loop_turn(f.loop);
+        CHECK(f.ed.doc->load && f.ed.doc->text.newlines < line);
+        press(&f, pass == 1 ? "3 0 0 0 0 0 g g" : "g e");
+        if (pass == 2) press(&f, "g g");
+        CHECK(loop_run(f.loop) == CX_OK && !f.ed.doc->load);
+        CHECK(selection_primary(&f.ed.doc->selection).anchor ==
+              (pass == 0 ? text.len - 26 : pass == 1 ? start : 0));
+        command(&f, "bc");
+    }
+    fixture_end(&f);
+    test_remove_file(&data, S(BIG));
+    arena_destroy(&data);
+}
+
+// The line numbers of a file being read are as wide from its first step as
+// once all of it is in, though the first step's lines alone would want a
+// digit fewer: the text does not move as the rest comes.
+static void test_file_load_gutter(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    char first[512] = {0}, last[512] = {0};
+    Arena data;
+    StrBuf text;
+    isize line = 1;
+    bool ok = true;
+
+    if (!fixture_start(&f)) return;
+    editor_resize(&f.ed, 80, 10);
+    CHECK(arena_init(&data, MB(64)) == CX_OK);
+    strbuf_init(&text, &data);
+    // Lines of 50 bytes: about 84,000 in the first step, 189,000 in all.
+    while (ok && text.len < FILE_LOAD_BACKGROUND_BYTES + (i64)MB(1)) {
+        ok = strbuf_appendf(&text, "line %044d\n", (int)line++) == CX_OK;
+    }
+    CHECK(ok && test_write_file(&f.check, S(BIG), strbuf_str(&text)));
+    command(&f, "o " BIG);
+    if (!fixture_attach_loop(&f, NULL, NULL)) return;
+    while (f.ed.doc->load && f.ed.doc->text.len == 0) loop_turn(f.loop);
+    CHECK(f.ed.doc->load && rope_line_count(f.ed.doc->text) < 100000);
+    CHECK(draw(&f, &g, &cursor) && row_text(&g, 0, first));
+    CHECK(loop_run(f.loop) == CX_OK && !f.ed.doc->load);
+    CHECK(rope_line_count(f.ed.doc->text) >= 100000);
+    CHECK(draw(&f, &g, &cursor) && row_text(&g, 0, last));
+    CHECK(strcmp(first, last) == 0 && strstr(last, "      1 line 000"));
+
+    command(&f, "bc!");
     fixture_end(&f);
     test_remove_file(&data, S(BIG));
     arena_destroy(&data);
@@ -215,6 +268,7 @@ static void test_file_load_goto(void) {
 void test_file_load(void) {
     test_file_load_goto();
     test_file_load_progress();
+    test_file_load_gutter();
     test_file_load_close();
     test_file_load_encodings();
 }

@@ -1,10 +1,14 @@
 #include "editor/search.h"
 
 #include "core/array.h"
+#include "core/changeset.h"
+#include "core/num.h"
 #include "core/regex.h"
 #include "core/str.h"
 #include "core/strbuf.h"
+#include "core/substitute.h"
 #include "core/text.h"
+#include "editor/cursor.h"
 #include "platform/job.h"
 
 typedef ARRAY_OF(Range) RangeList;
@@ -288,6 +292,142 @@ static Status reshape(Editor *ed, RegexScan *scan, PromptKind kind, bool *out_ch
     if (ranges.len == 0) return CX_OK;
     TRY(editor_select(ed, ranges.items, ranges.len, primary));
     *out_changed = true;
+    return CX_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Substituting
+// ---------------------------------------------------------------------------
+
+// What substituting in some lines has come to so far.
+typedef struct SubstituteTally {
+    TextEdits edits;
+    isize count;     // substitutions
+    isize lines;     // lines they were made on
+    isize last_line; // the line of the last one, -1 before the first
+} SubstituteTally;
+
+// Substitutes `s` in lines `first` to `last` of the document, adding the
+// edits to `tally`.
+static Status substitute_lines(Editor *ed, RegexScan *scan, const Substitute *s, isize first,
+                               isize last, SubstituteTally *tally) {
+    Rope text = ed->doc->text;
+    Str line_break = text_line_ending_str(ed->doc->line_ending);
+    isize lo = rope_line_to_byte(text, first);
+    isize hi = text_line_end(text, rope_line_to_byte(text, last));
+    isize at = lo, ended = -1, i;
+
+    while (at <= hi) {
+        bool found = false;
+        isize from = 0, to = 0, line;
+        StrBuf with;
+        TextEdit edit;
+        TRY(regex_scan_find(scan, lo, hi, at, &found, &from, &to));
+        if (!found) break;
+        if (from == to && from == ended) {
+            if (from >= hi) break;
+            at = text_next_grapheme(text, from);
+            continue;
+        }
+        strbuf_init(&with, ed->scratch);
+        for (i = 0; i < s->part_count; i++) {
+            const SubstitutePart *part = &s->parts[i];
+            isize group_from = 0, group_to = 0;
+            Str group;
+            if (part->group == SUBSTITUTE_TEXT) {
+                TRY(strbuf_append(&with, part->text));
+            } else if (part->group == SUBSTITUTE_LINE_BREAK) {
+                TRY(strbuf_append(&with, line_break));
+            } else if (regex_scan_group(scan, part->group, &group_from, &group_to)) {
+                TRY(rope_copy_str(ed->scratch, text, group_from, group_to, &group));
+                TRY(strbuf_append(&with, group));
+            }
+        }
+        edit = (TextEdit){from, to, strbuf_str(&with)};
+        TRY(ARRAY_PUSH(ed->scratch, &tally->edits, &edit));
+        line = rope_byte_to_line(text, from);
+        tally->count++;
+        if (line != tally->last_line) tally->lines++;
+        tally->last_line = line;
+        ended = to;
+        if (!s->every) {
+            if (line >= last) break;
+            at = num_max(rope_line_to_byte(text, line + 1), to);
+        } else if (to > from) {
+            at = to;
+        } else if (to < hi) {
+            at = text_next_grapheme(text, to);
+        } else {
+            break;
+        }
+    }
+    return CX_OK;
+}
+
+Status search_substitute(Editor *ed, Str line) {
+    Document *d = ed->doc;
+    Rope text = d->text;
+    const Selection *sel = &d->selection;
+    bool ends_in_break = text.newlines > 0 && rope_byte_at(text, text.len - 1) == '\n';
+    isize cursor = rope_byte_to_line(text, cursor_pos(text, selection_primary(sel)));
+    isize last = ends_in_break ? text.newlines - 1 : text.newlines, done = -1, i;
+    SubstituteTally tally = {.last_line = -1};
+    Substitute s;
+    Err err = {0};
+    Str pattern;
+    Regex re = {0};
+    RegexScan scan;
+    Transaction t = {0};
+    u32 flags = REGEX_EMPTY_MATCHES;
+    Status st = substitute_parse(ed->scratch, line, cursor, last, &s, &err);
+
+    if (st == CX_ERR_INVALID_ARG) {
+        editor_message(ed, true, "%s", err.msg);
+        return CX_OK;
+    }
+    TRY(st);
+    pattern = s.pattern.len > 0 ? s.pattern : last_pattern(ed);
+    if (pattern.len == 0) {
+        editor_message(ed, true, "Nothing has been searched for yet");
+        return CX_OK;
+    }
+    if (s.letter_case == SUBSTITUTE_CASE_IGNORE) flags |= REGEX_CASELESS;
+    if (s.letter_case == SUBSTITUTE_CASE_DEFAULT && ed->search_smart_case) {
+        flags |= REGEX_SMART_CASE;
+    }
+    st = regex_compile(pattern, flags, &re, &err);
+    if (st == CX_ERR_INVALID_ARG) {
+        editor_message(ed, true, "Invalid pattern: %s", err.msg);
+        return CX_OK;
+    }
+    TRY(st);
+    if (s.pattern.len > 0) st = search_remember(ed, s.pattern);
+    regex_scan_init(&scan, &re, ed->scratch, text, REGEX_SCAN_WINDOW);
+    // The selections are in order, so a line two of them touch comes up
+    // in the second right after the first.
+    for (i = 0; st == CX_OK && i < (s.selections ? sel->len : 1); i++) {
+        isize first = s.first_line, end = s.last_line;
+        if (s.selections) {
+            Range r = sel->items[i];
+            first = num_max(rope_byte_to_line(text, range_from(r)), done + 1);
+            end = rope_byte_to_line(text, num_max(range_from(r), range_to(r) - 1));
+            if (first > end) continue;
+        }
+        st = substitute_lines(ed, &scan, &s, first, end, &tally);
+        done = end;
+    }
+    regex_destroy(&re);
+    TRY(settle_search(ed, st, true));
+    if (st != CX_OK) return CX_OK;
+    if (tally.count == 0) {
+        say_no_match(ed, pattern, false);
+        return CX_OK;
+    }
+    TRY(changeset_from_edits(ed->scratch, text.len, tally.edits.items, tally.edits.len,
+                             &t.changes));
+    TRY(document_apply(d, &t));
+    editor_message(ed, false, "%d substitution%s on %d line%s", (int)tally.count,
+                   tally.count == 1 ? "" : "s", (int)tally.lines, tally.lines == 1 ? "" : "s");
     return CX_OK;
 }
 

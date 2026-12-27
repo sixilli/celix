@@ -74,7 +74,11 @@
 # and the queries both, at the commit that list pins.
 #
 # A file of the same name in your own runtime directory is read after this
-# one: it can add languages, and change these by naming them again.
+# one: it can add languages, and change these by naming them again. A key
+# given there takes the place of that key here and every other key keeps
+# its value here; a table (indent, block-comment-tokens, queries, config)
+# changes key by key; an empty list takes a list away
+# (`language-servers = []`).
 
 [bash]
 file-types = ["sh", "bash"]

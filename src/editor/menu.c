@@ -14,6 +14,7 @@ Status menu_begin(Menu *m, MenuFn accept, MenuFn selected) {
     m->shown = false;
     m->accept = accept;
     m->selected = selected;
+    m->user = NULL;
     m->items = NULL;
     m->count = m->cap = 0;
     m->matches = NULL;

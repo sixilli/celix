@@ -406,6 +406,11 @@ typedef struct LspCall {
 // be read (no name or no document) is left out.
 typedef void (*LspCallsFn)(void *user, Status st, const LspCall *items, isize count, Str error);
 
+// The answer to a raw JSON-RPC request. `st` is as for LspLocationsFn; with
+// CX_OK, `result_json` is the raw JSON text of `result` (or "null" if the
+// server returned null).
+typedef void (*LspRawFn)(void *user, Status st, Str result_json, Str error);
+
 // One change to a document: the text in `range` (in the document as it
 // was just before this change) becomes `text`.
 typedef struct LspChange {
@@ -433,6 +438,7 @@ typedef struct LspPending {
         LspTokensFn tokens;
         LspCallsFn calls;
         LspCodeLensFn code_lenses;
+        LspRawFn raw;
     };
     void *user;
     LspHoverFn hover;
@@ -763,6 +769,14 @@ MUST_CHECK Status lsp_execute_command(LspClient *c, Str action, LspDoneFn fn, vo
 // a JSON array. `fn` is called as for lsp_locations.
 MUST_CHECK Status lsp_workspace_command(LspClient *c, Str name, Str arguments, LspDoneFn fn,
                                         void *user);
+
+// Sends an arbitrary JSON-RPC request `method` with `params_json` (valid JSON
+// text, or empty to omit "params") to a ready server. Calls `cb` with the raw
+// JSON text of `result` (or "null" if the server returned null) on CX_OK, or
+// an error status and message. `timeout_ms` is how long to wait (0: the
+// client's default).
+MUST_CHECK Status lsp_client_request(LspClient *c, Str method, Str params_json, u64 timeout_ms,
+                                     LspRawFn cb, void *user);
 
 // Questions sent and not yet answered, for tests and leak checks.
 isize lsp_client_pending(const LspClient *c);

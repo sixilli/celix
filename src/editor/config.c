@@ -288,11 +288,11 @@ static i64 get_panel_width(const Editor *ed) {
 }
 
 static void set_line_number(Editor *ed, i64 value) {
-    ed->line_numbers = (ViewNumbers)value;
+    ed->gutters.numbers = (ViewNumbers)value;
 }
 
 static i64 get_line_number(const Editor *ed) {
-    return (i64)ed->line_numbers;
+    return (i64)ed->gutters.numbers;
 }
 
 static void set_bufferline(Editor *ed, i64 value) {
@@ -648,7 +648,9 @@ static const Setting SETTINGS[] = {
      "Wait for a language server's answer before giving up, in seconds.", NULL},
     {"line-number", 0, 0, set_line_number, get_line_number, false, "absolute relative both", 0,
      NULL, NULL, NULL, NULL,
-     "What the line number column counts from: the top of the file, the cursor, or both.", NULL},
+     "Number lines from the top; from the cursor's line, which keeps its own number; or both, "
+     "in two columns.",
+     NULL},
     {"bufferline", 0, 0, set_bufferline, get_bufferline, false, "multiple always never", 0, NULL,
      NULL, NULL, NULL, "When to show the line of open buffers at the top.", NULL},
     {"true-color", 0, 1, set_true_color, get_true_color, true, NULL, 0, NULL, NULL, NULL, NULL,

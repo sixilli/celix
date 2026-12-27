@@ -63,10 +63,12 @@ static void test_macro_record_and_replay(void) {
     CHECK(register_is(&f, '@', "A ! esc j")); // the default one is as it was
 
     // Replaying the register that is being recorded into is refused.
-    press(&f, "Q q");
+    // and its keys are not recorded: a macro that held them would replay
+    // itself.
+    press(&f, "Q x q");
     CHECK(f.ed.message_is_error && message_text(&f, "Still recording to register @"));
-    press(&f, "Q");
-    CHECK(register_is(&f, '@', "q")); // the refused key was still a key pressed
+    press(&f, "\" @ q Q");
+    CHECK(register_is(&f, '@', "x"));
     fixture_end(&f);
 }
 

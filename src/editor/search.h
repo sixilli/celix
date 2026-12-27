@@ -2,7 +2,8 @@
 //
 // Searching for the next or previous match, and the four ways of reshaping
 // the selection by pattern: select the matches inside it, split it at the
-// matches, and keep or drop the ranges that contain one.
+// matches, and keep or drop the ranges that contain one; and replacing the
+// matches in some lines, Vim's `:s`.
 //
 // Each of these is typed on the command line, and shows what it would do
 // while it is being typed. That works by remembering the selection and the
@@ -55,6 +56,17 @@ MUST_CHECK Status search_remember(Editor *ed, Str pattern);
 // as alternatives. With `whole_words`, an end of a range that lies on a
 // word boundary must also match on one.
 MUST_CHECK Status search_use_selection(Editor *ed, bool whole_words);
+
+// Runs a substitute command line, ":s/old/new/g" (core/substitute.h), on the
+// document being edited: in each of its lines, the first match of the
+// pattern (with "g" every one) is replaced, as one change and one undo step.
+// Without a range, the lines are those the selections touch. Within those
+// lines a match may run across line breaks. An empty match is not made just
+// where the one before it ended. The pattern becomes the last one searched
+// for. The message line says how many substitutions on how many lines, or,
+// as an error, what was wrong with the line or that nothing matched; neither
+// of those is a failure of the command.
+MUST_CHECK Status search_substitute(Editor *ed, Str line);
 
 // The last pattern searched for, compiled, for drawing its matches: NULL if
 // nothing has been searched for, the pattern is not valid or longer than

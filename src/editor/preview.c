@@ -210,8 +210,8 @@ Status preview_render(Editor *ed, Grid *g, i32 x, i32 y, i32 width, i32 height) 
         // The line is marked as the cursor's line is; the cursor itself is
         // drawn as plain text, as in insert mode.
         TextColumns cols = {ed->tab_width, ed->ambiguous_wide};
-        ViewOptions options = {cols,          VIEW_NUMBERS_ABSOLUTE, true, line >= 0, NULL, 0,
-                               NULL,          VIEW_WHITESPACE_NONE,  0,    false, NULL, 0,
+        ViewOptions options = {cols,          true,                 true, line >= 0, NULL, 0,
+                               NULL,          VIEW_WHITESPACE_NONE, 0,    false, NULL, 0,
                                false, ed->rainbow_brackets};
         View view = {.gutters = &ed->gutters};
         ViewCursor cursor;

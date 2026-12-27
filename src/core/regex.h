@@ -25,7 +25,10 @@
 typedef enum RegexFlag {
     REGEX_CASELESS = 1 << 0,
     // Case-insensitive unless the pattern itself contains a capital letter.
-    REGEX_SMART_CASE = 1 << 1
+    REGEX_SMART_CASE = 1 << 1,
+    // A match may be empty (`^`, `x*` where there is no "x"): for replacing,
+    // where inserting at such a place is the point.
+    REGEX_EMPTY_MATCHES = 1 << 2
 } RegexFlag;
 
 // All zero is a valid "no regex": it can be destroyed, and must not be
@@ -45,6 +48,7 @@ typedef struct Regex {
     bool restartable;
     // Whether the machine code for partial matching (RegexScan) was asked for.
     bool partial_compiled;
+    bool empty_matches; // compiled with REGEX_EMPTY_MATCHES
 } Regex;
 
 // Compiles `pattern`. A faulty pattern is CX_ERR_INVALID_ARG, with the
@@ -54,8 +58,9 @@ void regex_destroy(Regex *re);
 
 // Finds the first match that starts at or after byte `from` of `text`.
 // `*out_found` says whether there is one; `[*out_from, *out_to)` is where.
-// A match is never empty: a pattern that could match nothing at all, such
-// as `x*`, matches only where it matches something. Text before `from` is
+// Unless compiled with REGEX_EMPTY_MATCHES a match is never empty: a pattern
+// that could match nothing at all, such as `x*`, matches only where it
+// matches something. Text before `from` is
 // still seen by `^`, `\b` and look-behind.
 //
 // CX_ERR_BUSY if the search was abandoned because the pattern needs an
@@ -120,6 +125,12 @@ void regex_scan_stop_when(RegexScan *s, RegexScanStopFn stop, void *user);
 // CX_ERR_CANCELLED if stopped (regex_scan_stop_when).
 MUST_CHECK Status regex_scan_find(RegexScan *s, isize lo, isize hi, isize from, bool *out_found,
                                   isize *out_from, isize *out_to);
+
+// Where capture group `group` (0 is the whole match) of the match the last
+// regex_scan_find found is in the rope: false, with an empty span, if the
+// pattern has no such group or the match did not use it. Only until the
+// next search with the same Regex.
+bool regex_scan_group(const RegexScan *s, i32 group, isize *out_from, isize *out_to);
 
 // Appends `literal` to `out` as a pattern that matches exactly that text.
 MUST_CHECK Status regex_escape(StrBuf *out, Str literal);

@@ -162,8 +162,11 @@ static void test_languages_file_problems(void) {
     CHECK(good && good->server_count == 2 && str_eq(good->servers[0].args[0], S("one")));
     CHECK(good && good->servers[1].count == 2 && str_eq(good->servers[1].args[1], S("--x")));
     CHECK(!languages_by_name(&l, S("unserved-d")) && !languages_by_name(&l, S("unserved-e")));
-    // Said again without one, it has none.
+    // Said again without them, it keeps them; an empty list takes them away.
     CHECK(apply(&l, &scratch, "[served]\nfile-types = [\"sv\"]\n", &report) && report.problems == 0);
+    CHECK(good && good->server_count == 2);
+    CHECK(apply(&l, &scratch, "[served]\nlanguage-servers = []\n", &report) &&
+          report.problems == 0);
     CHECK(good && good->server_count == 0 && good->servers == NULL);
 
     // Comment tokens: a string that is not empty, and a table of two.
@@ -330,6 +333,91 @@ static void test_languages_file_problems(void) {
     arena_destroy(&scratch);
 }
 
+// A language named again, as a user's file names one that came with celix,
+// changes the fields it gives and keeps the others; a table changes the
+// keys it gives; an empty list empties a list.
+static void test_languages_file_merge(void) {
+    static Languages l;
+    Arena scratch;
+    LanguagesFileReport report;
+    Language *c, *fresh;
+
+    CHECK(arena_init(&scratch, MB(8)) == CX_OK);
+    languages_init(&l);
+    CHECK(apply(&l, &scratch,
+                "[c]\n"
+                "file-types = [\"c\", \"h\"]\n"
+                "shebangs = [\"tcc\"]\n"
+                "source = \"https://example.invalid/c\"\n"
+                "rev = \"0123\"\n"
+                "language-server = [\"clangd\"]\n"
+                "comment-token = \"//\"\n"
+                "block-comment-tokens = { start = \"/*\", end = \"*/\" }\n"
+                "indent = { tab-width = 4, unit = \"    \" }\n"
+                "queries = { source = \"https://q.invalid\", rev = \"abc\", path = \"q\" }\n"
+                "auto-pairs = [\"()\"]\n"
+                "timeout = 30\n"
+                "[c.config]\n"
+                "a = 1\n"
+                "b = { x = 1 }\n",
+                &report) &&
+          report.problems == 0);
+
+    // The trap: one field given, and the language still has its files.
+    CHECK(apply(&l, &scratch, "[c]\nlanguage-server = [\"ccls\"]\n", &report) &&
+          report.problems == 0);
+    c = languages_by_name(&l, S("c"));
+    CHECK(c && languages_for_path(&l, S("x.c"), (Str){0}) == c);
+    CHECK(c && c->server_count == 1 && str_eq(c->servers[0].args[0], S("ccls")));
+    CHECK(c && strcmp(c->source, "https://example.invalid/c") == 0 && strcmp(c->rev, "0123") == 0);
+    CHECK(c && str_eq(c->comment_token, S("//")) && c->server_timeout_s == 30);
+
+    // Each kind of field: a string, a list, a switch, a number; the tables
+    // key by key.
+    CHECK(apply(&l, &scratch,
+                "[c]\n"
+                "rev = \"4567\"\n"
+                "file-types = [\"c\"]\n"
+                "format-on-save = true\n"
+                "timeout = 5\n"
+                "block-comment-tokens = { end = \"-}\" }\n"
+                "indent = { unit = \"\\t\" }\n"
+                "queries = { rev = \"def\" }\n"
+                "[c.config]\n"
+                "b = { y = 2 }\n"
+                "c = 3\n",
+                &report) &&
+          report.problems == 0);
+    CHECK(c && strcmp(c->rev, "4567") == 0 && strcmp(c->source, "https://example.invalid/c") == 0);
+    CHECK(c && strcmp(c->file_types, "c") == 0 && str_eq(c->shebangs, S("tcc")));
+    CHECK(c && c->format_on_save == LANGUAGE_SWITCH_ON && c->server_timeout_s == 5);
+    CHECK(c && str_eq(c->block_comment_start, S("/*")) && str_eq(c->block_comment_end, S("-}")));
+    CHECK(c && c->indent.tab_width == 4 && c->indent.unit == 0 && c->indent.unit_known);
+    CHECK(c && strcmp(c->queries_source, "https://q.invalid") == 0 &&
+          strcmp(c->queries_rev, "def") == 0 && strcmp(c->queries_path, "q") == 0);
+    CHECK(c && str_eq(c->config, S("{\"a\":1,\"b\":{\"x\":1,\"y\":2},\"c\":3}")));
+    CHECK(c && str_eq(c->auto_pairs, S("()")) && c->server_count == 1);
+
+    // Taken away: a list by an empty one.
+    CHECK(apply(&l, &scratch,
+                "[c]\nshebangs = []\nlanguage-server = []\nauto-pairs = []\n", &report) &&
+          report.problems == 0);
+    CHECK(c && c->shebangs.len == 0 && c->server_count == 0);
+    CHECK(c && c->auto_pairs_set && c->auto_pairs.len == 0 && strcmp(c->file_types, "c") == 0);
+    // A mistake in a field leaves the entry as it was, whole.
+    CHECK(apply(&l, &scratch, "[c]\nrev = \"89ab\"\ntimeout = 0\n", &report) &&
+          report.problems == 1);
+    CHECK(c && strcmp(c->rev, "4567") == 0 && c->server_timeout_s == 5);
+
+    // A language that is new has what it gives and nothing else.
+    CHECK(apply(&l, &scratch, "[fresh]\nfile-types = [\"fr\"]\n", &report) && report.problems == 0);
+    fresh = languages_by_name(&l, S("fresh"));
+    CHECK(fresh && strcmp(fresh->file_types, "fr") == 0 && fresh->source[0] == 0 &&
+          fresh->server_count == 0 && fresh->comment_token.len == 0 && fresh->config.len == 0);
+    languages_destroy(&l);
+    arena_destroy(&scratch);
+}
+
 static const char *const HINT_FILES[] = {
     USER_RUNTIME "/",
     USER_RUNTIME "/languages.toml=",
@@ -360,7 +448,7 @@ static void test_languages_file_in_editor(void) {
     mine = languages_by_name(&f.ed.languages, S("mine"));
     CHECK(rust && mine && languages_by_name(&f.ed.languages, S("c")));
     CHECK(rust && strcmp(rust->file_types, "rs rust-src") == 0); // the user's word is the last
-    CHECK(rust && rust->source[0] == 0);                         // an entry given again is given whole
+    CHECK(rust && strncmp(rust->source, "https://", 8) == 0);    // on what the user's file gives
 
     // A file in a language with no grammar: plain, and a line to say how
     // to get one. Once: not at every frame, and not again for the next file.
@@ -383,6 +471,12 @@ static void test_languages_file_in_editor(void) {
     command(&f, "o celix_hint_probe.txt");
     f.ed.message[0] = 0;
     CHECK(draw(&f, &g, &cursor) && f.ed.message[0] == 0);
+    // Nor does one that names nowhere to get a grammar from: there is no
+    // install to offer.
+    command(&f, "o celix_hint_probe.mine");
+    f.ed.message[0] = 0;
+    CHECK(draw(&f, &g, &cursor) && f.ed.message[0] == 0);
+    CHECK(mine && mine->state == LANGUAGE_MISSING);
     // Told to look again (as after an install), it says so again if
     // there is still none.
     language_retry(rust);
@@ -462,5 +556,6 @@ void test_languages_file(void) {
     test_grammar_install_command();
     test_languages_file_shipped();
     test_languages_file_problems();
+    test_languages_file_merge();
     test_languages_file_in_editor();
 }

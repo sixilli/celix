@@ -48,7 +48,9 @@ celix -vv file.c     # details, for debugging
 ```
 
 `:messages` lists the last 64 messages that went through the message line,
-which is where something said once and gone can be read again.
+which is where something said once and gone can be read again. A message
+too wide for the line keeps its start and its end and says `(:messages)`;
+choosing it in the list shows it whole.
 
 If the log itself cannot be written, the message line says "The log is
 off" and why, and logging stops for that run.

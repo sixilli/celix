@@ -1,0 +1,57 @@
+# Saving and its refusals, a new name, a file changed underneath, line
+# endings, tabs and UTF-16.
+size 70 10
+write a.txt alpha\nbeta\n
+write crlf.txt one\r\ntwo\r\n
+write tabs.txt \tindented\n\t\ttwice\nx\ty\n
+write utf16.txt \xFF\xFEh\x00i\x00 \x00\xe9\x00\r\x00\n\x00
+start a.txt
+wait alpha
+type :w\r
+settle 300
+screen w-unchanged
+type ix\E:w other.txt\r
+settle 300
+screen w-other
+file-is other.txt xalpha\nbeta\n
+file-is a.txt alpha\nbeta\n
+# changed underneath with no unsaved changes: reloads
+write other.txt changed outside\n
+wait changed outside
+screen reloaded
+# changed underneath with unsaved changes: asks
+type iy\E
+settle 300
+write other.txt changed again\n
+settle 600
+screen asks
+type \E
+settle 300
+type :w\r
+settle 300
+screen w-refused
+type \E:w!\r
+settle 300
+screen w-forced
+show other.txt
+type :o crlf.txt\r
+wait one
+type othree\E:w\r
+settle 300
+screen crlf
+file-is crlf.txt one\r\nthree\r\ntwo\r\n
+type :o tabs.txt\r
+wait indented
+type jA!\Eggi\tz\E:w\r
+settle 300
+screen tabs
+show tabs.txt
+type :o utf16.txt\r
+wait hi
+type A!\E:w\r
+settle 300
+screen utf16
+show utf16.txt
+type :wq\r
+end exit 0
+list

@@ -199,6 +199,9 @@ Status document_load(Document *d, Arena *scratch, Str path, i64 now_ms, Err *err
     d->text = text;
     count_change(d, 0);
     d->loaded_changes = d->changes;
+    d->dirty_for_events = false;
+    d->dirty_from = 0;
+    d->dirty_to = 0;
     d->language_detected_known = false;
     d->indent_known = text_detect_indent(text, &d->indent);
     d->line_ending = text_detect_line_ending(text, TEXT_LINE_ENDING_NATIVE);
@@ -381,8 +384,22 @@ void document_untrack_changes(Document *d) {
 // is still the text from before the change. Nothing here can fail the edit.
 static void note_change(Document *d, const ChangeSet *changes) {
     isize dropped = inlay_hints_edit(&d->inlay_hints, d->text, changes);
+    isize touched_from = changeset_first_change(changes);
+    isize last_from = 0, last_to = 0;
     code_lens_edit(&d->code_lenses, d->text, changes);
-    count_change(d, num_min(changeset_first_change(changes), dropped));
+    count_change(d, num_min(touched_from, dropped));
+    if (changeset_last_change(changes, &last_from, &last_to)) {
+        if (!d->dirty_for_events) {
+            d->dirty_for_events = true;
+            d->dirty_from = touched_from;
+            d->dirty_to = last_to;
+        } else {
+            isize mf = changeset_map_pos(changes, d->dirty_from, ASSOC_BEFORE);
+            isize mt = changeset_map_pos(changes, d->dirty_to, ASSOC_AFTER);
+            d->dirty_from = num_min(mf, touched_from);
+            d->dirty_to = num_max(mt, last_to);
+        }
+    }
     syntax_edit(&d->syntax, d->text, changes);
     diagnostics_map(&d->diagnostics, changes);
     semantic_tokens_edit(&d->semantic_tokens, changes);
@@ -921,6 +938,9 @@ Status document_load_end(Document *d, bool whole, Encoding encoding, bool bom,
     TRY(history_init(&d->history, &d->history_arena, d->text.len, now_ms));
     d->saved_revision = 0;
     d->loaded_changes = d->changes;
+    d->dirty_for_events = false;
+    d->dirty_from = 0;
+    d->dirty_to = 0;
     d->language_detected_known = false;
     d->bom = bom;
     d->encoding = encoding;

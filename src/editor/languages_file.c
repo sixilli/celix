@@ -72,10 +72,12 @@ static bool read_string(Reader *r, Str language, Str key, toml_datum_t value, St
 }
 
 // file-types, file-names, shebangs: a list of words (extensions, file
-// names, interpreters), kept as one string with a space between, since none
-// has a space in it. False, with the problem counted, if any is wrong.
-static Status read_words(Reader *r, Str name, Str key, toml_datum_t value, StrBuf *words,
-                         bool *out_ok) {
+// names, interpreters), kept in `out`, in scratch, as one string with a
+// space between, since none has a space in it; an empty list leaves none.
+// False, with the problem counted and `out` left as it was, if any is
+// wrong.
+static Status read_words(Reader *r, Str name, Str key, toml_datum_t value, Str *out, bool *out_ok) {
+    StrBuf words;
     int k;
     *out_ok = true;
     if (value.type != TOML_ARRAY) {
@@ -84,6 +86,7 @@ static Status read_words(Reader *r, Str name, Str key, toml_datum_t value, StrBu
         *out_ok = false;
         return CX_OK;
     }
+    strbuf_init(&words, r->scratch);
     for (k = 0; k < value.u.arr.size; k++) {
         toml_datum_t item = value.u.arr.elem[k];
         Str word = {(const u8 *)item.u.str.ptr, item.type == TOML_STRING ? item.u.str.len : 0};
@@ -93,17 +96,19 @@ static Status read_words(Reader *r, Str name, Str key, toml_datum_t value, StrBu
             *out_ok = false;
             continue;
         }
-        if (words->len > 0) TRY(strbuf_append(words, S(" ")));
-        TRY(strbuf_append(words, word));
+        if (words.len > 0) TRY(strbuf_append(&words, S(" ")));
+        TRY(strbuf_append(&words, word));
     }
+    if (*out_ok) *out = strbuf_str(&words);
     return CX_OK;
 }
 
-// indent: { tab-width = 4, unit = "    " }, each of them optional. The unit
-// is one tab or from 1 to EDITOR_INDENT_MAX spaces; the tab width is 1 to
-// 16 columns. False, with the problem counted, otherwise.
+// indent: { tab-width = 4, unit = "    " }, each of them optional, and each
+// one given taking the place of what `info` had. The unit is one tab or from
+// 1 to EDITOR_INDENT_MAX spaces; the tab width is 1 to 16 columns. False,
+// with the problem counted, otherwise.
 static bool read_indent(Reader *r, Str name, toml_datum_t value, LanguageInfo *info) {
-    LanguageIndent indent = {0};
+    LanguageIndent indent = info->indent;
     bool fine = value.type == TOML_TABLE;
     int k;
     for (k = 0; fine && k < value.u.tab.size; k++) {
@@ -139,8 +144,8 @@ static bool read_indent(Reader *r, Str name, toml_datum_t value, LanguageInfo *i
 
 // language-server: one server, the program, then its arguments, each a
 // string, the program not empty: ["clangd"]. language-servers (`several`): a
-// list of from 1 to LANGUAGE_SERVERS_NAMED_MAX of those. Views into the TOML,
-// in arrays in scratch.
+// list of up to LANGUAGE_SERVERS_NAMED_MAX of those. Either, as an empty
+// list, leaves no server. Views into the TOML, in arrays in scratch.
 static Status read_servers(Reader *r, Str name, bool several, toml_datum_t value,
                            LanguageInfo *info, bool *out_ok) {
     LanguageCommand *servers;
@@ -148,6 +153,12 @@ static Status read_servers(Reader *r, Str name, bool several, toml_datum_t value
     bool fine = value.type == TOML_ARRAY && value.u.arr.size > 0;
     int c, k;
     *out_ok = false;
+    if (value.type == TOML_ARRAY && value.u.arr.size == 0) {
+        info->servers = NULL;
+        info->server_count = 0;
+        *out_ok = true;
+        return CX_OK;
+    }
     if (!several && !fine) {
         problem(r, value.lineno, "[%.*s] language-server must be a list: [\"clangd\"]",
                 (int)name.len, (const char *)name.ptr);
@@ -191,10 +202,11 @@ static Status read_servers(Reader *r, Str name, bool several, toml_datum_t value
     return CX_OK;
 }
 
-// block-comment-tokens: { start = "/*", end = "*/" }, both strings, neither
-// empty. False, with the problem counted, otherwise.
+// block-comment-tokens: { start = "/*", end = "*/" }, strings that are not
+// empty, each one given taking the place of what `info` had; both must be
+// there after. False, with the problem counted, otherwise.
 static bool read_block_tokens(Reader *r, Str name, toml_datum_t value, LanguageInfo *info) {
-    Str start = {0}, end = {0};
+    Str start = info->block_comment_start, end = info->block_comment_end;
     bool fine = value.type == TOML_TABLE;
     int k;
     for (k = 0; fine && k < value.u.tab.size; k++) {
@@ -216,12 +228,15 @@ static bool read_block_tokens(Reader *r, Str name, toml_datum_t value, LanguageI
 }
 
 // auto-pairs: a list of strings of two characters each, an opener and its
-// closer: ["()", "[]", "\"\""]. The list may be empty. `*out_ok` is false, with the
-// problem counted, otherwise.
-static Status read_auto_pairs(Reader *r, Str name, toml_datum_t value, StrBuf *pairs,
+// closer: ["()", "[]", "\"\""], kept in `info`, in scratch. The list may be
+// empty: the language has none. `*out_ok` is false, with the problem
+// counted, otherwise.
+static Status read_auto_pairs(Reader *r, Str name, toml_datum_t value, LanguageInfo *info,
                               bool *out_ok) {
+    StrBuf pairs;
     int k;
     *out_ok = value.type == TOML_ARRAY;
+    strbuf_init(&pairs, r->scratch);
     for (k = 0; *out_ok && k < value.u.arr.size; k++) {
         toml_datum_t item = value.u.arr.elem[k];
         Str pair = {(const u8 *)item.u.str.ptr, item.type == TOML_STRING ? item.u.str.len : 0};
@@ -229,7 +244,7 @@ static Status read_auto_pairs(Reader *r, Str name, toml_datum_t value, StrBuf *p
         if (pair.len > 0) open = utf8_decode(pair, 0);
         if (open.valid && open.len < pair.len) close = utf8_decode(pair, open.len);
         if (close.valid && open.len + close.len == pair.len) {
-            TRY(strbuf_append(pairs, pair));
+            TRY(strbuf_append(&pairs, pair));
         } else {
             *out_ok = false;
         }
@@ -238,7 +253,10 @@ static Status read_auto_pairs(Reader *r, Str name, toml_datum_t value, StrBuf *p
         problem(r, value.lineno,
                 "[%.*s] auto-pairs is a list of strings of an opener and a closer: [\"()\"]",
                 (int)name.len, (const char *)name.ptr);
+        return CX_OK;
     }
+    info->auto_pairs = strbuf_str(&pairs);
+    info->auto_pairs_set = true;
     return CX_OK;
 }
 
@@ -255,12 +273,13 @@ static bool is_language_name(Str name) {
 }
 
 // queries: { source = "https://...", rev = "<commit>", path = "queries" }:
-// where the queries are kept if not in the grammar's repository. `source`
-// and `rev` are needed; `path`, the directory of the "*.scm" files in the
+// where the queries are kept if not in the grammar's repository, each key
+// given taking the place of what `info` had. `source` and `rev` are needed,
+// there after; `path`, the directory of the "*.scm" files in the
 // repository, is "queries" if not said. False, with the problem counted,
 // otherwise.
 static bool read_queries(Reader *r, Str name, toml_datum_t value, LanguageInfo *info) {
-    Str source = {0}, rev = {0}, path = {0};
+    Str source = info->queries_source, rev = info->queries_rev, path = info->queries_path;
     bool fine = value.type == TOML_TABLE;
     int k;
     for (k = 0; fine && k < value.u.tab.size; k++) {
@@ -286,10 +305,15 @@ static bool read_queries(Reader *r, Str name, toml_datum_t value, LanguageInfo *
     return true;
 }
 
-// One language: a table of what is said of it.
+// One language: a table of what is said of it. A language known already
+// (named in a file read before, as the user's file names one that came with
+// celix) keeps what this table does not say: each field given takes the
+// place of that field, and a table (indent, block-comment-tokens, queries,
+// config) of the keys it gives. A table with a mistake in it changes
+// nothing.
 static Status read_language(Reader *r, Str name, toml_datum_t table) {
-    LanguageInfo info = {0};
-    StrBuf types, names, shebangs, pairs;
+    const Language *known = languages_by_name(r->languages, name);
+    LanguageInfo info = known ? language_info(known) : (LanguageInfo){0};
     bool ok = true;
     int i;
 
@@ -299,10 +323,6 @@ static Status read_language(Reader *r, Str name, toml_datum_t table) {
         return CX_OK;
     }
     info.name = name;
-    strbuf_init(&types, r->scratch);
-    strbuf_init(&names, r->scratch);
-    strbuf_init(&shebangs, r->scratch);
-    strbuf_init(&pairs, r->scratch);
     for (i = 0; i < table.u.tab.size; i++) {
         Str key = {(const u8 *)table.u.tab.key[i], table.u.tab.len[i]};
         toml_datum_t value = table.u.tab.value[i];
@@ -316,11 +336,11 @@ static Status read_language(Reader *r, Str name, toml_datum_t table) {
         } else if (str_eq(key, S("queries"))) {
             fine = read_queries(r, name, value, &info);
         } else if (str_eq(key, S("file-types"))) {
-            TRY(read_words(r, name, key, value, &types, &fine));
+            TRY(read_words(r, name, key, value, &info.file_types, &fine));
         } else if (str_eq(key, S("file-names"))) {
-            TRY(read_words(r, name, key, value, &names, &fine));
+            TRY(read_words(r, name, key, value, &info.file_names, &fine));
         } else if (str_eq(key, S("shebangs"))) {
-            TRY(read_words(r, name, key, value, &shebangs, &fine));
+            TRY(read_words(r, name, key, value, &info.shebangs, &fine));
         } else if (str_eq(key, S("language-id"))) {
             fine = read_string(r, name, key, value, &info.id);
             if (fine && info.id.len == 0) {
@@ -346,9 +366,9 @@ static Status read_language(Reader *r, Str name, toml_datum_t table) {
         } else if (str_eq(key, S("language-server")) || str_eq(key, S("language-servers"))) {
             TRY(read_servers(r, name, str_eq(key, S("language-servers")), value, &info, &fine));
         } else if (str_eq(key, S("config"))) {
-            Status made = value.type == TOML_TABLE ? lsp_settings_from_toml(r->scratch, value,
-                                                                           &info.config)
-                                                   : CX_ERR_INVALID_ARG;
+            Status made = value.type == TOML_TABLE
+                              ? lsp_settings_from_toml(r->scratch, info.config, value, &info.config)
+                              : CX_ERR_INVALID_ARG;
             if (made == CX_ERR_OOM) return made;
             fine = made == CX_OK;
             if (!fine) {
@@ -374,8 +394,7 @@ static Status read_language(Reader *r, Str name, toml_datum_t table) {
                 fine = false;
             }
         } else if (str_eq(key, S("auto-pairs"))) {
-            TRY(read_auto_pairs(r, name, value, &pairs, &fine));
-            info.auto_pairs_set = fine;
+            TRY(read_auto_pairs(r, name, value, &info, &fine));
         } else if (str_eq(key, S("block-comment-tokens"))) {
             fine = read_block_tokens(r, name, value, &info);
         } else {
@@ -392,10 +411,6 @@ static Status read_language(Reader *r, Str name, toml_datum_t table) {
         return CX_OK;
     }
     if (!ok) return CX_OK;
-    info.file_types = strbuf_str(&types);
-    info.file_names = strbuf_str(&names);
-    info.shebangs = strbuf_str(&shebangs);
-    info.auto_pairs = strbuf_str(&pairs);
     return languages_add(r->languages, &info);
 }
 

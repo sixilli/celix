@@ -21,6 +21,7 @@
 #include "platform/shutdown.h"
 #include "platform/tty.h"
 #include "platform/watchdog.h"
+#include "plugin/plugin_install.h"
 #include "plugin/plugins.h"
 #include "prof/prof.h"
 #include "term/screen.h"
@@ -61,6 +62,7 @@ typedef struct App {
     LoopTimer *disk_timer; // looks at unwatched files while the terminal does not report focus
     LoopTimer *deferred_timer; // the work put off until start-up is over
     LoopTimer *undo_timer;     // writes what the undo logs lack (editor/undo_log)
+    LoopTimer *wake_timer;     // draws the frame the editor asked for (on_editor_wake)
     u64 last_input_ms;
     // Ending well, from the first frame on: a request to end from outside,
     // a failed assertion (the recovery files, beside each file or in
@@ -113,7 +115,9 @@ static void print_help(void) {
          "  --grammar build [language...]    build grammars that have been fetched\n"
          "                                   (needs a C compiler)\n"
          "  --grammar install [language...]  both\n"
-         "                      With no language named: every one in languages.toml.");
+         "                      With no language named: every one in languages.toml.\n"
+         "  --plugin install [plugin...]     install plugins with a git source (needs git)\n"
+         "                      With no plugin named: every enabled one with a source.");
 }
 
 // The configuration half of --health: where the file is, the theme it
@@ -170,8 +174,9 @@ static isize print_language_names(const Languages *languages, LanguageState stat
 }
 
 // The syntax half of --health: where grammars are looked for, and which
-// of the languages celix knows have one that loads.
-static void print_syntax_report(App *app) {
+// of the languages celix knows have one that loads. `install` names the page
+// that says how to get what is missing.
+static void print_syntax_report(App *app, Str install) {
     Languages *languages = &app->editor.languages;
     Err *problems;
     isize i, ready;
@@ -226,19 +231,22 @@ static void print_syntax_report(App *app) {
             printf("  compiler %.*s\n", (int)compiler.len, (const char *)compiler.ptr);
         } else {
             printf("  compiler MISSING  grammars cannot be built until a C compiler is installed\n"
-                   "           (docs/INSTALL.md says how; git is needed too, see above)\n");
+                   "           (%.*s says how; git is needed too, see above)\n",
+                   (int)install.len, (const char *)install.ptr);
         }
         if (grammar_install_find_cxx_compiler(&app->scratch, &compiler)) {
             printf("  c++      %.*s\n", (int)compiler.len, (const char *)compiler.ptr);
         } else {
-            printf("  c++      none  only a few grammars have a part in C++ (docs/INSTALL.md)\n");
+            printf("  c++      none  only a few grammars have a part in C++ (%.*s)\n",
+                   (int)install.len, (const char *)install.ptr);
         }
     }
 }
 
 // The language servers of --health: for each language that names one in
-// languages.toml, whether that program is there to be started.
-static void print_server_report(App *app) {
+// languages.toml, whether that program is there to be started. `install`
+// names the page that says how to get one.
+static void print_server_report(App *app, Str install) {
     Languages *languages = &app->editor.languages;
     isize i, found = 0, named = 0;
 
@@ -268,7 +276,8 @@ static void print_server_report(App *app) {
     if (named == 0) {
         printf("  none is named in languages.toml\n");
     } else if (found < named) {
-        printf("  (a server is used once it is installed and on PATH: docs/INSTALL.md)\n");
+        printf("  (a server is used once it is installed and on PATH: %.*s)\n", (int)install.len,
+               (const char *)install.ptr);
     }
 }
 
@@ -415,7 +424,8 @@ static bool handle_event(App *app, const InputEvent *e) {
     case INPUT_FOCUS_IN:
         editor_focus_gained(&app->editor);
         return true;
-    case INPUT_FOCUS_OUT: return auto_save_focus_lost(&app->editor);
+    case INPUT_FOCUS_OUT:
+        return editor_focus_lost(&app->editor) || app->editor.events.on;
     case INPUT_UNKNOWN: return false; // not acted on yet
     }
     return false;
@@ -448,6 +458,7 @@ static Status suspend_session(App *app) {
 // has quit.
 static void after_input(App *app, bool changed) {
     if (app->editor.quit) {
+        if (app->plugins.interp.lua) plugins_before_quit(&app->plugins);
         loop_stop(app->loop);
         return;
     }
@@ -468,9 +479,23 @@ static void after_input(App *app, bool changed) {
     if (plugins_tick(&app->plugins)) fail(app, draw(app));
 }
 
-// The editor changed something by itself (search results came in).
+static void on_wake_timer(void *user) {
+    App *app = user;
+    loop_timer_cancel(app->wake_timer);
+    app->wake_timer = NULL;
+    after_input(app, true);
+}
+
+// The editor changed something by itself (search results came in). The
+// frame is drawn when the callback that asked for it has returned, so that
+// it shows what that callback went on to change (a module may ask first and
+// then open a prompt or make an edit), and what is asked for several times
+// in one turn of the loop is drawn once.
 static void on_editor_wake(void *user) {
-    after_input(user, true);
+    App *app = user;
+    Err err = {0};
+    if (app->wake_timer) return;
+    fail(app, loop_timer_start(app->loop, 0, 0, on_wake_timer, app, &app->wake_timer, &err));
 }
 
 static void on_escape_timer(void *user);
@@ -736,6 +761,19 @@ static Status start_editor(App *app, Err *err) {
     app->screen.modes.mouse = app->editor.mouse;
     if (have_terminal) TRY(tty_set_mouse(&app->tty, app->editor.mouse, err));
 
+    // The languages, not their grammars, when there is text to show: a
+    // document's language says where its text goes (its tab width), which
+    // must not change once drawn. Otherwise after the first frame.
+    app->editor.syntax_held = true;
+    if (app->opt.file_count > 0 || have_piped_text) {
+        st = editor_find_runtime(&app->editor);
+        if (st != CX_OK) {
+            arena_destroy(&piped);
+            return ERR(err, st, "cannot read the list of languages: %s", status_name(st));
+        }
+        prof_mark("languages read");
+    }
+
     if (have_piped_text) TRY(editor_open_text(&app->editor, piped_text, err));
     arena_destroy(&piped);
     // Before the files open: the windows of --vsplit and --hsplit must fit
@@ -758,7 +796,8 @@ static Status run_editor(App *app, Err *err) {
     // Colour comes with the second frame: it takes a grammar loaded and
     // the text parsed, which the first frame does not wait for. So do the
     // files named on the command line that the first frame did not show.
-    st = editor_find_runtime(&app->editor);
+    app->editor.syntax_held = false;
+    st = app->editor.languages.runtime_dir_count == 0 ? editor_find_runtime(&app->editor) : CX_OK;
     if (st == CX_OK) st = open_files(app, false, false);
     if (st == CX_OK) st = draw(app);
     if (st != CX_OK) return ERR(err, st, "cannot draw");
@@ -838,7 +877,10 @@ static void stop_editor(App *app) {
     if (app->shutdown) shutdown_watch_stop(app->shutdown);
     recovery_disarm(&app->recovery);
     if (app->input) tty_input_stop(app->input);
-    if (app->plugins.interp.lua) plugins_destroy(&app->plugins);
+    if (app->plugins.interp.lua) {
+        if (!app->ended_from_outside) plugins_before_quit(&app->plugins);
+        plugins_destroy(&app->plugins);
+    }
     if (app->loop) {
         language_servers_quit(&app->editor);
         loop_destroy(app->loop);
@@ -980,10 +1022,119 @@ static Status run_grammar_command(App *app, Err *err) {
     return st;
 }
 
+// ---------------------------------------------------------------------------
+// celix --plugin: installing plugins from the command line
+// ---------------------------------------------------------------------------
+
+typedef struct PluginRun {
+    PluginInstall install;
+    isize failed;
+    isize count;
+} PluginRun;
+
+static void plugin_run_each(void *user, Plugin *plugin, Status st, const char *message) {
+    PluginRun *run = user;
+    printf("  %s: %s\n", plugin->name, message);
+    fflush(stdout);
+    if (st != CX_OK) run->failed++;
+}
+
+static Status run_plugin_command(App *app, Err *err) {
+    static PluginRun run; // zero-initialised, and off the stack
+    Str verb = app->opt.plugin;
+    Plugin **todo;
+    isize i;
+    Status st;
+
+    run = (PluginRun){0};
+    if (!str_eq(verb, S("install"))) {
+        return ERR(err, CX_ERR_INVALID_ARG, "--plugin takes install, not '%.*s'", (int)verb.len,
+                   (const char *)verb.ptr);
+    }
+    TRY(editor_init(&app->editor, &app->perm, &app->scratch, err));
+    st = editor_load_config(&app->editor, app->opt.config, err);
+    if (st == CX_OK) st = plugins_start(&app->plugins, &app->editor, &app->perm, NULL, err);
+    if (st != CX_OK) {
+        plugins_destroy(&app->plugins);
+        editor_destroy(&app->editor);
+        return st;
+    }
+    if (!app->plugins.interp.lua) {
+        printf("no plugins directory found\n");
+        editor_destroy(&app->editor);
+        return CX_OK;
+    }
+
+    todo = ARENA_ARRAY(&app->perm, Plugin *, app->plugins.list.len + app->opt.file_count + 1);
+    if (!todo) {
+        plugins_destroy(&app->plugins);
+        editor_destroy(&app->editor);
+        return ERR(err, CX_ERR_OOM, "out of memory");
+    }
+    for (i = 0; i < app->opt.file_count; i++) {
+        Str wanted = str_from_cstr(app->opt.files[i]);
+        Plugin *found = NULL;
+        isize k;
+        for (k = 0; k < app->plugins.list.len && !found; k++) {
+            if (str_eq(str_from_cstr(app->plugins.list.items[k]->name), wanted)) {
+                found = app->plugins.list.items[k];
+            }
+        }
+        if (!found) {
+            plugins_destroy(&app->plugins);
+            editor_destroy(&app->editor);
+            return ERR(err, CX_ERR_NOT_FOUND, "no plugin called '%s'", app->opt.files[i]);
+        }
+        if (found->source.len == 0) {
+            plugins_destroy(&app->plugins);
+            editor_destroy(&app->editor);
+            return ERR(err, CX_ERR_INVALID_ARG, "plugin '%s' has no git source to install",
+                       app->opt.files[i]);
+        }
+        todo[run.count++] = found;
+    }
+    for (i = 0; app->opt.file_count == 0 && i < app->plugins.list.len; i++) {
+        Plugin *plugin = app->plugins.list.items[i];
+        if (plugin->source.len > 0 && plugin->state != PLUGIN_DISABLED) {
+            todo[run.count++] = plugin;
+        }
+    }
+    if (run.count == 0) {
+        printf("nothing to install: no plugins with a git source\n");
+        plugins_destroy(&app->plugins);
+        editor_destroy(&app->editor);
+        return CX_OK;
+    }
+    if (app->plugins.paths.installed.len > 0) {
+        printf("plugins are installed into %.*s\n", (int)app->plugins.paths.installed.len,
+               (const char *)app->plugins.paths.installed.ptr);
+    }
+
+    st = loop_create(&app->perm, &app->loop, err);
+    if (st == CX_OK) {
+        st = plugin_install_start(&run.install, app->loop, &app->plugins, todo, run.count,
+                                  plugin_run_each, NULL, &run);
+        if (st == CX_OK) st = loop_run(app->loop);
+        plugin_install_destroy(&run.install);
+    }
+    plugins_destroy(&app->plugins);
+    editor_destroy(&app->editor);
+    if (app->loop) {
+        loop_destroy(app->loop);
+        app->loop = NULL;
+    }
+    if (st == CX_OK && run.failed > 0) {
+        return ERR(err, CX_ERR_IO, "%d of %d could not be installed", (int)run.failed,
+                   (int)run.count);
+    }
+    return st;
+}
+
 static Status app_run(App *app, Err *err) {
     Status st;
 
     if (app->opt.grammar.len > 0) return run_grammar_command(app, err);
+    if (app->opt.plugin.len > 0) return run_plugin_command(app, err);
     if (app->opt.settings || app->opt.keys) {
         // The references describe what celix starts with, so no configuration is read.
         StrBuf text;
@@ -1000,6 +1151,7 @@ static Status app_run(App *app, Err *err) {
         return CX_OK;
     }
     if (app->opt.health) {
+        Str install;
         st = health_probe(&app->health, &app->perm, &app->scratch);
         if (st != CX_OK) return ERR(err, st, "health probe failed");
         prof_mark("health probed");
@@ -1011,8 +1163,12 @@ static Status app_run(App *app, Err *err) {
         st = config_report_legacy_keys(&app->editor);
         if (st != CX_OK) return ERR(err, st, "cannot check the key bindings");
         print_config_report(&app->editor.config, app->editor.theme_name);
-        print_syntax_report(app);
-        print_server_report(app);
+        // Where it is not to be found, only the page's place goes unsaid.
+        if (editor_doc_path(&app->perm, S("INSTALL.md"), &install) != CX_OK) {
+            install = S("INSTALL.md in celix's documentation");
+        }
+        print_syntax_report(app, install);
+        print_server_report(app, install);
         print_plugin_report(app);
         print_memory_report(app);
         plugins_destroy(&app->plugins);

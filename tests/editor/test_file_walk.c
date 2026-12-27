@@ -214,8 +214,10 @@ static void test_walk_excludes_file(Arena *a, Arena *scratch) {
     CHECK(os_cwd(scratch, &cwd) == CX_OK);
     strbuf_init(&config, scratch);
     CHECK(strbuf_append(&config, S("[core]\n\texcludesFile = ")) == CX_OK);
-    for (i = 0; i < cwd.len; i++) {
-        CHECK(strbuf_append_byte(&config, cwd.ptr[i] == '\\' ? '/' : cwd.ptr[i]) == CX_OK);
+    i = config.len;
+    CHECK(strbuf_append(&config, cwd) == CX_OK);
+    for (; i < config.len; i++) {
+        if (config.ptr[i] == '\\') config.ptr[i] = '/';
     }
     CHECK(strbuf_append(&config, S("/" EXCLUDES_ROOT "/.excluded\n")) == CX_OK);
     CHECK(test_write_file(scratch, S(EXCLUDES_ROOT "/.git/config"), strbuf_str(&config)));
@@ -235,21 +237,21 @@ static void test_walk_excludes_file(Arena *a, Arena *scratch) {
 // begin" and "enough", the walk lists some of the files.
 static void test_walk_runs_out(Arena *a) {
     usize room;
-    bool partial = false;
+    bool partial = false, filled = true;
     Arena small;
     CHECK(arena_init(&small, KB(64)) == CX_OK);
-    for (room = 512; room < small.reserved && !partial; room += 512) {
+    for (room = 512; room < small.reserved && !partial && filled; room += 512) {
         FileWalk walk;
         Err err = {0};
         Status st;
         ArenaMark mark = arena_mark(&small);
-        CHECK(arena_push(&small, small.reserved - room, 1) != NULL);
+        filled = arena_push(&small, small.reserved - room, 1) != NULL;
         st = file_walk(a, &small, S(ROOT), 0, false, NULL, NULL, &walk, &err);
         partial = st == CX_OK && walk.truncated && walk.count > 0;
         arena_rewind(mark);
         arena_reset(a);
     }
-    CHECK(partial);
+    CHECK(filled && partial);
     arena_destroy(&small);
 }
 

@@ -671,10 +671,10 @@ static void test_config_view(void) {
     ViewCursor cursor = {0, 0, false};
     if (!start_with(&f, "a\nb\nc\nd\n")) return;
 
-    CHECK(f.ed.scrolloff == 5 && f.ed.line_numbers == VIEW_NUMBERS_ABSOLUTE);
+    CHECK(f.ed.scrolloff == 5 && f.ed.gutters.numbers == VIEW_NUMBERS_ABSOLUTE);
     press(&f, "j j");
     CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1 a") && row_is(&g, 2, "   3 c"));
-    // From the cursor's line, which is 0.
+    // From the cursor's line, which has its own number.
     CHECK(load_config(&f, "[editor]\nscrolloff = 0\nline-number = \"relative\"\n"));
     CHECK(f.ed.config.total == 0 && f.ed.scrolloff == 0);
     CHECK(!f.ed.true_color);
@@ -691,15 +691,15 @@ static void test_config_view(void) {
     CHECK(f.ed.language_server_timeout_s == 20);
     CHECK(load_config(&f, "[editor]\nscrolloff = 0\nline-number = \"relative\"\n"));
     CHECK(!f.ed.true_color);
-    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   2 a") && row_is(&g, 2, "   0 c"));
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   2 a") && row_is(&g, 2, "   3 c"));
     CHECK(row_is(&g, 3, "   1 d"));
-    // The same, but the cursor's line has its own number.
+    // Each line its own number and its distance, in two columns.
     CHECK(load_config(&f, "[editor]\nline-number = \"both\"\n"));
     CHECK(f.ed.config.total == 0 && f.ed.scrolloff == 5);
-    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   2 a") && row_is(&g, 2, "   3 c"));
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1   2 a") && row_is(&g, 2, "   3   0 c"));
 
     CHECK(load_config(&f, "[editor]\nline-number = \"hybrid\"\nscrolloff = -1\n"));
-    CHECK(f.ed.config.total == 2 && f.ed.line_numbers == VIEW_NUMBERS_ABSOLUTE);
+    CHECK(f.ed.config.total == 2 && f.ed.gutters.numbers == VIEW_NUMBERS_ABSOLUTE);
     CHECK(problem_is(&f, 0, 2, "line-number must be one of these, in quotes: absolute relative both"));
     CHECK(problem_is(&f, 1, 3, "scrolloff must be between 0 and 1000"));
     CHECK(load_config(&f, "[editor]\nline-number = 2\n"));
@@ -740,9 +740,11 @@ static void test_config_session(void) {
     command(&f, "set tab-width wide");
     CHECK(f.ed.tab_width == 8 && message_text(&f, "whole number from 1 to 16"));
     command(&f, "set line-number relative");
-    CHECK(f.ed.line_numbers == VIEW_NUMBERS_RELATIVE && message_text(&f, "line-number = relative"));
+    CHECK(f.ed.gutters.numbers == VIEW_NUMBERS_RELATIVE &&
+          message_text(&f, "line-number = relative"));
     command(&f, "set line-number hybrid");
-    CHECK(f.ed.line_numbers == VIEW_NUMBERS_RELATIVE && message_text(&f, "absolute relative both"));
+    CHECK(f.ed.gutters.numbers == VIEW_NUMBERS_RELATIVE &&
+          message_text(&f, "absolute relative both"));
     command(&f, "set which-key maybe");
     CHECK(message_text(&f, "true or false"));
     command(&f, "set nonesuch 1");

@@ -214,7 +214,8 @@ static void test_close_and_quit(void) {
     fixture_end(&f);
 }
 
-#define NO_DIR_FILE "celix_test_no_such_dir/file.txt"
+#define NO_DIR "celix_test_no_such_dir"
+#define NO_DIR_FILE NO_DIR "/file.txt"
 
 // Writing refuses to lose or leave behind anything: quitting with other
 // buffers unsaved, a failing buffer in "wa", a failed "w name", and a name
@@ -254,11 +255,27 @@ static void test_write_guards(void) {
     command(&f, "bc!");
     command(&f, "bc!");
 
-    // A failed "w name" leaves a nameless buffer nameless.
+    // A file whose directory is not there is asked about, and a "w name"
+    // not gone through with leaves a nameless buffer nameless; "!", or
+    // answering yes, makes the directory.
     command(&f, "new");
     press(&f, "i x esc");
     command(&f, "w " NO_DIR_FILE);
-    CHECK(f.ed.message_is_error && f.ed.doc->path.len == 0 && document_is_modified(f.ed.doc));
+    CHECK(asking(&f, "does not exist"));
+    press(&f, "n");
+    CHECK(f.ed.doc->path.len == 0 && document_is_modified(f.ed.doc));
+    CHECK(!dir_exists(f.ed.scratch, S(NO_DIR)));
+    command(&f, "w " NO_DIR_FILE);
+    press(&f, "y");
+    CHECK(!document_is_modified(f.ed.doc) && on_disk(&f, NO_DIR_FILE, "x"));
+    CHECK(test_remove_all(&f.check, S(NO_DIR)));
+    press(&f, "i z esc");
+    command(&f, "w!");
+    CHECK(!f.ed.message_is_error && on_disk(&f, NO_DIR_FILE, "xz"));
+    CHECK(test_remove_all(&f.check, S(NO_DIR)));
+    command(&f, "bc");
+    command(&f, "new");
+    press(&f, "i x esc");
 
     // A name that is a file already, or another buffer's, is not taken.
     command(&f, "w " FILE_B);
@@ -610,7 +627,8 @@ static void test_open_problems(void) {
     CHECK(f.ed.buffer_count == 1 && f.ed.doc->path.len == 0);
 
     CHECK(editor_open(&f.ed, S("celix_no_such_dir/x.txt"), &err) == CX_OK);
-    CHECK(f.ed.message_level == MESSAGE_WARNING && message_text(&f, "celix_no_such_dir does not exist"));
+    CHECK(f.ed.message_level == MESSAGE_WARNING &&
+          message_text(&f, "celix_no_such_dir' does not exist"));
     CHECK(f.ed.buffer_count == 1 && f.ed.doc->path.len > 0);
 
     if (CX_BACKSLASH_IS_SEP) {
@@ -663,7 +681,8 @@ static void test_change_directory(void) {
     CHECK(!document_is_modified(f.ed.doc));
     command(&f, "pwd");
     CHECK(os_cwd(&f.check, &now) == CX_OK && str_to_cstr(&f.check, now, &shown) == CX_OK);
-    CHECK(shown && !str_eq(now, before) && message_text(&f, shown));
+    CHECK(shown && !str_eq(now, before) &&
+          str_ends_with(str_from_cstr(f.ed.message), path_base(now)));
     CHECK(os_chdir(&f.check, before, &(Err){0}) == CX_OK);
     fixture_end(&f);
 }

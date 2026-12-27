@@ -242,7 +242,18 @@ void vcs_diff_sync(Editor *ed) {
         Document *d = ed->windows[i] ? &ed->windows[i]->buffer->doc : NULL;
         VcsDiff *v = d ? &d->diff : NULL;
         if (!v) continue;
-        v->column = all->gutter && v->has_base;
+        if (!v->work_tree_known && all->gutter && ed->use_version_control && d->path.len > 0) {
+            ArenaMark mark = arena_mark(ed->scratch);
+            Str full, root, git_dir;
+            // Not knowing (no memory, a `.git` file that names nothing) is
+            // being in none: the column comes with the base, if one comes.
+            v->in_work_tree =
+                os_full_path(ed->scratch, d->path, &full) == CX_OK &&
+                vcs_work_tree(ed->scratch, path_dir(full), &root, &git_dir, NULL) == CX_OK;
+            v->work_tree_known = true;
+            arena_rewind(mark);
+        }
+        v->column = all->gutter && (v->has_base || v->in_work_tree);
         if (!ed->loop || !ed->use_version_control || d->load) continue;
         if (!v->asked) ask_base(ed, d);
         if (!v->has_base ||
@@ -271,6 +282,7 @@ void vcs_diff_refetch(VcsDiff *v) {
     if (v->fetch) vcs_cancel(v->fetch);
     v->fetch = NULL;
     v->asked = false;
+    v->work_tree_known = false;
 }
 
 Status vcs_diff_check_heads(Editor *ed) {

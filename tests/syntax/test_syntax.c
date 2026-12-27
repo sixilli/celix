@@ -383,15 +383,28 @@ static void count_wake(void *user) {
     (*wakes)++;
 }
 
-// A text big enough that its first parse goes to the background.
+// A text big enough that its first parse goes to the background, by a
+// quarter and no more: these tests parse it and colour all of it some
+// thirty times, which under ThreadSanitizer was most of the unit tests'
+// time. Every line has names of its own: thousands of definitions of one
+// name make colouring the whole text quadratic (each use is looked for
+// among all of them), and that is not what these tests are about.
 static Rope big_text(Ctx *ctx) {
-    static const char LINE[] = "static int f(int a) { return a * 2 + g(a, \"text\"); }\n";
     RopeBuilder builder;
     Rope text;
     Status st = CX_OK;
+    char line[128];
+    isize bytes = 0;
     int i;
     rope_builder_init(&builder, &ctx->pool);
-    for (i = 0; i < 12000 && st == CX_OK; i++) st = rope_builder_append(&builder, str_from_cstr(LINE));
+    for (i = 0; bytes < (isize)(SYNTAX_BACKGROUND_BYTES + SYNTAX_BACKGROUND_BYTES / 4) && st == CX_OK;
+         i++) {
+        snprintf(line, sizeof line,
+                 "static int f%05d(int a%05d) { return a%05d * 2 + g(a%05d, \"text\"); }\n", i, i, i,
+                 i);
+        st = rope_builder_append(&builder, str_from_cstr(line));
+        bytes += (isize)strlen(line);
+    }
     CHECK(st == CX_OK);
     CHECK(rope_builder_finish(&builder, &text) == CX_OK);
     CHECK(text.len >= (isize)SYNTAX_BACKGROUND_BYTES);

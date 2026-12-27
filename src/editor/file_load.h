@@ -54,10 +54,15 @@ MUST_CHECK Status file_load_start(Editor *ed, Document *d, Str path, const FileS
 // keeps the empty text it has.
 void file_load_resume(Editor *ed);
 
+// The line file_load_goto takes for the file's last, as "go to last line"
+// has it (text_last_line_start): known only when the file has ended.
+#define FILE_LOAD_LAST_LINE ((isize)-1)
+
 // Asks for the cursor of `d`, the document of `load`, to go to `line` and
 // `column` (as editor_place_cursor) when that line has been read, or the file
 // has ended. It does not if the selection of `d` has been changed by then
-// from what it is now. A second call replaces the first.
+// from what it is now. A second call replaces the first; a `line` of 0 asks
+// for nothing.
 void file_load_goto(FileLoad *load, const Document *d, isize line, isize column);
 
 // The document of `load` is going: the read is stopped, and nothing it
@@ -66,5 +71,11 @@ void file_load_cancel(FileLoad *load);
 
 // How much of the file the document has been given, in percent, from 0 to 99.
 i32 file_load_percent(const FileLoad *load);
+
+// The lines the whole file will have, guessed from `lines`, those of what
+// the document has been given so far, as if the rest were like it: for the
+// width of the line numbers, which is not to change as the rest comes in.
+// `lines` while nothing has come.
+isize file_load_lines_expected(const FileLoad *load, isize lines);
 
 #endif

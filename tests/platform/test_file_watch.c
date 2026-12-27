@@ -38,7 +38,7 @@ static bool wait_for_call(WatchSeen *seen) {
     TestTimeout timeout;
     int before = seen->calls;
     if (!test_timeout_start(&timeout, seen->loop, WATCH_WAIT_MS)) return false;
-    while (seen->calls == before && !timeout.expired) CHECK(loop_run(seen->loop) == CX_OK);
+    while (seen->calls == before && !timeout.expired) loop_turn(seen->loop);
     test_timeout_cancel(&timeout);
     return seen->calls > before && seen->last == CX_OK;
 }
@@ -48,7 +48,7 @@ static bool wait_for_call(WatchSeen *seen) {
 static void drain(WatchSeen *seen) {
     TestTimeout timeout;
     if (!test_timeout_start(&timeout, seen->loop, WATCH_DRAIN_MS)) return;
-    while (!timeout.expired) CHECK(loop_run(seen->loop) == CX_OK);
+    while (!timeout.expired) loop_turn(seen->loop);
     test_timeout_cancel(&timeout);
 }
 

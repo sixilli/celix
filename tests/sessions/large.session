@@ -1,0 +1,23 @@
+# A file large enough to be read in the background (8 MB and over): a place
+# given with it, and keys typed before it has all come.
+size 100 10
+repeat big.txt 400000 line {i} of a large file with some words in it to search\n
+write small.txt small\n
+start big.txt:300000:6
+wait line
+settle 1500
+screen place-from-arguments
+type :q!\r
+end exit 0
+start small.txt
+wait small
+type :o big.txt\r
+wait line 1 of
+type ge
+settle 1500
+screen ge-typed-at-once
+type gg/line 399999 of\r
+settle 1500
+screen search
+type :q!\r
+end exit 0
