@@ -1,0 +1,113 @@
+# Monokai: warm charcoal dark palette with vibrant magenta, lime, and cyan.
+inherits = "one-dark"
+
+"ui.background" = { bg = "bg" }
+"ui.text" = "fg"
+"ui.selection" = { bg = "selection" }
+"ui.cursor" = { fg = "bg", bg = "comment" }
+"ui.cursor.primary" = { fg = "bg", bg = "fg" }
+"ui.cursor.select" = { fg = "bg", bg = "purple" }
+"ui.cursor.match" = { bg = "selection", modifiers = ["bold"] }
+"ui.cursorline" = { bg = "bg_alt" }
+"ui.cursorcolumn" = { bg = "bg_alt" }
+"ui.virtual.ruler" = { bg = "bg_alt" }
+"ui.linenr" = "comment"
+"ui.linenr.selected" = { fg = "fg", modifiers = ["bold"] }
+"ui.past-end" = "selection"
+"ui.virtual.overflow" = "comment"
+"ui.virtual.control" = "cyan"
+"ui.virtual.whitespace" = "selection"
+"ui.virtual.indent-guide" = "bg_alt"
+"ui.virtual.jump-label" = { fg = "bg", bg = "yellow", modifiers = ["bold"] }
+"ui.virtual.inlay-hint" = { fg = "comment", modifiers = ["italic"] }
+"ui.statusline" = { fg = "fg", bg = "bg_dark" }
+"ui.statusline.normal" = { fg = "bg", bg = "green", modifiers = ["bold"] }
+"ui.statusline.insert" = { fg = "bg", bg = "cyan", modifiers = ["bold"] }
+"ui.statusline.select" = { fg = "bg", bg = "pink", modifiers = ["bold"] }
+"ui.bufferline" = { fg = "comment", bg = "bg_dark" }
+"ui.bufferline.active" = { fg = "fg", bg = "bg_alt", modifiers = ["bold"] }
+"ui.message" = "fg"
+"ui.message.warning" = "orange"
+"ui.message.error" = { fg = "pink", modifiers = ["bold"] }
+"ui.picker.border" = "comment"
+"ui.picker.selected" = { bg = "selection" }
+"ui.picker.match" = { fg = "yellow", modifiers = ["bold"] }
+"ui.popup.info" = { fg = "fg", bg = "bg_dark" }
+"ui.popup.info.key" = { fg = "yellow", bg = "bg_dark", modifiers = ["bold"] }
+"ui.popup" = { fg = "fg", bg = "bg_dark" }
+"ui.popup.border" = { fg = "comment", bg = "bg_dark" }
+"ui.popup.active" = { fg = "orange", bg = "bg_dark", modifiers = ["bold", "underlined"] }
+"ui.menu" = { fg = "fg", bg = "bg_dark" }
+"ui.menu.selected" = { fg = "fg", bg = "selection" }
+"ui.search.match" = { fg = "bg", bg = "yellow" }
+
+"diff.plus" = "green"
+"diff.delta" = "orange"
+"diff.minus" = "pink"
+
+error = "pink"
+warning = "orange"
+info = "cyan"
+hint = "purple"
+"diagnostic.error" = { underline = { style = "curl", color = "pink" } }
+"diagnostic.warning" = { underline = { style = "curl", color = "orange" } }
+"diagnostic.info" = { underline = { style = "dotted", color = "cyan" } }
+"diagnostic.hint" = { underline = { style = "dotted", color = "purple" } }
+
+comment = { fg = "comment", modifiers = ["italic"] }
+keyword = "pink"
+"keyword.return" = { fg = "pink", modifiers = ["bold"] }
+"keyword.directive" = "pink"
+label = "orange"
+operator = "pink"
+punctuation = "fg"
+string = "yellow"
+"string.special" = "orange"
+escape = "purple"
+number = "purple"
+constant = "purple"
+"constant.builtin" = "purple"
+attribute = "green"
+type = { fg = "cyan", modifiers = ["italic"] }
+"type.builtin" = { fg = "cyan", modifiers = ["italic"] }
+constructor = "green"
+module = "cyan"
+function = "green"
+"function.builtin" = "cyan"
+"function.special" = "green"
+property = "fg"
+tag = "pink"
+"variable.builtin" = { fg = "orange", modifiers = ["italic"] }
+"variable.parameter" = { fg = "orange", modifiers = ["italic"] }
+
+"markup.heading" = { fg = "green", modifiers = ["bold"] }
+"markup.strong" = { modifiers = ["bold"] }
+"markup.italic" = { modifiers = ["italic"] }
+"markup.strikethrough" = { modifiers = ["crossed_out"] }
+"markup.underline" = { modifiers = ["underlined"] }
+"markup.raw" = "yellow"
+"markup.link" = "cyan"
+"markup.link.url" = { fg = "cyan", modifiers = ["underlined"] }
+"markup.quote" = { fg = "comment", modifiers = ["italic"] }
+"markup.list" = "pink"
+
+"rainbow.1" = "pink"
+"rainbow.2" = "orange"
+"rainbow.3" = "yellow"
+"rainbow.4" = "green"
+"rainbow.5" = "cyan"
+"rainbow.6" = "purple"
+
+[palette]
+bg_dark = "#1e1f1c"
+bg = "#272822"
+bg_alt = "#3e3d32"
+selection = "#49483e"
+comment = "#75715e"
+fg = "#f8f8f2"
+pink = "#f92672"
+orange = "#fd971f"
+yellow = "#e6db74"
+green = "#a6e22e"
+cyan = "#66d9ef"
+purple = "#ae81ff"

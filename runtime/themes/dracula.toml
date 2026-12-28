@@ -1,0 +1,114 @@
+# Dracula: high-contrast dark purple, pink, and cyan palette.
+inherits = "one-dark"
+
+"ui.background" = { bg = "bg" }
+"ui.text" = "fg"
+"ui.selection" = { bg = "selection" }
+"ui.cursor" = { fg = "bg", bg = "comment" }
+"ui.cursor.primary" = { fg = "bg", bg = "fg" }
+"ui.cursor.select" = { fg = "bg", bg = "purple" }
+"ui.cursor.match" = { bg = "selection", modifiers = ["bold"] }
+"ui.cursorline" = { bg = "current" }
+"ui.cursorcolumn" = { bg = "current" }
+"ui.virtual.ruler" = { bg = "current" }
+"ui.linenr" = "comment"
+"ui.linenr.selected" = { fg = "fg", modifiers = ["bold"] }
+"ui.past-end" = "selection"
+"ui.virtual.overflow" = "comment"
+"ui.virtual.control" = "cyan"
+"ui.virtual.whitespace" = "selection"
+"ui.virtual.indent-guide" = "selection"
+"ui.virtual.jump-label" = { fg = "bg", bg = "yellow", modifiers = ["bold"] }
+"ui.virtual.inlay-hint" = { fg = "comment", modifiers = ["italic"] }
+"ui.statusline" = { fg = "fg", bg = "bg_dark" }
+"ui.statusline.normal" = { fg = "bg", bg = "purple", modifiers = ["bold"] }
+"ui.statusline.insert" = { fg = "bg", bg = "green", modifiers = ["bold"] }
+"ui.statusline.select" = { fg = "bg", bg = "pink", modifiers = ["bold"] }
+"ui.bufferline" = { fg = "comment", bg = "bg_dark" }
+"ui.bufferline.active" = { fg = "fg", bg = "selection", modifiers = ["bold"] }
+"ui.message" = "fg"
+"ui.message.warning" = "orange"
+"ui.message.error" = { fg = "red", modifiers = ["bold"] }
+"ui.picker.border" = "comment"
+"ui.picker.selected" = { bg = "selection" }
+"ui.picker.match" = { fg = "cyan", modifiers = ["bold"] }
+"ui.popup.info" = { fg = "fg", bg = "bg_dark" }
+"ui.popup.info.key" = { fg = "pink", bg = "bg_dark", modifiers = ["bold"] }
+"ui.popup" = { fg = "fg", bg = "bg_dark" }
+"ui.popup.border" = { fg = "comment", bg = "bg_dark" }
+"ui.popup.active" = { fg = "orange", bg = "bg_dark", modifiers = ["bold", "underlined"] }
+"ui.menu" = { fg = "fg", bg = "bg_dark" }
+"ui.menu.selected" = { fg = "fg", bg = "selection" }
+"ui.search.match" = { fg = "bg", bg = "yellow" }
+
+"diff.plus" = "green"
+"diff.delta" = "orange"
+"diff.minus" = "red"
+
+error = "red"
+warning = "orange"
+info = "cyan"
+hint = "purple"
+"diagnostic.error" = { underline = { style = "curl", color = "red" } }
+"diagnostic.warning" = { underline = { style = "curl", color = "orange" } }
+"diagnostic.info" = { underline = { style = "dotted", color = "cyan" } }
+"diagnostic.hint" = { underline = { style = "dotted", color = "purple" } }
+
+comment = { fg = "comment", modifiers = ["italic"] }
+keyword = "pink"
+"keyword.return" = { fg = "pink", modifiers = ["bold"] }
+"keyword.directive" = "pink"
+label = "cyan"
+operator = "pink"
+punctuation = "fg"
+string = "yellow"
+"string.special" = "orange"
+escape = "pink"
+number = "purple"
+constant = "purple"
+"constant.builtin" = "purple"
+attribute = "green"
+type = { fg = "cyan", modifiers = ["italic"] }
+"type.builtin" = { fg = "cyan", modifiers = ["italic"] }
+constructor = "cyan"
+module = "cyan"
+function = "green"
+"function.builtin" = "cyan"
+"function.special" = "green"
+property = "fg"
+tag = "pink"
+"variable.builtin" = { fg = "purple", modifiers = ["italic"] }
+"variable.parameter" = { fg = "orange", modifiers = ["italic"] }
+
+"markup.heading" = { fg = "purple", modifiers = ["bold"] }
+"markup.strong" = { fg = "orange", modifiers = ["bold"] }
+"markup.italic" = { fg = "yellow", modifiers = ["italic"] }
+"markup.strikethrough" = { modifiers = ["crossed_out"] }
+"markup.underline" = { modifiers = ["underlined"] }
+"markup.raw" = "green"
+"markup.link" = "cyan"
+"markup.link.url" = { fg = "cyan", modifiers = ["underlined"] }
+"markup.quote" = { fg = "comment", modifiers = ["italic"] }
+"markup.list" = "pink"
+
+"rainbow.1" = "pink"
+"rainbow.2" = "purple"
+"rainbow.3" = "cyan"
+"rainbow.4" = "green"
+"rainbow.5" = "yellow"
+"rainbow.6" = "orange"
+
+[palette]
+bg = "#282a36"
+bg_dark = "#21222c"
+current = "#343746"
+selection = "#44475a"
+comment = "#6272a4"
+fg = "#f8f8f2"
+cyan = "#8be9fd"
+green = "#50fa7b"
+orange = "#ffb86c"
+pink = "#ff79c6"
+purple = "#bd93f9"
+red = "#ff5555"
+yellow = "#f1fa8c"

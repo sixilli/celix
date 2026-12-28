@@ -1,0 +1,126 @@
+# Kanagawa: sumi ink and warm wave/fuji dark palette.
+inherits = "one-dark"
+
+"ui.background" = { bg = "sumi1" }
+"ui.text" = "fuji"
+"ui.selection" = { bg = "wave1" }
+"ui.cursor" = { fg = "sumi1", bg = "old_white" }
+"ui.cursor.primary" = { fg = "sumi1", bg = "fuji" }
+"ui.cursor.select" = { fg = "sumi1", bg = "violet" }
+"ui.cursor.match" = { bg = "sumi4", modifiers = ["bold"] }
+"ui.cursorline" = { bg = "sumi3" }
+"ui.cursorcolumn" = { bg = "sumi3" }
+"ui.virtual.ruler" = { bg = "sumi3" }
+"ui.linenr" = "sumi4"
+"ui.linenr.selected" = { fg = "ronin", modifiers = ["bold"] }
+"ui.past-end" = "sumi4"
+"ui.virtual.overflow" = "comment"
+"ui.virtual.control" = "aqua"
+"ui.virtual.whitespace" = "sumi4"
+"ui.virtual.indent-guide" = "sumi3"
+"ui.virtual.jump-label" = { fg = "sumi1", bg = "ronin", modifiers = ["bold"] }
+"ui.virtual.inlay-hint" = { fg = "comment", modifiers = ["italic"] }
+"ui.statusline" = { fg = "old_white", bg = "sumi0" }
+"ui.statusline.normal" = { fg = "sumi1", bg = "blue", modifiers = ["bold"] }
+"ui.statusline.insert" = { fg = "sumi1", bg = "green", modifiers = ["bold"] }
+"ui.statusline.select" = { fg = "sumi1", bg = "violet", modifiers = ["bold"] }
+"ui.bufferline" = { fg = "comment", bg = "sumi0" }
+"ui.bufferline.active" = { fg = "fuji", bg = "sumi3", modifiers = ["bold"] }
+"ui.message" = "fuji"
+"ui.message.warning" = "ronin"
+"ui.message.error" = { fg = "samurai", modifiers = ["bold"] }
+"ui.picker.border" = "sumi4"
+"ui.picker.selected" = { bg = "wave1" }
+"ui.picker.match" = { fg = "yellow", modifiers = ["bold"] }
+"ui.popup.info" = { fg = "fuji", bg = "sumi0" }
+"ui.popup.info.key" = { fg = "yellow", bg = "sumi0", modifiers = ["bold"] }
+"ui.popup" = { fg = "fuji", bg = "sumi0" }
+"ui.popup.border" = { fg = "sumi4", bg = "sumi0" }
+"ui.popup.active" = { fg = "ronin", bg = "sumi0", modifiers = ["bold", "underlined"] }
+"ui.menu" = { fg = "fuji", bg = "sumi0" }
+"ui.menu.selected" = { fg = "fuji", bg = "wave1" }
+"ui.search.match" = { fg = "sumi1", bg = "ronin" }
+
+"diff.plus" = "autumn_green"
+"diff.delta" = "autumn_yellow"
+"diff.minus" = "autumn_red"
+
+error = "samurai"
+warning = "ronin"
+info = "dragon_blue"
+hint = "aqua"
+"diagnostic.error" = { underline = { style = "curl", color = "samurai" } }
+"diagnostic.warning" = { underline = { style = "curl", color = "ronin" } }
+"diagnostic.info" = { underline = { style = "dotted", color = "dragon_blue" } }
+"diagnostic.hint" = { underline = { style = "dotted", color = "aqua" } }
+
+comment = { fg = "comment", modifiers = ["italic"] }
+keyword = "violet"
+"keyword.return" = { fg = "peach", modifiers = ["bold"] }
+"keyword.directive" = "peach"
+label = "violet"
+operator = "yellow"
+punctuation = "spring_violet"
+string = "green"
+"string.special" = "yellow"
+escape = "yellow"
+number = "pink"
+constant = "orange"
+"constant.builtin" = "orange"
+attribute = "peach"
+type = "aqua"
+"type.builtin" = "aqua"
+constructor = "aqua"
+module = "yellow"
+function = "blue"
+"function.builtin" = "sky"
+"function.special" = "peach"
+property = "yellow"
+tag = "peach"
+"variable.builtin" = "wave_red"
+"variable.parameter" = "spring_violet"
+
+"markup.heading" = { fg = "blue", modifiers = ["bold"] }
+"markup.strong" = { modifiers = ["bold"] }
+"markup.italic" = { modifiers = ["italic"] }
+"markup.strikethrough" = { modifiers = ["crossed_out"] }
+"markup.underline" = { modifiers = ["underlined"] }
+"markup.raw" = "green"
+"markup.link" = "sky"
+"markup.link.url" = { fg = "sky", modifiers = ["underlined"] }
+"markup.quote" = { fg = "comment", modifiers = ["italic"] }
+"markup.list" = "violet"
+
+"rainbow.1" = "wave_red"
+"rainbow.2" = "yellow"
+"rainbow.3" = "green"
+"rainbow.4" = "aqua"
+"rainbow.5" = "blue"
+"rainbow.6" = "violet"
+
+[palette]
+sumi0 = "#16161d"
+sumi1 = "#1f1f28"
+sumi3 = "#363646"
+sumi4 = "#54546d"
+wave1 = "#2d4f67"
+comment = "#727169"
+old_white = "#c8c093"
+fuji = "#dcd7ba"
+spring_violet = "#9cabca"
+violet = "#957fb8"
+blue = "#7e9cd8"
+sky = "#7fb4ca"
+dragon_blue = "#658594"
+aqua = "#6a9589"
+green = "#98bb6c"
+yellow = "#c0a36e"
+ronin = "#ff9e3b"
+orange = "#ffa066"
+peach = "#ff5d62"
+wave_red = "#e46876"
+samurai = "#e82424"
+pink = "#d27e99"
+autumn_green = "#76946a"
+autumn_yellow = "#dca561"
+autumn_red = "#c34043"

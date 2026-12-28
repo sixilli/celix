@@ -2019,7 +2019,9 @@ static Status go_to_place(Editor *ed, const ServerPlace *place) {
     // server knows; otherwise it is in the file, which is what was read.
     at = offset_now(ed->doc, place->position, place->encoding, ASSOC_AFTER);
     where = cursor_widen(ed->doc->text, range_point(at));
-    return editor_select(ed, &where, 1, 0);
+    TRY(editor_select(ed, &where, 1, 0));
+    editor_center_view(ed);
+    return CX_OK;
 }
 
 static Status accept_place(Editor *ed, const PickerItem *item) {

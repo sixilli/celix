@@ -986,6 +986,13 @@ Status editor_select(Editor *ed, const Range *ranges, isize count, isize primary
     return document_set_selection(ed->doc, &next);
 }
 
+void editor_center_view(Editor *ed) {
+    LayoutRect area = editor_window_area(ed, ed->window);
+    isize pos = cursor_pos(ed->doc->text, selection_primary(&ed->doc->selection));
+    view_align(ed->view, ed->doc, pos, area.height / 2, area.width, editor_columns(ed),
+               ed->soft_wrap);
+}
+
 Status editor_go_to_file(Editor *ed, Str path) {
     Err err = {0};
     Status st;

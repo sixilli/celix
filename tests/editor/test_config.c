@@ -659,6 +659,25 @@ static void test_config_theme_files(void) {
     CHECK(load_config(&f, "theme = \"sepia-quiet\"\n") && f.ed.config.total == 0);
     CHECK(str_eq(f.ed.theme_name, S("sepia-quiet")) && t->text.bg == color_rgb(0xf4, 0xec, 0xd8));
     CHECK(scope_style(t, "keyword").attrs == ATTR_BOLD);
+    {
+        static const char *const BUNDLED[] = {
+            "catppuccin-latte", "catppuccin-mocha", "dracula",       "everforest",
+            "gruvbox",          "gruvbox-light",    "kanagawa",      "monokai",
+            "nord",             "rose-pine",        "sepia",         "sepia-quiet",
+            "solarized-dark",   "solarized-light",  "tokyo-night",
+        };
+        usize bi;
+        for (bi = 0; bi < ARRAY_COUNT(BUNDLED); bi++) {
+            Str name = str_from_cstr(BUNDLED[bi]);
+            Err err = {0};
+            CHECK(config_theme(&f.ed, name, &err) == CX_OK);
+            CHECK(f.ed.config.total == 0);
+            CHECK(str_eq(f.ed.theme_name, name));
+            CHECK(t->text.bg != COLOR_DEFAULT && t->text.fg != COLOR_DEFAULT &&
+                  t->text.fg != t->text.bg);
+            CHECK(t->diagnostic_text[DIAGNOSTIC_ERROR].attrs == ATTR_UNDERCURL);
+        }
+    }
 
     CHECK(test_remove_all(&f.check, S(THEME_RUNTIME)));
     fixture_end(&f);

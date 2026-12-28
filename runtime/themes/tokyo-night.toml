@@ -1,0 +1,122 @@
+# Tokyo Night: deep indigo night palette with crisp cyan and violet accents.
+inherits = "one-dark"
+
+"ui.background" = { bg = "bg" }
+"ui.text" = "fg"
+"ui.selection" = { bg = "selection" }
+"ui.cursor" = { fg = "bg", bg = "fg_dark" }
+"ui.cursor.primary" = { fg = "bg", bg = "fg" }
+"ui.cursor.select" = { fg = "bg", bg = "magenta" }
+"ui.cursor.match" = { bg = "gutter", modifiers = ["bold"] }
+"ui.cursorline" = { bg = "bg_highlight" }
+"ui.cursorcolumn" = { bg = "bg_highlight" }
+"ui.virtual.ruler" = { bg = "bg_highlight" }
+"ui.linenr" = "gutter"
+"ui.linenr.selected" = { fg = "orange", modifiers = ["bold"] }
+"ui.past-end" = "gutter"
+"ui.virtual.overflow" = "comment"
+"ui.virtual.control" = "cyan"
+"ui.virtual.whitespace" = "gutter"
+"ui.virtual.indent-guide" = "bg_highlight"
+"ui.virtual.jump-label" = { fg = "bg", bg = "yellow", modifiers = ["bold"] }
+"ui.virtual.inlay-hint" = { fg = "comment", modifiers = ["italic"] }
+"ui.statusline" = { fg = "fg_dark", bg = "bg_dark" }
+"ui.statusline.normal" = { fg = "bg_dark", bg = "blue", modifiers = ["bold"] }
+"ui.statusline.insert" = { fg = "bg_dark", bg = "green", modifiers = ["bold"] }
+"ui.statusline.select" = { fg = "bg_dark", bg = "magenta", modifiers = ["bold"] }
+"ui.bufferline" = { fg = "comment", bg = "bg_dark" }
+"ui.bufferline.active" = { fg = "fg", bg = "bg_highlight", modifiers = ["bold"] }
+"ui.message" = "fg"
+"ui.message.warning" = "yellow"
+"ui.message.error" = { fg = "red", modifiers = ["bold"] }
+"ui.picker.border" = "blue_dark"
+"ui.picker.selected" = { bg = "selection" }
+"ui.picker.match" = { fg = "cyan", modifiers = ["bold"] }
+"ui.popup.info" = { fg = "fg", bg = "bg_dark" }
+"ui.popup.info.key" = { fg = "cyan", bg = "bg_dark", modifiers = ["bold"] }
+"ui.popup" = { fg = "fg", bg = "bg_dark" }
+"ui.popup.border" = { fg = "blue_dark", bg = "bg_dark" }
+"ui.popup.active" = { fg = "yellow", bg = "bg_dark", modifiers = ["bold", "underlined"] }
+"ui.menu" = { fg = "fg", bg = "bg_dark" }
+"ui.menu.selected" = { fg = "fg", bg = "selection" }
+"ui.search.match" = { fg = "bg", bg = "orange" }
+
+"diff.plus" = "green"
+"diff.delta" = "blue"
+"diff.minus" = "red"
+
+error = "red"
+warning = "yellow"
+info = "blue_info"
+hint = "teal"
+"diagnostic.error" = { underline = { style = "curl", color = "red" } }
+"diagnostic.warning" = { underline = { style = "curl", color = "yellow" } }
+"diagnostic.info" = { underline = { style = "dotted", color = "blue_info" } }
+"diagnostic.hint" = { underline = { style = "dotted", color = "teal" } }
+
+comment = { fg = "comment", modifiers = ["italic"] }
+keyword = "purple"
+"keyword.return" = { fg = "magenta", modifiers = ["bold"] }
+"keyword.directive" = "cyan"
+label = "blue"
+operator = "blue_light"
+punctuation = "blue_light"
+string = "green"
+"string.special" = "cyan"
+escape = "magenta"
+number = "orange"
+constant = "orange"
+"constant.builtin" = "orange"
+attribute = "cyan"
+type = "blue_info"
+"type.builtin" = "blue_info"
+constructor = "magenta"
+module = "cyan"
+function = "blue"
+"function.builtin" = "blue_info"
+"function.special" = "cyan"
+property = "green_alt"
+tag = "red"
+"variable.builtin" = "red"
+"variable.parameter" = "yellow"
+
+"markup.heading" = { fg = "blue", modifiers = ["bold"] }
+"markup.strong" = { modifiers = ["bold"] }
+"markup.italic" = { modifiers = ["italic"] }
+"markup.strikethrough" = { modifiers = ["crossed_out"] }
+"markup.underline" = { modifiers = ["underlined"] }
+"markup.raw" = "teal"
+"markup.link" = "teal"
+"markup.link.url" = { fg = "cyan", modifiers = ["underlined"] }
+"markup.quote" = { fg = "comment", modifiers = ["italic"] }
+"markup.list" = "orange"
+
+"rainbow.1" = "blue"
+"rainbow.2" = "yellow"
+"rainbow.3" = "magenta"
+"rainbow.4" = "teal"
+"rainbow.5" = "orange"
+"rainbow.6" = "purple"
+
+[palette]
+bg_dark = "#16161e"
+bg = "#1a1b26"
+bg_highlight = "#292e42"
+selection = "#283457"
+gutter = "#3b4261"
+comment = "#565f89"
+fg_dark = "#a9b1d6"
+fg = "#c0caf5"
+blue_dark = "#3d59a1"
+blue = "#7aa2f7"
+blue_info = "#2ac3de"
+blue_light = "#89ddff"
+cyan = "#7dcfff"
+teal = "#1abc9c"
+green = "#9ece6a"
+green_alt = "#73daca"
+yellow = "#e0af68"
+orange = "#ff9e64"
+red = "#f7768e"
+magenta = "#bb9af7"
+purple = "#9d7cd8"

@@ -326,6 +326,7 @@ static void test_language_servers_conversation(void) {
     press(&f, "j l");
     press(&f, "g d");
     CHECK(await(&f, &w, on_line_seven));
+    CHECK(f.ed.view->top_line == 3); // 8 rows of text: line 7 centered at row 4
     {
         Range r = selection_primary(&f.ed.doc->selection);
         Rope text = f.ed.doc->text;
@@ -368,6 +369,13 @@ static void test_language_servers_conversation(void) {
     CHECK(str_eq(f.ed.picker.items[1].text, S(PROBE ":2:5: Yint b;")));
     press(&f, "down enter");
     CHECK(f.ed.mode == MODE_NORMAL && sel_is(&f, "13-14"));
+    // Picking a reference also centers the view on the chosen line.
+    editor_resize(&f.ed, 80, 4);
+    press(&f, "g r");
+    CHECK(await(&f, &w, in_picker) && f.ed.picker.count == 4);
+    press(&f, "down down enter");
+    CHECK(f.ed.mode == MODE_NORMAL && f.ed.view->top_line == 1);
+    editor_resize(&f.ed, 80, 10);
     command(&f, "format");
     CHECK(message_text(&f, "cannot format"));
 

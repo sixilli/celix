@@ -85,7 +85,8 @@ true-color = true
 If colours look wrong against your terminal's background, try the
 `terminal` theme, which uses only the terminal's own palette:
 `:theme terminal`, or `theme = "terminal"` in `config.toml`. The default
-theme, `one-dark`, is dark whatever the terminal is; `paper` is light.
+theme, `one-dark`, is dark whatever the terminal is; light themes include
+`paper`, `catppuccin-latte`, `gruvbox-light`, `solarized-light`, and `sepia`.
 
 No colour on the code, but colour in the interface: the language has no
 grammar. See "A language has no colour" below.

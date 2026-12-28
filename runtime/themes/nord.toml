@@ -1,0 +1,118 @@
+# Nord: arctic, bluish-slate dark palette.
+inherits = "one-dark"
+
+"ui.background" = { bg = "polar0" }
+"ui.text" = "snow0"
+"ui.selection" = { bg = "polar2" }
+"ui.cursor" = { fg = "polar0", bg = "snow1" }
+"ui.cursor.primary" = { fg = "polar0", bg = "frost1" }
+"ui.cursor.select" = { fg = "polar0", bg = "purple" }
+"ui.cursor.match" = { bg = "polar3", modifiers = ["bold"] }
+"ui.cursorline" = { bg = "polar1" }
+"ui.cursorcolumn" = { bg = "polar1" }
+"ui.virtual.ruler" = { bg = "polar1" }
+"ui.linenr" = "polar3"
+"ui.linenr.selected" = { fg = "snow2", modifiers = ["bold"] }
+"ui.past-end" = "polar2"
+"ui.virtual.overflow" = "comment"
+"ui.virtual.control" = "frost0"
+"ui.virtual.whitespace" = "polar2"
+"ui.virtual.indent-guide" = "polar2"
+"ui.virtual.jump-label" = { fg = "polar0", bg = "yellow", modifiers = ["bold"] }
+"ui.virtual.inlay-hint" = { fg = "comment", modifiers = ["italic"] }
+"ui.statusline" = { fg = "snow0", bg = "polar1" }
+"ui.statusline.normal" = { fg = "polar0", bg = "frost1", modifiers = ["bold"] }
+"ui.statusline.insert" = { fg = "polar0", bg = "green", modifiers = ["bold"] }
+"ui.statusline.select" = { fg = "polar0", bg = "purple", modifiers = ["bold"] }
+"ui.bufferline" = { fg = "comment", bg = "polar1" }
+"ui.bufferline.active" = { fg = "snow2", bg = "polar2", modifiers = ["bold"] }
+"ui.message" = "snow0"
+"ui.message.warning" = "yellow"
+"ui.message.error" = { fg = "red", modifiers = ["bold"] }
+"ui.picker.border" = "polar3"
+"ui.picker.selected" = { bg = "polar2" }
+"ui.picker.match" = { fg = "frost1", modifiers = ["bold"] }
+"ui.popup.info" = { fg = "snow0", bg = "polar1" }
+"ui.popup.info.key" = { fg = "frost1", bg = "polar1", modifiers = ["bold"] }
+"ui.popup" = { fg = "snow0", bg = "polar1" }
+"ui.popup.border" = { fg = "polar3", bg = "polar1" }
+"ui.popup.active" = { fg = "yellow", bg = "polar1", modifiers = ["bold", "underlined"] }
+"ui.menu" = { fg = "snow0", bg = "polar1" }
+"ui.menu.selected" = { fg = "snow2", bg = "polar2" }
+"ui.search.match" = { fg = "polar0", bg = "yellow" }
+
+"diff.plus" = "green"
+"diff.delta" = "yellow"
+"diff.minus" = "red"
+
+error = "red"
+warning = "yellow"
+info = "frost2"
+hint = "frost0"
+"diagnostic.error" = { underline = { style = "curl", color = "red" } }
+"diagnostic.warning" = { underline = { style = "curl", color = "yellow" } }
+"diagnostic.info" = { underline = { style = "dotted", color = "frost2" } }
+"diagnostic.hint" = { underline = { style = "dotted", color = "frost0" } }
+
+comment = { fg = "comment", modifiers = ["italic"] }
+keyword = "frost3"
+"keyword.return" = { fg = "frost3", modifiers = ["bold"] }
+"keyword.directive" = "orange"
+label = "frost0"
+operator = "frost3"
+punctuation = "snow1"
+string = "green"
+"string.special" = "yellow"
+escape = "orange"
+number = "purple"
+constant = "purple"
+"constant.builtin" = "frost3"
+attribute = "orange"
+type = "frost0"
+"type.builtin" = "frost0"
+constructor = "frost0"
+module = "frost0"
+function = "frost1"
+"function.builtin" = "frost1"
+"function.special" = "orange"
+property = "snow0"
+tag = "frost3"
+"variable.builtin" = "frost2"
+"variable.parameter" = "snow1"
+
+"markup.heading" = { fg = "frost1", modifiers = ["bold"] }
+"markup.strong" = { modifiers = ["bold"] }
+"markup.italic" = { modifiers = ["italic"] }
+"markup.strikethrough" = { modifiers = ["crossed_out"] }
+"markup.underline" = { modifiers = ["underlined"] }
+"markup.raw" = "frost0"
+"markup.link" = "frost2"
+"markup.link.url" = { fg = "frost1", modifiers = ["underlined"] }
+"markup.quote" = { fg = "comment", modifiers = ["italic"] }
+"markup.list" = "frost3"
+
+"rainbow.1" = "frost1"
+"rainbow.2" = "purple"
+"rainbow.3" = "green"
+"rainbow.4" = "yellow"
+"rainbow.5" = "orange"
+"rainbow.6" = "frost3"
+
+[palette]
+polar0 = "#2e3440"
+polar1 = "#3b4252"
+polar2 = "#434c5e"
+polar3 = "#4c566a"
+comment = "#616e88"
+snow0 = "#d8dee9"
+snow1 = "#e5e9f0"
+snow2 = "#eceff4"
+frost0 = "#8fbcbb"
+frost1 = "#88c0d0"
+frost2 = "#81a1c1"
+frost3 = "#5e81ac"
+red = "#bf616a"
+orange = "#d08770"
+yellow = "#ebcb8b"
+green = "#a3be8c"
+purple = "#b48ead"

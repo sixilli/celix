@@ -1,0 +1,118 @@
+# Gruvbox Light: warm retro groove light palette.
+inherits = "paper"
+
+"ui.background" = { bg = "bg0" }
+"ui.text" = "fg1"
+"ui.selection" = { bg = "bg2" }
+"ui.cursor" = { fg = "bg0", bg = "fg3" }
+"ui.cursor.primary" = { fg = "bg0", bg = "fg1" }
+"ui.cursor.select" = { fg = "bg0", bg = "orange" }
+"ui.cursor.match" = { bg = "bg3", modifiers = ["bold"] }
+"ui.cursorline" = { bg = "bg1" }
+"ui.cursorcolumn" = { bg = "bg1" }
+"ui.virtual.ruler" = { bg = "bg1" }
+"ui.linenr" = "bg4"
+"ui.linenr.selected" = { fg = "fg0", modifiers = ["bold"] }
+"ui.past-end" = "bg3"
+"ui.virtual.overflow" = "gray"
+"ui.virtual.control" = "aqua"
+"ui.virtual.whitespace" = "bg3"
+"ui.virtual.indent-guide" = "bg2"
+"ui.virtual.jump-label" = { fg = "bg0", bg = "red", modifiers = ["bold"] }
+"ui.virtual.inlay-hint" = { fg = "gray", modifiers = ["italic"] }
+"ui.statusline" = { fg = "fg1", bg = "bg1" }
+"ui.statusline.normal" = { fg = "bg0", bg = "fg3", modifiers = ["bold"] }
+"ui.statusline.insert" = { fg = "bg0", bg = "blue", modifiers = ["bold"] }
+"ui.statusline.select" = { fg = "bg0", bg = "orange", modifiers = ["bold"] }
+"ui.bufferline" = { fg = "gray", bg = "bg1" }
+"ui.bufferline.active" = { fg = "fg0", bg = "bg2", modifiers = ["bold"] }
+"ui.message" = "fg1"
+"ui.message.warning" = "yellow"
+"ui.message.error" = { fg = "red", modifiers = ["bold"] }
+"ui.picker.border" = "bg4"
+"ui.picker.selected" = { bg = "bg2" }
+"ui.picker.match" = { fg = "orange", modifiers = ["bold"] }
+"ui.popup.info" = { fg = "fg1", bg = "bg1" }
+"ui.popup.info.key" = { fg = "orange", bg = "bg1", modifiers = ["bold"] }
+"ui.popup" = { fg = "fg1", bg = "bg1" }
+"ui.popup.border" = { fg = "bg4", bg = "bg1" }
+"ui.popup.active" = { fg = "orange", bg = "bg1", modifiers = ["bold", "underlined"] }
+"ui.menu" = { fg = "fg1", bg = "bg1" }
+"ui.menu.selected" = { fg = "fg0", bg = "bg2" }
+"ui.search.match" = { fg = "fg0", bg = "highlight" }
+
+"diff.plus" = "green"
+"diff.delta" = "orange"
+"diff.minus" = "red"
+
+error = "red"
+warning = "yellow"
+info = "blue"
+hint = "aqua"
+"diagnostic.error" = { underline = { style = "curl", color = "red" } }
+"diagnostic.warning" = { underline = { style = "curl", color = "yellow" } }
+"diagnostic.info" = { underline = { style = "dotted", color = "blue" } }
+"diagnostic.hint" = { underline = { style = "dotted", color = "aqua" } }
+
+comment = { fg = "gray", modifiers = ["italic"] }
+keyword = "red"
+"keyword.return" = { fg = "red", modifiers = ["bold"] }
+"keyword.directive" = "aqua"
+label = "red"
+operator = "orange"
+punctuation = "fg3"
+string = "green"
+"string.special" = "orange"
+escape = "orange"
+number = "purple"
+constant = "purple"
+"constant.builtin" = "purple"
+attribute = "aqua"
+type = "yellow"
+"type.builtin" = "yellow"
+constructor = "yellow"
+module = "aqua"
+function = "green"
+"function.builtin" = "orange"
+"function.special" = "aqua"
+property = "blue"
+tag = "red"
+"variable.builtin" = "orange"
+"variable.parameter" = "blue"
+
+"markup.heading" = { fg = "green", modifiers = ["bold"] }
+"markup.strong" = { modifiers = ["bold"] }
+"markup.italic" = { modifiers = ["italic"] }
+"markup.strikethrough" = { modifiers = ["crossed_out"] }
+"markup.underline" = { modifiers = ["underlined"] }
+"markup.raw" = "aqua"
+"markup.link" = "blue"
+"markup.link.url" = { fg = "blue", modifiers = ["underlined"] }
+"markup.quote" = { fg = "gray", modifiers = ["italic"] }
+"markup.list" = "orange"
+
+"rainbow.1" = "red"
+"rainbow.2" = "orange"
+"rainbow.3" = "yellow"
+"rainbow.4" = "green"
+"rainbow.5" = "blue"
+"rainbow.6" = "purple"
+
+[palette]
+bg0 = "#fbf1c7"
+bg1 = "#ebdbb2"
+bg2 = "#d5c4a1"
+bg3 = "#bdae93"
+bg4 = "#a89984"
+gray = "#928374"
+fg3 = "#665c54"
+fg1 = "#3c3836"
+fg0 = "#282828"
+highlight = "#fabd2f"
+red = "#9d0006"
+green = "#79740e"
+yellow = "#b57614"
+blue = "#076678"
+purple = "#8f3f71"
+aqua = "#427b58"
+orange = "#af3a03"

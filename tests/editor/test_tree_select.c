@@ -570,6 +570,31 @@ static void test_locals_without_server(void) {
     press(&f, "space c h");
     CHECK(sel_is(&f, "28-29") && f.ed.message[0] != 0);
     close_probe(&f);
+
+    // Jumping to a local definition centers the view on the definition line.
+    {
+        static const char LONG_SRC[] =
+            "int f(void) {\n"      // line 0
+            "    int p = 0;\n"     // line 1
+            "    int q = 1;\n"     // line 2
+            "    int r = 2;\n"     // line 3
+            "    int s = 3;\n"     // line 4
+            "    int target = 4;\n" // line 5
+            "    int t = 5;\n"     // line 6
+            "    return target;\n" // line 7
+            "}\n";                 // line 8
+        const char *use = strstr(LONG_SRC, "return target");
+        CHECK(open_source(&f, PROBE, LONG_SRC));
+        if (f.ready) {
+            editor_resize(&f.ed, 80, 6); // 4 rows of text: line 5 centered at top_line == 3
+            cursor_at(&f, (isize)(use - LONG_SRC) + 7);
+            press(&f, "g d");
+            CHECK(rope_byte_to_line(f.ed.doc->text,
+                                    range_from(selection_primary(&f.ed.doc->selection))) == 5);
+            CHECK(f.ed.view->top_line == 3);
+            close_probe(&f);
+        }
+    }
 }
 
 void test_tree_select(void) {

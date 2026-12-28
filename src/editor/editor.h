@@ -1039,6 +1039,9 @@ void editor_forget_insert_selection(Editor *ed);
 // being the main one. They are put in order and merged as
 // selection_from_ranges does.
 MUST_CHECK Status editor_select(Editor *ed, const Range *ranges, isize count, isize primary);
+// Scrolls the current window's view so that the primary cursor sits on its
+// middle row, as `align_view_center` (`z z`) does.
+void editor_center_view(Editor *ed);
 // Records a jump and opens `path` as editor_open does. If that fails, the
 // reason is put in the message line and the status is returned.
 MUST_CHECK Status editor_go_to_file(Editor *ed, Str path);

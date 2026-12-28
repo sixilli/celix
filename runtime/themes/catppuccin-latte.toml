@@ -1,0 +1,124 @@
+# Catppuccin Latte: soothing pastel light palette.
+inherits = "paper"
+
+"ui.background" = { bg = "base" }
+"ui.text" = "text"
+"ui.selection" = { bg = "surface1" }
+"ui.cursor" = { fg = "base", bg = "overlay2" }
+"ui.cursor.primary" = { fg = "base", bg = "rosewater" }
+"ui.cursor.select" = { fg = "base", bg = "mauve" }
+"ui.cursor.match" = { bg = "surface2", modifiers = ["bold"] }
+"ui.cursorline" = { bg = "mantle" }
+"ui.cursorcolumn" = { bg = "mantle" }
+"ui.virtual.ruler" = { bg = "mantle" }
+"ui.linenr" = "overlay0"
+"ui.linenr.selected" = { fg = "lavender", modifiers = ["bold"] }
+"ui.past-end" = "surface1"
+"ui.virtual.overflow" = "overlay1"
+"ui.virtual.control" = "teal"
+"ui.virtual.whitespace" = "surface1"
+"ui.virtual.indent-guide" = "surface0"
+"ui.virtual.jump-label" = { fg = "base", bg = "red", modifiers = ["bold"] }
+"ui.virtual.inlay-hint" = { fg = "overlay1", modifiers = ["italic"] }
+"ui.statusline" = { fg = "text", bg = "mantle" }
+"ui.statusline.normal" = { fg = "base", bg = "blue", modifiers = ["bold"] }
+"ui.statusline.insert" = { fg = "base", bg = "green", modifiers = ["bold"] }
+"ui.statusline.select" = { fg = "base", bg = "mauve", modifiers = ["bold"] }
+"ui.bufferline" = { fg = "overlay1", bg = "mantle" }
+"ui.bufferline.active" = { fg = "text", bg = "surface0", modifiers = ["bold"] }
+"ui.message" = "text"
+"ui.message.warning" = "yellow"
+"ui.message.error" = { fg = "red", modifiers = ["bold"] }
+"ui.picker.border" = "overlay0"
+"ui.picker.selected" = { bg = "surface0" }
+"ui.picker.match" = { fg = "peach", modifiers = ["bold"] }
+"ui.popup.info" = { fg = "text", bg = "mantle" }
+"ui.popup.info.key" = { fg = "peach", bg = "mantle", modifiers = ["bold"] }
+"ui.popup" = { fg = "text", bg = "mantle" }
+"ui.popup.border" = { fg = "overlay0", bg = "mantle" }
+"ui.popup.active" = { fg = "peach", bg = "mantle", modifiers = ["bold", "underlined"] }
+"ui.menu" = { fg = "text", bg = "mantle" }
+"ui.menu.selected" = { fg = "text", bg = "surface0" }
+"ui.search.match" = { fg = "text", bg = "highlight" }
+
+"diff.plus" = "green"
+"diff.delta" = "yellow"
+"diff.minus" = "red"
+
+error = "red"
+warning = "yellow"
+info = "sky"
+hint = "teal"
+"diagnostic.error" = { underline = { style = "curl", color = "red" } }
+"diagnostic.warning" = { underline = { style = "curl", color = "yellow" } }
+"diagnostic.info" = { underline = { style = "dotted", color = "sky" } }
+"diagnostic.hint" = { underline = { style = "dotted", color = "teal" } }
+
+comment = { fg = "overlay1", modifiers = ["italic"] }
+keyword = "mauve"
+"keyword.return" = { fg = "mauve", modifiers = ["bold"] }
+"keyword.directive" = "pink"
+label = "sapphire"
+operator = "sky"
+punctuation = "overlay2"
+string = "green"
+"string.special" = "pink"
+escape = "pink"
+number = "peach"
+constant = "peach"
+"constant.builtin" = "peach"
+attribute = "yellow"
+type = "yellow"
+"type.builtin" = "yellow"
+constructor = "sapphire"
+module = "lavender"
+function = "blue"
+"function.builtin" = "peach"
+"function.special" = "pink"
+property = "lavender"
+tag = "blue"
+"variable.builtin" = "red"
+"variable.parameter" = "maroon"
+
+"markup.heading" = { fg = "blue", modifiers = ["bold"] }
+"markup.strong" = { fg = "maroon", modifiers = ["bold"] }
+"markup.italic" = { fg = "maroon", modifiers = ["italic"] }
+"markup.strikethrough" = { modifiers = ["crossed_out"] }
+"markup.underline" = { modifiers = ["underlined"] }
+"markup.raw" = "green"
+"markup.link" = "lavender"
+"markup.link.url" = { fg = "rosewater", modifiers = ["underlined"] }
+"markup.quote" = { fg = "overlay1", modifiers = ["italic"] }
+"markup.list" = "teal"
+
+"rainbow.1" = "red"
+"rainbow.2" = "peach"
+"rainbow.3" = "yellow"
+"rainbow.4" = "green"
+"rainbow.5" = "sapphire"
+"rainbow.6" = "lavender"
+
+[palette]
+base = "#eff1f5"
+mantle = "#e6e9ef"
+surface0 = "#ccd0da"
+surface1 = "#bcc0cc"
+surface2 = "#acb0be"
+overlay0 = "#9ca0b0"
+overlay1 = "#8c8fa1"
+overlay2 = "#7c7f93"
+text = "#4c4f69"
+highlight = "#f2d87c"
+lavender = "#7287fd"
+blue = "#1e66f5"
+sapphire = "#209fb5"
+sky = "#04a5e5"
+teal = "#179299"
+green = "#40a02b"
+yellow = "#df8e1d"
+peach = "#fe640b"
+maroon = "#e64553"
+red = "#d20f39"
+mauve = "#8839ef"
+pink = "#ea76cb"
+rosewater = "#dc8a78"

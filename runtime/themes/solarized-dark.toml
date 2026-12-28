@@ -1,0 +1,114 @@
+# Solarized Dark: classic precision dark teal and amber palette.
+inherits = "one-dark"
+
+"ui.background" = { bg = "base03" }
+"ui.text" = "base0"
+"ui.selection" = { bg = "base02" }
+"ui.cursor" = { fg = "base03", bg = "base01" }
+"ui.cursor.primary" = { fg = "base03", bg = "base1" }
+"ui.cursor.select" = { fg = "base03", bg = "violet" }
+"ui.cursor.match" = { bg = "base01", modifiers = ["bold"] }
+"ui.cursorline" = { bg = "base02" }
+"ui.cursorcolumn" = { bg = "base02" }
+"ui.virtual.ruler" = { bg = "base02" }
+"ui.linenr" = "base01"
+"ui.linenr.selected" = { fg = "base1", modifiers = ["bold"] }
+"ui.past-end" = "base01"
+"ui.virtual.overflow" = "base01"
+"ui.virtual.control" = "cyan"
+"ui.virtual.whitespace" = "base01"
+"ui.virtual.indent-guide" = "base02"
+"ui.virtual.jump-label" = { fg = "base03", bg = "yellow", modifiers = ["bold"] }
+"ui.virtual.inlay-hint" = { fg = "base01", modifiers = ["italic"] }
+"ui.statusline" = { fg = "base1", bg = "base02" }
+"ui.statusline.normal" = { fg = "base03", bg = "blue", modifiers = ["bold"] }
+"ui.statusline.insert" = { fg = "base03", bg = "green", modifiers = ["bold"] }
+"ui.statusline.select" = { fg = "base03", bg = "violet", modifiers = ["bold"] }
+"ui.bufferline" = { fg = "base01", bg = "base02" }
+"ui.bufferline.active" = { fg = "base1", bg = "base03", modifiers = ["bold"] }
+"ui.message" = "base0"
+"ui.message.warning" = "yellow"
+"ui.message.error" = { fg = "red", modifiers = ["bold"] }
+"ui.picker.border" = "base01"
+"ui.picker.selected" = { bg = "base02" }
+"ui.picker.match" = { fg = "yellow", modifiers = ["bold"] }
+"ui.popup.info" = { fg = "base0", bg = "base02" }
+"ui.popup.info.key" = { fg = "yellow", bg = "base02", modifiers = ["bold"] }
+"ui.popup" = { fg = "base0", bg = "base02" }
+"ui.popup.border" = { fg = "base01", bg = "base02" }
+"ui.popup.active" = { fg = "orange", bg = "base02", modifiers = ["bold", "underlined"] }
+"ui.menu" = { fg = "base0", bg = "base02" }
+"ui.menu.selected" = { fg = "base1", bg = "base01" }
+"ui.search.match" = { fg = "base03", bg = "yellow" }
+
+"diff.plus" = "green"
+"diff.delta" = "yellow"
+"diff.minus" = "red"
+
+error = "red"
+warning = "yellow"
+info = "blue"
+hint = "cyan"
+"diagnostic.error" = { underline = { style = "curl", color = "red" } }
+"diagnostic.warning" = { underline = { style = "curl", color = "yellow" } }
+"diagnostic.info" = { underline = { style = "dotted", color = "blue" } }
+"diagnostic.hint" = { underline = { style = "dotted", color = "cyan" } }
+
+comment = { fg = "base01", modifiers = ["italic"] }
+keyword = "green"
+"keyword.return" = { fg = "green", modifiers = ["bold"] }
+"keyword.directive" = "orange"
+label = "green"
+operator = "green"
+punctuation = "base01"
+string = "cyan"
+"string.special" = "magenta"
+escape = "red"
+number = "magenta"
+constant = "cyan"
+"constant.builtin" = "cyan"
+attribute = "orange"
+type = "yellow"
+"type.builtin" = "yellow"
+constructor = "yellow"
+module = "yellow"
+function = "blue"
+"function.builtin" = "blue"
+"function.special" = "orange"
+property = "base0"
+tag = "blue"
+"variable.builtin" = "orange"
+"variable.parameter" = "base1"
+
+"markup.heading" = { fg = "orange", modifiers = ["bold"] }
+"markup.strong" = { modifiers = ["bold"] }
+"markup.italic" = { modifiers = ["italic"] }
+"markup.strikethrough" = { modifiers = ["crossed_out"] }
+"markup.underline" = { modifiers = ["underlined"] }
+"markup.raw" = "cyan"
+"markup.link" = "blue"
+"markup.link.url" = { fg = "blue", modifiers = ["underlined"] }
+"markup.quote" = { fg = "base01", modifiers = ["italic"] }
+"markup.list" = "yellow"
+
+"rainbow.1" = "blue"
+"rainbow.2" = "yellow"
+"rainbow.3" = "magenta"
+"rainbow.4" = "cyan"
+"rainbow.5" = "orange"
+"rainbow.6" = "green"
+
+[palette]
+base03 = "#002b36"
+base02 = "#073642"
+base01 = "#586e75"
+base0 = "#839496"
+base1 = "#93a1a1"
+yellow = "#b58900"
+orange = "#cb4b16"
+red = "#dc322f"
+magenta = "#d33682"
+violet = "#6c71c4"
+blue = "#268bd2"
+cyan = "#2aa198"
+green = "#859900"

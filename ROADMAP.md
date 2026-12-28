@@ -6,7 +6,7 @@ what it needs first, so the constraints on ordering are visible.
 
 - `[x]` done, `[ ]` not started. Items marked *(later)* are wanted but not
   needed for a usable editor.
-- Decisions behind these items are in [README.md](README.md); rules for
+- Decisions behind these items are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md); rules for
   building them are in [AGENTS.md](AGENTS.md).
 
 Contents:

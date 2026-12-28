@@ -316,7 +316,7 @@ add_custom_target(celix_languages DEPENDS ${CELIX_RUNTIME_DIR}/languages.toml)
 add_dependencies(celix_runtime celix_languages)
 
 # The theme files that come with celix, chosen by name: runtime/themes/<name>.toml.
-file(GLOB theme_files ${CMAKE_SOURCE_DIR}/runtime/themes/*.toml)
+file(GLOB theme_files CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/runtime/themes/*.toml)
 set(theme_copies "")
 foreach(theme IN LISTS theme_files)
   get_filename_component(theme_name ${theme} NAME)

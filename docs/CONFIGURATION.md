@@ -192,9 +192,14 @@ opens it.
 
 ## Themes
 
-celix has three themes. `one-dark` is the default, with fixed colours and a
-dark background. `terminal` uses only your terminal's own sixteen colours
-and background, so it follows your terminal's palette. `paper` is light.
+celix comes with three built-in themes — `one-dark` (default), `terminal`
+(follows your terminal's own 16-colour palette and background), and `paper`
+(light) — plus bundled theme files in `runtime/themes/`:
+
+- **Dark:** `catppuccin-mocha`, `dracula`, `everforest`, `gruvbox`,
+  `kanagawa`, `monokai`, `nord`, `rose-pine`, `solarized-dark`, `tokyo-night`
+- **Light:** `catppuccin-latte`, `gruvbox-light`, `sepia`, `sepia-quiet`,
+  `solarized-light`
 
 At the top of `config.toml`, before any `[table]`:
 
@@ -243,8 +248,9 @@ Then `theme = "mine"` in `config.toml`.
   the configuration. A misspelt name for code (`kyword = "red"`) is not,
   because any name might be one a query uses.
 
-The two small themes in celix's `runtime/themes/` (`sepia` and
-`sepia-quiet`) are examples to copy.
+The small `sepia` and `sepia-quiet` files in celix's `runtime/themes/` are
+minimal examples of theme inheritance to copy, alongside the full palettes
+above.
 
 ### A few changes to a theme
 
@@ -278,110 +284,39 @@ To keep your terminal's own background under the default theme:
 
 ## Key bindings
 
-Every action is a named command, and keys only look commands up. The
-default keys are in [KEYS.md](KEYS.md), with each command's name. In the
-editor, `space space` lists the commands and the keys they have.
-
-Bindings go under `[keys.<keymap>]`, laid over the defaults one key at a
-time. You never restate the rest.
+Every action is a named command (full list in [KEYS.md](KEYS.md) and `space space`). `[keys.<keymap>]` overlays individual bindings onto defaults:
 
 ```toml
 [keys.normal]
-C-s = ":write"                          # a typed command
-X = "extend_line_below"                 # a command, by name
-A-j = ["extend_line_below", "yank"]     # several, in order
-g = { q = ":quit" }                     # g, then q
-Z = "no_op"                             # unbind a default key
-A-x = "@j j d"                          # a macro: keys pressed as if you typed them
+C-s = ":write"                                                # typed command
+X = "extend_line_below"                                       # command name
+A-j = ["extend_line_below", "yank"]                           # command sequence
+g = { q = ":quit" }                                           # key sequence (g then q)
+Z = "no_op"                                                   # unbind default
+A-x = "@j j d"                                                # macro (must be last in a list)
+space = { "+name" = "Leader", x = { "+run" = ":write", "+desc" = "Save file" } }
 
 [keys.insert]
-j = { k = "normal_mode" }               # j then k leaves insert mode
-```
+j = { k = "normal_mode" }
 
-Keys are written like this: `a`, `A` (shift-a), `C-x` (Ctrl), `A-x` (Alt),
-`S-tab` (Shift), `W-x` (Super), and the names `space`, `minus`, `enter`,
-`tab`, `esc`, `backspace`, `del`, `insert`, `up`, `down`, `left`, `right`,
-`home`, `end`, `pageup`, `pagedown`. A sequence is its keys in order, separated by spaces.
-
-A few rules:
-
-- A key either runs something or leads to more keys, never both. A new
-  binding takes the place of any it makes unreachable. Replacing a default
-  is the point and is not reported; replacing a binding of your own is.
-- A macro (`"@..."`) can only be the last step of a list.
-- Some keys cannot be told apart in a terminal without the kitty keyboard
-  protocol: `C-i` is `tab`, `C-m` is `enter`, `C-[` is `esc`, and shifted
-  symbols arrive as the symbol. `celix --health` lists any binding of yours
-  that cannot work in such a terminal.
-
-### Naming a group
-
-The hint box shows the name of the group a key leads to. Give one with the
-entry `"+name"`:
-
-```toml
-[keys.normal]
-space = { "+name" = "Leader", x = ":write", w = { "+name" = "Window", v = "vsplit" } }
-```
-
-This adds `space x` and `space w v` to the space menu. Everything else
-under `space` stays as it was.
-
-### Describing a binding
-
-The hint box shows what each key does in the words of its command. To give
-a binding words of your own, write it as a table with two entries: `"+run"`,
-which is what the key runs (a name or a list, as any binding), and
-`"+desc"`, the description:
-
-```toml
-[keys.normal]
-space = { x = { "+run" = ":write", "+desc" = "Save this file" } }
-```
-
-Such a table holds nothing else. The description belongs to the binding:
-bind the key again and it is gone.
-
-### Keymaps
-
-The name after `keys.` is the keymap the keys belong to:
-
-| Keymap | Used when |
-|---|---|
-| `normal`, `select`, `insert` | In that mode |
-| `prompt` | Typing a command line (`:`) or a search |
-| `picker` | A picker is open |
-| `popup` | A hover popup is shown |
-| `menu` | The completion or code action menu is shown |
-| `snippet` | A snippet's tab stops are active |
-| `shell` | A shell command is running |
-| `dialog` | A yes-or-no question is shown |
-| `explorer` | The file explorer panel has the focus |
-
-A named keymap holds the keys that apply only while that part of the
-editor is active, and each is rebound the same way:
-
-```toml
 [keys.picker]
 C-j = "picker_next"
 C-k = "picker_previous"
 ```
 
-### Changing keys while the editor runs
+- **Key syntax:** `a`, `A` (Shift), `C-x` (Ctrl), `A-x` (Alt), `S-tab` (Shift), `W-x` (Super), and `space`, `minus`, `enter`, `tab`, `esc`, `backspace`, `del`, `insert`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`. Space-separate sequences in macros/commands.
+- **Which-key labels:** `"+name"` names a prefix table; `{ "+run" = ..., "+desc" = "..." }` overrides a leaf binding's label (table accepts no other keys).
+- **Keymaps:** `normal`, `select`, `insert`, `prompt` (`:` / `/`), `picker`, `popup` (hover), `menu` (completion / code actions), `snippet`, `shell`, `dialog`, `explorer`.
+- **Rules & diagnostics:** A key is either a leaf action or a prefix table; new bindings replace shadowed ones (shadowing your own is reported in `:config-problems`). `celix --health` flags bindings (like `C-i`, `C-m`, `C-[`) that need the kitty keyboard protocol.
 
-```
+Session-only bindings (last until `:config-reload`):
+
+```text
 :bind normal space z a -> :write ; close_buffer
 :bind normal space z +name -> Mine
 :bind normal space z a +desc -> Save and close
 :unbind normal space z a
 ```
-
-`:bind` takes a mode, keys, then `->` and the steps, separated by a `;`
-standing on its own. A step is a command name, a typed command that starts
-with `:`, or a macro that starts with `@`. Naming a group (`+name`) works
-once something is bound under it, and describing a binding (`+desc`) once
-the keys are bound. A binding lasts until the configuration
-is reloaded. To keep it, put it in `config.toml`.
 
 ## Languages
 

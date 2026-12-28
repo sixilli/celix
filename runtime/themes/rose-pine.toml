@@ -1,0 +1,116 @@
+# Rose Pine: warm pine, muted rose, gold, and foam dark palette.
+inherits = "one-dark"
+
+"ui.background" = { bg = "base" }
+"ui.text" = "text"
+"ui.selection" = { bg = "highlight_med" }
+"ui.cursor" = { fg = "base", bg = "subtle" }
+"ui.cursor.primary" = { fg = "base", bg = "rose" }
+"ui.cursor.select" = { fg = "base", bg = "iris" }
+"ui.cursor.match" = { bg = "highlight_high", modifiers = ["bold"] }
+"ui.cursorline" = { bg = "highlight_low" }
+"ui.cursorcolumn" = { bg = "highlight_low" }
+"ui.virtual.ruler" = { bg = "highlight_low" }
+"ui.linenr" = "muted"
+"ui.linenr.selected" = { fg = "text", modifiers = ["bold"] }
+"ui.past-end" = "highlight_med"
+"ui.virtual.overflow" = "muted"
+"ui.virtual.control" = "foam"
+"ui.virtual.whitespace" = "highlight_med"
+"ui.virtual.indent-guide" = "overlay"
+"ui.virtual.jump-label" = { fg = "base", bg = "gold", modifiers = ["bold"] }
+"ui.virtual.inlay-hint" = { fg = "muted", modifiers = ["italic"] }
+"ui.statusline" = { fg = "subtle", bg = "surface" }
+"ui.statusline.normal" = { fg = "base", bg = "rose", modifiers = ["bold"] }
+"ui.statusline.insert" = { fg = "base", bg = "foam", modifiers = ["bold"] }
+"ui.statusline.select" = { fg = "base", bg = "iris", modifiers = ["bold"] }
+"ui.bufferline" = { fg = "muted", bg = "surface" }
+"ui.bufferline.active" = { fg = "text", bg = "overlay", modifiers = ["bold"] }
+"ui.message" = "text"
+"ui.message.warning" = "gold"
+"ui.message.error" = { fg = "love", modifiers = ["bold"] }
+"ui.picker.border" = "muted"
+"ui.picker.selected" = { bg = "highlight_med" }
+"ui.picker.match" = { fg = "gold", modifiers = ["bold"] }
+"ui.popup.info" = { fg = "text", bg = "surface" }
+"ui.popup.info.key" = { fg = "gold", bg = "surface", modifiers = ["bold"] }
+"ui.popup" = { fg = "text", bg = "surface" }
+"ui.popup.border" = { fg = "muted", bg = "surface" }
+"ui.popup.active" = { fg = "rose", bg = "surface", modifiers = ["bold", "underlined"] }
+"ui.menu" = { fg = "text", bg = "surface" }
+"ui.menu.selected" = { fg = "text", bg = "overlay" }
+"ui.search.match" = { fg = "base", bg = "gold" }
+
+"diff.plus" = "foam"
+"diff.delta" = "rose"
+"diff.minus" = "love"
+
+error = "love"
+warning = "gold"
+info = "foam"
+hint = "iris"
+"diagnostic.error" = { underline = { style = "curl", color = "love" } }
+"diagnostic.warning" = { underline = { style = "curl", color = "gold" } }
+"diagnostic.info" = { underline = { style = "dotted", color = "foam" } }
+"diagnostic.hint" = { underline = { style = "dotted", color = "iris" } }
+
+comment = { fg = "muted", modifiers = ["italic"] }
+keyword = "pine"
+"keyword.return" = { fg = "pine", modifiers = ["bold"] }
+"keyword.directive" = "iris"
+label = "foam"
+operator = "subtle"
+punctuation = "subtle"
+string = "gold"
+"string.special" = "rose"
+escape = "pine"
+number = "gold"
+constant = "gold"
+"constant.builtin" = "love"
+attribute = "iris"
+type = "foam"
+"type.builtin" = "foam"
+constructor = "foam"
+module = "text"
+function = "rose"
+"function.builtin" = "love"
+"function.special" = "iris"
+property = "foam"
+tag = "foam"
+"variable.builtin" = "love"
+"variable.parameter" = "iris"
+
+"markup.heading" = { fg = "iris", modifiers = ["bold"] }
+"markup.strong" = { modifiers = ["bold"] }
+"markup.italic" = { modifiers = ["italic"] }
+"markup.strikethrough" = { modifiers = ["crossed_out"] }
+"markup.underline" = { modifiers = ["underlined"] }
+"markup.raw" = "foam"
+"markup.link" = "iris"
+"markup.link.url" = { fg = "iris", modifiers = ["underlined"] }
+"markup.quote" = { fg = "subtle", modifiers = ["italic"] }
+"markup.list" = "rose"
+
+"rainbow.1" = "love"
+"rainbow.2" = "gold"
+"rainbow.3" = "rose"
+"rainbow.4" = "foam"
+"rainbow.5" = "iris"
+"rainbow.6" = "pine"
+
+[palette]
+base = "#191724"
+surface = "#1f1d2e"
+overlay = "#26233a"
+muted = "#6e6a86"
+subtle = "#908caa"
+text = "#e0def4"
+love = "#eb6f92"
+gold = "#f6c177"
+rose = "#ebbcba"
+pine = "#31748f"
+foam = "#9ccfd8"
+iris = "#c4a7e7"
+highlight_low = "#21202e"
+highlight_med = "#403d52"
+highlight_high = "#524f67"

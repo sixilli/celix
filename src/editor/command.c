@@ -3664,7 +3664,9 @@ static Status cmd_goto_definition(const CommandContext *cc) {
     if (!found) return language_servers_goto(cc->ed, LSP_LOCATION_DEFINITION);
     TRY(editor_record_jump(cc->ed));
     where = cursor_widen(d->text, range_point(def.from));
-    return editor_select(cc->ed, &where, 1, 0);
+    TRY(editor_select(cc->ed, &where, 1, 0));
+    editor_center_view(cc->ed);
+    return CX_OK;
 }
 
 // Selects each place in the document that names the thing under the primary

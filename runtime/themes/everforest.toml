@@ -1,0 +1,117 @@
+# Everforest: comfortable low-contrast forest green dark palette.
+inherits = "one-dark"
+
+"ui.background" = { bg = "bg0" }
+"ui.text" = "fg"
+"ui.selection" = { bg = "bg_visual" }
+"ui.cursor" = { fg = "bg0", bg = "gray2" }
+"ui.cursor.primary" = { fg = "bg0", bg = "fg" }
+"ui.cursor.select" = { fg = "bg0", bg = "purple" }
+"ui.cursor.match" = { bg = "bg4", modifiers = ["bold"] }
+"ui.cursorline" = { bg = "bg1" }
+"ui.cursorcolumn" = { bg = "bg1" }
+"ui.virtual.ruler" = { bg = "bg1" }
+"ui.linenr" = "gray0"
+"ui.linenr.selected" = { fg = "fg", modifiers = ["bold"] }
+"ui.past-end" = "bg4"
+"ui.virtual.overflow" = "gray1"
+"ui.virtual.control" = "aqua"
+"ui.virtual.whitespace" = "bg4"
+"ui.virtual.indent-guide" = "bg2"
+"ui.virtual.jump-label" = { fg = "bg0", bg = "yellow", modifiers = ["bold"] }
+"ui.virtual.inlay-hint" = { fg = "gray1", modifiers = ["italic"] }
+"ui.statusline" = { fg = "fg", bg = "bg1" }
+"ui.statusline.normal" = { fg = "bg0", bg = "green", modifiers = ["bold"] }
+"ui.statusline.insert" = { fg = "bg0", bg = "blue", modifiers = ["bold"] }
+"ui.statusline.select" = { fg = "bg0", bg = "purple", modifiers = ["bold"] }
+"ui.bufferline" = { fg = "gray1", bg = "bg1" }
+"ui.bufferline.active" = { fg = "fg", bg = "bg2", modifiers = ["bold"] }
+"ui.message" = "fg"
+"ui.message.warning" = "yellow"
+"ui.message.error" = { fg = "red", modifiers = ["bold"] }
+"ui.picker.border" = "gray0"
+"ui.picker.selected" = { bg = "bg2" }
+"ui.picker.match" = { fg = "green", modifiers = ["bold"] }
+"ui.popup.info" = { fg = "fg", bg = "bg1" }
+"ui.popup.info.key" = { fg = "green", bg = "bg1", modifiers = ["bold"] }
+"ui.popup" = { fg = "fg", bg = "bg1" }
+"ui.popup.border" = { fg = "gray0", bg = "bg1" }
+"ui.popup.active" = { fg = "yellow", bg = "bg1", modifiers = ["bold", "underlined"] }
+"ui.menu" = { fg = "fg", bg = "bg1" }
+"ui.menu.selected" = { fg = "fg", bg = "bg2" }
+"ui.search.match" = { fg = "bg0", bg = "yellow" }
+
+"diff.plus" = "green"
+"diff.delta" = "blue"
+"diff.minus" = "red"
+
+error = "red"
+warning = "yellow"
+info = "blue"
+hint = "green"
+"diagnostic.error" = { underline = { style = "curl", color = "red" } }
+"diagnostic.warning" = { underline = { style = "curl", color = "yellow" } }
+"diagnostic.info" = { underline = { style = "dotted", color = "blue" } }
+"diagnostic.hint" = { underline = { style = "dotted", color = "green" } }
+
+comment = { fg = "gray1", modifiers = ["italic"] }
+keyword = "red"
+"keyword.return" = { fg = "red", modifiers = ["bold"] }
+"keyword.directive" = "purple"
+label = "orange"
+operator = "orange"
+punctuation = "gray2"
+string = "aqua"
+"string.special" = "yellow"
+escape = "green"
+number = "purple"
+constant = "purple"
+"constant.builtin" = "purple"
+attribute = "purple"
+type = "yellow"
+"type.builtin" = "yellow"
+constructor = "yellow"
+module = "yellow"
+function = "green"
+"function.builtin" = "green"
+"function.special" = "purple"
+property = "blue"
+tag = "orange"
+"variable.builtin" = "purple"
+"variable.parameter" = "fg"
+
+"markup.heading" = { fg = "green", modifiers = ["bold"] }
+"markup.strong" = { modifiers = ["bold"] }
+"markup.italic" = { modifiers = ["italic"] }
+"markup.strikethrough" = { modifiers = ["crossed_out"] }
+"markup.underline" = { modifiers = ["underlined"] }
+"markup.raw" = "aqua"
+"markup.link" = "blue"
+"markup.link.url" = { fg = "blue", modifiers = ["underlined"] }
+"markup.quote" = { fg = "gray1", modifiers = ["italic"] }
+"markup.list" = "red"
+
+"rainbow.1" = "red"
+"rainbow.2" = "orange"
+"rainbow.3" = "yellow"
+"rainbow.4" = "green"
+"rainbow.5" = "blue"
+"rainbow.6" = "purple"
+
+[palette]
+bg0 = "#2d353b"
+bg1 = "#343f44"
+bg2 = "#3d484d"
+bg4 = "#4f585e"
+bg_visual = "#543a48"
+gray0 = "#7a8478"
+gray1 = "#859289"
+gray2 = "#9da9a0"
+fg = "#d3c6aa"
+red = "#e67e80"
+orange = "#e69875"
+yellow = "#dbbc7f"
+green = "#a7c080"
+aqua = "#83c092"
+blue = "#7fbbb3"
+purple = "#d699b6"
