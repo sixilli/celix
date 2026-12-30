@@ -1,7 +1,7 @@
 # Adding a language
 
 celix colours a file, finds its text objects and indents it by a tree-sitter
-grammar and a few query files. It comes with eighteen languages. This page
+grammar and a few query files. It comes with twenty languages. This page
 is for any other: one of the many nvim-treesitter has a grammar for, or
 your own.
 

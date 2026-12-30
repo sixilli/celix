@@ -185,6 +185,29 @@ source = "https://github.com/tree-sitter-grammars/tree-sitter-markdown"
 rev = "41ff24a6c775492c543b09228aeb98d1cd2b3a0f"
 path = "tree-sitter-markdown-inline"
 
+[ocaml]
+file-types = ["ml"]
+file-names = [".ocamlinit"]
+shebangs = ["ocaml", "ocamlrun"]
+indent = { tab-width = 2, unit = "  " }
+block-comment-tokens = { start = "(*", end = "*)" }
+auto-pairs = ["()", "[]", "{}", "\"\""]
+language-server = ["ocamllsp"]
+source = "https://github.com/tree-sitter/tree-sitter-ocaml"
+rev = "a1c562e73ab787dcc69fdc2e5510c53bbce5364f"
+path = "grammars/ocaml"
+
+[ocaml_interface]
+file-types = ["mli"]
+language-id = "ocaml.interface"
+indent = { tab-width = 2, unit = "  " }
+block-comment-tokens = { start = "(*", end = "*)" }
+auto-pairs = ["()", "[]", "{}", "\"\""]
+language-server = ["ocamllsp"]
+source = "https://github.com/tree-sitter/tree-sitter-ocaml"
+rev = "a1c562e73ab787dcc69fdc2e5510c53bbce5364f"
+path = "grammars/interface"
+
 [python]
 file-types = ["py", "pyi"]
 file-names = ["SConstruct", "SConscript"]

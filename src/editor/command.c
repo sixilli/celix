@@ -4046,6 +4046,7 @@ static Status accept_picked(Editor *ed) {
     PickerAcceptFn accept = p->accept;
     PickerItem *items;
     isize count = 0, i;
+    if (global_search_use_last_pattern(ed)) return CX_OK;
     // What was typed just before counts: "abc" and enter in one burst picks
     // the best match for "abc", not what was on screen.
     TRY(picker_filter(p));

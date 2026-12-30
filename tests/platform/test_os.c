@@ -1,6 +1,7 @@
 #include "platform/os.h"
 
 #include "core/path.h"
+#include "core/str.h"
 #include "port/std_dir.h"
 #ifdef _WIN32
 #include "platform/win32_internal.h"
@@ -58,6 +59,25 @@ void test_os(void) {
         CHECK(os_find_command(&a, S("celix-no-such-program-anywhere"), &by_command) ==
               CX_ERR_NOT_FOUND);
         CHECK(os_find_command(&a, (Str){0}, &by_command) == CX_ERR_NOT_FOUND);
+
+        // Batch lookup matches os_find_command for bare names, names with
+        // extensions, full paths, duplicates, missing names and empty names.
+        {
+            Arena scratch;
+            Str names[6] = {bare, known, full, bare, S("celix-no-such-program-anywhere"), {0}};
+            Str batch[6];
+            usize scratch_before;
+            CHECK(arena_init(&scratch, MB(4)) == CX_OK);
+            scratch_before = scratch.used;
+            CHECK(os_find_commands(&a, &scratch, names, 6, batch) == CX_OK);
+            CHECK(scratch.used == scratch_before);
+            CHECK(os_is_executable_file(&a, batch[0]) && str_eq_ascii_case(batch[0], full));
+            CHECK(os_is_executable_file(&a, batch[1]) && str_eq_ascii_case(batch[1], full));
+            CHECK(str_eq(batch[2], full));
+            CHECK(str_eq(batch[3], batch[0]));
+            CHECK(batch[4].len == 0 && batch[5].len == 0);
+            arena_destroy(&scratch);
+        }
     }
 
     // Full paths: a relative one is taken from where the process works,

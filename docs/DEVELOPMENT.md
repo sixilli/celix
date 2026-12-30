@@ -112,7 +112,7 @@ Grammars are loaded dynamically per language:
 - Each grammar is a shared library, loaded the first time a file of that
   language is opened. None are linked into the binary, so the executable
   stays small and startup does not pay for languages that are not used.
-- Release packages ship prebuilt grammars for all 18 built-in languages
+- Release packages ship prebuilt grammars for all 20 built-in languages
   for each platform (alongside their upstream licences under
   `licenses/grammars/`), so users need no C compiler out of the box.
 - Installing one is never automatic. Opening a file whose language has no
@@ -131,9 +131,10 @@ source = "https://github.com/tree-sitter/tree-sitter-rust"
 rev = "77a3747266f4d621d0757825e6b11edcbf991ca5"
 ```
 
-celix comes with a list of eighteen: bash, c, cpp, css, go, html, java,
+celix comes with a list of twenty: bash, c, cpp, css, go, html, java,
 javascript, json, lua, markdown, markdown_inline (only ever inside
-Markdown), python, rust, toml, typescript, tsx, zig. A
+Markdown), ocaml, ocaml_interface, python, rust, toml, typescript, tsx,
+zig. A
 `languages.toml` in your own runtime directory is read after it and can
 add languages or change these.
 
@@ -214,7 +215,7 @@ kept apart from the grammar.
 
 **Known limits:**
 
-- **Verified on Windows and Linux** (all 18 languages): fetched, built,
+- **Verified on Windows and Linux** (all 20 languages): fetched, built,
   loaded with nothing left out of their queries, and tested for highlights,
   text objects, indents, locals and Markdown layers (`CELIX_TEST_GRAMMARS=1`,
   see `tests/syntax/test_grammars.c`). macOS builds and packages in CI.
@@ -233,7 +234,7 @@ kept apart from the grammar.
   repositories do not have such queries, so each is written here.
 - **A grammar with a part written in C++** needs a C++ compiler (`$CXX`,
   then `cl`, `c++`, `g++`, `clang++`, `zig`); without one its install
-  ends with a message. None of the eighteen has such a part. A grammar
+  ends with a message. None of the twenty has such a part. A grammar
   that needs `tree-sitter generate` is refused.
 - **A query file in your runtime directory is kept** when a grammar is
   built again, if you put it there or changed it, and it is used ahead of
@@ -1141,6 +1142,8 @@ the current directory only.
 
 - The line may begin with `-F`, for a pattern taken literally, and with
   `-g GLOB` (up to four) to keep to files matching it; `--` ends these.
+- Pressing `enter` with no pattern typed fills the search from the `/`
+  search register (such as after `*` or `A-*`) and runs it.
 - Buffers with unsaved changes are searched as they are on disk, and the
   picker says how many there are.
 
@@ -1904,7 +1907,7 @@ The `package` target (CPack) makes the release archive of that tree in
 `build/<preset>/package/`: `celix-<version>-<system>-<processor>`, a zip
 on Windows and a tar.gz elsewhere, with its SHA-256 beside it. Running
 `--target package-grammars` beforehand fetches, builds, verifies and
-stages all 18 built-in grammars (and their upstream licences under
+stages all 20 built-in grammars (and their upstream licences under
 `licenses/grammars/`) so the archive includes them automatically; without
 it, a local `package` build stays offline and carries C only. The
 Windows archive is the MSVC release build (`tools\msvc.cmd cmake --build
@@ -1918,7 +1921,7 @@ because grammars are loaded with `dlopen`.
 `tools/install_check.sh` copies an installed tree, or an unpacked
 archive, somewhere else and runs it there with an empty home directory:
 `--version`, `--health` (which must load the installed grammars and
-report nothing broken; pass `--all-grammars` to require all 18 languages
+report nothing broken; pass `--all-grammars` to require all 20 languages
 and `licenses/grammars/`) and `--exit-when-ready` on a C file.
 
 ### Continuous integration

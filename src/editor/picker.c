@@ -4,6 +4,7 @@
 #include "core/fuzzy.h"
 #include "core/glob.h"
 #include "core/grapheme.h"
+#include "core/regex.h"
 #include "core/sort.h"
 #include "core/str.h"
 #include "core/strbuf.h"
@@ -685,14 +686,27 @@ static Status draw_text(Grid *g, i32 x, i32 y, i32 width, Str text, const bool *
     return CX_OK;
 }
 
-// Marks every contiguous occurrence of `needle` inside the matched line text
-// of `text` (after ": ", or from the start if absent), using ASCII smart case.
-static void mark_external_hits(Str text, Str needle, bool *hits) {
+// Marks every occurrence of the external search pattern inside the matched
+// line text of `text` (after ": ", or from the start if absent): using the
+// compiled `search` regex when present, or `needle` with ASCII smart case.
+static void mark_external_hits(Str text, Regex *search, Str needle, bool *hits) {
     bool case_sensitive = false;
     isize sep = str_find(text, S(": "));
     isize start = sep >= 0 ? sep + 2 : 0;
     isize pos, i;
 
+    if (search && search->code) {
+        Str body = {text.ptr + start, text.len - start};
+        isize at = 0, from = 0, to = 0;
+        bool found = false;
+        while (at < body.len &&
+               regex_find(search, body, at, &found, &from, &to) == CX_OK && found) {
+            for (i = from; i < to; i++) hits[start + i] = true;
+            at = to > from ? to : from + 1;
+        }
+        return;
+    }
+    if (needle.len == 0) return;
     for (i = 0; i < needle.len; i++) {
         if (needle.ptr[i] >= 'A' && needle.ptr[i] <= 'Z') {
             case_sensitive = true;
@@ -725,11 +739,12 @@ static Status draw_item(const Picker *p, const Theme *theme, const Query *q, con
     hit.attrs |= theme->picker_match.attrs;
     grid_fill(g, x, y, width, 1, base);
     if (p->external_query) {
-        if (p->external_needle_len > 0 && item->text.len > 0) {
+        if (((p->search && p->search->code) || p->external_needle_len > 0) &&
+            item->text.len > 0) {
             hits = arena_push_zero(scratch, (usize)item->text.len, 1);
             if (hits) {
-                mark_external_hits(item->text, (Str){p->external_needle, p->external_needle_len},
-                                   hits);
+                mark_external_hits(item->text, p->search,
+                                   (Str){p->external_needle, p->external_needle_len}, hits);
             }
         }
     } else {

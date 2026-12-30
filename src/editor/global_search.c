@@ -7,6 +7,7 @@
 #include "core/str.h"
 #include "core/strbuf.h"
 #include "core/text.h"
+#include "core/utf8.h"
 #include "editor/cursor.h"
 #include "editor/editor.h"
 #include "editor/search.h"
@@ -554,6 +555,74 @@ void global_search_follow(Editor *ed) {
         return;
     }
     run_live_query(ed);
+}
+
+bool global_search_use_last_pattern(Editor *ed) {
+    GlobalSearch *g = &ed->global_search;
+    GlobalSearchOptions options;
+    Str query, pattern, saved, part, first_word, last_word = {0};
+    ArenaMark mark;
+    StrBuf prepared;
+    isize at = 0, word_at = 0, copy_len;
+
+    if (!g->live || !picker_is_ours(ed)) return false;
+    query = line_edit_text(&ed->picker.query);
+    if (global_search_parse(query, &options, &pattern, NULL) != CX_OK || pattern.len > 0) {
+        return false;
+    }
+    saved = search_last_pattern(ed);
+    mark = arena_mark(ed->scratch);
+    strbuf_init(&prepared, ed->scratch);
+    while (at < saved.len) {
+        Utf8Decoded d = utf8_decode(saved, at);
+        if (d.codepoint == '\n' || d.codepoint == '\r') break;
+        if (d.codepoint == '\t' && !options.literal) {
+            if (strbuf_append(&prepared, S("\\t")) != CX_OK) break;
+        } else if (d.codepoint == ' ' && prepared.len == 0 && !options.literal) {
+            if (strbuf_append(&prepared, S("\\ ")) != CX_OK) break;
+        } else if (d.valid && d.codepoint >= ' ') {
+            if (strbuf_append(&prepared, (Str){saved.ptr + at, d.len}) != CX_OK) break;
+        }
+        at += d.len;
+    }
+    if (prepared.len == 0) {
+        arena_rewind(mark);
+        finish(ed, "(nothing searched for yet)");
+        return true;
+    }
+    if (str_trim(query).len == 0) {
+        line_edit_clear(&ed->picker.query);
+        query = (Str){0};
+    } else {
+        line_edit_move(&ed->picker.query, LINE_EDIT_END);
+        if (query.ptr[query.len - 1] != ' ' && query.ptr[query.len - 1] != '\t') {
+            editor_input_insert(ed, S(" "));
+        }
+    }
+    while (word_at < query.len) {
+        Str w = str_next_word(query, &word_at);
+        if (w.len > 0) last_word = w;
+    }
+    part = strbuf_str(&prepared);
+    word_at = 0;
+    first_word = str_next_word(part, &word_at);
+    if (!str_eq(last_word, S("--")) && str_has_word(S("-F -g --"), first_word)) {
+        editor_input_insert(ed, S("-- "));
+    }
+    editor_input_insert(ed, part);
+    arena_rewind(mark);
+
+    if (g->timer) {
+        loop_timer_cancel(g->timer);
+        g->timer = NULL;
+    }
+    query = line_edit_text(&ed->picker.query);
+    copy_len = query.len < (isize)sizeof g->queried_buf ? query.len : (isize)sizeof g->queried_buf;
+    if (copy_len > 0) memcpy(g->queried_buf, query.ptr, (usize)copy_len);
+    g->queried_len = copy_len;
+    g->queried = true;
+    run_live_query(ed);
+    return true;
 }
 
 Status global_search_start(Editor *ed, Str pattern, Str root, const GlobalSearchOptions *options) {

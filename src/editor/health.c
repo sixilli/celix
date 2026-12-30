@@ -39,27 +39,30 @@ Status health_probe(Health *h, Arena *perm, Arena *scratch) {
     return CX_OK;
 }
 
-void health_print(const Health *h, FILE *f) {
+Status health_append(const Health *h, StrBuf *out) {
     u32 t;
-    fprintf(f, "celix health\n");
+    TRY(strbuf_append(out, S("celix health\n")));
     for (t = 0; t < HEALTH_TOOL_COUNT; t++) {
         if (h->path[t].len > 0) {
-            fprintf(f, "  %-9s ok       %.*s\n", TOOLS[t].name, (int)h->path[t].len,
-                    (const char *)h->path[t].ptr);
+            TRY(strbuf_appendf(out, "  %-9s ok       %.*s\n", TOOLS[t].name, (int)h->path[t].len,
+                               (const char *)h->path[t].ptr));
         } else {
-            fprintf(f, "  %-9s MISSING  %s is unavailable until it is installed and on PATH\n",
-                    TOOLS[t].name, TOOLS[t].purpose);
+            TRY(strbuf_appendf(out,
+                               "  %-9s MISSING  %s is unavailable until it is installed and on PATH\n",
+                               TOOLS[t].name, TOOLS[t].purpose));
         }
     }
     if (strncmp(h->clipboard, "MISSING", 7) == 0) {
-        fprintf(f, "  %-9s ok       terminal only (OSC 52): yanks reach the clipboard if the\n"
-                   "                     terminal allows it; nothing can be pasted from it.\n"
-                   "                     For both, %s\n",
-                "clipboard", h->clipboard + 9);
+        TRY(strbuf_appendf(
+            out,
+            "  %-9s ok       terminal only (OSC 52): yanks reach the clipboard if the\n"
+            "                     terminal allows it; nothing can be pasted from it.\n"
+            "                     For both, %s\n",
+            "clipboard", h->clipboard + 9));
     } else {
-        fprintf(f, "  %-9s ok       %s\n", "clipboard", h->clipboard);
+        TRY(strbuf_appendf(out, "  %-9s ok       %s\n", "clipboard", h->clipboard));
     }
-    fprintf(f, "probe took %.3f ms\n", (double)h->probe_ns / 1e6);
+    return strbuf_appendf(out, "probe took %.3f ms\n", (double)h->probe_ns / 1e6);
 }
 
 Status health_missing_text(HealthTool tool, StrBuf *out) {

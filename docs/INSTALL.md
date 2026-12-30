@@ -8,7 +8,7 @@
    - `rg` (ripgrep) — live project search (`space /`)
    - Language servers (`clangd`, `rust-analyzer`, `gopls`, `pyright-langserver`, `typescript-language-server`, …) — LSP diagnostics, completions, `g d`, `K`
    - `git` — diff gutter, blame, `:plugin-install`, and fetching extra grammars
-   - A C/C++ compiler (`zig`, `gcc`, `clang`, or `cl`) — compiling extra grammars (`cx --grammar install <lang>`); release archives already bundle 18 languages
+   - A C/C++ compiler (`zig`, `gcc`, `clang`, or `cl`) — compiling extra grammars (`cx --grammar install <lang>`); release archives already bundle 20 languages
    - A clipboard tool (Linux only) — `wl-clipboard` (Wayland) or `xclip` / `xsel` (X11)
 
 ---
@@ -19,7 +19,7 @@ so when one is missing rather than failing.
 
 | Tool | What it is for | Without it |
 |---|---|---|
-| A C compiler | Building extra/custom grammars (or building from source); release archives already bundle all 18 built-in grammars | All 18 bundled languages still work from a release archive; source builds only have C |
+| A C compiler | Building extra/custom grammars (or building from source); release archives already bundle all 20 built-in grammars | All 20 bundled languages still work from a release archive; source builds only have C |
 | git | Fetching extra/custom grammars and `:plugin-install` | The same |
 | ripgrep (`rg`) | Global search, `space /` | That key says ripgrep is needed |
 | A clipboard tool (Linux only) | The system clipboard | Yanking and pasting stay inside celix |
@@ -100,13 +100,13 @@ xattr -d com.apple.quarantine celix-<version>-macos-arm64.tar.gz
 
 **Then, on any system,** `cx --health` shows what was installed and
 what it found: under `syntax`, the second `runtime` line is the installed
-directory, and `grammars` lists all 18 bundled languages.
+directory, and `grammars` lists all 20 bundled languages.
 
 To remove celix, delete what was unpacked. Your own settings are not
 there: they are in `%APPDATA%\celix` on Windows and `~/.config/celix`
 elsewhere.
 
-The release archives bundle prebuilt grammars for all 18 built-in
+The release archives bundle prebuilt grammars for all 20 built-in
 languages (alongside their licences in `licenses/grammars/`), so no C
 compiler is needed for them. Installing additional or custom languages is
 described in "Installing grammars" below and uses a C compiler and git.
@@ -278,6 +278,7 @@ language's own tools:
 | TOML | `taplo` | `cargo install taplo-cli --locked` |
 | Zig | `zls` | its releases page, matching your Zig |
 | Java | `jdtls` | its releases page, or `brew install jdtls` |
+| OCaml | `ocamllsp` | `opam install ocaml-lsp-server` |
 
 The ones installed with npm need Node.js. On Windows npm installs them
 as `.cmd` files, which celix runs through the command interpreter.

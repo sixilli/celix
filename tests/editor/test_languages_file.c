@@ -21,7 +21,7 @@ static void test_languages_file_shipped(void) {
     static Languages l;
     Arena scratch;
     LanguagesFileReport report = {0};
-    Language *cpp, *ts, *py;
+    Language *cpp, *ts, *py, *ocaml, *ocaml_iface;
     isize i;
 
     CHECK(arena_init(&scratch, MB(8)) == CX_OK);
@@ -65,6 +65,23 @@ static void test_languages_file_shipped(void) {
           str_eq(cpp->block_comment_end, S("*/")));
     py = languages_by_name(&l, S("python"));
     CHECK(py && str_eq(py->comment_token, S("#")) && py->block_comment_start.len == 0);
+    ocaml = languages_by_name(&l, S("ocaml"));
+    ocaml_iface = languages_by_name(&l, S("ocaml_interface"));
+    CHECK(ocaml && languages_for_path(&l, S("lib.ml"), (Str){0}) == ocaml);
+    CHECK(ocaml && languages_for_path(&l, S(".ocamlinit"), (Str){0}) == ocaml);
+    CHECK(ocaml && languages_for_path(&l, S("script"), S("#!/usr/bin/env ocaml")) == ocaml);
+    CHECK(ocaml && str_eq(ocaml->id, S("ocaml")) && strcmp(ocaml->path, "grammars/ocaml") == 0);
+    CHECK(ocaml && ocaml->comment_token.len == 0 && str_eq(ocaml->block_comment_start, S("(*")) &&
+          str_eq(ocaml->block_comment_end, S("*)")));
+    CHECK(ocaml && ocaml->auto_pairs_set && str_eq(ocaml->auto_pairs, S("()[]{}\"\"")));
+    CHECK(ocaml && ocaml->servers[0].count == 1 && str_eq(ocaml->servers[0].args[0], S("ocamllsp")));
+    CHECK(ocaml_iface && languages_for_path(&l, S("lib.mli"), (Str){0}) == ocaml_iface);
+    CHECK(ocaml_iface && str_eq(ocaml_iface->id, S("ocaml.interface")) &&
+          strcmp(ocaml_iface->path, "grammars/interface") == 0);
+    CHECK(ocaml_iface && str_eq(ocaml_iface->block_comment_start, S("(*")) &&
+          str_eq(ocaml_iface->block_comment_end, S("*)")));
+    CHECK(ocaml_iface && ocaml_iface->servers[0].count == 1 &&
+          str_eq(ocaml_iface->servers[0].args[0], S("ocamllsp")));
     // Reading it again changes nothing.
     i = l.count;
     CHECK(languages_file_load(&l, &scratch, &report) == CX_OK && l.count == i);

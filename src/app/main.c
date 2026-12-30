@@ -16,6 +16,7 @@
 #include "mem/arena.h"
 #include "platform/crash.h"
 #include "platform/file.h"
+#include "platform/job.h"
 #include "platform/loop.h"
 #include "platform/os.h"
 #include "platform/shutdown.h"
@@ -51,7 +52,6 @@ typedef struct App {
     Args opt;
     Err err;
 
-    Health health;
     LoopWarmup loop_warmup;
     Loop *loop;
 
@@ -104,6 +104,7 @@ static void print_help(void) {
          "  -c, --config FILE   use FILE as the configuration instead of the usual one;\n"
          "                      themes are still read from the usual configuration\n"
          "                      directory's themes/ and the runtime directories'\n"
+         "      --edit-config   open the configuration file for editing\n"
          "      --log FILE      log to FILE instead of celix.log in the log directory\n"
          "  -v, --verbose       log more: -v what is done, -vv details for debugging\n"
          "      --health        report on optional tools and on the configuration file\n"
@@ -123,187 +124,284 @@ static void print_help(void) {
 // The configuration half of --health: where the file is, the theme it
 // chose, and everything that is wrong with them; a problem in a theme file
 // with the file's path.
-static void print_config_report(const ConfigReport *report, Str theme) {
+static Status append_config_report(const ConfigReport *report, Str theme, StrBuf *out) {
     isize i;
-    printf("configuration\n");
+    TRY(strbuf_append(out, S("configuration\n")));
     if (report->path.len == 0) {
-        printf("  no configuration directory could be found; using the defaults\n");
-        return;
+        return strbuf_append(
+            out, S("  no configuration directory could be found; using the defaults\n"));
     }
-    printf("  file     %.*s\n", (int)report->path.len, (const char *)report->path.ptr);
+    TRY(strbuf_appendf(out, "  file     %.*s\n", (int)report->path.len,
+                       (const char *)report->path.ptr));
     if (report->workspace.len > 0) {
-        printf("  workspace %.*s\n", (int)report->workspace.len,
-               (const char *)report->workspace.ptr);
+        TRY(strbuf_appendf(out, "  workspace %.*s\n", (int)report->workspace.len,
+                           (const char *)report->workspace.ptr));
     }
     if (!report->found) {
-        printf("  not present; using the defaults\n");
-        return;
+        return strbuf_append(out, S("  not present; using the defaults\n"));
     }
-    printf("  theme    %.*s\n", (int)theme.len, (const char *)theme.ptr);
-    if (report->total == 0) {
-        printf("  ok\n");
-        return;
-    }
+    TRY(strbuf_appendf(out, "  theme    %.*s\n", (int)theme.len, (const char *)theme.ptr));
+    if (report->total == 0) return strbuf_append(out, S("  ok\n"));
     for (i = 0; i < report->len; i++) {
         const ConfigProblem *p = &report->items[i];
-        if (p->file.len > 0) printf("  %.*s\n  ", (int)p->file.len, (const char *)p->file.ptr);
+        if (p->file.len > 0) {
+            TRY(strbuf_appendf(out, "  %.*s\n  ", (int)p->file.len, (const char *)p->file.ptr));
+        }
         if (p->line > 0) {
-            printf("  line %-4d %.*s\n", (int)p->line, (int)p->text.len, (const char *)p->text.ptr);
+            TRY(strbuf_appendf(out, "  line %-4d %.*s\n", (int)p->line, (int)p->text.len,
+                               (const char *)p->text.ptr));
         } else {
-            printf("  %.*s\n", (int)p->text.len, (const char *)p->text.ptr);
+            TRY(strbuf_appendf(out, "  %.*s\n", (int)p->text.len, (const char *)p->text.ptr));
         }
     }
     if (report->total > report->len) {
-        printf("  ... and %d more\n", (int)(report->total - report->len));
+        TRY(strbuf_appendf(out, "  ... and %d more\n", (int)(report->total - report->len)));
+    }
+    return CX_OK;
+}
+
+// Appends `head`, the names of the languages in `state` separated by commas
+// (or `none` if there are none), and a newline.
+static Status append_language_names(const Languages *languages, LanguageState state,
+                                    const char *head, const char *none, StrBuf *out,
+                                    isize *out_count) {
+    isize i, n = 0;
+    *out_count = 0;
+    TRY(strbuf_append(out, str_from_cstr(head)));
+    for (i = 0; i < languages->count; i++) {
+        if (languages->items[i].state != state) continue;
+        TRY(strbuf_appendf(out, "%s%s", n > 0 ? ", " : "", languages->items[i].name));
+        n++;
+    }
+    TRY(strbuf_appendf(out, "%s\n", n > 0 ? "" : none));
+    *out_count = n;
+    return CX_OK;
+}
+
+// Background job for --health: probes optional tools, compilers and every
+// configured language server on PATH while the grammar queries compile on
+// the other worker threads. Uses its own arenas; nothing is shared.
+typedef struct HealthProbeJob {
+    Arena perm;
+    Arena scratch;
+    Health health;
+    Str c_compiler;
+    Str cxx_compiler;
+    bool has_c_compiler;
+    bool has_cxx_compiler;
+    Str *server_names;
+    Str *server_paths;
+    isize server_count;
+    Status status;
+} HealthProbeJob;
+
+static void health_probe_work(Job *job, void *user) {
+    HealthProbeJob *p = user;
+    (void)job;
+    p->status = health_probe(&p->health, &p->perm, &p->scratch);
+    if (p->status != CX_OK) return;
+    p->has_c_compiler = grammar_install_find_compiler(&p->perm, &p->c_compiler);
+    p->has_cxx_compiler = grammar_install_find_cxx_compiler(&p->perm, &p->cxx_compiler);
+    if (p->server_count > 0) {
+        p->status = os_find_commands(&p->perm, &p->scratch, p->server_names, p->server_count,
+                                     p->server_paths);
     }
 }
 
-// Prints `head`, the names of the languages in `state` separated by commas
-// (or `none` if there are none), and a newline. Returns how many there were.
-static isize print_language_names(const Languages *languages, LanguageState state,
-                                  const char *head, const char *none) {
-    isize i, n = 0;
-    printf("%s", head);
-    for (i = 0; i < languages->count; i++) {
-        if (languages->items[i].state != state) continue;
-        printf("%s%s", n > 0 ? ", " : "", languages->items[i].name);
-        n++;
+static void health_probe_done(void *user, bool cancelled) {
+    (void)user;
+    (void)cancelled;
+    prof_mark("health probed");
+}
+
+// Keeps up to HEALTH_LOAD_CONCURRENCY grammar loads in flight at once,
+// starting the largest grammar libraries first so the worker pool finishes
+// near the time of the single slowest grammar instead of trailing on one.
+enum { HEALTH_LOAD_CONCURRENCY = 8 };
+
+typedef struct HealthLoads {
+    Languages *languages;
+    LanguageBackground background;
+    Arena *scratch;
+    isize *order;
+    isize count;
+    isize next;
+    Status status;
+} HealthLoads;
+
+static void health_loads_pump(HealthLoads *hl) {
+    while (hl->status == CX_OK && hl->next < hl->count &&
+           hl->languages->loads_running < HEALTH_LOAD_CONCURRENCY) {
+        Language *lang = &hl->languages->items[hl->order[hl->next++]];
+        Err ignored = {0};
+        Status st = language_load_soon(hl->languages, lang, &hl->background, hl->scratch, &ignored);
+        if (st != CX_OK) hl->status = st;
     }
-    printf("%s\n", n > 0 ? "" : none);
-    return n;
+}
+
+static void health_loads_wake(void *user) {
+    health_loads_pump(user);
+}
+
+// Size in bytes of `language`'s installed grammar library, or 0 if none is
+// present in any runtime directory: used only to order the parallel loads.
+static i64 grammar_library_size(const Languages *languages, const Language *language,
+                                Arena *scratch) {
+    ArenaMark mark = arena_mark(scratch);
+    Str file = {0};
+    i64 size = 0;
+    isize d;
+    if (str_concat(scratch, str_from_cstr(language->name), S(CX_DYLIB_SUFFIX), &file) == CX_OK) {
+        for (d = 0; d < languages->runtime_dir_count; d++) {
+            Str dir, path;
+            FileStat info;
+            if (path_join(scratch, languages->runtime_dirs[d], S("grammars"), &dir) != CX_OK ||
+                path_join(scratch, dir, file, &path) != CX_OK) {
+                continue;
+            }
+            if (file_stat(scratch, path, &info) == CX_OK && !info.is_dir) {
+                size = info.size;
+                break;
+            }
+        }
+    }
+    arena_rewind(mark);
+    return size;
 }
 
 // The syntax half of --health: where grammars are looked for, and which
 // of the languages celix knows have one that loads. `install` names the page
 // that says how to get what is missing.
-static void print_syntax_report(App *app, Str install) {
-    Languages *languages = &app->editor.languages;
-    Err *problems;
-    isize i, ready;
+static Status append_syntax_report(const App *app, bool has_runtime, const Err *problems,
+                                   const HealthProbeJob *probe, Str install, StrBuf *out) {
+    const Languages *languages = &app->editor.languages;
+    isize i, ready = 0;
 
-    printf("syntax\n");
-    if (editor_find_runtime(&app->editor) != CX_OK || languages->runtime_dir_count == 0) {
-        printf("  no runtime directory could be found; no syntax highlighting\n");
-        return;
+    TRY(strbuf_append(out, S("syntax\n")));
+    if (!has_runtime) {
+        return strbuf_append(
+            out, S("  no runtime directory could be found; no syntax highlighting\n"));
     }
     // In the order they are searched.
     for (i = 0; i < languages->runtime_dir_count; i++) {
         Str dir = languages->runtime_dirs[i];
-        printf("  %s %.*s\n", i == 0 ? "runtime " : "        ", (int)dir.len,
-               (const char *)dir.ptr);
+        TRY(strbuf_appendf(out, "  %s %.*s\n", i == 0 ? "runtime " : "        ", (int)dir.len,
+                           (const char *)dir.ptr));
     }
-    // Every language is loaded, as opening a file of it would: the ones
-    // that work on one line, then the ones that are there and do not.
-    problems = ARENA_ARRAY(&app->perm, Err, languages->count + 1);
     if (!problems) {
-        printf("  out of memory; the grammars were not checked\n");
-        return;
+        return strbuf_append(out, S("  out of memory; the grammars were not checked\n"));
     }
-    for (i = 0; i < languages->count; i++) {
-        Status loaded;
-        problems[i] = (Err){0};
-        loaded = language_load(languages, &languages->items[i], &app->scratch, &problems[i]);
-        (void)loaded; // a failure is shown below, from the language's state and `problems`
-    }
-    ready = print_language_names(languages, LANGUAGE_READY, "  grammars ", "none installed");
+    TRY(append_language_names(languages, LANGUAGE_READY, "  grammars ", "none installed", out,
+                              &ready));
     for (i = 0; i < languages->count; i++) {
         if (languages->items[i].state != LANGUAGE_BROKEN) continue;
-        printf("  broken   %s: %s\n", languages->items[i].name, problems[i].msg);
+        TRY(strbuf_appendf(out, "  broken   %s: %s\n", languages->items[i].name, problems[i].msg));
     }
     for (i = 0; i < languages->count; i++) {
         if (languages->items[i].problems) {
-            printf("  queries  %s: %s\n", languages->items[i].name, languages->items[i].problems);
+            TRY(strbuf_appendf(out, "  queries  %s: %s\n", languages->items[i].name,
+                               languages->items[i].problems));
         }
     }
     // The languages known that have no grammar yet, and how to get one.
     if (ready < languages->count) {
-        isize missing = print_language_names(languages, LANGUAGE_MISSING, "  missing  ", "none");
-        if (missing > 0) printf("           (celix --grammar install <language> gets one)\n");
+        isize missing = 0;
+        TRY(append_language_names(languages, LANGUAGE_MISSING, "  missing  ", "none", out,
+                                  &missing));
+        if (missing > 0) {
+            TRY(strbuf_append(out, S("           (celix --grammar install <language> gets one)\n")));
+        }
     }
     if (app->editor.languages_report.problems > 0) {
-        printf("  languages.toml: %s%s\n", app->editor.languages_report.first,
-               app->editor.languages_report.problems > 1 ? " (and more)" : "");
+        TRY(strbuf_appendf(out, "  languages.toml: %s%s\n", app->editor.languages_report.first,
+                           app->editor.languages_report.problems > 1 ? " (and more)" : ""));
     }
     // What building a grammar would be done with.
-    {
-        Str compiler;
-        if (grammar_install_find_compiler(&app->scratch, &compiler)) {
-            printf("  compiler %.*s\n", (int)compiler.len, (const char *)compiler.ptr);
-        } else {
-            printf("  compiler MISSING  grammars cannot be built until a C compiler is installed\n"
-                   "           (%.*s says how; git is needed too, see above)\n",
-                   (int)install.len, (const char *)install.ptr);
-        }
-        if (grammar_install_find_cxx_compiler(&app->scratch, &compiler)) {
-            printf("  c++      %.*s\n", (int)compiler.len, (const char *)compiler.ptr);
-        } else {
-            printf("  c++      none  only a few grammars have a part in C++ (%.*s)\n",
-                   (int)install.len, (const char *)install.ptr);
-        }
+    if (probe->has_c_compiler) {
+        TRY(strbuf_appendf(out, "  compiler %.*s\n", (int)probe->c_compiler.len,
+                           (const char *)probe->c_compiler.ptr));
+    } else {
+        TRY(strbuf_appendf(
+            out,
+            "  compiler MISSING  grammars cannot be built until a C compiler is installed\n"
+            "           (%.*s says how; git is needed too, see above)\n",
+            (int)install.len, (const char *)install.ptr));
     }
+    if (probe->has_cxx_compiler) {
+        TRY(strbuf_appendf(out, "  c++      %.*s\n", (int)probe->cxx_compiler.len,
+                           (const char *)probe->cxx_compiler.ptr));
+    } else {
+        TRY(strbuf_appendf(out,
+                           "  c++      none  only a few grammars have a part in C++ (%.*s)\n",
+                           (int)install.len, (const char *)install.ptr));
+    }
+    return CX_OK;
 }
 
 // The language servers of --health: for each language that names one in
 // languages.toml, whether that program is there to be started. `install`
 // names the page that says how to get one.
-static void print_server_report(App *app, Str install) {
-    Languages *languages = &app->editor.languages;
+static Status append_server_report(App *app, const HealthProbeJob *probe, Str install,
+                                   StrBuf *out) {
+    const Languages *languages = &app->editor.languages;
     isize i, found = 0, named = 0;
 
-    printf("language servers\n");
+    TRY(strbuf_append(out, S("language servers\n")));
     for (i = 0; i < languages->count; i++) {
-        Language *language = &languages->items[i];
+        const Language *language = &languages->items[i];
         isize k;
         for (k = 0; k < language->server_count; k++) {
             const LanguageCommand *server = &language->servers[k];
             ArenaMark mark = arena_mark(&app->scratch);
-            Str path, command;
+            Str path = probe->server_paths[named];
+            Str command = {0};
             Status st;
             named++;
             st = str_join(&app->scratch, server->args, server->count, S(" "), &command);
-            if (st != CX_OK) printf("  %-12s command line: out of memory\n", language->name);
-            if (os_find_command(&app->scratch, server->args[0], &path) == CX_OK) {
-                printf("  %-12s %-36.*s %.*s\n", language->name, (int)command.len,
-                       (const char *)command.ptr, (int)path.len, (const char *)path.ptr);
+            if (st != CX_OK) {
+                TRY(strbuf_appendf(out, "  %-12s command line: out of memory\n", language->name));
+            }
+            if (path.len > 0) {
+                TRY(strbuf_appendf(out, "  %-12s %-36.*s %.*s\n", language->name,
+                                   (int)command.len, (const char *)command.ptr, (int)path.len,
+                                   (const char *)path.ptr));
                 found++;
             } else {
-                printf("  %-12s %-36.*s not installed\n", language->name, (int)command.len,
-                       (const char *)command.ptr);
+                TRY(strbuf_appendf(out, "  %-12s %-36.*s not installed\n", language->name,
+                                   (int)command.len, (const char *)command.ptr));
             }
             arena_rewind(mark);
         }
     }
     if (named == 0) {
-        printf("  none is named in languages.toml\n");
+        TRY(strbuf_append(out, S("  none is named in languages.toml\n")));
     } else if (found < named) {
-        printf("  (a server is used once it is installed and on PATH: %.*s)\n", (int)install.len,
-               (const char *)install.ptr);
+        TRY(strbuf_appendf(out,
+                           "  (a server is used once it is installed and on PATH: %.*s)\n",
+                           (int)install.len, (const char *)install.ptr));
     }
+    return CX_OK;
 }
 
 // The plugins of --health: the entry files are read as a session reads
 // them, and every plugin is loaded, those with a trigger too, so that one
 // that fails is named here.
-static void print_plugin_report(App *app) {
+static Status append_plugin_report(App *app, StrBuf *out) {
     Err problem = {0};
-    StrBuf text;
     if (plugins_start(&app->plugins, &app->editor, &app->perm, NULL, &problem) != CX_OK) {
-        printf("plugins\n  off: %s\n", problem.msg);
-        return;
+        return strbuf_appendf(out, "plugins\n  off: %s\n", problem.msg);
     }
     plugins_load_all(&app->plugins);
-    strbuf_init(&text, &app->scratch);
-    if (plugins_report(&app->plugins, &text) != CX_OK) {
-        printf("plugins\n  out of memory; no report\n");
-        return;
+    if (plugins_report(&app->plugins, out) != CX_OK) {
+        return strbuf_append(out, S("plugins\n  out of memory; no report\n"));
     }
-    printf("%.*s", (int)text.len, (const char *)text.ptr);
+    return CX_OK;
 }
 
 // The memory of --health: the most each of the main arenas held at once in
 // this run, which loaded the configuration and every grammar, against what
 // it reserves; for tuning the reservations.
-static void print_memory_report(const App *app) {
+static Status append_memory_report(const App *app, StrBuf *out) {
     const Editor *ed = &app->editor;
     const struct {
         const char *name;
@@ -315,13 +413,177 @@ static void print_memory_report(const App *app) {
         {"plugins", &app->plugins.interp.arena},
     };
     usize i;
-    printf("memory (the most each arena held in this check)\n");
+    TRY(strbuf_append(out, S("memory (the most each arena held in this check)\n")));
     for (i = 0; i < ARRAY_COUNT(arenas); i++) {
         if (arenas[i].arena->reserved == 0) continue;
-        printf("  %-10s %10.1f KiB of %6llu MiB reserved\n", arenas[i].name,
-               (double)arenas[i].arena->peak / 1024.0,
-               (unsigned long long)(arenas[i].arena->reserved >> 20));
+        TRY(strbuf_appendf(out, "  %-10s %10.1f KiB of %6llu MiB reserved\n", arenas[i].name,
+                           (double)arenas[i].arena->peak / 1024.0,
+                           (unsigned long long)(arenas[i].arena->reserved >> 20)));
     }
+    return CX_OK;
+}
+
+static Status run_health(App *app, Err *err) {
+    HealthProbeJob probe = {0};
+    HealthLoads loads = {0};
+    Languages *languages = &app->editor.languages;
+    Err *problems = NULL;
+    Str install;
+    StrBuf report;
+    bool editor_up = false, has_runtime = false;
+    isize i, k, n;
+    Status st;
+
+    st = editor_init(&app->editor, &app->perm, &app->scratch, err);
+    if (st != CX_OK) return st;
+    editor_up = true;
+    // The configuration is checked by loading it exactly as the editor
+    // would, into an editor that never starts.
+    st = editor_load_config(&app->editor, app->opt.config, err);
+    if (st != CX_OK) goto done;
+    st = config_report_legacy_keys(&app->editor);
+    if (st != CX_OK) {
+        st = ERR(err, st, "cannot check the key bindings");
+        goto done;
+    }
+    has_runtime = editor_find_runtime(&app->editor) == CX_OK && languages->runtime_dir_count > 0;
+
+    // Prepare the PATH probe job in its own arenas so it can run alongside
+    // the grammar loads on the worker pool.
+    st = arena_init(&probe.perm, MB(4));
+    if (st == CX_OK) st = arena_init(&probe.scratch, MB(4));
+    if (st != CX_OK) {
+        st = ERR(err, st, "out of memory");
+        goto done;
+    }
+    for (i = 0; i < languages->count; i++) probe.server_count += languages->items[i].server_count;
+    if (probe.server_count > 0) {
+        probe.server_names = ARENA_ARRAY(&probe.perm, Str, probe.server_count);
+        probe.server_paths = ARENA_ARRAY(&probe.perm, Str, probe.server_count);
+        if (!probe.server_names || !probe.server_paths) {
+            st = ERR(err, CX_ERR_OOM, "out of memory");
+            goto done;
+        }
+        n = 0;
+        for (i = 0; i < languages->count; i++) {
+            for (k = 0; k < languages->items[i].server_count; k++) {
+                st = str_copy(&probe.perm, languages->items[i].servers[k].args[0],
+                              &probe.server_names[n++]);
+                if (st != CX_OK) {
+                    st = ERR(err, st, "out of memory");
+                    goto done;
+                }
+            }
+        }
+    }
+
+    st = loop_create(&app->perm, &app->loop, err);
+    if (st != CX_OK) goto done;
+
+    // Start the PATH probe and the parallel grammar loads on the worker pool.
+    st = job_start(app->loop, health_probe_work, health_probe_done, &probe, NULL, err);
+    if (st != CX_OK) goto done;
+
+    if (has_runtime && languages->count > 0) {
+        problems = ARENA_ARRAY(&app->perm, Err, languages->count + 1);
+        if (problems) {
+            isize *order = ARENA_ARRAY(&app->scratch, isize, languages->count);
+            i64 *sizes = ARENA_ARRAY(&app->scratch, i64, languages->count);
+            if (!order || !sizes) {
+                problems = NULL;
+            } else {
+                for (i = 0; i < languages->count; i++) {
+                    problems[i] = (Err){0};
+                    order[i] = i;
+                    sizes[i] = grammar_library_size(languages, &languages->items[i], &app->scratch);
+                }
+                for (i = 1; i < languages->count; i++) {
+                    isize idx = order[i];
+                    i64 sz = sizes[idx];
+                    isize j = i;
+                    while (j > 0 && sizes[order[j - 1]] < sz) {
+                        order[j] = order[j - 1];
+                        j--;
+                    }
+                    order[j] = idx;
+                }
+                loads = (HealthLoads){
+                    .languages = languages,
+                    .background = {.loop = app->loop, .wake = health_loads_wake, .user = &loads},
+                    .scratch = &app->scratch,
+                    .order = order,
+                    .count = languages->count,
+                };
+                health_loads_pump(&loads);
+            }
+        }
+    }
+
+    st = loop_run(app->loop);
+    if (st == CX_OK && problems) {
+        for (i = 0; i < languages->count; i++) {
+            if (languages->items[i].state == LANGUAGE_BROKEN) {
+                Status loaded = language_load_soon(languages, &languages->items[i],
+                                                   &loads.background, &app->scratch, &problems[i]);
+                (void)loaded; // shown below from `state` and `problems`
+            } else if (languages->items[i].state == LANGUAGE_UNLOADED) {
+                Status loaded =
+                    language_load(languages, &languages->items[i], &app->scratch, &problems[i]);
+                (void)loaded;
+            }
+        }
+    }
+    loop_destroy(app->loop);
+    app->loop = NULL;
+    if (st != CX_OK) {
+        st = ERR(err, st, "health check failed");
+        goto done;
+    }
+    if (probe.status != CX_OK) {
+        st = ERR(err, probe.status, "health probe failed");
+        goto done;
+    }
+
+    // Where it is not to be found, only the page's place goes unsaid.
+    if (editor_doc_path(&app->perm, S("INSTALL.md"), &install) != CX_OK) {
+        install = S("INSTALL.md in celix's documentation");
+    }
+
+    // Format the whole report into one buffer and write it in a single call
+    // so terminal output arrives cleanly instead of trickling line by line.
+    strbuf_init(&report, &app->perm);
+    st = health_append(&probe.health, &report);
+    if (st == CX_OK) {
+        st = append_config_report(&app->editor.config, app->editor.theme_name, &report);
+    }
+    if (st == CX_OK) {
+        st = append_syntax_report(app, has_runtime, problems, &probe, install, &report);
+    }
+    if (st == CX_OK) st = append_server_report(app, &probe, install, &report);
+    if (st == CX_OK) st = append_plugin_report(app, &report);
+    if (st == CX_OK) st = append_memory_report(app, &report);
+    if (st != CX_OK) {
+        st = ERR(err, st, "cannot build the health report");
+        goto done;
+    }
+    if (fwrite(report.ptr, 1, (usize)report.len, stdout) != (usize)report.len ||
+        fflush(stdout) != 0) {
+        st = ERR(err, CX_ERR_IO, "cannot write to standard output");
+    }
+
+done:
+    if (app->loop) {
+        loop_destroy(app->loop);
+        app->loop = NULL;
+    }
+    if (probe.scratch.base) arena_destroy(&probe.scratch);
+    if (probe.perm.base) arena_destroy(&probe.perm);
+    plugins_destroy(&app->plugins);
+    // Unlike a session, this one is torn down: it is not in a hurry,
+    // and the grammars it loaded are not memory the system reclaims
+    // unseen by a leak checker.
+    if (editor_up) editor_destroy(&app->editor);
+    return st;
 }
 
 // ---------------------------------------------------------------------------
@@ -626,35 +888,70 @@ static TermCaps detect_caps(App *app) {
     return term_caps_from_environment(colorterm, term, wt.len > 0);
 }
 
-// Opens the files named on the command line, from `next_file` on. One that
-// does not open does not stop the others; the message line says why the
-// first did not, and how many more did not. With a split asked for, each file
-// but the first (and that too, after piped text) opens in a new window, or
-// where the last one opened when there is no room for another; a window whose
-// file does not open closes again. Without one, only the first buffer is
-// shown: before the first frame (`first_frame`) the files stop opening once
-// it is there, and the rest are opened after the frame. Each is shown as it
-// opens; the first is the one to start on.
+// Opens `path` (at `line`:`column` when `line > 0`), in a new split if `split`
+// is true. Records any failure on `app` rather than stopping the session; sets
+// `*shown` on success. Fails only on an internal error (such as out of memory
+// splitting a window).
+static Status open_one_file(App *app, Str path, i32 line, i32 column, bool split, bool *shown,
+                            const char *missing_message) {
+    Err failure = {0};
+    Window *made = NULL;
+    Status st;
+
+    if (split) {
+        Window *before = app->editor.window;
+        TRY(editor_split(&app->editor, app->opt.split == ARGS_SPLIT_VERTICAL));
+        if (app->editor.window != before) made = app->editor.window;
+    }
+    if (path.len == 0 && missing_message) {
+        st = ERR(&failure, CX_ERR_NOT_FOUND, "%s", missing_message);
+    } else {
+        st = line > 0 ? editor_open_at(&app->editor, path, line, column, &failure)
+                      : editor_open(&app->editor, path, &failure);
+    }
+    if (st == CX_OK) {
+        *shown = true;
+        return CX_OK;
+    }
+    if (made) TRY(editor_close_window(&app->editor, made));
+    if (failure.msg[0] == 0) {
+        // Only the message is wanted: the failure itself is counted below.
+        Status said = ERR(&failure, st, "cannot open '%.*s': %s", (int)path.len,
+                          (const char *)path.ptr, status_name(st));
+        (void)said;
+    }
+    if (app->open_failures++ == 0) app->first_open_failure = failure;
+    return CX_OK;
+}
+
+// Opens the files named on the command line, from `next_file` on (and the
+// configuration file first when `--edit-config` was given). One that does not
+// open does not stop the others; the message line says why the first did not,
+// and how many more did not. With a split asked for, each file after the first
+// opens in a new window, or where the last one opened when there is no room
+// for another; a window whose file does not open closes again. Without one,
+// only the first buffer is shown: before the first frame (`first_frame`) the
+// files stop opening once it is there, and the rest are opened after the
+// frame. Each is shown as it opens; the first is the one to start on.
 static Status open_files(App *app, bool have_piped_text, bool first_frame) {
     Window *first = app->editor.window;
     bool shown = have_piped_text, opened_any = false;
     int failures_before = app->open_failures;
-    Status st;
+
+    if (first_frame && app->opt.edit_config) {
+        opened_any = true;
+        TRY(open_one_file(app, app->editor.config.path, app->opt.line, 0,
+                          app->opt.split != ARGS_SPLIT_NONE && shown, &shown,
+                          "The system gives no place for a configuration file"));
+    }
 
     for (; app->next_file < app->opt.file_count; app->next_file++) {
         int i = app->next_file;
         Str name = str_from_cstr(app->opt.files[i]);
         Str file = name;
-        i32 line = i == 0 ? app->opt.line : 0, column = 0;
-        Err failure = {0};
-        Window *made = NULL;
+        i32 line = i == 0 && !app->opt.edit_config ? app->opt.line : 0, column = 0;
         if (first_frame && shown && app->opt.split == ARGS_SPLIT_NONE) break;
         opened_any = true;
-        if (app->opt.split != ARGS_SPLIT_NONE && (i > 0 || have_piped_text)) {
-            Window *before = app->editor.window;
-            TRY(editor_split(&app->editor, app->opt.split == ARGS_SPLIT_VERTICAL));
-            if (app->editor.window != before) made = app->editor.window;
-        }
         {
             Str stripped;
             i32 at_line, at_column;
@@ -666,20 +963,8 @@ static Status open_files(App *app, bool have_piped_text, bool first_frame) {
                 column = at_column;
             }
         }
-        st = line > 0 ? editor_open_at(&app->editor, file, line, column, &failure)
-                      : editor_open(&app->editor, file, &failure);
-        if (st == CX_OK) {
-            shown = true;
-            continue;
-        }
-        if (made) TRY(editor_close_window(&app->editor, made));
-        if (failure.msg[0] == 0) {
-            // Only the message is wanted: the failure itself is counted below.
-            Status said =
-                ERR(&failure, st, "cannot open '%s': %s", app->opt.files[i], status_name(st));
-            (void)said;
-        }
-        if (app->open_failures++ == 0) app->first_open_failure = failure;
+        TRY(open_one_file(app, file, line, column, app->opt.split != ARGS_SPLIT_NONE && shown,
+                          &shown, NULL));
     }
     if (app->open_failures == 1 && failures_before == 0) {
         editor_message(&app->editor, true, "%s", app->first_open_failure.msg);
@@ -708,7 +993,7 @@ static Status start_editor(App *app, Err *err) {
 
     if (tty_input_is_piped()) {
         File in;
-        have_piped_text = app->opt.read_stdin || app->opt.file_count == 0;
+        have_piped_text = app->opt.read_stdin || (app->opt.file_count == 0 && !app->opt.edit_config);
         if (have_piped_text) {
             file_stdin(&in);
             st = arena_init(&piped, GB(1));
@@ -773,7 +1058,7 @@ static Status start_editor(App *app, Err *err) {
     // first frame so that a document's tab width and syntax highlighting are
     // rendered on the very first frame without flicker. Otherwise after the
     // first frame.
-    if (app->opt.file_count > 0 || have_piped_text) {
+    if (app->opt.file_count > 0 || app->opt.edit_config || have_piped_text) {
         st = editor_find_runtime(&app->editor);
         if (st != CX_OK) {
             arena_destroy(&piped);
@@ -1166,34 +1451,7 @@ static Status app_run(App *app, Err *err) {
         editor_destroy(&app->editor);
         return CX_OK;
     }
-    if (app->opt.health) {
-        Str install;
-        st = health_probe(&app->health, &app->perm, &app->scratch);
-        if (st != CX_OK) return ERR(err, st, "health probe failed");
-        prof_mark("health probed");
-        health_print(&app->health, stdout);
-        // The configuration is checked by loading it exactly as the editor
-        // would, into an editor that never starts.
-        TRY(editor_init(&app->editor, &app->perm, &app->scratch, err));
-        TRY(editor_load_config(&app->editor, app->opt.config, err));
-        st = config_report_legacy_keys(&app->editor);
-        if (st != CX_OK) return ERR(err, st, "cannot check the key bindings");
-        print_config_report(&app->editor.config, app->editor.theme_name);
-        // Where it is not to be found, only the page's place goes unsaid.
-        if (editor_doc_path(&app->perm, S("INSTALL.md"), &install) != CX_OK) {
-            install = S("INSTALL.md in celix's documentation");
-        }
-        print_syntax_report(app, install);
-        print_server_report(app, install);
-        print_plugin_report(app);
-        print_memory_report(app);
-        plugins_destroy(&app->plugins);
-        // Unlike a session, this one is torn down: it is not in a hurry,
-        // and the grammars it loaded are not memory the system reclaims
-        // unseen by a leak checker.
-        editor_destroy(&app->editor);
-        return CX_OK;
-    }
+    if (app->opt.health) return run_health(app, err);
 
     // The event loop's one-time setup is slow, so it starts now on another
     // thread while this one gets the first frame on screen without it.

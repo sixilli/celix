@@ -14,6 +14,7 @@ typedef struct Args {
     bool help;
     bool version;
     bool health;
+    bool edit_config;     // --edit-config: open the configuration file for editing
     bool settings;        // --settings: print the settings reference
     bool keys;            // --keys: print the keys reference
     bool startup_time;

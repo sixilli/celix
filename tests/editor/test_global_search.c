@@ -4,6 +4,7 @@
 #include "editor/global_search.h"
 
 #include "core/str.h"
+#include "editor/search.h"
 #include "platform/file.h"
 #include "platform/os.h"
 
@@ -426,12 +427,13 @@ static bool select_item_with(Fixture *f, const char *part) {
     return false;
 }
 
-// Finds `text` (single-cell ASCII characters) in the right-hand preview pane
-// (`x >= min_x`), writing its top-left cell to `*out_x`, `*out_y`.
-static bool preview_find_span(const Grid *g, i32 min_x, const char *text, i32 *out_x, i32 *out_y) {
+// Finds `text` (single-cell ASCII characters) in `[min_x, max_x)` of `g`,
+// writing its top-left cell to `*out_x`, `*out_y`.
+static bool grid_find_span(const Grid *g, i32 min_x, i32 max_x, const char *text, i32 *out_x,
+                           i32 *out_y) {
     i32 len = (i32)strlen(text), x, y, k;
     for (y = 1; y < g->height - 1; y++) {
-        for (x = min_x; x + len <= g->width; x++) {
+        for (x = min_x; x + len <= max_x; x++) {
             bool ok = true;
             for (k = 0; k < len; k++) {
                 Str cell = grid_cell_text(g, grid_cell_const(g, x + k, y));
@@ -448,6 +450,10 @@ static bool preview_find_span(const Grid *g, i32 min_x, const char *text, i32 *o
         }
     }
     return false;
+}
+
+static bool preview_find_span(const Grid *g, i32 min_x, const char *text, i32 *out_x, i32 *out_y) {
+    return grid_find_span(g, min_x, g->width, text, out_x, out_y);
 }
 
 static bool span_has_style(const Grid *g, i32 x, i32 y, i32 len, Style want) {
@@ -555,6 +561,109 @@ static void test_global_search_preview(void) {
     fixture_end(&f);
 }
 
+#define SELECTION_ROOT "celix_search_sel"
+
+static const char *const SELECTION_TREE[] = {
+    SELECTION_ROOT "/",
+    SELECTION_ROOT "/.celix/",
+    SELECTION_ROOT "/sub/",
+    SELECTION_ROOT "/one.txt=first line\n\tthe needle is here\nlast line\n",
+    SELECTION_ROOT "/sub/two.txt=nothing\nnothing\nnothing\na Needle, and another needle\n",
+    SELECTION_ROOT "/three.txt=needles and -g flag\n",
+};
+
+// Pressing Enter with no pattern typed in live global search populates the
+// search query from the '/' register (as set by '*' or 'A-*') and runs it.
+static void test_global_search_selection(void) {
+    static Fixture f; // too big for the stack
+    Str rg, cwd;
+    Err err = {0};
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    Style item_base, item_hit;
+    i32 lx = 0, ly = 0;
+    char *c;
+
+    if (!start_with(&f, "needle needlework\n")) return;
+    if (os_find_program(&f.check, S("rg" CX_EXE_SUFFIX), &rg) != CX_OK) {
+        fixture_end(&f);
+        return;
+    }
+    if (!fixture_attach_loop(&f, NULL, NULL)) return;
+    editor_resize(&f.ed, 110, 16);
+    CHECK(test_make_tree(&f.check, SELECTION_TREE, ARRAY_COUNT(SELECTION_TREE)));
+    CHECK(os_cwd(&f.perm, &cwd) == CX_OK);
+    CHECK(os_chdir(&f.check, S(SELECTION_ROOT), &err) == CX_OK);
+
+    // Nothing in '/' yet: Enter keeps the picker open and says so in the note.
+    press(&f, "space / enter");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.query.len == 0 && f.ed.picker.count == 0);
+    CHECK(str_to_cstr(&f.check, f.ed.picker.note, &c) == CX_OK);
+    CHECK(strstr(c, "(nothing searched for yet)") != NULL);
+    press(&f, "esc");
+
+    // Select word -> * -> Space / -> Enter fills \bneedle\b and searches.
+    press(&f, "e * space /");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.query.len == 0);
+    press(&f, "enter");
+    CHECK(f.ed.mode == MODE_PICKER &&
+          str_eq(line_edit_text(&f.ed.picker.query), S("\\bneedle\\b")));
+    CHECK(loop_run(f.loop) == CX_OK);
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.count == 2);
+    CHECK(has_item(&f, "one.txt:2: the needle is here"));
+    CHECK(has_item(&f, "sub" "/" "two.txt:4: a Needle, and another needle") ||
+          has_item(&f, "sub\\two.txt:4: a Needle, and another needle"));
+
+    // Left-hand picker list highlights the regex match (\bneedle\b).
+    CHECK(select_item_with(&f, "one.txt"));
+    CHECK(draw(&f, &g, &cursor));
+    item_base = f.ed.theme.picker_selected;
+    item_hit = item_base;
+    item_hit.fg = f.ed.theme.picker_match.fg;
+    item_hit.attrs |= f.ed.theme.picker_match.attrs;
+    CHECK(grid_find_span(&g, 0, 55, "the needle is here", &lx, &ly));
+    CHECK(span_has_style(&g, lx, ly, 4, item_base));
+    CHECK(span_has_style(&g, lx + 4, ly, 6, item_hit));
+    CHECK(span_has_style(&g, lx + 10, ly, 8, item_base));
+
+    // A second Enter accepts the selected result and opens the file.
+    press(&f, "enter");
+    CHECK(f.ed.mode == MODE_NORMAL && f.ed.buffer_count == 2);
+    CHECK(str_ends_with(f.ed.doc->path, S("one.txt")));
+    CHECK(sel_is(&f, "16-17"));
+    press(&f, "g g n");
+    CHECK(sel_is(&f, "16-22"));
+
+    // Leading options typed before Enter are preserved ahead of the register.
+    press(&f, "space /");
+    type(&f, "-g one.txt");
+    press(&f, "enter");
+    CHECK(f.ed.mode == MODE_PICKER &&
+          str_eq(line_edit_text(&f.ed.picker.query), S("-g one.txt \\bneedle\\b")));
+    CHECK(loop_run(f.loop) == CX_OK);
+    CHECK(f.ed.picker.count == 1 && has_item(&f, "one.txt:2: the needle is here"));
+    press(&f, "esc");
+
+    // Works with A-* and space s d (current directory search) too.
+    press(&f, "A-* space s d enter");
+    CHECK(f.ed.mode == MODE_PICKER && strcmp(f.ed.picker.title, "Search directory") == 0);
+    CHECK(str_eq(line_edit_text(&f.ed.picker.query), S("needle")));
+    CHECK(loop_run(f.loop) == CX_OK && f.ed.picker.count == 3);
+    press(&f, "esc");
+
+    // A '/' register starting with an option token is guarded by "-- ".
+    CHECK(search_remember(&f.ed, S("-g")) == CX_OK);
+    press(&f, "space / enter");
+    CHECK(f.ed.mode == MODE_PICKER && str_eq(line_edit_text(&f.ed.picker.query), S("-- -g")));
+    CHECK(loop_run(f.loop) == CX_OK);
+    CHECK(f.ed.picker.count == 1 && has_item(&f, "three.txt:1: needles and -g flag"));
+    press(&f, "esc");
+
+    CHECK(os_chdir(&f.check, cwd, &err) == CX_OK);
+    CHECK(test_remove_tree(&f.check, SELECTION_TREE, ARRAY_COUNT(SELECTION_TREE)));
+    fixture_end(&f);
+}
+
 void test_global_search(void) {
     test_global_search_without();
     test_global_search_line();
@@ -563,4 +672,5 @@ void test_global_search(void) {
     test_global_search_choose();
     test_global_search_live();
     test_global_search_preview();
+    test_global_search_selection();
 }

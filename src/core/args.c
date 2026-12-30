@@ -54,6 +54,8 @@ Status args_parse(int argc, char **argv, Args *out, Err *err) {
             out->version = true;
         } else if (strcmp(arg, "--health") == 0) {
             out->health = true;
+        } else if (strcmp(arg, "--edit-config") == 0) {
+            out->edit_config = true;
         } else if (strcmp(arg, "--settings") == 0) {
             out->settings = true;
         } else if (strcmp(arg, "--keys") == 0) {

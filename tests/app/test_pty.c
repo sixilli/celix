@@ -301,7 +301,64 @@ void test_pty(void) {
          pty_send(&p, NULL, S(":q\r"));
     CHECK(pty_end(&p, ok, "exit 0\n"));
 
-    CHECK(test_remove_all(&a, S("celix_pty_test")));
+    // --edit-config opens the default configuration file directly, even when
+    // neither the file nor its directory exists yet, so saving creates it.
+    {
+        Str args[6], rel, cfg;
+        ProcessOptions o = {0};
+        p = (Pty){.loop = loop, .a = &a};
+        strbuf_init(&p.out, &a);
+        strbuf_init(&p.report, &a);
+        CHECK(path_join(&a, S("celix_pty_test"), S("edit_config"), &rel) == CX_OK);
+        CHECK(os_full_path(&a, rel, &p.dir) == CX_OK);
+        CHECK(test_remove_all(&a, p.dir));
+        CHECK(dir_create_all(&a, p.dir) == CX_OK);
+        args[0] = S(TEST_PTY_HOST_PATH);
+        args[1] = p.dir;
+        args[2] = S("80");
+        args[3] = S("24");
+        args[4] = S(TEST_CELIX_PATH);
+        args[5] = S("--edit-config");
+        o.args = args;
+        o.arg_count = 6;
+        o.with_input = true;
+        o.on_stdout = on_out;
+        o.on_stderr = on_err;
+        o.on_exit = on_exit;
+        o.user = &p;
+        CHECK(process_spawn(loop, &a, &o, &p.process, &err) == CX_OK);
+        ok = pty_wait(&p, S("config.toml"));
+        ok = ok && pty_send(&p, NULL, S("i[editor]\rscrolloff = 5")) &&
+             pty_wait(&p, S("scrolloff = 5"));
+        ok = ok && pty_send(&p, NULL, S("\x1b")) && pty_wait(&p, S("NOR"));
+        ok = ok && pty_send(&p, NULL, S(":w!\r")) && pty_wait(&p, S("Wrote "));
+        ok = ok && pty_send(&p, NULL, S(":q\r"));
+        CHECK(pty_end(&p, ok, "exit 0\n"));
+        CHECK(path_join(&a, p.dir, S("celix/config.toml"), &cfg) == CX_OK);
+        {
+            Str text = {0};
+            CHECK(test_read_file(&a, cfg, &text));
+            CHECK(str_find(text, S("scrolloff = 5")) >= 0);
+        }
+    }
+
+    // On Windows ConPTY, conhost.exe can hold the last child's working
+    // directory for a few milliseconds after pty_host exits.
+    {
+        bool removed = false;
+        int attempt;
+        for (attempt = 0; attempt < 20 && !removed; attempt++) {
+            removed = test_remove_all(&a, S("celix_pty_test"));
+            if (!removed) {
+                TestTimeout pause;
+                if (test_timeout_start(&pause, loop, 50)) {
+                    while (!pause.expired) loop_turn(loop);
+                    test_timeout_cancel(&pause);
+                }
+            }
+        }
+        CHECK(removed);
+    }
 done:
     loop_destroy(loop);
     arena_destroy(&a);

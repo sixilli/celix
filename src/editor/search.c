@@ -132,7 +132,7 @@ static Status step(Editor *ed, RegexScan *scan, bool forward, bool extend, bool 
 // Longer than any pattern typed, shorter than a selection made by accident.
 #define SEARCH_PATTERN_MAX KB(64)
 
-static Str last_pattern(const Editor *ed) {
+Str search_last_pattern(const Editor *ed) {
     return registers_first(&ed->registers, SEARCH_REGISTER);
 }
 
@@ -142,7 +142,7 @@ Status search_remember(Editor *ed, Str pattern) {
 }
 
 Status search_next(Editor *ed, bool forward, bool extend, isize count) {
-    Str pattern = last_pattern(ed);
+    Str pattern = search_last_pattern(ed);
     Regex re = {0};
     RegexScan scan;
     bool ok = false, found = true, wrapped = false, any_wrapped = false;
@@ -216,7 +216,7 @@ Status search_use_selection(Editor *ed, bool whole_words) {
 
 Status search_shown_pattern(Editor *ed, Regex **out) {
     SearchShown *s = &ed->search_shown;
-    Str pattern = last_pattern(ed);
+    Str pattern = search_last_pattern(ed);
     bool ok = false;
 
     *out = NULL;
@@ -386,7 +386,7 @@ Status search_substitute(Editor *ed, Str line) {
         return CX_OK;
     }
     TRY(st);
-    pattern = s.pattern.len > 0 ? s.pattern : last_pattern(ed);
+    pattern = s.pattern.len > 0 ? s.pattern : search_last_pattern(ed);
     if (pattern.len == 0) {
         editor_message(ed, true, "Nothing has been searched for yet");
         return CX_OK;
@@ -624,7 +624,7 @@ static Status apply(Editor *ed, Str pattern, bool final) {
 
     // Accepting an empty search repeats the last one.
     if (pattern.len == 0 && final && search) {
-        pattern = last_pattern(ed);
+        pattern = search_last_pattern(ed);
     } else if (pattern.len > 0 && final && search) {
         TRY(search_remember(ed, pattern));
     }

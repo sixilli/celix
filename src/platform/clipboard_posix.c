@@ -314,11 +314,63 @@ Status clipboard_get(Arena *a, ClipboardKind kind, Str *out, Err *err) {
 }
 
 void clipboard_describe(Arena *scratch, char *buf, isize cap) {
-    ArenaMark mark = arena_mark(scratch);
-    const Tool *set_tool, *get_tool;
-    Str set_path, get_path;
-    if (choose(scratch, SET_SYSTEM, (isize)ARRAY_COUNT(SET_SYSTEM), &set_tool, &set_path) == CX_OK &&
-        choose(scratch, GET_SYSTEM, (isize)ARRAY_COUNT(GET_SYSTEM), &get_tool, &get_path) == CX_OK) {
+    Arena perm;
+    const Tool *set_tool = NULL, *get_tool = NULL;
+    Str names[ARRAY_COUNT(SET_SYSTEM) + ARRAY_COUNT(GET_SYSTEM)];
+    Str paths[ARRAY_COUNT(SET_SYSTEM) + ARRAY_COUNT(GET_SYSTEM)];
+    const Tool *candidates[ARRAY_COUNT(SET_SYSTEM) + ARRAY_COUNT(GET_SYSTEM)];
+    isize set_n = 0, total = 0, i;
+    bool batched = false;
+
+    // Look up every eligible helper in one PATH walk instead of walking PATH
+    // once per missing helper (which is noticeable on WSL over /mnt/c).
+    if (arena_init(&perm, KB(256)) == CX_OK) {
+        ArenaMark mark = arena_mark(scratch);
+        for (i = 0; i < (isize)ARRAY_COUNT(SET_SYSTEM); i++) {
+            Str ignored;
+            if (!SET_SYSTEM[i].exe) continue;
+            if (SET_SYSTEM[i].needs_env &&
+                os_env_get(scratch, str_from_cstr(SET_SYSTEM[i].needs_env), &ignored) != CX_OK) {
+                continue;
+            }
+            names[total] = str_from_cstr(SET_SYSTEM[i].exe);
+            candidates[total++] = &SET_SYSTEM[i];
+        }
+        set_n = total;
+        for (i = 0; i < (isize)ARRAY_COUNT(GET_SYSTEM); i++) {
+            Str ignored;
+            if (!GET_SYSTEM[i].exe) continue;
+            if (GET_SYSTEM[i].needs_env &&
+                os_env_get(scratch, str_from_cstr(GET_SYSTEM[i].needs_env), &ignored) != CX_OK) {
+                continue;
+            }
+            names[total] = str_from_cstr(GET_SYSTEM[i].exe);
+            candidates[total++] = &GET_SYSTEM[i];
+        }
+        if (os_find_commands(&perm, scratch, names, total, paths) == CX_OK) {
+            for (i = 0; i < set_n && !set_tool; i++) {
+                if (paths[i].len > 0) set_tool = candidates[i];
+            }
+            for (i = set_n; i < total && !get_tool; i++) {
+                if (paths[i].len > 0) get_tool = candidates[i];
+            }
+            batched = true;
+        }
+        arena_rewind(mark);
+        arena_destroy(&perm);
+    }
+    if (!batched) {
+        ArenaMark mark = arena_mark(scratch);
+        Str set_path, get_path;
+        if (choose(scratch, SET_SYSTEM, (isize)ARRAY_COUNT(SET_SYSTEM), &set_tool, &set_path) !=
+                CX_OK ||
+            choose(scratch, GET_SYSTEM, (isize)ARRAY_COUNT(GET_SYSTEM), &get_tool, &get_path) !=
+                CX_OK) {
+            set_tool = get_tool = NULL;
+        }
+        arena_rewind(mark);
+    }
+    if (set_tool && get_tool) {
         if (strcmp(set_tool->exe, get_tool->exe) == 0) {
             snprintf(buf, (usize)cap, "%s", set_tool->exe);
         } else {
@@ -327,5 +379,4 @@ void clipboard_describe(Arena *scratch, char *buf, isize cap) {
     } else {
         snprintf(buf, (usize)cap, "MISSING  %s", INSTALL_HINT);
     }
-    arena_rewind(mark);
 }

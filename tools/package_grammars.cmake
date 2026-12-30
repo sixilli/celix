@@ -67,8 +67,8 @@ foreach(lib IN LISTS built_libs)
   endif()
 endforeach()
 
-if(copied_libs LESS 17)
-  message(FATAL_ERROR "Expected at least 17 non-C grammar libraries, found ${copied_libs} in ${work_dir}/grammars")
+if(copied_libs LESS 19)
+  message(FATAL_ERROR "Expected at least 19 non-C grammar libraries, found ${copied_libs} in ${work_dir}/grammars")
 endif()
 
 file(GLOB source_dirs "${work_dir}/grammars/sources/*")

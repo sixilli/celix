@@ -83,6 +83,11 @@ MUST_CHECK Status global_search_open(Editor *ed, bool here);
 // schedules or updates the search.
 void global_search_follow(Editor *ed);
 
+// If the live global search picker is open with no pattern typed yet, fills
+// its query from the search register ('/') and starts the search at once,
+// returning true so accepting the picker keeps it open for the results.
+bool global_search_use_last_pattern(Editor *ed);
+
 // Starts a search for `pattern` in the files below `root` ("." for the
 // current directory), ending any search already running, and opens the
 // picker for its results. `options` may be NULL. Whatever stops it from

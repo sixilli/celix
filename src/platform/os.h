@@ -38,6 +38,14 @@ MUST_CHECK Status os_find_program(Arena *a, Str name, Str *out);
 // it stands. Allocated in `a`. CX_ERR_NOT_FOUND if there is none.
 MUST_CHECK Status os_find_command(Arena *a, Str name, Str *out);
 
+// Finds each command in `names[0..count)` as os_find_command does, writing
+// its full path (allocated in `perm`) to `out[i]`, or an empty view if not
+// found. Walks PATH once, reading each unique directory once instead of
+// probing every name against every directory. `perm` and `scratch` must be
+// distinct arenas; `scratch` is left as it was found.
+MUST_CHECK Status os_find_commands(Arena *perm, Arena *scratch, const Str *names, isize count,
+                                   Str *out);
+
 // The user's home directory: %USERPROFILE% on Windows, $HOME elsewhere.
 // Allocated in `a`. CX_ERR_NOT_FOUND if the environment gives no answer.
 MUST_CHECK Status os_home_dir(Arena *a, Str *out);

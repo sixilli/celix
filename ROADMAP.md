@@ -523,7 +523,7 @@ Package: `syntax/` (vendors tree-sitter). Needs: Text core, Jobs.
 - [x] The grammars beyond C seen to load, and their queries checked
       (on Windows; a sample of each parsed and coloured)
 - [x] The same on Linux and macOS
-      (Windows and Linux: all 18 built and passed; macOS compile-checked
+      (Windows and Linux: all 20 built and passed; macOS compile-checked
       for x86-64 and ARM64 and runs in CI)
 - [x] Grammars with a C++ part; several installs side by side
 - [x] Prebuilt grammars per platform in release packages
@@ -905,7 +905,7 @@ Cross-cutting. Needs: grows with everything else.
 - [x] Install and a release archive per platform (`cmake --install`, the
       `package` target; Windows and Linux tried, macOS left to CI)
 - [x] Prebuilt grammars in the archives; a lower glibc floor than 2.34
-      (`package-grammars` stages all 18 grammars + licences; Linux
+      (`package-grammars` stages all 20 grammars + licences; Linux
       release archives target `glibc 2.28` via `tools/linux_glibc_cc.sh`)
 - [x] User documentation: keymap reference, configuration, plugin API
       (getting started, configuration, troubleshooting, languages, plugins;

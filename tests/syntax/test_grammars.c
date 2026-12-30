@@ -102,6 +102,16 @@ static const GrammarSample SAMPLES[] = {
      {SCOPE_STRING_SPECIAL, SCOPE_NONE, SCOPE_NONE},
      "Some *stress*, a `span`, Q&amp;A and a [link](https://example.invalid).\n",
      NULL, NULL, NULL},
+    {"ocaml",
+     {SCOPE_KEYWORD, SCOPE_STRING, SCOPE_COMMENT},
+     "(* greet *)\nlet greet who =\n  \"hello \" ^ who\n\n"
+     "let () =\n  for i = 1 to 3 do\n    print_endline (greet \"world\")\n  done\n",
+     "\"hello \"", "let greet", "who"},
+    {"ocaml_interface",
+     {SCOPE_KEYWORD, SCOPE_TYPE, SCOPE_COMMENT},
+     "(* greeter signature *)\ntype greeter = { name : string }\n\n"
+     "val greet : string -> string\n",
+     NULL, NULL, NULL},
     {"python",
      {SCOPE_KEYWORD, SCOPE_STRING, SCOPE_COMMENT},
      "# greet\nimport os\n\ndef greet(name):\n    \"\"\"Say hello.\"\"\"\n"
@@ -202,6 +212,13 @@ typedef struct ObjectCase {
 #define HTML_SRC                                                                             \
     "<!DOCTYPE html>\n<html>\n<body>\n  <p id=\"a\">hello <b>there</b></p>\n  <br></body>\n"     \
     "</html>\n"
+#define OCAML_SRC                                                                            \
+    "(* c *)\ntype color = Red | Green | Blue\n"                                             \
+    "module M = struct let xs = [1; 2; 3] end\n"                                             \
+    "let rec even n = n = 0 || odd (n - 1)\nand odd n = n <> 0 && even (n - 1)\n"            \
+    "let p = { x = 1; y = 2 }\nlet t = (10, 20)\nlet v = f 1 2\n"
+#define OCAML_IFACE_SRC                                                                      \
+    "(* sig *)\ntype t = { x : int; y : string }\nval greet : int -> string\n"
 
 static const ObjectCase OBJECT_CASES[] = {
     {"c", C_SRC, E, OBJECT_AROUND, "20", "20,"},
@@ -329,6 +346,32 @@ static const ObjectCase OBJECT_CASES[] = {
     {"html", HTML_SRC, X, OBJECT_INSIDE, "there", "there"},
     {"html", HTML_SRC, X, OBJECT_AROUND, "<br>", "<br>"},
     {"html", HTML_SRC, X, OBJECT_NEXT, "<body>", "<p id=\"a\">hello <b>there</b></p>"},
+
+    {"ocaml", OCAML_SRC, E, OBJECT_AROUND, "2; 3", "2;"},
+    {"ocaml", OCAML_SRC, E, OBJECT_INSIDE, "2; 3", "2"},
+    {"ocaml", OCAML_SRC, E, OBJECT_AROUND, "x = 1", "x = 1;"},
+    {"ocaml", OCAML_SRC, E, OBJECT_INSIDE, "y = 2", "y = 2"},
+    {"ocaml", OCAML_SRC, E, OBJECT_AROUND, "10, 20", "10,"},
+    {"ocaml", OCAML_SRC, E, OBJECT_AROUND, "Red", "Red |"},
+    {"ocaml", OCAML_SRC, E, OBJECT_INSIDE, "Green", "Green"},
+    {"ocaml", OCAML_SRC, F, OBJECT_AROUND, "n = 0", "let rec even n = n = 0 || odd (n - 1)"},
+    {"ocaml", OCAML_SRC, F, OBJECT_INSIDE, "n = 0", "n = 0 || odd (n - 1)"},
+    {"ocaml", OCAML_SRC, F, OBJECT_AROUND, "n <> 0", "and odd n = n <> 0 && even (n - 1)"},
+    {"ocaml", OCAML_SRC, F, OBJECT_INSIDE, "n <> 0", "n <> 0 && even (n - 1)"},
+    {"ocaml", OCAML_SRC, K, OBJECT_AROUND, "Green", "type color = Red | Green | Blue"},
+    {"ocaml", OCAML_SRC, K, OBJECT_INSIDE, "Green", "Red | Green | Blue"},
+    {"ocaml", OCAML_SRC, K, OBJECT_AROUND, "let xs", "module M = struct let xs = [1; 2; 3] end"},
+    {"ocaml", OCAML_SRC, K, OBJECT_INSIDE, "let xs", "struct let xs = [1; 2; 3] end"},
+    {"ocaml", OCAML_SRC, P, OBJECT_AROUND, "n = 0", NULL},
+    {"ocaml", OCAML_SRC, P, OBJECT_AROUND, "1 2", "1"},
+    {"ocaml", OCAML_SRC, M, OBJECT_AROUND, "(* c *)", "(* c *)"},
+
+    {"ocaml_interface", OCAML_IFACE_SRC, F, OBJECT_AROUND, "greet", "val greet : int -> string"},
+    {"ocaml_interface", OCAML_IFACE_SRC, K, OBJECT_AROUND, "x : int",
+     "type t = { x : int; y : string }"},
+    {"ocaml_interface", OCAML_IFACE_SRC, K, OBJECT_INSIDE, "x : int", "{ x : int; y : string }"},
+    {"ocaml_interface", OCAML_IFACE_SRC, E, OBJECT_AROUND, "x : int", "x : int;"},
+    {"ocaml_interface", OCAML_IFACE_SRC, M, OBJECT_AROUND, "(* sig *)", "(* sig *)"},
 };
 
 #undef E
@@ -453,6 +496,7 @@ typedef struct LocalCase {
 #define RUST_LOCALS "fn add(a: i32, b: i32) -> i32 {\n    let s = a + b;\n    s\n}\n"
 #define GO_LOCALS "package main\n\nfunc add(a int, b int) int {\n\ts := a + b\n\treturn s\n}\n"
 #define JS_LOCALS "function greet(who) {\n  const msg = who;\n  return msg;\n}\n"
+#define OCAML_LOCALS "let greet who =\n  let msg = \"hi \" ^ who in\n  msg\n"
 
 static const LocalCase LOCAL_CASES[] = {
     {"c", C_LOCALS, "count;", "count)", true, 3},
@@ -468,6 +512,8 @@ static const LocalCase LOCAL_CASES[] = {
     {"go", GO_LOCALS, "s\n}", "s :=", false, 2},
     {"javascript", JS_LOCALS, "who;", "who)", true, 2},
     {"javascript", JS_LOCALS, "msg;\n}", "msg =", false, 2},
+    {"ocaml", OCAML_LOCALS, "who in", "who =", false, 2},
+    {"ocaml", OCAML_LOCALS, "msg\n", "msg =", false, 2},
 };
 
 // Runs the LOCAL_CASES of the languages whose libraries are there.

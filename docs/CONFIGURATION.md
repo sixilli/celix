@@ -36,7 +36,8 @@ celix/
 Plugins are Lua files in `plugins/`; [PLUGINS.md](PLUGINS.md) says how
 to write and use them.
 
-In the editor, `space f c` or `:config-open` opens `config.toml`. If the
+In the editor, `space f c` or `:config-open` opens `config.toml`; from the
+command line, `celix --edit-config` opens it directly. If the
 file does not exist yet you get a new buffer by that name, and saving
 writes it. The message line says if the directory is missing; saving then
 asks before making it (`:w!` makes it without asking). `:config-reload`

@@ -52,6 +52,10 @@ MUST_CHECK Status search_next(Editor *ed, bool forward, bool extend, isize count
 // move that.
 MUST_CHECK Status search_remember(Editor *ed, Str pattern);
 
+// The last pattern searched for (the contents of the '/' register), or an
+// empty string if nothing has been searched for yet.
+Str search_last_pattern(const Editor *ed);
+
 // Makes the selected text the pattern to search for: every range's text,
 // as alternatives. With `whole_words`, an end of a range that lies on a
 // word boundary must also match on one.

@@ -50,6 +50,10 @@ void test_args(void) {
 
     CHECK(parse("-x", &a, &err) == CX_ERR_INVALID_ARG && strstr(err.msg, "-x"));
     CHECK(parse("--config", &a, &err) == CX_ERR_INVALID_ARG);
+    CHECK(parse("--edit-config", &a, &err) == CX_OK && a.edit_config && a.file_count == 0);
+    CHECK(parse("--edit-config +12 -c other.toml a.c", &a, &err) == CX_OK && a.edit_config &&
+          a.line == 12 && str_eq(a.config, S("other.toml")) && a.file_count == 1 &&
+          strcmp(a.files[0], "a.c") == 0);
     CHECK(parse("+99999999999", &a, &err) == CX_ERR_INVALID_ARG);
 
     CHECK(parse("--plugin install", &a, &err) == CX_OK);

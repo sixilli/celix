@@ -3,8 +3,6 @@
 #ifndef CELIX_EDITOR_HEALTH_H
 #define CELIX_EDITOR_HEALTH_H
 
-#include <stdio.h>
-
 #include "base/base.h"
 #include "core/strbuf.h"
 #include "mem/arena.h"
@@ -25,7 +23,8 @@ typedef struct Health {
 // it was found. A missing tool is not an error.
 MUST_CHECK Status health_probe(Health *h, Arena *perm, Arena *scratch);
 
-void health_print(const Health *h, FILE *f);
+// Appends the health summary (optional tools, clipboard, probe time) to `out`.
+MUST_CHECK Status health_append(const Health *h, StrBuf *out);
 
 // Appends to `out`, for a person, that `tool` is not installed, what is
 // unavailable without it, and where to get it: a few lines, for a popup.
