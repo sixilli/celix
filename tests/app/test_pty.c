@@ -21,6 +21,7 @@
 #include "core/path.h"
 #include "core/str.h"
 #include "core/strbuf.h"
+#include "editor/file_load.h"
 #include "editor/recovery.h"
 #include "platform/file.h"
 #include "platform/os.h"
@@ -340,6 +341,59 @@ void test_pty(void) {
             CHECK(test_read_file(&a, cfg, &text));
             CHECK(str_find(text, S("scrolloff = 5")) >= 0);
         }
+    }
+
+    // A file large enough to load in the background: celix waits until the
+    // file is loaded before replacing the screen, so no empty "loading N%"
+    // placeholder frame is drawn first.
+    {
+        ArenaMark mark = arena_mark(&a);
+        isize big_len = FILE_LOAD_BACKGROUND_BYTES + KB(64);
+        u8 *big_buf = arena_push(&a, (usize)big_len, 1);
+        Str args[6], rel, big_path;
+        ProcessOptions o = {0};
+        CHECK(big_buf != NULL);
+        if (big_buf) {
+            isize k;
+            memset(big_buf, 'x', (usize)big_len);
+            for (k = 79; k < big_len; k += 80) big_buf[k] = '\n';
+            memcpy(big_buf, "loaded_large_head\n", 18);
+            p = (Pty){.loop = loop, .a = &a};
+            strbuf_init(&p.out, &a);
+            strbuf_init(&p.report, &a);
+            CHECK(path_join(&a, S("celix_pty_test"), S("large_file"), &rel) == CX_OK);
+            CHECK(os_full_path(&a, rel, &p.dir) == CX_OK);
+            CHECK(test_remove_all(&a, p.dir));
+            CHECK(dir_create_all(&a, p.dir) == CX_OK);
+            CHECK(path_join(&a, p.dir, S("large.txt"), &big_path) == CX_OK);
+            CHECK(test_write_file(&a, big_path, (Str){big_buf, big_len}));
+            args[0] = S(TEST_PTY_HOST_PATH);
+            args[1] = p.dir;
+            args[2] = S("80");
+            args[3] = S("24");
+            args[4] = S(TEST_CELIX_PATH);
+            args[5] = S("large.txt");
+            o.args = args;
+            o.arg_count = 6;
+            o.cwd = p.dir;
+            o.with_input = true;
+            o.on_stdout = on_out;
+            o.on_stderr = on_err;
+            o.on_exit = on_exit;
+            o.user = &p;
+            CHECK(process_spawn(loop, &a, &o, &p.process, &err) == CX_OK);
+            ok = pty_wait(&p, S("oaded_large_head"));
+            CHECK(ok);
+            CHECK(str_find(strbuf_str(&p.out), S("loading ")) < 0);
+#ifndef _WIN32
+            CHECK(str_starts_with(strbuf_str(&p.out),
+                                  S(CSI "?1049h" CSI "?25l" CSI "?7l" CSI "0m" CSI "2J" CSI
+                                        "?2004h" CSI "?1004h")));
+#endif
+            ok = ok && pty_send(&p, NULL, S(":q\r"));
+            CHECK(pty_end(&p, ok, "exit 0\n"));
+        }
+        arena_rewind(mark);
     }
 
     // On Windows ConPTY, conhost.exe can hold the last child's working

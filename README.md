@@ -43,6 +43,15 @@ tools\msvc.cmd cmake --build --preset msvc-release
 cmake --install build\msvc-release --prefix "%LOCALAPPDATA%\Programs\celix"
 ```
 
+Installing grammars for syntax highlighting and additional language features.
+```
+# All languages
+cx --grammar install
+
+# Single language
+cx --grammar install go
+```
+
 Source builds include the C grammar out of the box. To fetch and compile the remaining built-in grammars (requires `git` and a C/C++ compiler on `PATH`), run `cx --grammar install`.
 
 ## Essential keys

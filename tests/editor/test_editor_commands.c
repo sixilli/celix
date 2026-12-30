@@ -1489,6 +1489,18 @@ static void test_flash(void) {
     type(&f, "a");
     CHECK(sel_is(&f, "30-31"));
     fixture_end(&f);
+
+    // Pressing Enter on a blank flash prompt fills the query from the '/'
+    // register (plain text, without '\b') and shows jump labels; a second
+    // Enter jumps to the nearest match.
+    if (!start_with(&f, "foo bar foo\n")) return;
+    editor_resize(&f.ed, 40, 8);
+    press(&f, "e * s enter");
+    CHECK(command_awaits_flash(&f.ed));
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, f.ed.height - 1, "flash: foo"));
+    press(&f, "enter");
+    CHECK(!command_awaits_flash(&f.ed) && sel_is(&f, "8-9"));
+    fixture_end(&f);
 }
 
 // A command registered at run time: adds what the context's count says to

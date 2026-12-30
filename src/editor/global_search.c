@@ -653,6 +653,7 @@ Status global_search_start(Editor *ed, Str pattern, Str root, const GlobalSearch
 
     TRY(picker_begin(&ed->picker, "Global search", open_result));
     ed->picker.place = place_of_result;
+    ed->picker.used_default_query = true;
     set_preview_search(ed, pattern, options && options->literal);
     st = spawn_rg(ed, pattern, options, &err);
     if (st != CX_OK) {

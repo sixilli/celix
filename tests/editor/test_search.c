@@ -201,7 +201,8 @@ static void test_search_selection(void) {
 
     // "*": the selection, as a whole word where it is one.
     press(&f, "e *");
-    CHECK(sel_is(&f, "0-3") && message_text(&f, "\\bfoo\\b") && !f.ed.message_is_error);
+    CHECK(sel_is(&f, "0-3") && str_eq(search_last_pattern(&f.ed), S("\\bfoo\\b")) &&
+          message_text(&f, "Searching for 'foo'") && !f.ed.message_is_error);
     press(&f, "n");
     CHECK(sel_is(&f, "9-12")); // not the "foo" of "food"
     // "A-*": the selection, wherever it appears.
@@ -209,13 +210,15 @@ static void test_search_selection(void) {
     CHECK(sel_is(&f, "4-7"));
     // Half a word is not made whole.
     press(&f, "g g v l v *");
-    CHECK(sel_is(&f, "0-2") && message_text(&f, "'\\bfo'"));
+    CHECK(sel_is(&f, "0-2") && str_eq(search_last_pattern(&f.ed), S("\\bfo")) &&
+          message_text(&f, "Searching for 'fo'"));
     press(&f, "n");
     CHECK(sel_is(&f, "4-6"));
 
     // What is selected is searched for as text, not as a pattern.
     press(&f, "g g j v l l v *");
-    CHECK(sel_is(&f, "13-16") && message_text(&f, "a\\.c"));
+    CHECK(sel_is(&f, "13-16") && str_eq(search_last_pattern(&f.ed), S("\\ba\\.c\\b")) &&
+          message_text(&f, "Searching for 'a.c'"));
     press(&f, "n");
     CHECK(sel_is(&f, "21-24")); // "abc" is passed over
 
@@ -223,11 +226,27 @@ static void test_search_selection(void) {
     press(&f, "g g e C"); // "foo", and "a.c" below it
     CHECK(sel_is(&f, "0-3 13-16*"));
     press(&f, "A-*");
-    CHECK(message_text(&f, "foo|a\\.c"));
+    CHECK(str_eq(search_last_pattern(&f.ed), S("foo|a\\.c")) &&
+          message_text(&f, "Searching for 'foo|a.c'"));
     press(&f, ", n");
     CHECK(sel_is(&f, "21-24"));
     press(&f, "n n");
     CHECK(sel_is(&f, "4-7"));
+
+    // Plain-text formatting strips word boundaries and unescapes regex specials.
+    {
+        Str plain = {0};
+        CHECK(search_plain_pattern(&f.check, S("\\bfoo\\b"), ' ', &plain) == CX_OK &&
+              str_eq(plain, S("foo")));
+        CHECK(search_plain_pattern(&f.check, S("\\ba\\.c\\b"), ' ', &plain) == CX_OK &&
+              str_eq(plain, S("a.c")));
+        CHECK(search_plain_pattern(&f.check, S("\\\\b\\b"), ' ', &plain) == CX_OK &&
+              str_eq(plain, S("\\b")));
+        CHECK(search_plain_pattern(&f.check, S("\\bfoo\\b|\\ba\\.c\\b"), ' ', &plain) == CX_OK &&
+              str_eq(plain, S("foo a.c")));
+        CHECK(search_plain_pattern(&f.check, S("\\bfoo\\b|\\ba\\.c\\b"), 0, &plain) == CX_OK &&
+              str_eq(plain, S("foo")));
+    }
     fixture_end(&f);
 }
 
@@ -290,6 +309,22 @@ static void test_select_and_split(void) {
     type(&f, ",|x");
     press(&f, "enter");
     CHECK(sel_is(&f, "0-1* 2-4 5-7"));
+    fixture_end(&f);
+
+    // Accepting an empty select/split/keep/remove prompt uses the '/' register.
+    if (!start_with(&f, "foo bar\nbaz foo\nqux\n")) return;
+    press(&f, "e * % A-/ enter");
+    CHECK(sel_is(&f, "0-3* 12-15"));
+    press(&f, "% S enter");
+    CHECK(sel_is(&f, "3-12* 15-20"));
+    press(&f, "% S");
+    type(&f, "\\n");
+    press(&f, "enter A-k enter");
+    CHECK(sel_is(&f, "0-7* 8-15"));
+    press(&f, "% S");
+    type(&f, "\\n");
+    press(&f, "enter A-K enter");
+    CHECK(sel_is(&f, "16-19"));
     fixture_end(&f);
 }
 

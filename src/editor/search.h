@@ -56,6 +56,13 @@ MUST_CHECK Status search_remember(Editor *ed, Str pattern);
 // empty string if nothing has been searched for yet.
 Str search_last_pattern(const Editor *ed);
 
+// Formats a regex `pattern` (such as `search_last_pattern`) as plain,
+// single-line text in `a` (up to the first line break): strips zero-width
+// anchors (`\b`, `\B`, `\A`, `\z`, `\Z`, `\G`), unescapes escaped characters
+// (`\.` -> `.`, `\\` -> `\`, `\t` -> ` `), and turns unescaped `|` into
+// `alt_sep` (or stops before `|` when `alt_sep` is 0).
+MUST_CHECK Status search_plain_pattern(Arena *a, Str pattern, u8 alt_sep, Str *out);
+
 // Makes the selected text the pattern to search for: every range's text,
 // as alternatives. With `whole_words`, an end of a range that lies on a
 // word boundary must also match on one.

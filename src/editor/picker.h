@@ -195,6 +195,8 @@ struct Picker {
     isize match_cap;
     isize selected; // index into the matches
     isize top;      // the first match on screen
+    bool navigated;          // list cursor moved or item marked since picker_begin
+    bool used_default_query; // blank Enter already pasted from the '/' register
 
     u8 query_buf[PICKER_QUERY_MAX];
     LineEdit query; // over query_buf, from picker_begin on

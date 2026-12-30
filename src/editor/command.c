@@ -802,6 +802,24 @@ static Status flash_next_key(const CommandContext *cc, Key key) {
         return CX_OK;
     }
     if (key_eq(key, key_new(KEY_ENTER, 0))) {
+        if (ed->flash_query_len == 0) {
+            Str plain;
+            TRY(search_plain_pattern(cc->scratch, search_last_pattern(ed), 0, &plain));
+            if (plain.len > 0) {
+                isize take = plain.len;
+                if (take > EDITOR_FLASH_QUERY_MAX) {
+                    take = EDITOR_FLASH_QUERY_MAX;
+                    while (take > 0 && (plain.ptr[take] & 0xC0) == 0x80) take--;
+                }
+                if (take > 0) {
+                    memcpy(ed->flash_query, plain.ptr, (usize)take);
+                    ed->flash_query_len = take;
+                    TRY(command_flash_prepare(ed, NULL));
+                    ed->next_key = flash_next_key;
+                    return CX_OK;
+                }
+            }
+        }
         target = ed->flash_query_len > 0 ? ed->flash_nearest : -1;
         flash_clear(ed);
         return target >= 0 ? flash_jump_to(cc, target) : CX_OK;
@@ -4046,7 +4064,6 @@ static Status accept_picked(Editor *ed) {
     PickerAcceptFn accept = p->accept;
     PickerItem *items;
     isize count = 0, i;
-    if (global_search_use_last_pattern(ed)) return CX_OK;
     // What was typed just before counts: "abc" and enter in one burst picks
     // the best match for "abc", not what was on screen.
     TRY(picker_filter(p));
@@ -4068,7 +4085,43 @@ static Status accept_picked(Editor *ed) {
     return CX_OK;
 }
 
-static Status cmd_picker_accept(const CommandContext *cc) { return accept_picked(cc->ed); }
+static Status picker_use_last_pattern(Editor *ed, bool *out_used) {
+    Picker *p = &ed->picker;
+    ArenaMark mark;
+    Str plain;
+
+    *out_used = false;
+    if (global_search_use_last_pattern(ed)) {
+        *out_used = true;
+        return CX_OK;
+    }
+    if (p->navigated || p->used_default_query || p->marked_count > 0) return CX_OK;
+    if (str_trim(line_edit_text(&p->query)).len > 0) return CX_OK;
+
+    mark = arena_mark(ed->scratch);
+    if (search_plain_pattern(ed->scratch, search_last_pattern(ed), ' ', &plain) != CX_OK) {
+        arena_rewind(mark);
+        return CX_ERR_OOM;
+    }
+    plain = str_trim(plain);
+    if (plain.len == 0) {
+        arena_rewind(mark);
+        return CX_OK;
+    }
+    line_edit_clear(&p->query);
+    editor_input_insert(ed, plain);
+    arena_rewind(mark);
+    if (p->query.len == 0) return CX_OK;
+    p->used_default_query = true;
+    *out_used = true;
+    return picker_filter(p);
+}
+
+static Status cmd_picker_accept(const CommandContext *cc) {
+    bool used = false;
+    TRY(picker_use_last_pattern(cc->ed, &used));
+    return used ? CX_OK : accept_picked(cc->ed);
+}
 
 // Marks the item selected, or unmarks it, and moves to the next. Only the
 // items of a picker of places (Picker.place) can be marked.

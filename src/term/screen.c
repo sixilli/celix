@@ -24,9 +24,11 @@ TermCaps term_caps_from_environment(Str colorterm, Str term, bool windows_termin
     for (i = 0; i < ARRAY_COUNT(TRUE_COLOR_NAMES); i++) {
         if (contains(term, str_from_cstr(TRUE_COLOR_NAMES[i]))) named_true = true;
     }
-    // The terminals named draw styled and coloured underlines too, and so
-    // does Windows Terminal (from 1.19).
+    // The terminals named draw styled and coloured underlines and support
+    // synchronised output (mode 2026) too, and so does Windows Terminal
+    // (from 1.19).
     caps.styled_underline = named_true || windows_terminal;
+    caps.sync_output = named_true || windows_terminal;
     // COLORTERM is the convention terminals use to announce 24-bit colour.
     // Windows Terminal does not set it but has always supported it. The
     // named terminals are the ones that draw 24-bit colour but, over SSH,
@@ -178,12 +180,17 @@ Status screen_take_reply(Screen *s, const InputEvent *reply, bool *out_stale) {
     case 'y':
         // A mode report (DECRPM): 1 set, 2 reset, 3 always set; 0 is a mode
         // the terminal does not know, 4 one it can never set.
-        if (reply->reply_param[0] != 2026 || reply->reply_param[1] < 1 ||
-            reply->reply_param[1] > 3 || s->caps.sync_output) {
-            return CX_OK;
+        if (reply->reply_param[0] != 2026) return CX_OK;
+        if (reply->reply_param[1] >= 1 && reply->reply_param[1] <= 3) {
+            if (s->caps.sync_output) return CX_OK;
+            s->caps.sync_output = true;
+            return s->entered ? register_exit(s) : CX_OK;
         }
-        s->caps.sync_output = true;
-        return s->entered ? register_exit(s) : CX_OK;
+        if ((reply->reply_param[1] == 0 || reply->reply_param[1] == 4) && s->caps.sync_output) {
+            s->caps.sync_output = false;
+            return s->entered ? register_exit(s) : CX_OK;
+        }
+        return CX_OK;
     case 'u':
         if (s->caps.kitty_keyboard) return CX_OK;
         s->caps.kitty_keyboard = true;
@@ -213,43 +220,69 @@ Grid *screen_grid(Screen *s) {
 Status screen_present(Screen *s, i32 cursor_x, i32 cursor_y, CursorShape shape,
                       bool cursor_visible) {
     const Grid *next = &s->frames[s->drawing];
-    const Grid *shown = s->shown_valid ? &s->frames[1 - s->drawing] : NULL;
+    bool entering = !s->entered;
+    const Grid *shown = !entering && s->shown_valid ? &s->frames[1 - s->drawing] : NULL;
+    TermCaps frame_caps = s->caps;
     StrBuf out;
-    bool background_changed = false, frame_drawn;
-    isize hide_start, frame_start;
+    bool background_changed = false, was_touched = s->background_touched, frame_drawn;
+    isize hide_start = 0, frame_start;
+    Status st;
+
+    if (entering) {
+        s->shown_valid = false;
+        s->cursor_shown_valid = false;
+    }
 
     // A change of the terminal's own background goes out with the frame
     // that needs it. A terminal with no colour is left alone. The first
-    // time, what a crash must undo grows by one thing.
-    if (s->background != s->background_sent && s->caps.colors != COLOR_LEVEL_NONE && s->entered) {
-        if (!s->background_touched) {
-            s->background_touched = true;
-            TRY(register_exit(s));
-        }
+    // time, or when entering the screen, what a crash must undo is put in
+    // place before anything is written.
+    if (s->background != s->background_sent && s->caps.colors != COLOR_LEVEL_NONE) {
+        s->background_touched = true;
         background_changed = true;
+    }
+    if (entering || (background_changed && !was_touched)) {
+        s->entered = true;
+        st = register_exit(s);
+        if (st != CX_OK) {
+            if (entering) s->entered = false;
+            s->background_touched = was_touched;
+            return st;
+        }
     }
 
     arena_reset(&s->out);
     strbuf_init(&out, &s->out);
+    if (entering && s->caps.sync_output) TRY(strbuf_append(&out, S("\x1B[?2026h")));
+    if (entering) {
+        TRY(term_encode_enter(&s->caps, &s->modes, &out));
+        // Asked before setting the theme's background so the terminal
+        // reports its own colour.
+        if (s->caps.colors != COLOR_LEVEL_NONE) TRY(term_encode_query_background(&out));
+    }
     if (background_changed) {
         TRY(term_encode_background(s->background, &out));
         s->background_sent = s->background;
     }
     // Hide the cursor while the frame is drawn, so that it is not seen
-    // jumping about, then put it where it belongs. A frame that draws
-    // nothing leaves the cursor alone, and so does a cursor that is where
-    // it was.
-    hide_start = out.len;
-    TRY(strbuf_append(&out, S("\x1B[?25l")));
+    // jumping about, then put it where it belongs. Entering already hid it.
+    // A frame that draws nothing leaves the cursor alone, and so does a
+    // cursor that is where it was.
+    if (!entering) {
+        hide_start = out.len;
+        TRY(strbuf_append(&out, S("\x1B[?25l")));
+    }
+    if (entering) frame_caps.sync_output = false;
     frame_start = out.len;
-    TRY(term_encode_frame(shown, next, &s->caps, &out));
+    TRY(term_encode_frame(shown, next, &frame_caps, &out));
     frame_drawn = out.len > frame_start;
-    if (!frame_drawn) out.len = hide_start;
-    if (frame_drawn || !s->cursor_shown_valid || cursor_x != s->cursor_shown_x ||
+    if (!frame_drawn && !entering) out.len = hide_start;
+    if (entering || frame_drawn || !s->cursor_shown_valid || cursor_x != s->cursor_shown_x ||
         cursor_y != s->cursor_shown_y || shape != s->cursor_shown_shape ||
         cursor_visible != s->cursor_shown_visible) {
         TRY(term_encode_cursor(cursor_x, cursor_y, shape, cursor_visible, &out));
     }
+    if (entering && s->caps.sync_output) TRY(strbuf_append(&out, S("\x1B[?2026l")));
     TRY(send(s, &out));
     s->cursor_shown_valid = true;
     s->cursor_shown_x = cursor_x;

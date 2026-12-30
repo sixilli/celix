@@ -583,6 +583,7 @@ bool picker_running(const Picker *p) {
 
 void picker_move(Picker *p, isize by) {
     isize next;
+    p->navigated = true;
     if (p->match_count == 0) return;
     next = p->selected + by;
     if (by == 1 || by == -1) {
@@ -601,6 +602,7 @@ const PickerItem *picker_selected(const Picker *p) {
 
 void picker_toggle_mark(Picker *p) {
     PickerItem *item;
+    p->navigated = true;
     if (p->match_count == 0) return;
     item = &p->items[p->matches[p->selected].item];
     item->marked = !item->marked;
@@ -610,6 +612,7 @@ void picker_toggle_mark(Picker *p) {
 void picker_mark_all(Picker *p) {
     bool mark = false;
     isize i;
+    p->navigated = true;
     for (i = 0; i < p->match_count && !mark; i++) mark = !p->items[p->matches[i].item].marked;
     for (i = 0; i < p->match_count; i++) {
         PickerItem *item = &p->items[p->matches[i].item];

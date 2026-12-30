@@ -8,6 +8,7 @@
 #include "core/strbuf.h"
 #include "core/substitute.h"
 #include "core/text.h"
+#include "core/utf8.h"
 #include "editor/cursor.h"
 #include "platform/job.h"
 
@@ -38,8 +39,13 @@ static void say_no_match(Editor *ed, Str pattern, bool at_end) {
     if (at_end) {
         editor_message(ed, true, "No more matches");
     } else {
-        editor_message(ed, true, "No match for '%.*s'", (int)pattern.len,
-                       (const char *)pattern.ptr);
+        ArenaMark mark = arena_mark(ed->scratch);
+        Str shown;
+        if (search_plain_pattern(ed->scratch, pattern, '|', &shown) != CX_OK || shown.len == 0) {
+            shown = pattern;
+        }
+        editor_message(ed, true, "No match for '%.*s'", (int)shown.len, (const char *)shown.ptr);
+        arena_rewind(mark);
     }
 }
 
@@ -136,6 +142,63 @@ Str search_last_pattern(const Editor *ed) {
     return registers_first(&ed->registers, SEARCH_REGISTER);
 }
 
+Status search_plain_pattern(Arena *a, Str pattern, u8 alt_sep, Str *out) {
+    StrBuf plain;
+    isize at = 0;
+
+    *out = (Str){0};
+    strbuf_init(&plain, a);
+    while (at < pattern.len) {
+        u8 c = pattern.ptr[at];
+        if (c == '\n' || c == '\r') break;
+        if (c == '\\') {
+            u8 next;
+            if (at + 1 >= pattern.len) break;
+            next = pattern.ptr[at + 1];
+            if (next == 'n' || next == 'r') break;
+            if (next == 'b' || next == 'B' || next == 'A' || next == 'z' || next == 'Z' ||
+                next == 'G') {
+                at += 2;
+                continue;
+            }
+            if (next == 't') {
+                TRY(strbuf_append_byte(&plain, ' '));
+                at += 2;
+                continue;
+            }
+            at++;
+            {
+                Utf8Decoded d = utf8_decode(pattern, at);
+                if (d.valid && d.codepoint >= ' ') {
+                    TRY(strbuf_append(&plain, (Str){pattern.ptr + at, d.len}));
+                }
+                at += d.len;
+            }
+            continue;
+        }
+        if (c == '|') {
+            if (alt_sep == 0) break;
+            TRY(strbuf_append_byte(&plain, alt_sep));
+            at++;
+            continue;
+        }
+        if (c == '\t') {
+            TRY(strbuf_append_byte(&plain, ' '));
+            at++;
+            continue;
+        }
+        {
+            Utf8Decoded d = utf8_decode(pattern, at);
+            if (d.valid && d.codepoint >= ' ') {
+                TRY(strbuf_append(&plain, (Str){pattern.ptr + at, d.len}));
+            }
+            at += d.len;
+        }
+    }
+    *out = strbuf_str(&plain);
+    return CX_OK;
+}
+
 Status search_remember(Editor *ed, Str pattern) {
     ed->search_hidden = false;
     return registers_set(&ed->registers, SEARCH_REGISTER, &pattern, 1);
@@ -186,19 +249,24 @@ static bool is_word_boundary(Rope text, isize at) {
 Status search_use_selection(Editor *ed, bool whole_words) {
     const Selection *sel = &ed->doc->selection;
     Rope text = ed->doc->text;
-    StrBuf pattern;
+    StrBuf pattern, shown;
     isize i;
 
     strbuf_init(&pattern, ed->scratch);
+    strbuf_init(&shown, ed->scratch);
     for (i = 0; i < sel->len; i++) {
         isize from = range_from(sel->items[i]), to = range_to(sel->items[i]);
         Str chosen;
         if (from == to) continue;
         TRY(rope_copy_str(ed->scratch, text, from, to, &chosen));
-        if (pattern.len > 0) TRY(strbuf_append_byte(&pattern, '|'));
+        if (pattern.len > 0) {
+            TRY(strbuf_append_byte(&pattern, '|'));
+            TRY(strbuf_append_byte(&shown, '|'));
+        }
         if (whole_words && is_word_boundary(text, from)) TRY(strbuf_append(&pattern, S("\\b")));
         TRY(regex_escape(&pattern, chosen));
         if (whole_words && is_word_boundary(text, to)) TRY(strbuf_append(&pattern, S("\\b")));
+        TRY(strbuf_append(&shown, chosen));
     }
     if (pattern.len == 0) return CX_OK;
     if (pattern.len > (isize)SEARCH_PATTERN_MAX) {
@@ -206,7 +274,7 @@ Status search_use_selection(Editor *ed, bool whole_words) {
         return CX_OK;
     }
     TRY(search_remember(ed, strbuf_str(&pattern)));
-    editor_message(ed, false, "Searching for '%.*s'", (int)pattern.len, (const char *)pattern.ptr);
+    editor_message(ed, false, "Searching for '%.*s'", (int)shown.len, (const char *)shown.ptr);
     return CX_OK;
 }
 
@@ -622,8 +690,8 @@ static Status apply(Editor *ed, Str pattern, bool final) {
     bool ok = false, found = false, wrapped = false, literal, extends, asked, known, background;
     Status st = CX_OK;
 
-    // Accepting an empty search repeats the last one.
-    if (pattern.len == 0 && final && search) {
+    // Accepting an empty pattern prompt uses the last search pattern.
+    if (pattern.len == 0 && final) {
         pattern = search_last_pattern(ed);
     } else if (pattern.len > 0 && final && search) {
         TRY(search_remember(ed, pattern));

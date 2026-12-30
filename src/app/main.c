@@ -4,6 +4,7 @@
 #include "core/args.h"
 #include "core/color.h"
 #include "core/input.h"
+#include "core/key.h"
 #include "core/path.h"
 #include "core/str.h"
 #include "editor/disk_watch.h"
@@ -85,6 +86,8 @@ typedef struct App {
     Plugins plugins; // started after the first frames; nothing unless there is a plugins directory
     bool editor_ready;
     bool screen_ready;
+    bool first_frame_marked;
+    bool screen_queried;
     Status failure; // something went wrong inside a callback
 } App;
 
@@ -592,17 +595,53 @@ done:
 
 static Status fit_to_terminal(App *app);
 
+// True if any visible window is still reading its initial file in the
+// background: start-up waits for it before replacing the terminal screen.
+static bool windows_loading(const Editor *ed) {
+    LayoutRect rects[LAYOUT_NODES_MAX];
+    isize i;
+    editor_place_windows(ed, rects);
+    for (i = 0; i < LAYOUT_NODES_MAX; i++) {
+        const Window *w = ed->windows[i];
+        if (!w || rects[i].width == 0) continue;
+        if (w->buffer && w->buffer->doc.load) return true;
+    }
+    return false;
+}
+
+// True if the session is already on screen and a visible window just started
+// a background file load with zero bytes read so far, with no prompt,
+// message, dialog or notification waiting to be shown: skips painting an
+// empty frame before the first chunk arrives.
+static bool windows_awaiting_first_chunk(const Editor *ed) {
+    LayoutRect rects[LAYOUT_NODES_MAX];
+    isize i;
+    if (ed->mode != MODE_NORMAL || ed->message[0] != 0 || ed->dialog.box.shown ||
+        ed->notification_count > 0) {
+        return false;
+    }
+    editor_place_windows(ed, rects);
+    for (i = 0; i < LAYOUT_NODES_MAX; i++) {
+        const Window *w = ed->windows[i];
+        if (!w || rects[i].width == 0) continue;
+        if (w->buffer && w->buffer->doc.load && w->buffer->doc.text.len == 0) return true;
+    }
+    return false;
+}
+
 static Status draw(App *app) {
     TtySize size;
     ViewCursor cursor = {0, 0, false};
+    bool was_entered = app->screen.entered;
     Status st = CX_OK;
     PROF_ZONE("draw");
     // The loop is made after the first frames: from then on what the log
     // keeps goes to its file, before the frame that may say it could not.
     if (app->loop) editor_log_flush(&app->editor);
     // What the editor asked of the terminal itself (a yank, by OSC 52)
-    // goes out before the frame.
-    if (app->editor.terminal_out.len > 0) {
+    // goes out before the frame once the screen is up, or right after
+    // entering when this frame is the first.
+    if (was_entered && app->editor.terminal_out.len > 0) {
         st = tty_write(strbuf_str(&app->editor.terminal_out));
         strbuf_clear(&app->editor.terminal_out);
     }
@@ -629,6 +668,18 @@ static Status draw(App *app) {
         screen_set_background(&app->screen, app->editor.theme.text.bg);
         st = screen_present(&app->screen, cursor.x, cursor.y, editor_cursor_shape(&app->editor),
                             cursor.visible);
+    }
+    if (st == CX_OK && !was_entered && app->editor.terminal_out.len > 0) {
+        st = tty_write(strbuf_str(&app->editor.terminal_out));
+        strbuf_clear(&app->editor.terminal_out);
+    }
+    if (st == CX_OK && !was_entered && !app->first_frame_marked) {
+        app->first_frame_marked = true;
+        prof_mark("first frame");
+    }
+    if (st == CX_OK && app->screen.entered && app->input && !app->screen_queried) {
+        app->screen_queried = true;
+        st = screen_query(&app->screen);
     }
     PROF_ZONE_END();
     PROF_FRAME();
@@ -666,7 +717,14 @@ static Status fit_to_terminal(App *app) {
 // one that makes the frame on the terminal wrong (screen_take_reply).
 static bool handle_event(App *app, const InputEvent *e) {
     switch (e->kind) {
-    case INPUT_KEY: editor_handle_key(&app->editor, e->key); return true;
+    case INPUT_KEY:
+        if (!app->screen.entered && key_eq(e->key, key_new('c', KEY_MOD_CTRL))) {
+            app->editor.exit_code = 130;
+            app->editor.quit = true;
+            return true;
+        }
+        editor_handle_key(&app->editor, e->key);
+        return true;
     case INPUT_PASTE: editor_paste_piece(&app->editor, e->text, e->paste_end); return true;
     case INPUT_MOUSE: return editor_handle_mouse(&app->editor, e);
     case INPUT_REPLY: {
@@ -709,7 +767,6 @@ static Status suspend_session(App *app) {
     tty_raw_leave(&app->tty);
     stopped = tty_suspend();
     TRY(tty_raw_enter(&app->tty, &err));
-    TRY(screen_enter(&app->screen));
     if (stopped != CX_OK) {
         editor_message(&app->editor, true, "Cannot suspend: %s", status_name(stopped));
     }
@@ -719,6 +776,7 @@ static Status suspend_session(App *app) {
 // Draws a frame if anything may have changed; ends the session if the user
 // has quit.
 static void after_input(App *app, bool changed) {
+    bool ready;
     if (app->editor.quit) {
         if (app->plugins.interp.lua) plugins_before_quit(&app->plugins);
         loop_stop(app->loop);
@@ -728,6 +786,7 @@ static void after_input(App *app, bool changed) {
         app->editor.suspend = false;
         fail(app, suspend_session(app));
         if (app->failure != CX_OK) return;
+        changed = true;
     }
     if (app->editor.redraw) {
         app->editor.redraw = false;
@@ -735,10 +794,16 @@ static void after_input(App *app, bool changed) {
         if (app->failure != CX_OK) return;
         changed = true;
     }
-    if (changed) fail(app, draw(app));
-    // After the frame, which is what finds a document's language: a plugin
-    // that loads for it gets a frame of its own.
-    if (plugins_tick(&app->plugins)) fail(app, draw(app));
+    ready = app->screen.entered ? !windows_awaiting_first_chunk(&app->editor)
+                                : !windows_loading(&app->editor);
+    if (ready && (changed || !app->screen.entered)) {
+        fail(app, draw(app));
+        // After the frame, which is what finds a document's language: a plugin
+        // that loads for it gets a frame of its own.
+        if (plugins_tick(&app->plugins)) fail(app, draw(app));
+    } else if (app->screen.entered && plugins_tick(&app->plugins)) {
+        fail(app, draw(app));
+    }
     if (!app->editor.quit && app->failure == CX_OK && app->input) {
         tty_input_drain_kept(app->input);
     }
@@ -841,7 +906,9 @@ static void on_deferred_work(void *user) {
 static void on_resize(void *user) {
     App *app = user;
     Status st = fit_to_terminal(app);
-    if (st == CX_OK) st = draw(app);
+    if (st == CX_OK && (app->screen.entered || !windows_loading(&app->editor))) {
+        st = draw(app);
+    }
     fail(app, st);
 }
 
@@ -1076,10 +1143,10 @@ static Status start_editor(App *app, Err *err) {
     TRY(open_files(app, have_piped_text, true));
     prof_mark("file loaded");
 
-    st = screen_enter(&app->screen);
-    if (st == CX_OK) st = draw(app);
-    if (st != CX_OK) return ERR(err, st, "cannot draw the first frame");
-    prof_mark("first frame");
+    if (!windows_loading(&app->editor) || app->opt.exit_when_ready) {
+        st = draw(app);
+        if (st != CX_OK) return ERR(err, st, "cannot draw the first frame");
+    }
     return CX_OK;
 }
 
@@ -1095,7 +1162,10 @@ static Status run_editor(App *app, Err *err) {
             st = editor_find_runtime(&app->editor);
         }
         if (st == CX_OK && more_files) st = open_files(app, false, false);
-        if (st == CX_OK && (more_files || app->editor.messages_said != said)) st = draw(app);
+        if (st == CX_OK && app->screen.entered &&
+            (more_files || app->editor.messages_said != said)) {
+            st = draw(app);
+        }
         if (st != CX_OK) return ERR(err, st, "cannot draw");
     }
 
@@ -1116,8 +1186,11 @@ static Status run_editor(App *app, Err *err) {
                          &app->undo_timer, err));
     // With the frames up and input being read, ask what the terminal can
     // do. Its answers come in as input, whenever they come.
-    st = screen_query(&app->screen);
-    if (st != CX_OK) return ERR(err, st, "cannot ask the terminal what it can do");
+    if (app->screen.entered && !app->screen_queried) {
+        app->screen_queried = true;
+        st = screen_query(&app->screen);
+        if (st != CX_OK) return ERR(err, st, "cannot ask the terminal what it can do");
+    }
 
     // Ending well. Each is a safeguard the session can do without: one that
     // cannot be set up is logged, and the session goes on.
@@ -1158,10 +1231,15 @@ static Status run_editor(App *app, Err *err) {
         }
         if (app->plugins.list.len == 0) app->editor.gutters.reserve_signs = false;
         prof_mark(app->plugins.interp.lua ? "plugins read" : "no plugins");
-        if (app->editor.messages_said != said) {
+        if (app->screen.entered && app->editor.messages_said != said) {
             st = draw(app);
             if (st != CX_OK) return ERR(err, st, "cannot draw");
         }
+    }
+
+    if (!app->screen.entered && !windows_loading(&app->editor)) {
+        st = draw(app);
+        if (st != CX_OK) return ERR(err, st, "cannot draw the first frame");
     }
 
     TRY(loop_run(app->loop));

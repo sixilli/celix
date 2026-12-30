@@ -1168,6 +1168,60 @@ static void test_file_picker_globs(void) {
     fixture_end(&f);
 }
 
+// Selecting text, pressing '*', opening any picker, and pressing Enter on a
+// blank query pastes the plain selection text (without '\b' or regex escapes)
+// and filters the picker; a second Enter accepts the match.
+static void test_picker_search_register(void) {
+    static Fixture f; // too big for the stack
+    Str cwd;
+    Err err = {0};
+
+    if (!start_with(&f, "mid low.txt\n")) return;
+    CHECK(test_make_tree(&f.check, TREE_ENTRIES, ARRAY_COUNT(TREE_ENTRIES)));
+    CHECK(os_cwd(&f.perm, &cwd) == CX_OK);
+    CHECK(os_chdir(&f.check, S(TREE), &err) == CX_OK);
+
+    // Select "mid" -> * -> space f f -> enter pastes "mid" (no \b), filters,
+    // and a second enter opens src/mid.txt.
+    press(&f, "e *");
+    CHECK(message_text(&f, "Searching for 'mid'"));
+    press(&f, "space f f");
+    CHECK(f.ed.mode == MODE_PICKER && f.ed.picker.query.len == 0 && f.ed.picker.count == 3);
+    press(&f, "enter");
+    CHECK(f.ed.mode == MODE_PICKER && str_eq(line_edit_text(&f.ed.picker.query), S("mid")));
+    CHECK(f.ed.picker.match_count == 1 && selected_is(&f.ed.picker, "src/mid.txt"));
+    press(&f, "enter");
+    CHECK(f.ed.mode == MODE_NORMAL && text_is(&f, "mid\n"));
+
+    // Select "low.txt" (contains '.') -> * -> space f f -> enter pastes
+    // "low.txt" (no \. or \b) and matches src/deep/low.txt.
+    press(&f, "g a");
+    cursor_at(&f, 4);
+    press(&f, "E *");
+    CHECK(message_text(&f, "Searching for 'low.txt'"));
+    press(&f, "space f f enter");
+    CHECK(f.ed.mode == MODE_PICKER && str_eq(line_edit_text(&f.ed.picker.query), S("low.txt")));
+    CHECK(f.ed.picker.match_count == 1 && selected_is(&f.ed.picker, "src/deep/low.txt"));
+    press(&f, "enter");
+    CHECK(f.ed.mode == MODE_NORMAL && text_is(&f, "low\n"));
+
+    // Moving in the list before pressing Enter accepts the highlighted item
+    // directly instead of pasting the '/' register.
+    press(&f, "space b b down enter");
+    CHECK(f.ed.mode == MODE_NORMAL && f.ed.picker.query.len == 0);
+
+    // Clearing a pasted query back to blank and pressing Enter accepts item 0
+    // rather than re-pasting in a loop.
+    press(&f, "space b b enter");
+    CHECK(f.ed.mode == MODE_PICKER && str_eq(line_edit_text(&f.ed.picker.query), S("low.txt")));
+    press(&f, "C-l enter");
+    CHECK(f.ed.mode == MODE_NORMAL);
+
+    CHECK(os_chdir(&f.check, cwd, &err) == CX_OK);
+    CHECK(test_remove_tree(&f.check, TREE_ENTRIES, ARRAY_COUNT(TREE_ENTRIES)));
+    fixture_end(&f);
+}
+
 void test_picker(void) {
     test_picker_list();
     test_picker_background();
@@ -1186,4 +1240,5 @@ void test_picker(void) {
     test_picker_open_kept_query();
     test_picker_marks();
     test_file_picker_globs();
+    test_picker_search_register();
 }

@@ -1143,7 +1143,10 @@ the current directory only.
 - The line may begin with `-F`, for a pattern taken literally, and with
   `-g GLOB` (up to four) to keep to files matching it; `--` ends these.
 - Pressing `enter` with no pattern typed fills the search from the `/`
-  search register (such as after `*` or `A-*`) and runs it.
+  search register (such as after `*` or `A-*`) and runs it. Other pickers,
+  `flash` (`s`), and regex selection prompts (`A-/`, `S`, `A-k`, `A-K`)
+  similarly fill or use the `/` register on blank `enter` (with `\b` and
+  regex escapes stripped for non-regex pickers and `flash`).
 - Buffers with unsaved changes are searched as they are on disk, and the
   picker says how many there are.
 
@@ -1755,14 +1758,14 @@ Startup sequence. The first frame is drawn before the event loop exists:
 
 1. `main` starts the event-loop library's one-time setup on a helper thread
    and carries on without waiting.
-2. The main thread reads the configuration, loads the file, reads the
-   list of languages if there is a file (for its layout, not its colour)
-   and draws the first frame using direct terminal calls only. The frame
-   is plain text.
-3. It then loads the grammar for the file's language, parses, and draws
-   again with colour. (A large file is handed
-   to a background job instead, once the loop exists.)
-4. Only then does it collect the helper thread, create the loop and start
+2. The main thread reads the configuration, opens the file, reads the list
+   of languages if there is a file, prepares its syntax highlighting, and
+   enters the alternate screen together with the first rendered frame in
+   one direct terminal write — leaving the shell's screen untouched until
+   the text is ready to show. (A file large enough to load in the
+   background skips that write and waits on the event loop until the file
+   is loaded before replacing the screen.)
+3. Only then does it collect the helper thread, create the loop and start
    waiting for input.
 
 This exists because libuv's one-time setup costs about 3 ms on Windows, and

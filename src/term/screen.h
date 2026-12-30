@@ -48,8 +48,10 @@ typedef struct Screen {
 // Terminal. Pass empty strings for variables that are not set. Terminals
 // known to draw 24-bit colour by name count as such, "dumb" has none, a few
 // old console types have 16, and any other name is taken to have 256. Those
-// named, and Windows Terminal, draw styled underlines; others are taken not
-// to until they answer the query for the kitty keyboard protocol.
+// named, and Windows Terminal, draw styled underlines and support
+// synchronised output (which is turned off again if the mode 2026 query
+// reports otherwise); others are taken not to until their query answers
+// arrive.
 TermCaps term_caps_from_environment(Str colorterm, Str term, bool windows_terminal);
 
 MUST_CHECK Status screen_init(Screen *s, TermCaps caps, TermModes modes, bool dry_run);
@@ -59,10 +61,11 @@ void screen_destroy(Screen *s);
 MUST_CHECK Status screen_resize(Screen *s, i32 width, i32 height);
 
 // Switches the terminal to the editor's screen and reporting modes, and
-// back. screen_leave does nothing unless screen_enter succeeded. Entering
-// also asks the terminal for its background colour
-// (term_encode_query_background), unless it has no colour, ahead of the first
-// frame, which changes that colour; the answer comes as input.
+// back. screen_leave does nothing unless the screen has been entered (by
+// screen_enter or by screen_present). Entering also asks the terminal for
+// its background colour (term_encode_query_background), unless it has no
+// colour, ahead of the first frame, which changes that colour; the answer
+// comes as input.
 MUST_CHECK Status screen_enter(Screen *s);
 void screen_leave(Screen *s);
 
@@ -112,9 +115,11 @@ MUST_CHECK Status screen_set_mouse(Screen *s, bool on);
 Grid *screen_grid(Screen *s);
 
 // Shows what was drawn, with the cursor at (x, y) in the given shape, or
-// hidden. Only what differs from the last present is sent: a present of an
-// unchanged grid and cursor writes nothing, so a blinking cursor is not
-// restarted.
+// hidden. If the screen has not been entered yet, enters it in the same
+// write as the first frame so the terminal never shows an empty alternate
+// screen before the frame is ready. Only what differs from the last present
+// is sent: a present of an unchanged grid and cursor writes nothing, so a
+// blinking cursor is not restarted.
 MUST_CHECK Status screen_present(Screen *s, i32 cursor_x, i32 cursor_y, CursorShape shape,
                                  bool cursor_visible);
 

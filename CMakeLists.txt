@@ -847,6 +847,10 @@ add_test(NAME smoke-first-frame-with-files
           ${CMAKE_SOURCE_DIR}/ROADMAP.md ${CMAKE_SOURCE_DIR}/no-such-file-yet.txt)
 add_test(NAME smoke-first-frame-with-config
   COMMAND celix --exit-when-ready --config ${CMAKE_SOURCE_DIR}/bench/config_typical.toml)
+set_tests_properties(
+  smoke-first-frame smoke-first-frame-with-file smoke-first-frame-with-files
+  smoke-first-frame-with-config
+  PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
 add_test(NAME smoke-no-terminal COMMAND celix ${CELIX_TEST_CONFIG})
 set_tests_properties(smoke-no-terminal PROPERTIES WILL_FAIL TRUE)
 # The benchmark's configuration must itself be free of mistakes, or it

@@ -606,12 +606,17 @@ static void test_caps_from_environment(void) {
     CHECK(term_caps_from_environment(S(""), S("linux"), false).colors == COLOR_LEVEL_16);
     CHECK(term_caps_from_environment(S(""), S("dumb"), false).colors == COLOR_LEVEL_NONE);
     CHECK(term_caps_from_environment(S(""), S("xterm"), true).colors == COLOR_LEVEL_TRUE);
-    // Styled underlines: the terminals named, and Windows Terminal.
+    // Styled underlines and synchronised output: the terminals named, and
+    // Windows Terminal.
     CHECK(term_caps_from_environment(S(""), S("xterm-kitty"), false).styled_underline);
     CHECK(term_caps_from_environment(S(""), S("xterm"), true).styled_underline);
     CHECK(!term_caps_from_environment(S("truecolor"), S("xterm-256color"), false)
                .styled_underline);
     CHECK(!term_caps_from_environment(S(""), S("linux"), false).styled_underline);
+    CHECK(term_caps_from_environment(S(""), S("xterm-kitty"), false).sync_output);
+    CHECK(term_caps_from_environment(S(""), S("xterm"), true).sync_output);
+    CHECK(!term_caps_from_environment(S("truecolor"), S("xterm-256color"), false).sync_output);
+    CHECK(!term_caps_from_environment(S(""), S("linux"), false).sync_output);
 }
 
 static void test_encode_session(Arena *a) {
@@ -807,7 +812,41 @@ static void test_screen_replies(void) {
     CHECK(grid_put_text(screen_grid(&s), 0, 0, S("b"), plain, NULL) == CX_OK);
     CHECK(screen_present(&s, 0, 0, CURSOR_BAR, false) == CX_OK);
     CHECK(s.bytes_last_frame == unbracketed + 16); // CSI ? 2026 h and l
+    // A terminal that reports mode 2026 unsupported turns it back off,
+    // even if the environment initially suggested it.
+    CHECK(screen_takes(&s, S("\x1B[?2026;0$y"), &stale));
+    CHECK(!s.caps.sync_output && !stale);
     screen_leave(&s);
+    screen_destroy(&s);
+}
+
+// Presenting before screen_enter enters the alternate screen and draws the
+// first frame (and its background) in one write.
+static void test_screen_first_present(void) {
+    const TermCaps caps = {COLOR_LEVEL_TRUE, true, false, COLOR_DEFAULT, false, COLOR_DEFAULT};
+    const TermModes modes = {false, true, true};
+    const Style plain = {COLOR_DEFAULT, COLOR_DEFAULT, 0, COLOR_DEFAULT};
+    Screen s;
+
+    CHECK(screen_init(&s, caps, modes, true) == CX_OK);
+    CHECK(screen_resize(&s, 10, 3) == CX_OK);
+    screen_set_background(&s, color_rgb(0x28, 0x2c, 0x34));
+    grid_clear(screen_grid(&s), plain, false);
+    CHECK(grid_put_text(screen_grid(&s), 0, 0, S("hi"), plain, NULL) == CX_OK);
+    CHECK(!s.entered);
+    CHECK(screen_present(&s, 0, 0, CURSOR_BLOCK, true) == CX_OK);
+    CHECK(s.entered && s.shown_valid);
+    CHECK(s.background_touched && s.background_sent == color_rgb(0x28, 0x2c, 0x34));
+    CHECK(s.bytes_last_frame > 0);
+
+    // An unchanged second frame writes nothing.
+    grid_clear(screen_grid(&s), plain, false);
+    CHECK(grid_put_text(screen_grid(&s), 0, 0, S("hi"), plain, NULL) == CX_OK);
+    CHECK(screen_present(&s, 0, 0, CURSOR_BLOCK, true) == CX_OK);
+    CHECK(s.bytes_last_frame == 0);
+
+    screen_leave(&s);
+    CHECK(!s.entered && !s.background_touched);
     screen_destroy(&s);
 }
 
@@ -875,6 +914,7 @@ void test_encode(void) {
     test_encode_background(&a);
     test_screen_color_level();
     test_screen_mouse();
+    test_screen_first_present();
     test_encode_frames(&a);
     test_encode_small_change(&a);
     test_encode_volume(&a);
