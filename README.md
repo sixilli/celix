@@ -24,9 +24,29 @@ cx +40 main.c                 # jump to line 40
 cmd | cx                      # read stdin into a buffer
 ```
 
-See [docs/INSTALL.md](docs/INSTALL.md) for per-OS package manager commands and building from source.
+See [docs/INSTALL.md](docs/INSTALL.md) for per-OS package manager commands.
 
-### Essential keys
+## Building from source
+
+Requires a C11 compiler (GCC, Clang, or MSVC), CMake 3.21+, and Ninja. All library dependencies are vendored; nothing is downloaded during the build.
+
+```sh
+cmake --preset release
+cmake --build --preset release
+cmake --install build/release --prefix ~/.local --strip
+```
+
+On Windows with MSVC:
+
+```bat
+tools\msvc.cmd cmake --preset msvc-release
+tools\msvc.cmd cmake --build --preset msvc-release
+cmake --install build\msvc-release --prefix "%LOCALAPPDATA%\Programs\celix"
+```
+
+Source builds include the C grammar out of the box. To fetch and compile the remaining built-in grammars (requires `git` and a C/C++ compiler on `PATH`), run `cx --grammar install`.
+
+## Essential keys
 
 | Keys | Action |
 |---|---|
