@@ -50,7 +50,7 @@ Overlapping selections merge automatically. Every edit runs at every cursor at o
 | Keys | Action |
 |---|---|
 | `C` | Copy selection onto the next line down |
-| `s` | Select every regex match inside current selections |
+| `A-/` | Select every regex match inside current selections |
 | `S` | Split selections on regex matches |
 | `A-s` | Split selection into one per line |
 | `A-k` / `A-K` | Keep / remove selections matching regex |
@@ -65,6 +65,7 @@ Overlapping selections merge automatically. Every edit runs at every cursor at o
 | `g g` / `g e` | Start / end of file (`<n>G` goes to line `<n>`) |
 | `g h` / `g l` | Start / end of line |
 | `/` / `?` then `n` / `N` | Search forward / backward (smart-case PCRE2 regex); next / prev match |
+| `s` | Flash jump: dim screen, type to highlight matches, press label to jump |
 | `g w` | Jump to any visible word via 2-letter labels |
 | `m m` | Jump to matching bracket |
 | `C-o` / `C-i` | Jump list back / forward |

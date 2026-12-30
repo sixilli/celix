@@ -187,6 +187,7 @@ void test_which_key(void);
 void test_popup(void);
 void test_panel(void);
 void test_explorer(void);
+void test_oil(void);
 void test_menu(void);
 void test_snippet_session(void);
 void test_language_servers(void);

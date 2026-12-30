@@ -18,7 +18,7 @@ inherits = "one-dark"
 "ui.virtual.control" = "frost0"
 "ui.virtual.whitespace" = "polar2"
 "ui.virtual.indent-guide" = "polar2"
-"ui.virtual.jump-label" = { fg = "polar0", bg = "yellow", modifiers = ["bold"] }
+"ui.virtual.jump-label" = { fg = "polar0", bg = "red", modifiers = ["bold"] }
 "ui.virtual.inlay-hint" = { fg = "comment", modifiers = ["italic"] }
 "ui.statusline" = { fg = "snow0", bg = "polar1" }
 "ui.statusline.normal" = { fg = "polar0", bg = "frost1", modifiers = ["bold"] }

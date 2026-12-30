@@ -131,6 +131,7 @@ void test_theme(void) {
         "ui.statusline.select", "ui.cursor.normal", "ui.cursor.select",
         "ui.virtual.overflow", "ui.virtual.control",
         "ui.virtual.whitespace", "ui.virtual.indent-guide", "ui.virtual.jump-label",
+        "ui.virtual.jump-backdrop",
         "error", "warning", "info", "hint", "diagnostic.error", "diagnostic.warning",
         "diagnostic.info", "diagnostic.hint", "ui.cursorline", "ui.virtual.ruler",
         "ui.cursor.match", "ui.search.match", "diff.plus", "diff.delta", "diff.minus"};
@@ -233,6 +234,18 @@ void test_theme(void) {
     CHECK(theme_set(&t, S("ui.statusline"), (Style){0}) == THEME_KEY_SET);
     theme_finish(&t);
     CHECK(style_eq(t.bufferline, marker) && style_eq(t.bufferline_active, marker));
+    // Jump backdrop follows `comment` foreground unless set explicitly.
+    t = theme_base(THEME_TERMINAL);
+    CHECK(theme_set(&t, S("comment"), (Style){color_indexed(42), COLOR_DEFAULT, ATTR_ITALIC, 0}) ==
+          THEME_KEY_SET);
+    theme_finish(&t);
+    CHECK(t.jump_backdrop.fg == color_indexed(42) && t.jump_backdrop.attrs == 0);
+    CHECK(theme_set(&t, S("ui.virtual.jump-backdrop"), marker) == THEME_KEY_SET);
+    CHECK(theme_set(&t, S("ui.bufferline"), (Style){0}) == THEME_KEY_SET);
+    CHECK(theme_set(&t, S("comment"), (Style){color_indexed(43), COLOR_DEFAULT, 0, 0}) ==
+          THEME_KEY_SET);
+    theme_finish(&t);
+    CHECK(style_eq(t.jump_backdrop, marker));
     // The text and what is behind it are set apart.
     t = theme_base(THEME_TERMINAL);
     CHECK(theme_set(&t, S("ui.background"), marker) == THEME_KEY_SET);
@@ -288,6 +301,9 @@ void test_theme(void) {
         // What tells things apart on screen is told apart.
         CHECK(!style_eq(one.cursor, one.cursor_secondary) && !style_eq(one.cursor, one.selection));
         CHECK(!style_eq(one.text, one.selection) && !style_eq(one.line_number, one.line_number_current));
+        CHECK(!style_eq(one.jump_label, one.search_match));
+        CHECK(!style_eq(terminal.jump_label, terminal.search_match));
+        CHECK(!style_eq(paper.jump_label, paper.search_match));
         CHECK(scope_style(&one, "comment").fg != one.text.fg);
         CHECK(scope_style(&one, "string").fg != one.text.fg);
         CHECK(scope_style(&one, "comment").fg != one.selection.bg); // a selected comment can be read

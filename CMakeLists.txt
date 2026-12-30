@@ -461,6 +461,7 @@ set(CELIX_CORE_SOURCES
   src/editor/language_servers.c
   src/editor/languages_file.c
   src/editor/menu.c
+  src/editor/oil.c
   src/editor/panel.c
   src/editor/picker.c
   src/editor/popup.c
@@ -552,6 +553,7 @@ if(CELIX_TRACY)
 endif()
 
 add_executable(celix src/app/main.c)
+set_target_properties(celix PROPERTIES OUTPUT_NAME cx)
 target_link_libraries(celix PRIVATE celix_core)
 add_dependencies(celix celix_runtime)
 
@@ -695,6 +697,7 @@ add_executable(celix_tests
   tests/editor/test_popup.c
   tests/editor/test_panel.c
   tests/editor/test_explorer.c
+  tests/editor/test_oil.c
   tests/editor/test_menu.c
   tests/editor/test_snippet_session.c
   tests/editor/test_language_servers.c
@@ -915,7 +918,7 @@ add_custom_target(bench-startup
           --config ${CMAKE_SOURCE_DIR}/bench/plugins_config/config.toml ${CMAKE_SOURCE_DIR}/README.md
   COMMAND startup_bench $<TARGET_FILE:celix> --health
           --config ${CMAKE_SOURCE_DIR}/tests/data/empty.toml
-  COMMAND celix --startup-time --exit-when-ready
+  COMMAND $<TARGET_FILE:celix> --startup-time --exit-when-ready
           --config ${CMAKE_SOURCE_DIR}/bench/config_typical.toml ${CMAKE_SOURCE_DIR}/README.md
   DEPENDS startup_bench bench_floor celix
   USES_TERMINAL
@@ -953,9 +956,9 @@ endif()
 # are installed side by side, and what is installed can be moved anywhere.
 #
 #   Windows                    elsewhere
-#   <prefix>/celix.exe         <prefix>/lib/celix/celix
+#   <prefix>/cx.exe            <prefix>/lib/celix/cx
 #   <prefix>/runtime/          <prefix>/lib/celix/runtime/
-#                              <prefix>/bin/celix -> ../lib/celix/celix
+#                              <prefix>/bin/cx -> ../lib/celix/cx
 #   <prefix>/LICENSE           <prefix>/share/doc/celix/LICENSE
 #   <prefix>/docs/             <prefix>/share/doc/celix/
 #   <prefix>/licenses/         <prefix>/share/doc/celix/licenses/
@@ -982,9 +985,9 @@ install(TARGETS celix RUNTIME DESTINATION ${CELIX_INSTALL_APP})
 if(NOT WIN32)
   install(CODE "
     file(MAKE_DIRECTORY \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin\")
-    file(CREATE_LINK ../lib/celix/celix \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/celix\" SYMBOLIC)
-    list(APPEND CMAKE_INSTALL_MANIFEST_FILES \"\${CMAKE_INSTALL_PREFIX}/bin/celix\")
-    message(STATUS \"Installing: \$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/celix -> ../lib/celix/celix\")")
+    file(CREATE_LINK ../lib/celix/cx \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/cx\" SYMBOLIC)
+    list(APPEND CMAKE_INSTALL_MANIFEST_FILES \"\${CMAKE_INSTALL_PREFIX}/bin/cx\")
+    message(STATUS \"Installing: \$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/cx -> ../lib/celix/cx\")")
 endif()
 
 # The runtime directory, from the same sources the build's copy is made of

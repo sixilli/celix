@@ -968,7 +968,7 @@ static void test_keys_to_come(void) {
 
 // Selects every match of `pattern` in the whole text.
 static void select_all_matching(Fixture *f, const char *pattern) {
-    press(f, "% s");
+    press(f, "% A-/");
     type(f, pattern);
     press(f, "enter");
 }
@@ -1215,7 +1215,7 @@ static void test_sort_and_reflow(void) {
     press(&f, "u");
 
     // Several selections: their texts are reordered among them, byte-wise.
-    press(&f, "% s");
+    press(&f, "% A-/");
     type(&f, "\\w+");
     press(&f, "enter");
     command(&f, "sort");
@@ -1253,7 +1253,7 @@ static void test_goto_word(void) {
     press(&f, "g w");
     CHECK(draw(&f, &g, &cursor));
     CHECK(row_is(&g, 0, "   1 aapha abta acmma"));
-    CHECK(row_is(&g, 1, "   2 ad ae"));
+    CHECK(row_is(&g, 1, "   1 ad ae"));
     CHECK(style_eq(grid_cell(&g, 5, 0)->style, f.ed.theme.jump_label));
     CHECK(style_eq(grid_cell(&g, 6, 0)->style, f.ed.theme.jump_label));
     CHECK(text_is(&f, "alpha beta gamma\nxx yy\n") && sel_is(&f, "0-1"));
@@ -1317,7 +1317,7 @@ static void test_goto_word(void) {
     press(&f, "g w");
     CHECK(draw(&f, &g, &cursor));
     CHECK(row_is(&g, 0, "   1     aard abher"));
-    CHECK(row_is(&g, 1, "   2 ac\xE5\xAD\x97 ad ae"));
+    CHECK(row_is(&g, 1, "   1 ac\xE5\xAD\x97 ad ae"));
     press(&f, "esc");
     fixture_end(&f);
 
@@ -1346,6 +1346,148 @@ static void test_goto_word(void) {
     CHECK(message_text(&f, "No word on screen") && f.ed.next_key == NULL);
     press(&f, "l");
     CHECK(sel_is(&f, "1-2"));
+    fixture_end(&f);
+}
+
+// `s` (`flash`) dims the viewport to a monochrome backdrop, highlights live
+// matches of what is typed, places one-key labels after matches (skipping
+// characters that could continue any match), and jumps the cursor on press.
+static void test_flash(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor;
+    Style backdrop;
+
+    // Pressing `s` immediately strips search matches, diagnostics and styled
+    // decorations to the backdrop; typing highlights matches and labels in
+    // distinct styles while reserving continuation characters.
+    if (!start_with(&f, "one foa two fob three foc\n")) return;
+    editor_resize(&f.ed, 40, 8);
+    backdrop = (Style){f.ed.theme.jump_backdrop.fg, f.ed.theme.text.bg, 0, COLOR_DEFAULT};
+    CHECK(!style_eq(f.ed.theme.search_match, f.ed.theme.jump_label));
+    {
+        Diagnostic diag = {.from = 0,
+                           .to = 3,
+                           .severity = DIAGNOSTIC_ERROR,
+                           .message = S("err"),
+                           .source = S("test")};
+        Decoration kw = {.ns = 1,
+                         .from = 8,
+                         .to = 11,
+                         .kind = DECORATION_STYLE,
+                         .style = theme_scope_for(&f.ed.theme, S("keyword"))};
+        CHECK(diagnostics_set(&f.ed.doc->diagnostics, 1, &diag, 1, f.ed.doc->text.len) == CX_OK);
+        CHECK(decoration_add(&f.ed.doc->decorations, &kw, f.ed.doc->text.len) == CX_OK);
+    }
+    press(&f, "/");
+    type(&f, "one");
+    press(&f, "enter g l");
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(grid_cell(&g, 5, 0)->style.bg == f.ed.theme.search_match.bg &&
+          (grid_cell(&g, 5, 0)->style.attrs & ATTR_UNDERCURL));
+    CHECK(style_eq(grid_cell(&g, 0, 0)->style, f.ed.theme.diagnostic[DIAGNOSTIC_ERROR]));
+    CHECK(grid_cell(&g, 13, 0)->style.fg != backdrop.fg);
+
+    // Entering flash strips all colour right away and echoes `flash:`.
+    command(&f, "set jump-label-alphabet abcd");
+    press(&f, "g g s");
+    CHECK(command_awaits_flash(&f.ed));
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(style_eq(grid_cell(&g, 0, 0)->style, f.ed.theme.line_number));
+    CHECK(style_eq(grid_cell(&g, 6, 0)->style, backdrop));
+    CHECK(style_eq(grid_cell(&g, 13, 0)->style, backdrop));
+    CHECK(row_has(&g, f.ed.height - 1, "flash:"));
+
+    // Typing "fo" matches foa/fob/foc: 'a', 'b', 'c' are blocked as
+    // continuation bytes, so only 'd' is available and labels the nearest.
+    type(&f, "fo");
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(row_is(&g, 0, "\xE2\x97\x8F  1 one fod two fob three foc"));
+    CHECK(row_has(&g, f.ed.height - 1, "flash: fo"));
+    CHECK(style_eq(grid_cell(&g, 6, 0)->style, backdrop));
+    CHECK(style_eq(grid_cell(&g, 9, 0)->style, f.ed.theme.search_match));
+    CHECK(style_eq(grid_cell(&g, 10, 0)->style, f.ed.theme.search_match));
+    CHECK(style_eq(grid_cell(&g, 11, 0)->style, f.ed.theme.jump_label));
+
+    // Pressing blocked 'b' extends the query to "fob" instead of jumping;
+    // 'a' is now free and labels "fob".
+    type(&f, "b");
+    CHECK(command_awaits_flash(&f.ed));
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(row_is(&g, 0, "\xE2\x97\x8F  1 one foa two fobathree foc"));
+    CHECK(style_eq(grid_cell(&g, 17, 0)->style, f.ed.theme.search_match));
+    CHECK(style_eq(grid_cell(&g, 20, 0)->style, f.ed.theme.jump_label));
+
+    // Pressing label 'a' jumps to the start of "fob" (1-char cursor), ends
+    // flash mode, restores colours, and records the jump.
+    type(&f, "a");
+    CHECK(!command_awaits_flash(&f.ed) && sel_is(&f, "12-13") && f.ed.mode == MODE_NORMAL);
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(row_is(&g, 0, "\xE2\x97\x8F  1 one foa two fob three foc"));
+    CHECK(grid_cell(&g, 5, 0)->style.bg == f.ed.theme.search_match.bg);
+    CHECK(style_eq(grid_cell(&g, 0, 0)->style, f.ed.theme.diagnostic[DIAGNOSTIC_ERROR]));
+    press(&f, "C-o");
+    CHECK(sel_is(&f, "0-1"));
+    fixture_end(&f);
+
+    // Typo shows "(no match)" in error style; Backspace recovers, Backspace
+    // on empty cancels, Esc cancels, Enter jumps to nearest (skipping cursor).
+    if (!start_with(&f, "foo bar foo\n")) return;
+    editor_resize(&f.ed, 40, 8);
+    press(&f, "s");
+    type(&f, "foz");
+    CHECK(command_awaits_flash(&f.ed));
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(row_has(&g, f.ed.height - 1, "flash: foz (no match)"));
+    CHECK(style_eq(grid_cell(&g, 0, f.ed.height - 1)->style, f.ed.theme.message_error));
+    press(&f, "backspace enter");
+    CHECK(!command_awaits_flash(&f.ed) && sel_is(&f, "8-9"));
+    press(&f, "s backspace");
+    CHECK(!command_awaits_flash(&f.ed) && sel_is(&f, "8-9"));
+    press(&f, "s");
+    type(&f, "fo");
+    press(&f, "esc");
+    CHECK(!command_awaits_flash(&f.ed) && sel_is(&f, "8-9"));
+    fixture_end(&f);
+
+    // Smart-case: lowercase matches mixed case and blocks lowercase of an
+    // uppercase continuation byte; exact case does not.
+    if (!start_with(&f, "one Bar two barS\n")) return;
+    editor_resize(&f.ed, 40, 8);
+    command(&f, "set jump-label-alphabet asxy");
+    press(&f, "s");
+    type(&f, "bar");
+    // "Bar" gets 'a', "barS" blocks 's' so gets 'x'.
+    type(&f, "x");
+    CHECK(sel_is(&f, "12-13"));
+    command(&f, "set search-smart-case false");
+    press(&f, "g g s");
+    type(&f, "bar");
+    // Only "barS" matches; uppercase 'S' does not block 's', 'a' labels it.
+    type(&f, "a");
+    CHECK(sel_is(&f, "12-13"));
+    fixture_end(&f);
+
+    // Select mode extends to match start, CRLF/EOF matches place their label
+    // at line_end, and soft-wrap draws labels on wrapped rows.
+    if (!start_with(&f, "one foo\r\ntwo foo")) return;
+    editor_resize(&f.ed, 40, 8);
+    press(&f, "v s");
+    type(&f, "foo");
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(row_is(&g, 0, "   1 one fooa"));
+    CHECK(row_is(&g, 1, "   1 two foob"));
+    type(&f, "b");
+    CHECK(sel_is(&f, "0-14") && f.ed.mode == MODE_SELECT);
+    fixture_end(&f);
+
+    if (!start_with(&f, "aaaa bbbb cccc dddd eeee ffff fooo\n")) return;
+    command(&f, "set soft-wrap true");
+    press(&f, "s");
+    type(&f, "fo");
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 1, "foao"));
+    type(&f, "a");
+    CHECK(sel_is(&f, "30-31"));
     fixture_end(&f);
 }
 
@@ -1537,4 +1679,5 @@ void test_editor_commands(void) {
     test_view_keys();
     test_sticky_view_mode();
     test_goto_word();
+    test_flash();
 }

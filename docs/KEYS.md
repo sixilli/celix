@@ -192,6 +192,7 @@ The keys celix starts with, by keymap, as `[keys.<keymap>]` in the configuration
 | `space e e` | `explorer_toggle` | Toggle file explorer |
 | `space e f` | `explorer_focus` | Focus file explorer |
 | `space e r` | `explorer_reveal` | Reveal file in explorer |
+| `space e o` | `oil_parent` | Open parent directory |
 | `m` | | Group: Match |
 | `m m` | `match_brackets` | Go to matching bracket |
 | `m s` | `surround_add` | Add surround |
@@ -221,6 +222,7 @@ The keys celix starts with, by keymap, as `[keys.<keymap>]` in the configuration
 | `z ?` | `rsearch` | Search backward |
 | `z n` | `search_next` | Next match |
 | `z N` | `search_prev` | Previous match |
+| `z w` | `toggle_soft_wrap` | Toggle soft line wrap |
 | `;` | `collapse_selection` | Collapse selection |
 | `A-;` | `flip_selections` | Flip selections |
 | `A-:` | `ensure_selections_forward` | Make selections forward |
@@ -309,7 +311,8 @@ The keys celix starts with, by keymap, as `[keys.<keymap>]` in the configuration
 | `N` | `search_prev` | Previous match |
 | `*` | `search_selection_detect_word_boundaries` | Search selection as word |
 | `A-*` | `search_selection` | Search selection |
-| `s` | `select_regex` | Select regex matches |
+| `s` | `flash` | Jump to text by label |
+| `A-/` | `select_regex` | Select regex matches |
 | `S` | `split_selection` | Split on regex |
 | `A-k` | `keep_selections` | Keep matching selections |
 | `A-K` | `remove_selections` | Remove matching selections |
@@ -347,6 +350,7 @@ The keys celix starts with, by keymap, as `[keys.<keymap>]` in the configuration
 | `C-w +` | `window_taller` | Make window taller |
 | `C-w -` | `window_shorter` | Make window shorter |
 | `C-w =` | `window_even` | Even out windows |
+| `-` | `oil_parent` | Open parent directory |
 
 ## insert
 
@@ -569,6 +573,7 @@ The keys celix starts with, by keymap, as `[keys.<keymap>]` in the configuration
 | `space e e` | `explorer_toggle` | Toggle file explorer |
 | `space e f` | `explorer_focus` | Focus file explorer |
 | `space e r` | `explorer_reveal` | Reveal file in explorer |
+| `space e o` | `oil_parent` | Open parent directory |
 | `m` | | Group: Match |
 | `m m` | `match_brackets` | Go to matching bracket |
 | `m s` | `surround_add` | Add surround |
@@ -598,6 +603,7 @@ The keys celix starts with, by keymap, as `[keys.<keymap>]` in the configuration
 | `z ?` | `rsearch` | Search backward |
 | `z n` | `search_next` | Next match |
 | `z N` | `search_prev` | Previous match |
+| `z w` | `toggle_soft_wrap` | Toggle soft line wrap |
 | `;` | `collapse_selection` | Collapse selection |
 | `A-;` | `flip_selections` | Flip selections |
 | `A-:` | `ensure_selections_forward` | Make selections forward |
@@ -686,7 +692,8 @@ The keys celix starts with, by keymap, as `[keys.<keymap>]` in the configuration
 | `N` | `search_prev` | Previous match |
 | `*` | `search_selection_detect_word_boundaries` | Search selection as word |
 | `A-*` | `search_selection` | Search selection |
-| `s` | `select_regex` | Select regex matches |
+| `s` | `flash` | Jump to text by label |
+| `A-/` | `select_regex` | Select regex matches |
 | `S` | `split_selection` | Split on regex |
 | `A-k` | `keep_selections` | Keep matching selections |
 | `A-K` | `remove_selections` | Remove matching selections |
@@ -724,6 +731,7 @@ The keys celix starts with, by keymap, as `[keys.<keymap>]` in the configuration
 | `C-w +` | `window_taller` | Make window taller |
 | `C-w -` | `window_shorter` | Make window shorter |
 | `C-w =` | `window_even` | Even out windows |
+| `-` | `oil_parent` | Open parent directory |
 
 ## prompt
 
@@ -879,4 +887,14 @@ The keys celix starts with, by keymap, as `[keys.<keymap>]` in the configuration
 | `A-h` | `explorer_toggle_hidden` | Toggle hidden entries |
 | `esc` | `explorer_leave` | Back to the window |
 | `q` | `explorer_toggle` | Toggle file explorer |
+
+## oil
+
+| Keys | Command | Description |
+|---|---|---|
+| `enter` | `oil_select` | Open entry under cursor |
+| `C-s` | `oil_select_vsplit` | Open entry in split right |
+| `C-h` | `oil_select_hsplit` | Open entry in split down |
+| `A-h` | `oil_toggle_hidden` | Toggle hidden entries in oil |
+| `?` | `oil_help` | Show oil key bindings |
 

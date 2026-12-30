@@ -769,10 +769,10 @@ static Status start_editor(App *app, Err *err) {
     app->screen.modes.mouse = app->editor.mouse;
     if (have_terminal) TRY(tty_set_mouse(&app->tty, app->editor.mouse, err));
 
-    // The languages, not their grammars, when there is text to show: a
-    // document's language says where its text goes (its tab width), which
-    // must not change once drawn. Otherwise after the first frame.
-    app->editor.syntax_held = true;
+    // The list of languages, when there is text to show: read before the
+    // first frame so that a document's tab width and syntax highlighting are
+    // rendered on the very first frame without flicker. Otherwise after the
+    // first frame.
     if (app->opt.file_count > 0 || have_piped_text) {
         st = editor_find_runtime(&app->editor);
         if (st != CX_OK) {
@@ -800,16 +800,19 @@ static Status start_editor(App *app, Err *err) {
 
 // From the first frame until the user quits.
 static Status run_editor(App *app, Err *err) {
-    Status st;
-    // Colour comes with the second frame: it takes a grammar loaded and
-    // the text parsed, which the first frame does not wait for. So do the
+    Status st = CX_OK;
+    // The list of languages if none was needed for the first frame, and the
     // files named on the command line that the first frame did not show.
-    app->editor.syntax_held = false;
-    st = app->editor.languages.runtime_dir_count == 0 ? editor_find_runtime(&app->editor) : CX_OK;
-    if (st == CX_OK) st = open_files(app, false, false);
-    if (st == CX_OK) st = draw(app);
-    if (st != CX_OK) return ERR(err, st, "cannot draw");
-    prof_mark("frame with syntax");
+    {
+        isize said = app->editor.messages_said;
+        bool more_files = app->next_file < app->opt.file_count;
+        if (app->editor.languages.runtime_dir_count == 0) {
+            st = editor_find_runtime(&app->editor);
+        }
+        if (st == CX_OK && more_files) st = open_files(app, false, false);
+        if (st == CX_OK && (more_files || app->editor.messages_said != said)) st = draw(app);
+        if (st != CX_OK) return ERR(err, st, "cannot draw");
+    }
 
     loop_warmup_finish(&app->loop_warmup);
     prof_mark("loop warm-up finished");

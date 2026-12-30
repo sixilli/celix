@@ -1,33 +1,30 @@
 # celix
 
-A modal, selection-first terminal text editor in C, inspired in part by Helix and Kakoune.
+A modal, selection-first terminal text editor in C, inspired in part by NeoVim, Helix and Kakoune.
 
 Multiple selections, tree-sitter syntax highlighting and text objects (18 languages bundled in releases), LSP diagnostics/completions/hover/rename/formatting, live project search (`space /`) and glob-aware file picking (`space f f`), git diff and blame, persistent undo and crash recovery, single-file TOML configuration, and Lua 5.4 plugins.
 
-## Goals
+## Quick install
 
-1. **Fast, and measurably so.** Sub-10 ms startup and tracked input latency on Windows, Linux, and macOS.
-2. **Modular inside, extensible outside.** Strict layered C11 architecture; Lua plugins add commands, keys, marks, status items, and windows through a bounded API.
-3. **Robust.** Every runtime failure is an explicit status code; errors in commands, plugins, or language servers never cost you a buffer.
-4. **Predictable code.** Arena-allocated memory (zero heap calls in editor code), one home per subject, and structural rules enforced by the build.
+1. **Download `cx`:** Grab the release archive for your OS (or standalone `cx` / `cx.exe` binary) and unpack it (keep `runtime/` beside `cx` if using a release archive).
+2. **Add to `PATH`:** Put the directory containing `cx` (`cx.exe` on Windows, `bin/` on Linux/macOS) on your `PATH`.
+3. **Optional tools on `PATH`:** `cx` runs standalone with zero dependencies and picks these up from `PATH` automatically when installed:
+   - `rg` (ripgrep) — live project search (`space /`)
+   - Language servers (`clangd`, `rust-analyzer`, `gopls`, `pyright-langserver`, `typescript-language-server`, …) — LSP diagnostics, completions, `g d`, `K`
+   - `git` — diff gutter, blame, `:plugin-install`, and fetching extra grammars
+   - C/C++ compiler (`zig`, `gcc`, `clang`, or `cl`) — compiling extra grammars (`cx --grammar install <lang>`); release archives already bundle 18 languages
+   - Linux clipboard helper — `wl-clipboard` (Wayland) or `xclip` / `xsel` (X11)
 
-## Quick start
-
-Grab a prebuilt release archive (see [docs/INSTALL.md](docs/INSTALL.md)) or build from source:
-
-```sh
-cmake --preset release
-cmake --build --preset release
-celix --health
-```
-
-Open files from your terminal:
+Verify your setup and open files:
 
 ```sh
-celix main.c                  # open a file (or create on save)
-celix +40 main.c              # jump to line 40
-cmd | celix                   # read stdin into a buffer
+cx --health                   # check runtime, grammars, and optional tools on PATH
+cx main.c                     # open a file (or create on save)
+cx +40 main.c                 # jump to line 40
+cmd | cx                      # read stdin into a buffer
 ```
+
+See [docs/INSTALL.md](docs/INSTALL.md) for per-OS package manager commands and building from source.
 
 ### Essential keys
 

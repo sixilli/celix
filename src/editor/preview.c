@@ -223,7 +223,8 @@ Status preview_render(Editor *ed, Grid *g, i32 x, i32 y, i32 width, i32 height) 
                                NULL,
                                0,
                                false,
-                               ed->rainbow_brackets};
+                               ed->rainbow_brackets,
+                               false};
         View view = {.gutters = &ed->gutters};
         ViewCursor cursor;
         Selection at;

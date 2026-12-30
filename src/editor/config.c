@@ -696,7 +696,8 @@ static const Setting SETTINGS[] = {
     {"editorconfig", 0, 1, set_editorconfig, get_editorconfig, true, NULL, 0, NULL, NULL, NULL,
      NULL, "Follow the .editorconfig files that cover a file.", NULL},
     {"jump-label-alphabet", 0, 0, NULL, NULL, false, NULL, 0, NULL, NULL, NULL,
-     &JUMP_LABEL_ALPHABET, "The characters goto_word labels words with, best reached first.", NULL},
+     &JUMP_LABEL_ALPHABET,
+     "The characters flash and goto_word label targets with, best reached first.", NULL},
     {"auto-reload", 0, 1, set_auto_reload, get_auto_reload, true, NULL, 0, NULL, NULL, NULL, NULL,
      "Reload a file that changed on disk, when the buffer has no unsaved changes.", NULL},
     {"search-smart-case", 0, 1, set_search_smart_case, get_search_smart_case, true, NULL, 0, NULL,
@@ -1555,7 +1556,7 @@ static const struct {
     {"normal", MODE_NORMAL}, {"insert", MODE_INSERT}, {"select", MODE_SELECT},
     {"prompt", MODE_PROMPT}, {"picker", MODE_PICKER}, {"popup", KEYMAP_POPUP},
     {"shell", KEYMAP_SHELL}, {"menu", KEYMAP_MENU},   {"snippet", KEYMAP_SNIPPET},
-    {"dialog", KEYMAP_DIALOG}, {"explorer", KEYMAP_EXPLORER},
+    {"dialog", KEYMAP_DIALOG}, {"explorer", KEYMAP_EXPLORER}, {"oil", KEYMAP_OIL},
 };
 
 const char *config_key_mode_name(isize index) {

@@ -183,7 +183,7 @@ static void test_jump_commands(void) {
     CHECK(sel_is(&f, "25-26"));
 
     // C-s records a place by hand; and the whole selection comes back.
-    press(&f, "g g % s");
+    press(&f, "g g % A-/");
     type(&f, "li");
     press(&f, "enter C-s");
     CHECK(message_text(&f, "saved") && f.ed.doc->selection.len == 9);

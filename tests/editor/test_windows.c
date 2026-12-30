@@ -199,7 +199,35 @@ static void test_windows_close_buffer(void) {
     CHECK(f.ed.buffer_count == 2 && f.ed.buffer != scratch);
     command(&f, "bc");
     CHECK(f.ed.buffer_count == 1 && f.ed.buffer == scratch && f.ed.layout.window_count == 1);
+
+    // Closing a buffer in a split when every remaining buffer is already shown
+    // in another split closes this split too instead of mirroring the other.
+    CHECK(test_write_file(&f.check, S(FILE_B), S("beta\n")));
+    command(&f, "o " FILE_A);
+    CHECK(f.ed.buffer_count == 1);
+    press(&f, "C-w v");
+    command(&f, "o " FILE_B);
+    CHECK(f.ed.layout.window_count == 2 && f.ed.buffer_count == 2);
+    command(&f, "bc");
+    CHECK(f.ed.layout.window_count == 1 && f.ed.buffer_count == 1 &&
+          str_eq(f.ed.doc->path, S(FILE_A)));
+
+    // When an unshown buffer exists, closing a split's buffer shows that
+    // unshown buffer first; closing it too then collapses the split.
+    command(&f, "n");
+    scratch = f.ed.buffer;
+    command(&f, "o " FILE_A);
+    press(&f, "C-w v");
+    command(&f, "o " FILE_B);
+    CHECK(f.ed.layout.window_count == 2 && f.ed.buffer_count == 3);
+    command(&f, "bc");
+    CHECK(f.ed.layout.window_count == 2 && f.ed.buffer_count == 2 && f.ed.buffer == scratch);
+    command(&f, "bc");
+    CHECK(f.ed.layout.window_count == 1 && f.ed.buffer_count == 1 &&
+          str_eq(f.ed.doc->path, S(FILE_A)));
+
     test_remove_file(&f.check, S(FILE_A));
+    test_remove_file(&f.check, S(FILE_B));
     fixture_end(&f);
 }
 

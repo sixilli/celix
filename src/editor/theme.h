@@ -122,9 +122,12 @@ typedef struct Theme {
     // by severity, laid with style_over over its `diagnostic` style: as that
     // is, where this leaves it at the default.
     Style inline_diagnostic[DIAGNOSTIC_SEVERITY_COUNT];
-    // Which of the buffer line's two styles theme_set has been given (bit 0
-    // the row, bit 1 the current name): theme_finish gives the others the
-    // status line's.
+    // Unmatched text while `flash` is active: muted monochrome laid over
+    // the text, defaulting to the theme's `comment` foreground.
+    Style jump_backdrop;
+    // Which derived styles theme_set has been given (bit 0: the buffer
+    // line's row, bit 1: its current name, bit 2: `jump_backdrop`):
+    // theme_finish fills in the rest from status/comment.
     u32 bufferline_given;
     // What each kind of source text looks like, by name: entries 1 to
     // `scope_count` - 1 in the order they were first set. Entry 0 is

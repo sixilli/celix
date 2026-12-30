@@ -33,6 +33,7 @@
 #include "editor/languages_file.h"
 #include "editor/marks.h"
 #include "editor/menu.h"
+#include "editor/oil.h"
 #include "editor/panel.h"
 #include "editor/picker.h"
 #include "editor/popup.h"
@@ -68,7 +69,8 @@ const char *mode_name(Mode mode);
 // The keymaps that are not a mode's, for a part of the screen or a piece of
 // work that takes keys of its own while it is up, after the modes' in
 // Editor.keymaps. Named in the configuration as the modes are: [keys.popup],
-// [keys.shell], [keys.menu], [keys.snippet], [keys.dialog], [keys.explorer].
+// [keys.shell], [keys.menu], [keys.snippet], [keys.dialog], [keys.explorer],
+// [keys.oil].
 enum {
     KEYMAP_POPUP = MODE_COUNT, // while a popup is shown (editor/popup.h)
     KEYMAP_SHELL,              // while shell commands run (editor/shell.h)
@@ -76,6 +78,7 @@ enum {
     KEYMAP_SNIPPET,            // while a snippet is filled in (editor/snippet_session.h)
     KEYMAP_DIALOG,             // while a question is asked (editor/popup.h), the only one
     KEYMAP_EXPLORER,           // while the file explorer has the focus (editor/explorer.h)
+    KEYMAP_OIL,                // while an oil directory buffer is focused (editor/oil.h)
     KEYMAP_COUNT
 };
 
@@ -332,6 +335,7 @@ typedef struct Buffer {
     u64 edited_at;            // Editor.edit_clock when its text last changed; 0 if never
     DiskWatchDir *disk_dir;   // the watched directory its file is in, or NULL (editor/disk_watch)
     AutoSaveState auto_save;  // what editor/auto_save has seen of it
+    OilBuffer oil;            // editable directory buffer state (editor/oil.h)
 } Buffer;
 
 // A window: a part of the screen showing a buffer, with its own view of it,
@@ -607,14 +611,19 @@ struct Editor {
     bool insert_final_newline; // a save adds a final line break where it is missing
     bool trim_trailing_whitespace; // a save takes spaces and tabs off the ends of lines
     bool editorconfig;         // opening a file reads the .editorconfig files above it
-    // goto_word: the characters it labels words with (the `jump-label-alphabet`
-    // setting), the labels it has drawn over the window being edited while it
-    // waits for the keys that choose one, in ascending order of place, and
-    // the first of those keys once it is typed.
+    // goto_word and flash: the characters targets are labelled with (the
+    // `jump-label-alphabet` setting), the labels drawn over the window being
+    // edited while waiting for keys, in ascending order of place, and the
+    // first key of goto_word or the live query and targets of flash.
     Str jump_label_alphabet;
     JumpLabel jump_labels[JUMP_LABEL_MAX];
     isize jump_label_count;
     u8 jump_label_first;
+#define EDITOR_FLASH_QUERY_MAX 128
+    u8 flash_query[EDITOR_FLASH_QUERY_MAX];
+    isize flash_query_len;
+    isize flash_targets[JUMP_LABEL_ALPHABET_MAX];
+    isize flash_nearest;
     Marks marks;          // named places (editor/mark_picker)
     RecentFiles recent;   // files opened, here and in earlier sessions (editor/recent_files)
     // Auto-save (editor/auto_save): the `auto-save-focus-lost` and
@@ -748,6 +757,10 @@ struct Editor {
     bool (*ext_ui_key)(Editor *ed, Key key, void *user);
     void *ext_ui_user;
     Explorer explorer;  // the tree of files the panel shows
+    i32 oil_key_state;  // position in KEYMAP_OIL while an oil buffer has focus
+    Key oil_pending_keys[KEYMAP_MAX_SEQUENCE];
+    i32 oil_pending_count;
+    i32 oil_ns;         // decoration namespace for oil directory entries (-1 until allocated)
     Shell shell;       // shell commands running, and the `shell` setting
     Menu menu;          // a list at the cursor, in insert mode
     SnippetSession snippet; // the tab stops of a snippet being filled in
@@ -807,6 +820,7 @@ struct Editor {
     // sequence). The frame after it has the colours, and the text where the
     // first frame put it.
     bool syntax_held;
+    i32 parse_budget_ms; // synchronous parse budget per frame when a loop is attached
 
     // The last find-character movement, for repeating it.
     u32 find_char;
@@ -925,8 +939,10 @@ MUST_CHECK Status editor_show_buffer(Editor *ed, Buffer *b);
 // round the ends.
 MUST_CHECK Status editor_step_buffer(Editor *ed, isize by);
 // Closes `b`, whatever state it is in. The windows showing it close, but for
-// the one being edited: there the buffer last shown before it takes its
-// place; closing the only buffer leaves a new scratch buffer.
+// the one being edited when another buffer not already shown in another window
+// can take its place (the one last shown there first); when another window is
+// open and no unshown buffer remains, that window closes too; closing the last
+// buffer in the only window leaves a new scratch buffer.
 MUST_CHECK Status editor_close_buffer(Editor *ed, Buffer *b);
 // Where `b` is in `ed->buffers`.
 isize editor_buffer_index(const Editor *ed, const Buffer *b);

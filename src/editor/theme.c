@@ -69,7 +69,8 @@ static Theme terminal_theme(void) {
     t.control = (Style){color_indexed(6), COLOR_DEFAULT, 0, COLOR_DEFAULT};
     t.whitespace = (Style){color_indexed(8), COLOR_DEFAULT, 0, COLOR_DEFAULT};
     t.indent_guide = (Style){color_indexed(8), COLOR_DEFAULT, 0, COLOR_DEFAULT};
-    t.jump_label = (Style){color_indexed(0), color_indexed(11), ATTR_BOLD, COLOR_DEFAULT};
+    t.jump_label = (Style){color_indexed(0), color_indexed(13), ATTR_BOLD, COLOR_DEFAULT};
+    t.jump_backdrop = (Style){color_indexed(8), COLOR_DEFAULT, 0, COLOR_DEFAULT};
     t.inlay_hint = (Style){color_indexed(8), COLOR_DEFAULT, ATTR_ITALIC, COLOR_DEFAULT};
     t.status = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_REVERSE, COLOR_DEFAULT};
     t.status_mode = (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_REVERSE | ATTR_BOLD, COLOR_DEFAULT};
@@ -177,7 +178,8 @@ static Theme one_dark_theme(void) {
     t.control = (Style){ONE_CYAN, COLOR_DEFAULT, 0, COLOR_DEFAULT};
     t.whitespace = (Style){ONE_MONO_4, COLOR_DEFAULT, 0, COLOR_DEFAULT};
     t.indent_guide = (Style){ONE_MONO_4, COLOR_DEFAULT, 0, COLOR_DEFAULT};
-    t.jump_label = (Style){ONE_BG, ONE_YELLOW, ATTR_BOLD, COLOR_DEFAULT};
+    t.jump_label = (Style){ONE_BG, ONE_RED, ATTR_BOLD, COLOR_DEFAULT};
+    t.jump_backdrop = (Style){ONE_MONO_3, COLOR_DEFAULT, 0, COLOR_DEFAULT};
     t.inlay_hint = (Style){ONE_MONO_3, COLOR_DEFAULT, ATTR_ITALIC, COLOR_DEFAULT};
     t.status = (Style){ONE_FG, ONE_CURSOR_LINE, 0, COLOR_DEFAULT};
     t.status_mode = (Style){ONE_BG, ONE_GREEN, ATTR_BOLD, COLOR_DEFAULT};
@@ -286,6 +288,7 @@ static Theme paper_theme(void) {
     t.whitespace = (Style){PAPER_RULE, COLOR_DEFAULT, 0, COLOR_DEFAULT};
     t.indent_guide = (Style){PAPER_RULE, COLOR_DEFAULT, 0, COLOR_DEFAULT};
     t.jump_label = (Style){PAPER_BG, PAPER_RED, ATTR_BOLD, COLOR_DEFAULT};
+    t.jump_backdrop = (Style){PAPER_COMMENT, COLOR_DEFAULT, 0, COLOR_DEFAULT};
     t.inlay_hint = (Style){PAPER_FAINT, COLOR_DEFAULT, ATTR_ITALIC, COLOR_DEFAULT};
     t.status = (Style){PAPER_FG, PAPER_BAR, 0, COLOR_DEFAULT};
     t.status_mode = (Style){PAPER_BG, PAPER_GREEN, ATTR_BOLD, COLOR_DEFAULT};
@@ -414,6 +417,7 @@ static const UiKey UI_KEYS[] = {
     {"ui.virtual.whitespace", offsetof(Theme, whitespace), 0},
     {"ui.virtual.indent-guide", offsetof(Theme, indent_guide), 0},
     {"ui.virtual.jump-label", offsetof(Theme, jump_label), 0},
+    {"ui.virtual.jump-backdrop", offsetof(Theme, jump_backdrop), 0},
     {"ui.virtual.inlay-hint", offsetof(Theme, inlay_hint), 0},
     {"ui.virtual.inlay-hint.type", offsetof(Theme, inlay_hint_type), 0},
     {"ui.virtual.inlay-hint.parameter", offsetof(Theme, inlay_hint_parameter), 0},
@@ -499,8 +503,9 @@ ThemeKey theme_set(Theme *t, Str key, Style style) {
             if (UI_MODES[k].insert != 0) memcpy((u8 *)t + UI_MODES[k].insert, &style, sizeof style);
             memcpy((u8 *)t + UI_MODES[k].select, &style, sizeof style);
         }
-        if (UI_KEYS[i].first == offsetof(Theme, bufferline)) t->bufferline_given = 3;
+        if (UI_KEYS[i].first == offsetof(Theme, bufferline)) t->bufferline_given |= 3;
         if (UI_KEYS[i].first == offsetof(Theme, bufferline_active)) t->bufferline_given |= 2;
+        if (UI_KEYS[i].first == offsetof(Theme, jump_backdrop)) t->bufferline_given |= 4;
         return THEME_KEY_SET;
     }
 
@@ -543,6 +548,12 @@ void theme_finish(Theme *t) {
     usize at;
     if (!(t->bufferline_given & 1)) t->bufferline = t->status;
     if (!(t->bufferline_given & 2)) t->bufferline_active = t->status_mode;
+    if (!(t->bufferline_given & 4)) {
+        u8 c = theme_scope_for(t, S("comment"));
+        if (c != 0 && t->scopes[c].style.fg != COLOR_DEFAULT) {
+            t->jump_backdrop = (Style){t->scopes[c].style.fg, COLOR_DEFAULT, 0, COLOR_DEFAULT};
+        }
+    }
     if (t->text.bg == COLOR_DEFAULT) return;
     for (at = 0; at < THEME_FINISH_END; at += sizeof(Style)) {
         Style style;

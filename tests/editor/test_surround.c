@@ -129,7 +129,7 @@ static void test_surround_add(void) {
     CHECK(text_is(&f, "one two three\n"));
 
     // Every selection, and ranges that touch.
-    press(&f, "g g x s");
+    press(&f, "g g x A-/");
     type(&f, "\\w+");
     press(&f, "enter"); // each word
     CHECK(selected_is(&f, "one|two|three"));

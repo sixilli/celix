@@ -236,7 +236,7 @@ static void test_select_and_split(void) {
     if (!start_with(&f, SAMPLE)) return;
 
     // Select every match inside the selection.
-    press(&f, "% s");
+    press(&f, "% A-/");
     CHECK(f.ed.prompt_kind == PROMPT_SELECT && sel_is(&f, "0-20"));
     type(&f, "fo");
     CHECK(sel_is(&f, "0-2* 8-10 16-18")); // shown while typing
@@ -252,27 +252,27 @@ static void test_select_and_split(void) {
     CHECK(text_is(&f, SAMPLE));
 
     // Only inside the selection: the first line here.
-    press(&f, "g g x s");
+    press(&f, "g g x A-/");
     type(&f, "foo|bar");
     press(&f, "enter");
     CHECK(sel_is(&f, "0-3* 4-7 8-11"));
     // The pattern sees each range on its own: "^" is the start of a range.
-    press(&f, "s");
+    press(&f, "A-/");
     type(&f, "^.");
     press(&f, "enter");
     CHECK(sel_is(&f, "0-1* 4-5 8-9"));
 
     // Cancelling, and matching nothing, both leave the selection alone.
-    press(&f, "% s");
+    press(&f, "% A-/");
     type(&f, "foo");
     press(&f, "esc");
     CHECK(sel_is(&f, "0-20") && f.ed.mode == MODE_NORMAL);
-    press(&f, "s");
+    press(&f, "A-/");
     type(&f, "zzz");
     CHECK(sel_is(&f, "0-20"));
     press(&f, "enter");
     CHECK(sel_is(&f, "0-20") && message_text(&f, "No match for 'zzz'"));
-    press(&f, "s");
+    press(&f, "A-/");
     type(&f, "[");
     press(&f, "enter");
     CHECK(sel_is(&f, "0-20") && message_text(&f, "Invalid pattern"));
@@ -392,7 +392,7 @@ static void test_search_limits(void) {
     type(&f, "a");
     press(&f, "enter");
     CHECK(message_text(&f, "No match") && sel_is(&f, "0-0"));
-    press(&f, "% s");
+    press(&f, "% A-/");
     type(&f, ".");
     press(&f, "enter S");
     type(&f, ".");
@@ -442,17 +442,17 @@ static void test_search_settings(void) {
     command(&f, "set search-smart-case false");
     press(&f, "n");
     CHECK(sel_is(&f, "4-7") && message_text(&f, "Wrapped")); // the only "bar"
-    press(&f, "g g s");
+    press(&f, "g g A-/");
     type(&f, "BAR");
     press(&f, "enter");
     CHECK(f.ed.message_is_error && message_text(&f, "No match"));
-    press(&f, "% s");
+    press(&f, "% A-/");
     type(&f, "bar");
     press(&f, "enter");
     CHECK(f.ed.doc->selection.len == 1 && sel_is(&f, "4-7"));
     command(&f, "toggle search-smart-case");
     CHECK(f.ed.search_smart_case);
-    press(&f, "% s");
+    press(&f, "% A-/");
     type(&f, "bar");
     press(&f, "enter");
     CHECK(f.ed.doc->selection.len == 2);

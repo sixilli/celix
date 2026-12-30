@@ -26,6 +26,8 @@ typedef struct WhichKey {
     bool shown;       // the hints are on screen (or will be at the next frame)
     LoopTimer *timer; // waiting out the delay
     bool registers_listed; // `:reg` asked for the registers; until the next key
+    bool oil_listed;       // `?` (`oil_help`) asked for oil's keys; until the next key
+    bool oil_was_listed;   // oil_listed at key start, so `?` toggles it off
 } WhichKey;
 
 // After a key has been handled: shows the hints if it left a sequence half

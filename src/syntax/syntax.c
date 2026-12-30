@@ -394,7 +394,7 @@ Status syntax_update(Syntax *s, Languages *languages, Arena *scratch, Rope text,
 
     if (!s->language || s->gave_up || s->parse) return CX_OK;
     if (syntax_is_current(s) && !s->layers_stale) return CX_OK;
-    TRY(language_load_soon(languages, s->language, background, scratch, err));
+    TRY(language_load(languages, s->language, scratch, err));
     if (s->language->state != LANGUAGE_READY) return CX_OK;
     deadline_ns = clock_now_ns() + (u64)(budget_ms > 0 ? budget_ms : 0) * 1000000U;
     if (syntax_is_current(s)) {
@@ -405,9 +405,10 @@ Status syntax_update(Syntax *s, Languages *languages, Arena *scratch, Rope text,
         s->gave_up = true;
         return CX_OK;
     }
-    // A large text with no tree to start from: not worth holding up the
-    // caller's thread even to find out how long it would take.
-    if (background && !s->tree && text.len >= (isize)SYNTAX_BACKGROUND_BYTES) {
+    // Files under 4 MiB try foreground parsing within `budget_ms` first so
+    // the first frame has colour; hand straight to the background when no
+    // foreground budget is allowed or the text is 4 MiB or larger.
+    if (background && !s->tree && (budget_ms <= 0 || text.len >= (isize)MB(4))) {
         return start_parse(s, languages, text, NULL, 0, background, err);
     }
     if (!s->parser) {
@@ -658,8 +659,7 @@ static Status update_layers(Syntax *s, Languages *languages, Arena *scratch, Rop
                 injected = languages_by_alias(languages, name);
             }
             if (!injected) continue;
-            loaded = language_load_soon(languages, injected, background, scratch,
-                                        load == CX_OK ? err : NULL);
+            loaded = language_load(languages, injected, scratch, load == CX_OK ? err : NULL);
             if (loaded == CX_ERR_OOM) st = loaded;
             if (loaded != CX_OK && load == CX_OK) load = loaded;
             waiting = waiting || injected->state == LANGUAGE_LOADING;

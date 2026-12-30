@@ -139,11 +139,10 @@ typedef struct ViewOptions {
     // in the theme's overflow before its text, and nothing in the gutter.
     // There is no sideways scrolling and no mark at either edge.
     bool wrap;
-    // Labels drawn over the first two cells of the characters at their
-    // `pos`, in the theme's jump_label, after everything else: `label_count`
-    // of them, in ascending order of `pos`. One whose two cells are not both
-    // in the text area (scrolled off, or the last column of a row) is not
-    // drawn.
+    // Labels drawn over the first one or two cells of the characters at
+    // their `pos` (`text[1] == 0` for one cell), in the theme's jump_label,
+    // after everything else: `label_count` of them, in ascending order of
+    // `pos`. One whose cells are not all in the text area is not drawn.
     const JumpLabel *labels;
     isize label_count;
     // The column of the primary cursor's character in its row (with soft
@@ -153,6 +152,10 @@ typedef struct ViewOptions {
     bool cursorcolumn;
     // Brackets are drawn by depth (Syntax's `rainbow`).
     bool rainbow;
+    // Flash backdrop: syntax, diagnostics, styled decorations and matching
+    // brackets are suppressed and unmatched text is drawn in
+    // theme->jump_backdrop.
+    bool backdrop;
 } ViewOptions;
 
 // Where the terminal's cursor should be put, in grid coordinates.
@@ -243,12 +246,12 @@ isize view_row_start(View *v, const Document *d, isize row, i32 width, TextColum
 isize view_row_of(View *v, const Document *d, isize pos, isize limit, i32 width, TextColumns cols,
                   bool wrap);
 
-// True if a jump label (ViewOptions.labels) at `pos`, which is in the rows
-// shown by a view `width` wide and `height` rows tall, would be drawn: its
-// two cells are both in the text area, not scrolled off to the left, nor
-// cut by the right edge or the last column of a row.
-bool view_label_fits(View *v, const Document *d, isize pos, i32 width, i32 height, TextColumns cols,
-                     bool wrap);
+// True if a jump label (ViewOptions.labels) `cells` wide (1 or 2) at `pos`,
+// which is in the rows shown by a view `width` wide and `height` rows tall,
+// would be drawn: all of its cells are in the text area, not scrolled off to
+// the left, nor cut by the right edge.
+bool view_label_fits(View *v, const Document *d, isize pos, i32 cells, i32 width, i32 height,
+                     TextColumns cols, bool wrap);
 
 // Scrolls sideways so that `pos` is in the middle column of the text in a
 // view `width` columns wide (the gutter included), or as near it as the

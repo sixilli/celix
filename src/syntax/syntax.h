@@ -17,13 +17,14 @@
 // parse that would overrun it depends on whether there is somewhere to do
 // it in the background:
 //
-//   - Given an event loop, a first parse of a large text is not started
-//     on the caller's thread at all, and any other parse that runs out of
-//     time is carried on there: it runs as a job, on a snapshot of the
-//     text. The document can be edited meanwhile; the edits are
-//     remembered and the tree is told of them when it arrives. A tree
-//     there already goes on colouring meanwhile, kept in step with the
-//     edits; with none there is no colour until it arrives.
+//   - Given an event loop, a first parse under 4 MiB is tried on the
+//     caller's thread within `budget_ms` first; if `budget_ms <= 0`, the
+//     text is 4 MiB or larger, or any parse runs out of time, it is
+//     carried on in the background as a job, on a snapshot of the text.
+//     The document can be edited meanwhile; the edits are remembered and
+//     the tree is told of them when it arrives. A tree there already goes
+//     on colouring meanwhile, kept in step with the edits; with none there
+//     is no colour until it arrives.
 //   - With none, the parse is abandoned and the document goes without a
 //     tree for the rest of the session.
 //
@@ -58,9 +59,9 @@ typedef struct TSQueryCursor TSQueryCursor;
 
 // tree-sitter counts bytes in 32 bits. A longer document has no tree.
 #define SYNTAX_MAX_BYTES ((isize)1 << 31)
-// A first parse of this much text or more goes to the background when
-// there is one. Smaller texts parse faster than the hand-over is worth:
-// at about 10 MB a second this is some 25 ms.
+// Size threshold used by tests for large-file background parsing;
+// syntax_update itself tries foreground parsing within `budget_ms` for
+// files under 4 MiB before falling back to the background.
 #define SYNTAX_BACKGROUND_BYTES KB(256)
 
 // A highlight of this many bytes or fewer is kept for the next call.
@@ -154,20 +155,19 @@ void syntax_edit(Syntax *s, Rope before, const ChangeSet *changes);
 void syntax_reset(Syntax *s);
 
 // Brings the tree and its layers up to date with `text`, loading the
-// language first if this is its first use, and the language of a layer when
-// one is first found. Does nothing if nothing has changed.
+// language synchronously first if this is its first use, and the language
+// of a layer when one is first found. Does nothing if nothing has changed.
 //
-// `background` may be NULL. With one, a parse that does not fit the budget
+// `background` may be NULL. With one, a first parse under 4 MiB is tried
+// on the caller's thread within `budget_ms` first; if `budget_ms <= 0`,
+// the text is 4 MiB or larger, or any parse does not fit the budget, it
 // goes on in the background (see the top of this file): the call returns
 // CX_OK with no tree yet, and `background->wake` is called when there is
 // one. Without, CX_ERR_BUSY if parsing did not finish within `budget_ms`:
-// the document has no tree from then on. With one, too, a language not
-// loaded yet is loaded on a worker (language_load_soon): there is no tree,
-// or no layer in that language, until `background->wake` says it is ready
-// and the next update makes it.
+// the document has no tree from then on.
 //
 // An error from loading the language, or a layer's, is passed on, once (see
-// language_load and language_load_soon). `err` says what to tell the user. A language with no
+// language_load). `err` says what to tell the user. A language with no
 // grammar installed is not an error; there is just no tree. Running out of
 // memory while finding the layers drops them all, until the next change,
 // and is passed on: the document's own colours stay. Uses `scratch` and

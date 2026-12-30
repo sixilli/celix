@@ -90,6 +90,16 @@ static void test_command_palette(void) {
     press(&f, "enter");
     CHECK(f.ed.mode == MODE_NORMAL && selection_primary(&f.ed.doc->selection).head >= 4);
 
+    // Line wrapping can be toggled from the command palette and via z w.
+    CHECK(!f.ed.soft_wrap);
+    press(&f, "space ?");
+    CHECK(picker_has(&f, "Toggle soft line wrap\x1F" "z w"));
+    type(&f, "line wrap");
+    press(&f, "enter");
+    CHECK(f.ed.mode == MODE_NORMAL && f.ed.soft_wrap && message_text(&f, "soft-wrap = true"));
+    press(&f, "z w");
+    CHECK(!f.ed.soft_wrap && message_text(&f, "soft-wrap = false"));
+
     // A command registered at run time is listed with its doc string and
     // its keys, and runs when chosen; one that was removed is not listed,
     // and a built-in command that was replaced is listed as what replaced it.

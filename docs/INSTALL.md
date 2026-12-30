@@ -1,5 +1,18 @@
 # Installing celix and what it uses
 
+## Quick install
+
+1. **Download `cx`:** Download the release archive for your OS (or standalone `cx` / `cx.exe` binary) and unpack it. If using a release archive, keep `runtime/` alongside `cx` so bundled grammars and themes load automatically. (On macOS, clear Gatekeeper quarantine first: `xattr -d com.apple.quarantine <file>`.)
+2. **Add `cx` to `PATH`:** Add the directory holding `cx.exe` (Windows) or `bin/cx` (Linux/macOS) to your `PATH`, then verify with `cx --health`.
+3. **Optional tools (install and add to `PATH`):** `cx` needs nothing else to run; it discovers each of these from `PATH` automatically:
+   - `rg` (ripgrep) — live project search (`space /`)
+   - Language servers (`clangd`, `rust-analyzer`, `gopls`, `pyright-langserver`, `typescript-language-server`, …) — LSP diagnostics, completions, `g d`, `K`
+   - `git` — diff gutter, blame, `:plugin-install`, and fetching extra grammars
+   - A C/C++ compiler (`zig`, `gcc`, `clang`, or `cl`) — compiling extra grammars (`cx --grammar install <lang>`); release archives already bundle 18 languages
+   - A clipboard tool (Linux only) — `wl-clipboard` (Wayland) or `xclip` / `xsel` (X11)
+
+---
+
 celix is one program and needs nothing else to run. A few things it can
 do rely on other tools being installed; each is optional, and celix says
 so when one is missing rather than failing.
@@ -15,7 +28,7 @@ so when one is missing rather than failing.
 To see what celix has found on your machine:
 
 ```
-celix --health
+cx --health
 ```
 
 It lists each tool with the path it was found at, or `MISSING`.
@@ -47,7 +60,7 @@ Get-FileHash celix-<version>-windows-x86_64.zip               # Windows: compare
 ```
 
 **Windows.** Unpack the zip where you keep programs, then add the
-directory that holds `celix.exe` to your `PATH` (Settings, "Edit
+directory that holds `cx.exe` to your `PATH` (Settings, "Edit
 environment variables for your account"):
 
 ```
@@ -55,7 +68,7 @@ Expand-Archive celix-<version>-windows-x86_64.zip -DestinationPath $env:LOCALAPP
 ```
 
 That gives `%LOCALAPPDATA%\Programs\celix-<version>-windows-x86_64\`, with
-`celix.exe`, `runtime\`, `docs\` (these pages), `LICENSE` and `licenses\`
+`cx.exe`, `runtime\`, `docs\` (these pages), `LICENSE` and `licenses\`
 (those of what celix is built from).
 
 **Linux and macOS.** The archive is laid out the way `/usr/local` and
@@ -66,15 +79,15 @@ mkdir -p ~/.local
 tar xzf celix-<version>-linux-x86_64.tar.gz -C ~/.local --strip-components=1
 ```
 
-That gives `~/.local/bin/celix`, which most systems already have on `PATH`,
+That gives `~/.local/bin/cx`, which most systems already have on `PATH`,
 with the program itself and `runtime/` in `~/.local/lib/celix/`, and these
-pages and the licences in `~/.local/share/doc/celix/`. `bin/celix` is a
-link to `../lib/celix/celix`. To keep celix in a directory of its own
+pages and the licences in `~/.local/share/doc/celix/`. `bin/cx` is a
+link to `../lib/celix/cx`. To keep celix in a directory of its own
 instead, unpack it there and link to it from a directory on `PATH`:
 
 ```
 tar xzf celix-<version>-linux-x86_64.tar.gz -C /opt
-ln -s /opt/celix-<version>-linux-x86_64/bin/celix ~/bin/celix
+ln -s /opt/celix-<version>-linux-x86_64/bin/cx ~/bin/cx
 ```
 
 On macOS, a file downloaded with a browser is marked as coming from the
@@ -85,7 +98,7 @@ mark off the archive before unpacking it:
 xattr -d com.apple.quarantine celix-<version>-macos-arm64.tar.gz
 ```
 
-**Then, on any system,** `celix --health` shows what was installed and
+**Then, on any system,** `cx --health` shows what was installed and
 what it found: under `syntax`, the second `runtime` line is the installed
 directory, and `grammars` lists all 18 bundled languages.
 
@@ -118,8 +131,8 @@ cmake --install build\msvc-release --prefix "%LOCALAPPDATA%\Programs\celix"
 ```
 
 What is installed is what an archive holds, under the prefix: on Windows
-`celix.exe`, `runtime\`, `docs\`, `LICENSE` and `licenses\` directly in
-it; elsewhere `bin/celix`, `lib/celix/` and `share/doc/celix/`. The build
+`cx.exe`, `runtime\`, `docs\`, `LICENSE` and `licenses\` directly in
+it; elsewhere `bin/cx`, `lib/celix/` and `share/doc/celix/`. The build
 directory is not needed afterwards. `install_manifest.txt` in the build
 directory lists every file installed, for removing them.
 
@@ -141,7 +154,7 @@ you install it. Any of the compilers below will do. celix uses the one the
 `cl` (Windows), `cc`, `gcc`, `clang`, `zig`.
 
 After installing a compiler, open a new terminal so that `PATH` is up to
-date, then check with `celix --health`: the `compiler` line shows what will
+date, then check with `cx --health`: the `compiler` line shows what will
 be used.
 
 ### Windows
@@ -173,7 +186,7 @@ It only works from its own command prompt, which sets the variables it
 finds its libraries by. Start celix from "x64 Native Tools Command Prompt
 for VS 2022" (or "Developer PowerShell for VS 2022") when installing
 grammars. From an ordinary terminal celix passes it over, since it would
-fail to link; if it is the only compiler you have, `celix --health` will
+fail to link; if it is the only compiler you have, `cx --health` will
 say none was found.
 
 If you have more than one and want a particular one, name it:
@@ -211,7 +224,7 @@ environment variable names, or else the first found on `PATH` of `cl`
 The compilers above include one, but a `gcc` alone may not: on Debian and
 Ubuntu `build-essential` has `g++`, on Fedora it is `gcc-c++`. Without one,
 installing such a grammar says so and the rest of celix is unaffected;
-`celix --health` shows which C++ compiler will be used.
+`cx --health` shows which C++ compiler will be used.
 
 ## git
 
@@ -248,7 +261,7 @@ sudo apt install xclip                    # X11
 
 Each language uses the server named for it in `languages.toml`; celix
 starts it when a file of that language is shown, if it is on PATH.
-`celix --health` lists each language's server and whether it was found.
+`cx --health` lists each language's server and whether it was found.
 Install the ones for the languages you use; most come with the
 language's own tools:
 
@@ -287,8 +300,8 @@ keep installing that.
 With a compiler and git in place:
 
 ```
-celix --grammar install rust python      # the languages named
-celix --grammar install                  # every language celix knows
+cx --grammar install rust python         # the languages named
+cx --grammar install                     # every language celix knows
 ```
 
 or, in the editor, `:grammar-install rust`. Opening a file whose language
@@ -296,7 +309,7 @@ has no grammar tells you the command to use.
 
 Grammars are installed for your user, into the `runtime` directory beside
 your `config.toml` (`%APPDATA%\celix\runtime` on Windows,
-`~/.config/celix/runtime` elsewhere). `celix --health` lists which are
+`~/.config/celix/runtime` elsewhere). `cx --health` lists which are
 installed and which are not.
 
 A language of your own, or one celix does not come with, is added the way
@@ -329,6 +342,6 @@ So that you know how far to trust this page:
 - **macOS**: nothing here has been run on a Mac.
 - **Language servers**: `clangd` 17 (from `winget install LLVM.clangd`)
   has been run on Windows; `rust-analyzer` from rustup has been found by
-  `celix --health` but not yet used on a project. The other commands in
+  `cx --health` but not yet used on a project. The other commands in
   that table are the ones each project documents, and have not been
   tried here.

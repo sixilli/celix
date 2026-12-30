@@ -18,7 +18,7 @@ inherits = "one-dark"
 "ui.virtual.control" = "aqua"
 "ui.virtual.whitespace" = "sumi4"
 "ui.virtual.indent-guide" = "sumi3"
-"ui.virtual.jump-label" = { fg = "sumi1", bg = "ronin", modifiers = ["bold"] }
+"ui.virtual.jump-label" = { fg = "sumi1", bg = "peach", modifiers = ["bold"] }
 "ui.virtual.inlay-hint" = { fg = "comment", modifiers = ["italic"] }
 "ui.statusline" = { fg = "old_white", bg = "sumi0" }
 "ui.statusline.normal" = { fg = "sumi1", bg = "blue", modifiers = ["bold"] }

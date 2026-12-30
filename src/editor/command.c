@@ -13,6 +13,7 @@
 #include "core/number.h"
 #include "core/path.h"
 #include "core/reflow.h"
+#include "core/regex.h"
 #include "core/sort.h"
 #include "core/str.h"
 #include "core/strbuf.h"
@@ -655,7 +656,7 @@ static Status cmd_goto_word(const CommandContext *cc) {
         isize first = text_next_grapheme(text, starts[i]);
         if ((motion_word_end(text, starts[i], false) > first ||
              text_cluster_columns(text, starts[i], first, 0, cols) >= 2) &&
-            view_label_fits(cc->view, cc->doc, starts[i], area.width, area.height, cols,
+            view_label_fits(cc->view, cc->doc, starts[i], 2, area.width, area.height, cols,
                             ed->soft_wrap)) {
             starts[kept++] = starts[i];
         }
@@ -668,6 +669,173 @@ static Status cmd_goto_word(const CommandContext *cc) {
         return CX_OK;
     }
     ed->next_key = goto_word_first_key;
+    return CX_OK;
+}
+
+// --- Flash jump: s -------------------------------------------------------------
+
+static bool flash_has_capital(Str query) {
+    isize at = 0;
+    while (at < query.len) {
+        Utf8Decoded d = utf8_decode(query, at);
+        at += d.len;
+        if (d.valid && text_to_lower(d.codepoint) != d.codepoint) return true;
+    }
+    return false;
+}
+
+static void flash_clear(Editor *ed) {
+    ed->flash_query_len = 0;
+    ed->jump_label_count = 0;
+    ed->flash_nearest = -1;
+}
+
+static Status flash_jump_to(const CommandContext *cc, isize target) {
+    Range r = cursor_move(cc->doc->text, selection_primary(&cc->doc->selection), target,
+                          extending(cc->ed));
+    TRY(editor_record_jump(cc->ed));
+    return editor_select(cc->ed, &r, 1, 0);
+}
+
+Status command_flash_prepare(Editor *ed, Regex *out_search) {
+    ArenaMark mark = arena_mark(ed->scratch);
+    Rope text = ed->doc->text;
+    LayoutRect area = editor_window_area(ed, ed->window);
+    TextColumns cols = editor_columns(ed);
+    Str query = {ed->flash_query, ed->flash_query_len};
+    StrBuf escaped;
+    Regex re = {0};
+    RegexScan scan;
+    JumpMatch *matches;
+    isize from = 0, to = 0, at, count = 0, last_label_pos = -1, cursor, nearest;
+    bool caseless, more = true;
+    Status st = CX_OK;
+
+    if (out_search) *out_search = (Regex){0};
+    ed->jump_label_count = 0;
+    ed->flash_nearest = -1;
+    if (query.len == 0) return CX_OK;
+
+    strbuf_init(&escaped, ed->scratch);
+    st = regex_escape(&escaped, query);
+    if (st != CX_OK) goto done;
+    st = regex_compile(strbuf_str(&escaped), ed->search_smart_case ? REGEX_SMART_CASE : 0, &re,
+                       NULL);
+    if (st != CX_OK) goto done;
+    caseless = ed->search_smart_case && !flash_has_capital(query);
+    view_visible_range(ed->view, ed->doc, area.width, area.height, cols, ed->soft_wrap, &from, &to);
+    matches = ARENA_ARRAY(ed->scratch, JumpMatch, GOTO_WORD_CANDIDATES_MAX);
+    if (!matches) {
+        st = CX_ERR_OOM;
+        goto done;
+    }
+    regex_scan_init(&scan, &re, ed->scratch, text, REGEX_SCAN_WINDOW);
+    at = from;
+    while (at < to && count < GOTO_WORD_CANDIDATES_MAX) {
+        isize start = 0, end = 0, line_end, after_pos, label_pos = -1;
+        u8 next = 0;
+        st = regex_scan_find(&scan, from, to, at, &more, &start, &end);
+        if (st != CX_OK || !more) break;
+        if (end < text.len) {
+            Utf8Decoded d = text_codepoint_at(text, end);
+            if (d.valid && d.codepoint > ' ' && d.codepoint < 0x7F) next = (u8)d.codepoint;
+        }
+        line_end = text_line_end(text, start);
+        if (end >= line_end) {
+            after_pos = line_end;
+        } else {
+            isize cl = text_cluster_start(text, end);
+            after_pos = cl < end ? num_min(text_next_grapheme(text, cl), line_end) : end;
+        }
+        if (after_pos > last_label_pos &&
+            view_label_fits(ed->view, ed->doc, after_pos, 1, area.width, area.height, cols,
+                            ed->soft_wrap)) {
+            label_pos = after_pos;
+        } else if (start > last_label_pos &&
+                   view_label_fits(ed->view, ed->doc, start, 1, area.width, area.height, cols,
+                                   ed->soft_wrap)) {
+            label_pos = start;
+        }
+        if (label_pos >= 0) last_label_pos = label_pos;
+        matches[count++] = (JumpMatch){start, label_pos, next};
+        at = end > start ? end : end + 1;
+    }
+    if (st == CX_ERR_BUSY) st = CX_OK;
+    if (st != CX_OK) goto done;
+    cursor = cursor_pos(text, selection_primary(&ed->doc->selection));
+    nearest = jump_label_nearest_match(matches, count, cursor);
+    ed->flash_nearest = nearest >= 0 ? matches[nearest].pos : -1;
+    ed->jump_label_count =
+        jump_label_assign_matches(matches, count, cursor, ed->jump_label_alphabet, caseless,
+                                  ed->jump_labels, ed->flash_targets);
+    if (out_search) {
+        *out_search = re;
+        re = (Regex){0};
+    }
+done:
+    regex_destroy(&re);
+    arena_rewind(mark);
+    return st;
+}
+
+static Status flash_next_key(const CommandContext *cc, Key key) {
+    Editor *ed = cc->ed;
+    u32 ch;
+    isize target = 0;
+
+    if (key_eq(key, key_new(KEY_ESC, 0)) || (key.mods == KEY_MOD_CTRL && key.code == 'c')) {
+        flash_clear(ed);
+        return CX_OK;
+    }
+    if (key_eq(key, key_new(KEY_BACKSPACE, 0)) ||
+        (key.mods == KEY_MOD_SHIFT && key.code == KEY_BACKSPACE) ||
+        (key.mods == KEY_MOD_CTRL && key.code == 'h')) {
+        bool certain = false;
+        if (ed->flash_query_len == 0) {
+            flash_clear(ed);
+            return CX_OK;
+        }
+        ed->flash_query_len = grapheme_prev_checked(
+            (Str){ed->flash_query, ed->flash_query_len}, ed->flash_query_len, &certain);
+        TRY(command_flash_prepare(ed, NULL));
+        ed->next_key = flash_next_key;
+        return CX_OK;
+    }
+    if (key_eq(key, key_new(KEY_ENTER, 0))) {
+        target = ed->flash_query_len > 0 ? ed->flash_nearest : -1;
+        flash_clear(ed);
+        return target >= 0 ? flash_jump_to(cc, target) : CX_OK;
+    }
+    ch = command_key_char(key);
+    if (ch != 0 && ch != '\n') {
+        u8 encoded[UTF8_MAX_BYTES];
+        isize len = 0;
+        if (ed->flash_query_len > 0 && ch < 0x80 &&
+            jump_label_find_one(ed->jump_labels, ed->flash_targets, ed->jump_label_count, (u8)ch,
+                                &target)) {
+            flash_clear(ed);
+            return flash_jump_to(cc, target);
+        }
+        TRY(utf8_encode(ch, encoded, &len));
+        if (ed->flash_query_len + len <= EDITOR_FLASH_QUERY_MAX) {
+            memcpy(ed->flash_query + ed->flash_query_len, encoded, (usize)len);
+            ed->flash_query_len += len;
+            TRY(command_flash_prepare(ed, NULL));
+        }
+        ed->next_key = flash_next_key;
+        return CX_OK;
+    }
+    flash_clear(ed);
+    return CX_OK;
+}
+
+bool command_awaits_flash(const Editor *ed) {
+    return ed->next_key == flash_next_key;
+}
+
+static Status cmd_flash(const CommandContext *cc) {
+    flash_clear(cc->ed);
+    cc->ed->next_key = flash_next_key;
     return CX_OK;
 }
 
@@ -780,6 +948,13 @@ static Status scroll_view(const CommandContext *cc, isize lines) {
 
 static Status cmd_scroll_down(const CommandContext *cc) { return scroll_view(cc, count_or_one(cc)); }
 static Status cmd_scroll_up(const CommandContext *cc) { return scroll_view(cc, -count_or_one(cc)); }
+
+static Status cmd_toggle_soft_wrap(const CommandContext *cc) {
+    Editor *ed = cc->ed;
+    ed->soft_wrap = !ed->soft_wrap;
+    editor_message(ed, false, "soft-wrap = %s", ed->soft_wrap ? "true" : "false");
+    return CX_OK;
+}
 
 // ---------------------------------------------------------------------------
 // Selection
@@ -4001,7 +4176,8 @@ static Status place_of_buffer(Editor *ed, const PickerItem *item, PickerPlace *o
     *out = (PickerPlace){0, {0}, -1, 0};
     if (!b) return CX_OK;
     out->buffer_id = b->id;
-    out->line = rope_byte_to_line(b->doc.text, selection_primary(&b->doc.selection).head);
+    out->line =
+        rope_byte_to_line(b->doc.text, cursor_pos(b->doc.text, selection_primary(&b->doc.selection)));
     return CX_OK;
 }
 
@@ -4360,6 +4536,7 @@ static const Command COMMANDS[] = {
     {"goto_first_nonblank", cmd_goto_first_nonblank, "Go to first non-blank"},
     {"goto_file_start", cmd_goto_file_start, "Go to file start"},
     {"goto_word", cmd_goto_word, "Jump to word by label"},
+    {"flash", cmd_flash, "Jump to text by label"},
     {"goto_last_line", cmd_goto_last_line, "Go to last line"},
     {"goto_line", cmd_goto_line, "Go to line"},
     {"goto_column", cmd_goto_column, "Go to column"},
@@ -4377,6 +4554,7 @@ static const Command COMMANDS[] = {
     {"align_view_middle", cmd_align_view_middle, "Center cursor column"},
     {"scroll_up", cmd_scroll_up, "Scroll up"},
     {"scroll_down", cmd_scroll_down, "Scroll down"},
+    {"toggle_soft_wrap", cmd_toggle_soft_wrap, "Toggle soft line wrap"},
     // Selection
     {"collapse_selection", cmd_collapse_selection, "Collapse selection"},
     {"flip_selections", cmd_flip_selections, "Flip selections"},
@@ -4658,6 +4836,13 @@ static const Command COMMANDS[] = {
     {"explorer_delete", explorer_delete, "Delete entry"},
     {"explorer_refresh", explorer_refresh, "Read the tree again"},
     {"explorer_toggle_hidden", explorer_toggle_hidden, "Toggle hidden entries"},
+    // Oil directory buffers
+    {"oil_parent", oil_parent, "Open parent directory"},
+    {"oil_select", oil_select, "Open entry under cursor"},
+    {"oil_select_vsplit", oil_select_vsplit, "Open entry in split right"},
+    {"oil_select_hsplit", oil_select_hsplit, "Open entry in split down"},
+    {"oil_toggle_hidden", oil_toggle_hidden, "Toggle hidden entries in oil"},
+    {"oil_help", oil_help, "Show oil key bindings"},
     // Placeholders
     {"no_op", cmd_no_op, "Do nothing"},
     {"not_implemented", cmd_not_implemented, "Not implemented"},
@@ -4829,6 +5014,7 @@ Status command_run_typed(Editor *ed, isize id, Str argument) {
 #define T (1U << (u32)KEYMAP_SNIPPET)
 #define Q (1U << (u32)KEYMAP_DIALOG)
 #define X (1U << (u32)KEYMAP_EXPLORER)
+#define O (1U << (u32)KEYMAP_OIL)
 
 static const DefaultBinding DEFAULT_BINDINGS[] = {
     // --- Movement ---
@@ -4906,6 +5092,7 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     {N | V, "z ?", "rsearch"},
     {N | V, "z n", "search_next"},
     {N | V, "z N", "search_prev"},
+    {N | V, "z w", "toggle_soft_wrap"},
 
     // --- Selection ---
     {N | V, ";", "collapse_selection"},
@@ -5173,7 +5360,8 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     {N | V, "N", "search_prev"},
     {N | V, "*", "search_selection_detect_word_boundaries"},
     {N | V, "A-*", "search_selection"},
-    {N | V, "s", "select_regex"},
+    {N | V, "s", "flash"},
+    {N | V, "A-/", "select_regex"},
     {N | V, "S", "split_selection"},
     {N | V, "A-k", "keep_selections"},
     {N | V, "A-K", "remove_selections"},
@@ -5318,6 +5506,15 @@ static const DefaultBinding DEFAULT_BINDINGS[] = {
     {X, "esc", "explorer_leave"},
     {X, "q", "explorer_toggle"},
 
+    // --- Oil directory buffers ---
+    {N | V, "-", "oil_parent"},
+    {N | V, "space e o", "oil_parent"},
+    {O, "enter", "oil_select"},
+    {O, "C-s", "oil_select_vsplit"},
+    {O, "C-h", "oil_select_hsplit"},
+    {O, "A-h", "oil_toggle_hidden"},
+    {O, "?", "oil_help"},
+
     // --- Helix keys whose features are still to come ---
     // Space mode: pickers, language server, clipboard
     {N | V, "space G", "not_implemented"},
@@ -5359,6 +5556,7 @@ static const DefaultGroup DEFAULT_GROUPS[] = {
 #undef T
 #undef Q
 #undef X
+#undef O
 
 isize default_group_count(void) {
     return (isize)ARRAY_COUNT(DEFAULT_GROUPS);

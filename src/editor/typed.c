@@ -63,6 +63,13 @@ static Status save_document(Editor *ed, Str path, bool force, const char *ask) {
     Str dir;
     bool no_dir;
     Status st = CX_OK;
+    if (oil_is_buffer(ed->buffer)) {
+        if (path.len > 0) {
+            editor_message(ed, true, "An oil buffer cannot be saved to a file name");
+            return CX_ERR_INVALID_ARG;
+        }
+        return oil_save(ed, ed->buffer, force, ask);
+    }
     if (path.len > 0) {
         st = expand_home(ed, path, &path);
         if (st != CX_OK) {
@@ -192,7 +199,7 @@ static Status reload_buffer(Editor *ed, Buffer *b, bool force) {
     Err err = {0};
     Str name = editor_buffer_name(b);
     Status st;
-    if (b->doc.path.len == 0) {
+    if (!oil_is_buffer(b) && b->doc.path.len == 0) {
         editor_message(ed, true, "This buffer has no file to reload");
         return CX_ERR_INVALID_ARG;
     }
@@ -206,7 +213,8 @@ static Status reload_buffer(Editor *ed, Buffer *b, bool force) {
         TRY(popup_ask(ed, strbuf_str(&question), &DISCARD, 1));
         return CX_ERR_BUSY;
     }
-    st = document_reload(&b->doc, ed->scratch, ed->now_ms, &err);
+    st = oil_is_buffer(b) ? oil_reload(ed, b, &err)
+                          : document_reload(&b->doc, ed->scratch, ed->now_ms, &err);
     if (st != CX_OK) {
         editor_message(ed, true, "%s", err.msg);
         return st;
@@ -578,6 +586,7 @@ static Status save_all(Editor *ed, bool force) {
     Status st;
     for (i = 0; i < ed->buffer_count; i++) {
         Document *d = &ed->buffers[i]->doc;
+        if (oil_is_buffer(ed->buffers[i])) continue;
         if (!document_is_modified(d)) continue;
         if (d->path.len == 0) {
             nameless++;
@@ -1648,6 +1657,7 @@ static const TypedCommand TYPED_COMMANDS[] = {
     {"explorer-rename!", "", explorer_typed_rename_force, "Rename the chosen entry without asking"},
     {"explorer-delete", "", explorer_typed_delete, "Delete a file or empty directory"},
     {"explorer-delete!", "", explorer_typed_delete_force, "Delete without asking"},
+    {"oil", "", oil_typed, "Open directory in oil"},
 #ifdef CELIX_DEBUG
     {"debug-crash", "", typed_debug_crash, "Crash on purpose (debug only)"},
 #endif
@@ -1667,7 +1677,7 @@ bool typed_command_takes_path(isize index) {
            fn == write_document_force || fn == typed_update || fn == typed_write_quit ||
            fn == typed_write_quit_force || fn == typed_write_buffer_close ||
            fn == typed_write_buffer_close_force || fn == typed_move || fn == typed_read ||
-           fn == typed_cd || fn == typed_vsplit || fn == typed_hsplit;
+           fn == typed_cd || fn == typed_vsplit || fn == typed_hsplit || fn == oil_typed;
 }
 
 // ---------------------------------------------------------------------------

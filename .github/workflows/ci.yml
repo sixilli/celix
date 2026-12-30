@@ -58,7 +58,7 @@ jobs:
         shell: cmd
         run: tools\msvc.cmd cmake --build --preset ${{ matrix.preset }}
       - name: What celix finds on this machine
-        run: build/${{ matrix.preset }}/celix.exe --health --config tests/data/empty.toml
+        run: build/${{ matrix.preset }}/cx.exe --health --config tests/data/empty.toml
       - name: Test
         shell: cmd
         run: tools\msvc.cmd ctest --preset ${{ matrix.preset }}
@@ -90,7 +90,7 @@ jobs:
       - name: Build
         run: cmake --build --preset debug
       - name: What celix finds on this machine
-        run: build/debug/celix.exe --health --config tests/data/empty.toml
+        run: build/debug/cx.exe --health --config tests/data/empty.toml
       - name: Test
         run: ctest --preset debug
       - name: Keep the test logs
@@ -124,7 +124,7 @@ jobs:
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }}
       - name: What celix finds on this machine
-        run: build/${{ matrix.preset }}/celix --health --config tests/data/empty.toml
+        run: build/${{ matrix.preset }}/cx --health --config tests/data/empty.toml
       - name: Test
         run: ctest --preset ${{ matrix.preset }}
       - name: Install, and run what was installed
@@ -207,7 +207,7 @@ jobs:
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }} -- -k 0
       - name: What celix finds on this machine
-        run: build/${{ matrix.preset }}/celix --health --config tests/data/empty.toml
+        run: build/${{ matrix.preset }}/cx --health --config tests/data/empty.toml
       - name: Test
         run: ctest --preset ${{ matrix.preset }}
       - name: Install, and run what was installed
@@ -340,8 +340,8 @@ jobs:
       - name: What it links
         if: matrix.system == 'linux'
         run: |
-          ldd build/unpacked/celix-*/lib/celix/celix
-          max_glibc="$(objdump -T build/unpacked/celix-*/lib/celix/celix build/unpacked/celix-*/lib/celix/runtime/grammars/*.so \
+          ldd build/unpacked/celix-*/lib/celix/cx
+          max_glibc="$(objdump -T build/unpacked/celix-*/lib/celix/cx build/unpacked/celix-*/lib/celix/runtime/grammars/*.so \
             | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1)"
           echo "max glibc symbol: $max_glibc"
           newest="$(printf '%s\nGLIBC_2.28\n' "$max_glibc" | sort -V | tail -1)"

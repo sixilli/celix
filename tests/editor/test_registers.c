@@ -155,7 +155,7 @@ static void test_typed_register_commands(void) {
     // The selections joined with what is given, or the line break; a
     // register named by `clear-register` is empty afterwards, and the
     // history of yanks is not a register.
-    press(&f, "% s");
+    press(&f, "% A-/");
     type(&f, "[ab]");
     press(&f, "enter");
     command(&f, "yank-join ,");
@@ -286,7 +286,7 @@ static void test_special_registers(void) {
     // "%": the file name. "#": a number per selection. ".": the selections.
     press(&f, "\" % P");
     CHECK(text_is(&f, "[scratch]ab cd\n"));
-    press(&f, "u % s");
+    press(&f, "u % A-/");
     type(&f, "\\w+");
     press(&f, "enter");
     CHECK(sel_is(&f, "0-2* 3-5"));
@@ -330,7 +330,7 @@ static void test_insert_register(void) {
     CHECK(text_is(&f, "ab cd\n")); // the whole stay in insert mode is one step
 
     // A value per cursor.
-    press(&f, "% s");
+    press(&f, "% A-/");
     type(&f, "\\w+");
     press(&f, "enter y i C-r \" esc");
     CHECK(text_is(&f, "abab cdcd\n"));
@@ -401,7 +401,7 @@ static void test_clipboard_commands(void) {
     press(&f, "u");
 
     // Several selections go and come back as several...
-    press(&f, "% s");
+    press(&f, "% A-/");
     type(&f, "\\w+");
     press(&f, "enter space y");
     CHECK(message_text(&f, "Yanked 2 selections to the clipboard"));

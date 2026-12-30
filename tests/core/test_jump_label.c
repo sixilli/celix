@@ -73,4 +73,61 @@ void test_jump_label(void) {
     CHECK(strstr(err.msg, "'a' twice") != NULL);
     CHECK(jump_label_check_alphabet(S("a b"), &err) == CX_ERR_INVALID_ARG);
     CHECK(jump_label_check_alphabet(S("a\xC3\xA9"), &err) == CX_ERR_INVALID_ARG);
+
+    // Single-character match labels: outward from cursor (after, before, at
+    // cursor last), skipping continuation bytes and undrawable places.
+    {
+        static const JumpMatch MATCHES[] = {
+            {2, 4, 0},
+            {7, 9, 0},
+            {12, 14, 0},
+            {20, 22, 0},
+            {31, 33, 0},
+        };
+        JumpLabel single[JUMP_LABEL_ALPHABET_MAX];
+        isize targets[JUMP_LABEL_ALPHABET_MAX];
+
+        count = jump_label_assign_matches(MATCHES, 5, 12, S("abcdef"), false, single, targets);
+        CHECK(count == 5);
+        CHECK(single[0].pos == 4 && single[0].text[0] == 'd' && single[0].text[1] == 0 &&
+              targets[0] == 2);
+        CHECK(single[1].pos == 9 && single[1].text[0] == 'b' && single[1].text[1] == 0 &&
+              targets[1] == 7);
+        CHECK(single[2].pos == 14 && single[2].text[0] == 'e' && single[2].text[1] == 0 &&
+              targets[2] == 12);
+        CHECK(single[3].pos == 22 && single[3].text[0] == 'a' && single[3].text[1] == 0 &&
+              targets[3] == 20);
+        CHECK(single[4].pos == 33 && single[4].text[0] == 'c' && single[4].text[1] == 0 &&
+              targets[4] == 31);
+        CHECK(jump_label_find_one(single, targets, count, 'a', &found) && found == 20);
+        CHECK(jump_label_find_one(single, targets, count, 'e', &found) && found == 12);
+        CHECK(!jump_label_find_one(single, targets, count, 'z', &found) && found == 0);
+        CHECK(jump_label_nearest_match(MATCHES, 5, 12) == 3);
+        CHECK(jump_label_nearest_match(MATCHES, 5, 31) == 3);
+        CHECK(jump_label_nearest_match(MATCHES, 5, 99) == 4);
+        CHECK(jump_label_nearest_match(MATCHES, 1, 2) == 0);
+        CHECK(jump_label_nearest_match(MATCHES, 0, 0) == -1);
+    }
+
+    // Continuation bytes block labels; caseless also blocks the lowercase of
+    // an uppercase next byte, and undrawable matches still reserve their next.
+    {
+        static const JumpMatch BLOCKED[] = {
+            {0, 2, 'A'},
+            {10, -1, 'b'},
+            {20, 22, 'c'},
+        };
+        JumpLabel single[JUMP_LABEL_ALPHABET_MAX];
+        isize targets[JUMP_LABEL_ALPHABET_MAX];
+
+        count = jump_label_assign_matches(BLOCKED, 3, 0, S("abcd"), true, single, targets);
+        CHECK(count == 1 && single[0].pos == 22 && single[0].text[0] == 'd' && targets[0] == 20);
+        // Case-sensitive: uppercase 'A' does not block lowercase 'a'.
+        count = jump_label_assign_matches(BLOCKED, 3, 0, S("abcd"), false, single, targets);
+        CHECK(count == 2 && single[0].pos == 2 && single[0].text[0] == 'd' && targets[0] == 0 &&
+              single[1].pos == 22 && single[1].text[0] == 'a' && targets[1] == 20);
+        // All alphabet characters blocked -> 0 labels, nearest still works.
+        count = jump_label_assign_matches(BLOCKED, 3, 0, S("abc"), true, single, targets);
+        CHECK(count == 0 && jump_label_nearest_match(BLOCKED, 3, 0) == 1);
+    }
 }

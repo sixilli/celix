@@ -18,7 +18,7 @@ inherits = "one-dark"
 "ui.virtual.control" = "foam"
 "ui.virtual.whitespace" = "highlight_med"
 "ui.virtual.indent-guide" = "overlay"
-"ui.virtual.jump-label" = { fg = "base", bg = "gold", modifiers = ["bold"] }
+"ui.virtual.jump-label" = { fg = "base", bg = "love", modifiers = ["bold"] }
 "ui.virtual.inlay-hint" = { fg = "muted", modifiers = ["italic"] }
 "ui.statusline" = { fg = "subtle", bg = "surface" }
 "ui.statusline.normal" = { fg = "base", bg = "rose", modifiers = ["bold"] }

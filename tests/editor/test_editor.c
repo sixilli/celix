@@ -415,7 +415,7 @@ static void test_screen(void) {
     press(&f, "esc");
     CHECK(draw(&f, &g, &cursor));
     CHECK(f.ed.view->top_line == 25);                 // 31 lines, 6 rows of text
-    CHECK(row_is(&g, 0, "  26 line"));
+    CHECK(row_is(&g, 0, "   5 line"));
     CHECK(row_is(&g, 5, "  31"));
     CHECK(find_cursor(&f, &g, &cx, &cy) && cy == 5);
     press(&f, "k k");

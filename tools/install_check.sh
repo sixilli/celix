@@ -41,13 +41,13 @@ trap 'rm -rf "$work"' EXIT
 cp -R "$prefix" "$work/moved" || exit 1
 mkdir "$work/home" || exit 1
 
-if [ -f "$work/moved/celix.exe" ]; then
-    celix="$work/moved/celix.exe"
+if [ -f "$work/moved/cx.exe" ]; then
+    celix="$work/moved/cx.exe"
 else
-    celix="$work/moved/bin/celix"
+    celix="$work/moved/bin/cx"
 fi
 if [ ! -x "$celix" ]; then
-    echo "install_check: no celix in $prefix (looked for celix.exe and bin/celix)"
+    echo "install_check: no cx in $prefix (looked for cx.exe and bin/cx)"
     exit 1
 fi
 

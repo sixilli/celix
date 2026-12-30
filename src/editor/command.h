@@ -276,6 +276,17 @@ bool command_awaits_register(const Editor *ed);
 // window being edited shows them (`ed->jump_labels`).
 bool command_awaits_jump_label(const Editor *ed);
 
+// True while `flash` is active: the viewport dims to the backdrop, matches of
+// `ed->flash_query` highlight, and one-character labels jump on press.
+bool command_awaits_flash(const Editor *ed);
+
+// Recomputes the visible flash matches, single-key labels (`ed->jump_labels`
+// and `ed->flash_targets`), and nearest Enter target (`ed->flash_nearest`)
+// for the focused window. When `out_search` is non-NULL and the query is
+// non-empty, hands out the compiled pattern for highlighting matches (caller
+// must call `regex_destroy`); otherwise `*out_search` is zeroed.
+MUST_CHECK Status command_flash_prepare(Editor *ed, Regex *out_search);
+
 // Inserts pasted text at every cursor, as it is. Not a command, because it
 // takes the text as an argument.
 MUST_CHECK Status command_insert_text(Editor *ed, Str text);

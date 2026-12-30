@@ -16,7 +16,7 @@ Each is set under `[editor]` in the configuration file, or for the session with 
 | `history-size` | 1 to 65536 | `1024` | Most memory one buffer's undo history may take, in megabytes; for buffers opened afterwards. |
 | `undo-file` | `true` or `false` | `true` | Keep each file's undo history on disk, for later sessions; for files opened afterwards. |
 | `language-server-timeout` | 1 to 3600 | `20` | Wait for a language server's answer before giving up, in seconds. |
-| `line-number` | `"absolute"`, `"relative"`, `"both"` | `absolute` | Number lines from the top; from the cursor's line, which keeps its own number; or both, in two columns. |
+| `line-number` | `"absolute"`, `"relative"`, `"both"` | `relative` | Number lines from the top; from the cursor's line, which keeps its own number; or both, in two columns. |
 | `bufferline` | `"multiple"`, `"always"`, `"never"` | `multiple` | When to show the line of open buffers at the top. |
 | `true-color` | `true` or `false` | `false` | Use 24-bit colour even where the terminal does not say it can. |
 | `escape-delay` | 0 to 2000 | `25` | Wait for more of a key sequence after a lone Escape, in milliseconds. |
@@ -37,7 +37,7 @@ Each is set under `[editor]` in the configuration file, or for the session with 
 | `insert-final-newline` | `true` or `false` | `false` | End a file with a line break when it is saved. |
 | `trim-trailing-whitespace` | `true` or `false` | `false` | Remove spaces and tabs at the ends of lines on save. |
 | `editorconfig` | `true` or `false` | `true` | Follow the .editorconfig files that cover a file. |
-| `jump-label-alphabet` | text | `abcdefghijklmnopqrstuvwxyz` | The characters goto_word labels words with, best reached first. |
+| `jump-label-alphabet` | text | `abcdefghijklmnopqrstuvwxyz` | The characters flash and goto_word label targets with, best reached first. |
 | `auto-reload` | `true` or `false` | `true` | Reload a file that changed on disk, when the buffer has no unsaved changes. |
 | `search-smart-case` | `true` or `false` | `true` | Match case only when the search has a capital letter in it. |
 | `search-wrap-around` | `true` or `false` | `true` | Carry on a search from the other end of the file. |

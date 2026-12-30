@@ -690,11 +690,12 @@ static void test_config_view(void) {
     ViewCursor cursor = {0, 0, false};
     if (!start_with(&f, "a\nb\nc\nd\n")) return;
 
-    CHECK(f.ed.scrolloff == 5 && f.ed.gutters.numbers == VIEW_NUMBERS_ABSOLUTE);
+    CHECK(f.ed.scrolloff == 5 && f.ed.gutters.numbers == VIEW_NUMBERS_RELATIVE);
     press(&f, "j j");
-    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1 a") && row_is(&g, 2, "   3 c"));
-    // From the cursor's line, which has its own number.
-    CHECK(load_config(&f, "[editor]\nscrolloff = 0\nline-number = \"relative\"\n"));
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   2 a") && row_is(&g, 2, "   3 c"));
+    CHECK(row_is(&g, 3, "   1 d"));
+    // Absolute: each line has its own number.
+    CHECK(load_config(&f, "[editor]\nscrolloff = 0\nline-number = \"absolute\"\n"));
     CHECK(f.ed.config.total == 0 && f.ed.scrolloff == 0);
     CHECK(!f.ed.true_color);
     CHECK(load_config(&f, "[editor]\ntrue-color = true\n"));
@@ -708,17 +709,16 @@ static void test_config_view(void) {
     CHECK(load_config(&f, "[editor]\nlanguage-server-timeout = 0\n"));
     CHECK(problem_is(&f, 0, 2, "language-server-timeout must be between 1 and 3600"));
     CHECK(f.ed.language_server_timeout_s == 20);
-    CHECK(load_config(&f, "[editor]\nscrolloff = 0\nline-number = \"relative\"\n"));
+    CHECK(load_config(&f, "[editor]\nscrolloff = 0\nline-number = \"absolute\"\n"));
     CHECK(!f.ed.true_color);
-    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   2 a") && row_is(&g, 2, "   3 c"));
-    CHECK(row_is(&g, 3, "   1 d"));
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1 a") && row_is(&g, 2, "   3 c"));
     // Each line its own number and its distance, in two columns.
     CHECK(load_config(&f, "[editor]\nline-number = \"both\"\n"));
     CHECK(f.ed.config.total == 0 && f.ed.scrolloff == 5);
     CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1   2 a") && row_is(&g, 2, "   3   0 c"));
 
     CHECK(load_config(&f, "[editor]\nline-number = \"hybrid\"\nscrolloff = -1\n"));
-    CHECK(f.ed.config.total == 2 && f.ed.gutters.numbers == VIEW_NUMBERS_ABSOLUTE);
+    CHECK(f.ed.config.total == 2 && f.ed.gutters.numbers == VIEW_NUMBERS_RELATIVE);
     CHECK(problem_is(&f, 0, 2, "line-number must be one of these, in quotes: absolute relative both"));
     CHECK(problem_is(&f, 1, 3, "scrolloff must be between 0 and 1000"));
     CHECK(load_config(&f, "[editor]\nline-number = 2\n"));
@@ -930,7 +930,7 @@ static void test_config_reference(void) {
     CHECK(str_find(strbuf_str(&text),
                    S("| `tab-width` | 1 to 16 | `4` | Width of a tab character, in columns. |\n")) >= 0);
     CHECK(str_find(strbuf_str(&text),
-                   S("| `line-number` | `\"absolute\"`, `\"relative\"`, `\"both\"` | `absolute` |")) >=
+                   S("| `line-number` | `\"absolute\"`, `\"relative\"`, `\"both\"` | `relative` |")) >=
           0);
     CHECK(str_find(strbuf_str(&text), S("| `shell` | 1 to 8 words | `system shell` |")) >= 0);
     fixture_end(&f);

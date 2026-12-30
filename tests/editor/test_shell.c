@@ -32,7 +32,7 @@ static void shell_key(Fixture *f, const char *key, const char *line) {
 static void test_shell_pipe(void) {
     static Fixture f; // too big for the stack
     if (!start_shell(&f, "one two\nthree\n")) return;
-    press(&f, "% s");
+    press(&f, "% A-/");
     type(&f, "\\w+");
     press(&f, "enter");
     shell_key(&f, "|", "upper");
@@ -52,12 +52,12 @@ static void test_shell_pipe(void) {
 static void test_shell_insert_append(void) {
     static Fixture f;
     if (!start_shell(&f, "a b\n")) return;
-    press(&f, "% s");
+    press(&f, "% A-/");
     type(&f, "\\w");
     press(&f, "enter");
     shell_key(&f, "!", "crlf <");
     CHECK(text_is(&f, "<a <b\n") && sel_is(&f, "0-1* 3-4"));
-    press(&f, "% s");
+    press(&f, "% A-/");
     type(&f, "\\w");
     press(&f, "enter");
     shell_key(&f, "A-!", "crlf >");
@@ -70,7 +70,7 @@ static void test_shell_insert_append(void) {
 static void test_shell_keep(void) {
     static Fixture f;
     if (!start_shell(&f, "one two three\n")) return;
-    press(&f, "% s");
+    press(&f, "% A-/");
     type(&f, "\\w+");
     press(&f, "enter");
     shell_key(&f, "$", "has t");

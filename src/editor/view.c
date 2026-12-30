@@ -423,21 +423,25 @@ isize view_row_of(View *v, const Document *d, isize pos, isize limit, i32 width,
     return num_clamp(rope_byte_to_line(text, pos) - v->top_line, -limit, limit);
 }
 
-bool view_label_fits(View *v, const Document *d, isize pos, i32 width, i32 height, TextColumns cols,
-                     bool wrap) {
+bool view_label_fits(View *v, const Document *d, isize pos, i32 cells, i32 width, i32 height,
+                     TextColumns cols, bool wrap) {
     i32 text_width = width - view_gutter_width(v, d, width);
     VirtualTexts virt;
-    isize screen;
-    if (text_width < 2) return false;
+    isize screen, line;
+    ASSERT(cells == 1 || cells == 2);
+    if (text_width < cells) return false;
     if (wrap) {
         i32 row = (i32)view_row_of(v, d, pos, height, width, cols, true);
-        return row >= 0 && row < height &&
-               (view_byte_at(v, d, width, cols, width - 1, row, true) != pos ||
-                view_byte_at(v, d, width, cols, width - 2, row, true) == pos);
+        if (row < 0 || row >= height) return false;
+        if (cells == 1) return true;
+        return view_byte_at(v, d, width, cols, width - 1, row, true) != pos ||
+               view_byte_at(v, d, width, cols, width - 2, row, true) == pos;
     }
+    line = rope_byte_to_line(d->text, pos);
+    if (line < v->top_line || line >= v->top_line + height) return false;
     virt = view_virtual(d);
     screen = char_column(v, d, &virt, pos, cols) - v->left_column;
-    return screen >= 0 && screen + 1 < text_width;
+    return screen >= 0 && screen + cells <= text_width;
 }
 
 void view_center_column(View *v, const Document *d, isize pos, i32 width, TextColumns cols) {
@@ -516,8 +520,9 @@ enum {
     LAYER_CURSORLINE = 1 << 0,  // on the primary cursor's line, with the cursorline setting
     LAYER_RULER = 1 << 1,       // in a column of the rulers setting
     LAYER_SEARCH = 1 << 2,      // in a match of the last search
-    LAYER_MATCH = 1 << 3,       // the partner of the bracket under the primary cursor
-    LAYER_CURSORCOLUMN = 1 << 4 // in the primary cursor's column, with the cursorcolumn setting
+    LAYER_MATCH = 1 << 3,        // the partner of the bracket under the primary cursor
+    LAYER_CURSORCOLUMN = 1 << 4, // in the primary cursor's column, with the cursorcolumn setting
+    LAYER_BACKDROP = 1 << 5      // flash backdrop: monochrome unmatched text
 };
 
 // `style` with `over` laid on it as a syntax style is: its foreground and
@@ -550,6 +555,12 @@ static Style cell_style(const Theme *theme, CellKind kind, u8 scope, u8 diagnost
     case CELL_SELECTED: style = theme->selection; break;
     case CELL_CURSOR: return theme->cursor_secondary;
     case CELL_CURSOR_PRIMARY: return theme->cursor;
+    }
+    if (layers & LAYER_BACKDROP) {
+        if ((layers & LAYER_SEARCH) && (kind == CELL_TEXT || kind == CELL_SELECTED)) {
+            return style_over(style, theme->search_match);
+        }
+        return style_tint(style, theme->jump_backdrop);
     }
     style = style_tint(style, theme->scopes[scope].style);
     if (severity < DIAGNOSTIC_SEVERITY_COUNT) {
@@ -822,15 +833,18 @@ static Status draw_gutter(ViewFrame *f, i32 y, isize line, isize cursor_line) {
         if (kind == VIEW_GUTTER_DIAGNOSTICS) {
             DiagnosticSeverity worst = diagnostics_worst_in(&f->d->diagnostics, start, next);
             if (worst != DIAGNOSTIC_SEVERITY_COUNT) {
-                TRY(grid_put_cluster(f->g, x, y, S("\xE2\x97\x8F"), 1,
-                                     f->theme->diagnostic[worst]));
+                Style style = f->options.backdrop ? f->theme->line_number
+                                                  : f->theme->diagnostic[worst];
+                TRY(grid_put_cluster(f->g, x, y, S("\xE2\x97\x8F"), 1, style));
             }
         } else if (kind == VIEW_GUTTER_DIFF && columns > 0) {
             DiffMark changed = diff_mark(diff->hunks, diff->hunk_count, line);
             if (changed != DIFF_MARK_NONE) {
+                Style style = f->options.backdrop ? f->theme->line_number
+                                                  : f->theme->diff[changed];
                 TRY(grid_put_cluster(
                     f->g, x, y, changed == DIFF_MARK_REMOVED ? S("\xE2\x96\x94") : S("\xE2\x96\x8D"),
-                    1, f->theme->diff[changed]));
+                    1, style));
             }
         } else if (kind == VIEW_GUTTER_SIGNS && columns > 0) {
             ArenaMark mark = arena_mark(f->scratch);
@@ -839,15 +853,18 @@ static Status draw_gutter(ViewFrame *f, i32 y, isize line, isize cursor_line) {
                                            next - 1, &signs);
             if (st == CX_OK && signs.count > 0) {
                 const Decoration *top = &signs.items[signs.count - 1];
-                st = grid_put_cluster(f->g, x, y, top->text, 1,
-                                      style_over(f->theme->line_number,
-                                                 f->theme->scopes[top->style].style));
+                Style style = f->options.backdrop
+                                  ? f->theme->line_number
+                                  : style_over(f->theme->line_number,
+                                               f->theme->scopes[top->style].style);
+                st = grid_put_cluster(f->g, x, y, top->text, 1, style);
             }
             arena_rewind(mark);
             TRY(st);
         } else if (kind == VIEW_GUTTER_LINE_NUMBERS) {
             isize distance = line > cursor_line ? line - cursor_line : cursor_line - line;
-            Style style = current ? f->theme->line_number_current : f->theme->line_number;
+            Style style = current && !f->options.backdrop ? f->theme->line_number_current
+                                                          : f->theme->line_number;
             u8 number[NUMBER_FORMAT_MAX];
             isize number_len;
             bool relative = gutters->numbers == VIEW_NUMBERS_RELATIVE &&
@@ -894,6 +911,7 @@ static Style text_style(const ViewFrame *f, CellKind kind, isize pos, isize colu
         if (f->options.rulers[i] - 1 == column) layers |= LAYER_RULER;
     }
     if (column == f->cursor_column) layers |= LAYER_CURSORCOLUMN;
+    if (f->options.backdrop) layers |= LAYER_BACKDROP;
     style = cell_style(f->theme, kind, scope, said, layers);
     if (decor && kind == CELL_TEXT) style = style_over(style, f->theme->scopes[decor].style);
     if (decor && kind == CELL_SELECTED) style = style_tint(style, f->theme->scopes[decor].style);
@@ -930,7 +948,9 @@ static Status draw_diagnostic_text(const ViewFrame *f, i32 y, isize pos, i32 fro
         if (k < f->virt.count && f->virt.items[k].pos == pos) {
             const VirtualText *piece = &f->virt.items[k++];
             text = piece->text;
-            if (piece->kind == DIAGNOSTIC_TEXT_LENS) {
+            if (f->options.backdrop) {
+                style = style_tint(style, f->theme->jump_backdrop);
+            } else if (piece->kind == DIAGNOSTIC_TEXT_LENS) {
                 style = style_over(style, f->theme->inlay_hint);
             } else {
                 style = style_over(style, f->theme->diagnostic[piece->kind]);
@@ -939,8 +959,10 @@ static Status draw_diagnostic_text(const ViewFrame *f, i32 y, isize pos, i32 fro
         } else if (left > 0) {
             const Decoration *said = &after.items[--left];
             text = said->text;
-            style = style_over(style_over(style, f->theme->inlay_hint),
-                               f->theme->scopes[said->style].style);
+            style = f->options.backdrop
+                        ? style_tint(style, f->theme->jump_backdrop)
+                        : style_over(style_over(style, f->theme->inlay_hint),
+                                     f->theme->scopes[said->style].style);
         } else {
             break;
         }
@@ -1069,17 +1091,20 @@ static Status draw_line(ViewFrame *f, i32 y, isize line, isize from, isize colum
             if (f->options.cursorline && pos >= f->cursor_line_from && pos <= f->cursor_line_to) {
                 base = style_over(base, f->theme->cursorline);
             }
-            base = style_over(base, f->theme->inlay_hint);
+            base = f->options.backdrop ? style_tint(base, f->theme->jump_backdrop)
+                                       : style_over(base, f->theme->inlay_hint);
             for (k = f->virt_index; k < f->virt.count && f->virt.items[k].pos == pos; k++) {
                 const VirtualText *piece = &f->virt.items[k];
                 Style piece_style = base;
                 isize at = 0, c = left;
                 if (piece->columns == 0) break;
                 left += piece->columns;
-                if (piece->kind == INLAY_HINT_TYPE) {
-                    piece_style = style_over(base, f->theme->inlay_hint_type);
-                } else if (piece->kind == INLAY_HINT_PARAMETER) {
-                    piece_style = style_over(base, f->theme->inlay_hint_parameter);
+                if (!f->options.backdrop) {
+                    if (piece->kind == INLAY_HINT_TYPE) {
+                        piece_style = style_over(base, f->theme->inlay_hint_type);
+                    } else if (piece->kind == INLAY_HINT_PARAMETER) {
+                        piece_style = style_over(base, f->theme->inlay_hint_parameter);
+                    }
                 }
                 while (at < piece->text.len && c < f->text_width) {
                     isize after = grapheme_next(piece->text, at);
@@ -1102,8 +1127,9 @@ static Status draw_line(ViewFrame *f, i32 y, isize line, isize from, isize colum
         }
         while (f->label_next < f->options.label_count &&
                f->options.labels[f->label_next].pos <= pos) {
+            i32 cells = f->options.labels[f->label_next].text[1] ? 2 : 1;
             if (f->options.labels[f->label_next].pos == pos && screen >= 0 &&
-                screen + 1 < f->text_width) {
+                screen + cells <= f->text_width) {
                 f->label_cells[2 * f->label_next] = f->text_x + screen;
                 f->label_cells[2 * f->label_next + 1] = y;
             }
@@ -1162,7 +1188,7 @@ static Status draw_line(ViewFrame *f, i32 y, isize line, isize from, isize colum
                 cluster = S("\xE2\x97\x8C");
             }
             width = 1;
-            over = &f->theme->control;
+            over = f->options.backdrop ? &f->theme->jump_backdrop : &f->theme->control;
         }
         if (screen < 0 || columns != width || screen + columns > f->text_width) {
             // A tab, or a character cut by the edge of the view: each column
@@ -1222,9 +1248,9 @@ Status view_render(const View *v, Document *d, const Selection *selection, const
     i32 gutter = view_gutter_width(v, d, width);
     i32 text_width = width - gutter;
     Range primary = selection_primary(selection);
-    isize primary_line = rope_byte_to_line(text, primary.head);
-    isize primary_line_from = rope_line_to_byte(text, primary_line);
     isize cursor = options.insert_mode ? primary.head : cursor_pos(text, primary);
+    isize primary_line = rope_byte_to_line(text, cursor);
+    isize primary_line_from = rope_line_to_byte(text, primary_line);
     ArenaMark mark = arena_mark(scratch);
     ViewFrame frame = {
         v, d,      theme,      g,          options,
@@ -1255,40 +1281,40 @@ Status view_render(const View *v, Document *d, const Selection *selection, const
     }
     frame.walk.index = selection_first_ending_at_or_after(selection, frame.scopes_from);
     walk_load(&frame.walk);
-    d->syntax.rainbow = options.rainbow;
-    *out_highlight = syntax_highlight(&d->syntax, scratch, text, frame.scopes_from,
-                                      frame.scopes_to, &frame.scopes);
-    // A language server's word on what each name is goes over the tree's.
-    if (d->semantic_tokens.count > 0 && frame.scopes_to > frame.scopes_from) {
-        if (!frame.scopes) {
-            frame.scopes =
-                arena_push_zero(scratch, (usize)(frame.scopes_to - frame.scopes_from), 1);
+    if (!options.backdrop) {
+        d->syntax.rainbow = options.rainbow;
+        *out_highlight = syntax_highlight(&d->syntax, scratch, text, frame.scopes_from,
+                                          frame.scopes_to, &frame.scopes);
+        // A language server's word on what each name is goes over the tree's.
+        if (d->semantic_tokens.count > 0 && frame.scopes_to > frame.scopes_from) {
+            if (!frame.scopes) {
+                frame.scopes =
+                    arena_push_zero(scratch, (usize)(frame.scopes_to - frame.scopes_from), 1);
+            }
+            if (frame.scopes) {
+                semantic_tokens_paint(&d->semantic_tokens, frame.scopes, frame.scopes_from,
+                                      frame.scopes_to);
+            } else if (*out_highlight == CX_OK) {
+                *out_highlight = CX_ERR_OOM;
+            }
         }
-        if (frame.scopes) {
-            semantic_tokens_paint(&d->semantic_tokens, frame.scopes, frame.scopes_from,
-                                  frame.scopes_to);
-        } else if (*out_highlight == CX_OK) {
-            *out_highlight = CX_ERR_OOM;
+        frame.marks = visible_diagnostics(d, scratch, frame.scopes_from, frame.scopes_to);
+        // The decorations: each styled one painted over those it is drawn over.
+        if (frame.scopes_to > frame.scopes_from) {
+            st = decoration_collect(&d->decorations, scratch, DECORATION_STYLE, frame.scopes_from,
+                                    frame.scopes_to, &styled);
         }
-    }
-    frame.marks = visible_diagnostics(d, scratch, frame.scopes_from, frame.scopes_to);
-    // The decorations: each styled one painted over those it is drawn over,
-    // and the overlays put in order of start for the rows to meet them in.
-    // Without the memory for them the text is drawn without them.
-    if (frame.scopes_to > frame.scopes_from) {
-        st = decoration_collect(&d->decorations, scratch, DECORATION_STYLE, frame.scopes_from,
-                                frame.scopes_to, &styled);
-    }
-    if (st == CX_OK && styled.count > 0) {
-        frame.decor = arena_push_zero(scratch, (usize)(frame.scopes_to - frame.scopes_from), 1);
-        if (!frame.decor) st = CX_ERR_OOM;
-    }
-    for (i = 0; frame.decor && i < styled.count; i++) {
-        const Decoration *over = &styled.items[i];
-        isize from = num_max(over->from, frame.scopes_from);
-        isize to = num_min(over->to, frame.scopes_to);
-        if (to > from && over->style != 0) {
-            memset(frame.decor + (from - frame.scopes_from), over->style, (usize)(to - from));
+        if (st == CX_OK && styled.count > 0) {
+            frame.decor = arena_push_zero(scratch, (usize)(frame.scopes_to - frame.scopes_from), 1);
+            if (!frame.decor) st = CX_ERR_OOM;
+        }
+        for (i = 0; frame.decor && i < styled.count; i++) {
+            const Decoration *over = &styled.items[i];
+            isize from = num_max(over->from, frame.scopes_from);
+            isize to = num_min(over->to, frame.scopes_to);
+            if (to > from && over->style != 0) {
+                memset(frame.decor + (from - frame.scopes_from), over->style, (usize)(to - from));
+            }
         }
     }
     if (st == CX_OK) {
@@ -1323,7 +1349,8 @@ Status view_render(const View *v, Document *d, const Selection *selection, const
     }
     // The partner is the one match_brackets goes to. Where brackets have to
     // be counted, only the bytes on screen are, where it would be drawn.
-    if (!syntax_matching_bracket(&d->syntax, text, cursor, frame.scopes_from, frame.scopes_to,
+    if (options.backdrop ||
+        !syntax_matching_bracket(&d->syntax, text, cursor, frame.scopes_from, frame.scopes_to,
                                  &frame.match)) {
         frame.match = -1;
     }
@@ -1406,7 +1433,7 @@ Status view_render(const View *v, Document *d, const Selection *selection, const
         const JumpLabel *label = &options.labels[i];
         if (cx < 0) continue;
         st = grid_put_cluster(g, cx, cy, (Str){&label->text[0], 1}, 1, theme->jump_label);
-        if (st == CX_OK) {
+        if (st == CX_OK && label->text[1] != 0) {
             st = grid_put_cluster(g, cx + 1, cy, (Str){&label->text[1], 1}, 1, theme->jump_label);
         }
     }

@@ -769,7 +769,7 @@ editorconfig = true       # the default; false ignores .editorconfig files
 ```toml
 [editor]
 scrolloff = 5             # the default: lines kept between the cursor and the top and bottom rows
-line-number = "absolute"  # the default; or "relative", or "both"
+line-number = "relative"  # the default; or "absolute", or "both"
 ```
 
 - `scrolloff`: the view scrolls before the cursor reaches its top or
@@ -1888,9 +1888,9 @@ can be moved anywhere:
 
 ```
 Windows                    elsewhere
-<prefix>\celix.exe         <prefix>/lib/celix/celix
+<prefix>\cx.exe            <prefix>/lib/celix/cx
 <prefix>\runtime\          <prefix>/lib/celix/runtime/
-                           <prefix>/bin/celix -> ../lib/celix/celix
+                           <prefix>/bin/cx -> ../lib/celix/cx
 <prefix>\LICENSE           <prefix>/share/doc/celix/LICENSE
 <prefix>\docs\             <prefix>/share/doc/celix/
 <prefix>\licenses\         <prefix>/share/doc/celix/licenses/

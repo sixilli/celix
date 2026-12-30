@@ -498,7 +498,7 @@ static void test_languages_file_in_editor(void) {
 // because for a C file that failed to load it would start a real install.
 static void test_grammar_install_command(void) {
     static Fixture f; // too big for the stack
-    const Language *c;
+    Language *c;
     Status st;
 
     if (!fixture_start(&f)) return;
@@ -522,15 +522,17 @@ static void test_grammar_install_command(void) {
     command(&f, "grammar-install");
     CHECK(f.ed.message_is_error && message_text(&f, "in no language celix knows"));
     // One that is being loaded, and then installed already.
-    command(&f, "o celix_install_probe.c");
-    {
-        Grid g;
-        ViewCursor cursor = {0, 0, false};
-        CHECK(draw(&f, &g, &cursor)); // starts loading the C grammar
-    }
     c = languages_by_name(&f.ed.languages, S("c"));
-    CHECK(c && c->state == LANGUAGE_LOADING);
-    if (!c || c->state != LANGUAGE_LOADING) goto done;
+    CHECK(c != NULL);
+    if (!c) goto done;
+    {
+        Err err = {0};
+        CHECK(language_load_soon(&f.ed.languages, c, &(LanguageBackground){f.loop, NULL, NULL},
+                                 &f.scratch, &err) == CX_OK);
+    }
+    command(&f, "o celix_install_probe.c");
+    CHECK(c->state == LANGUAGE_LOADING);
+    if (c->state != LANGUAGE_LOADING) goto done;
     command(&f, "grammar-install");
     CHECK(!f.ed.message_is_error && message_text(&f, "c: its grammar is being loaded"));
     CHECK(!f.ed.grammar_install.running && loop_run(f.loop) == CX_OK);

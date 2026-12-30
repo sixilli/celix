@@ -115,10 +115,11 @@ static void test_view_ambiguous_width(void) {
 static void test_view_label_fits(void) {
     static Fixture f; // too big for the stack
     if (!start_with(&f, "x\xE6\xBC\xA2\xE5\xAD\x97 yy zz\n")) return;
-    CHECK(view_label_fits(f.ed.view, f.ed.doc, 1, 30, 8, TAB4, false));
+    CHECK(view_label_fits(f.ed.view, f.ed.doc, 1, 2, 30, 8, TAB4, false));
     f.ed.view->left_column = 2;
-    CHECK(!view_label_fits(f.ed.view, f.ed.doc, 1, 30, 8, TAB4, false));
-    CHECK(view_label_fits(f.ed.view, f.ed.doc, 4, 30, 8, TAB4, false));
+    CHECK(!view_label_fits(f.ed.view, f.ed.doc, 1, 2, 30, 8, TAB4, false));
+    CHECK(view_label_fits(f.ed.view, f.ed.doc, 4, 2, 30, 8, TAB4, false));
+    CHECK(view_label_fits(f.ed.view, f.ed.doc, 4, 1, 30, 8, TAB4, false));
     fixture_end(&f);
 }
 
@@ -135,7 +136,7 @@ static void test_view_edge_marks(void) {
     CHECK(draw(&f, &g, &cursor));
     CHECK(row_is(&g, 0, "   1 012345678901234567890123>"));
     CHECK(style_eq(grid_cell(&g, 29, 0)->style, f.ed.theme.overflow));
-    CHECK(row_is(&g, 1, "   2 short"));
+    CHECK(row_is(&g, 1, "   1 short"));
     press(&f, "2 4 l");
     CHECK(draw(&f, &g, &cursor));
     CHECK(row_is(&g, 0, "   1 0123456789012345678901234"));
@@ -144,7 +145,7 @@ static void test_view_edge_marks(void) {
     CHECK(draw(&f, &g, &cursor));
     CHECK(row_is(&g, 0, "   1<5678901234567890123456789"));
     CHECK(style_eq(grid_cell(&g, 4, 0)->style, f.ed.theme.overflow));
-    CHECK(row_is(&g, 1, "   2<"));
+    CHECK(row_is(&g, 1, "   1<"));
     fixture_end(&f);
 }
 
@@ -271,11 +272,16 @@ static void test_view_line_numbers(void) {
     ViewCursor cursor;
 
     if (!start_with(&f, "a\nb\nc\nd\ne\n")) return;
-    command(&f, "set line-number relative");
     press(&f, "j j");
     CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   2 a") && row_is(&g, 2, "   3 c"));
     CHECK(row_is(&g, 3, "   1 d") && row_is(&g, 4, "   2 e"));
     CHECK(style_at(&g, 3, 2, t->line_number_current) && style_at(&g, 3, 3, t->line_number));
+    command(&f, "set line-number absolute");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   1 a") && row_is(&g, 2, "   3 c"));
+    CHECK(row_is(&g, 3, "   4 d") && row_is(&g, 4, "   5 e"));
+    CHECK(style_at(&g, 3, 2, t->line_number_current) && style_at(&g, 3, 3, t->line_number));
+    command(&f, "set line-number relative");
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 0, "   2 a") && row_is(&g, 2, "   3 c"));
     // Moved by a line, the numbers follow; the new primary is what counts.
     press(&f, "C");
     CHECK(draw(&f, &g, &cursor) && row_is(&g, 2, "   1 c") && row_is(&g, 3, "   4 d"));
@@ -298,9 +304,93 @@ static void test_view_line_numbers(void) {
     // A line's continuation rows have no number and count for nothing.
     if (!start_with(&f, "a\naaaa bbbb cccc dddd eeee ffff gggg\nc\n")) return;
     command(&f, "set soft-wrap true");
-    command(&f, "set line-number relative");
     CHECK(draw(&f, &g, &cursor) && row_is(&g, 1, "   1 aaaa bbbb cccc dddd eeee"));
     CHECK(row_is(&g, 2, "     \xE2\x86\xAA ffff gggg") && row_is(&g, 3, "   2 c"));
+    fixture_end(&f);
+}
+
+// Draws `f` (with cursorline on, relative line numbers, and top_line == 0) and
+// checks that `row` is the highlighted current line: its gutter digit is its
+// 1-based line number in line_number_current, adjacent rows show distance 1 in
+// line_number, and cursorline highlights `row` rather than its neighbours.
+static void check_current_row(Fixture *f, i32 row) {
+    const Theme *t = &f->ed.theme;
+    Style cl = style_over(t->text, t->cursorline);
+    char want[16];
+    Grid g;
+    ViewCursor cursor;
+
+    snprintf(want, sizeof want, "%d", (int)(row + 1));
+    CHECK(draw(f, &g, &cursor));
+    CHECK(f->ed.view->top_line == 0);
+    CHECK(cell_is(&g, 3, row, want) && style_at(&g, 3, row, t->line_number_current));
+    CHECK(style_at(&g, 20, row, cl));
+    if (row > 0) {
+        CHECK(cell_is(&g, 3, row - 1, "1") && style_at(&g, 3, row - 1, t->line_number));
+        CHECK(style_at(&g, 20, row - 1, t->text));
+    }
+    CHECK(cell_is(&g, 3, row + 1, "1") && style_at(&g, 3, row + 1, t->line_number));
+    CHECK(style_at(&g, 20, row + 1, t->text));
+}
+
+// A cursor sitting on the line break of a whitespace-only or empty line (LF or
+// CRLF) still belongs to that line: its gutter number, relative distances, and
+// cursorline highlight that line rather than the line below it.
+static void test_view_whitespace_line_number(void) {
+    static Fixture f; // too big for the stack
+
+    if (!start_with(&f, "long line here\n    \n\t\t\n\nnext line\n")) return;
+    command(&f, "set cursorline true");
+    press(&f, "g l j");
+    check_current_row(&f, 1);
+    press(&f, "j");
+    check_current_row(&f, 2);
+    press(&f, "j");
+    check_current_row(&f, 3);
+
+    press(&f, "g g j g s");
+    check_current_row(&f, 1);
+    press(&f, "j g s");
+    check_current_row(&f, 2);
+    press(&f, "j g s");
+    check_current_row(&f, 3);
+
+    press(&f, "g g j g l");
+    check_current_row(&f, 1);
+    press(&f, "j g l");
+    check_current_row(&f, 2);
+    press(&f, "j g l");
+    check_current_row(&f, 3);
+
+    press(&f, "g g j x");
+    check_current_row(&f, 1);
+    press(&f, "g g 2 j x");
+    check_current_row(&f, 2);
+    press(&f, "x");
+    check_current_row(&f, 3);
+    press(&f, "g g 3 j X");
+    check_current_row(&f, 3);
+
+    press(&f, "g g j o esc");
+    check_current_row(&f, 2);
+    press(&f, ";");
+    check_current_row(&f, 2);
+    fixture_end(&f);
+
+    if (!start_with(&f, "long line here\r\n   \r\nnext line\r\n")) return;
+    command(&f, "set cursorline true");
+    press(&f, "g l j");
+    check_current_row(&f, 1);
+    press(&f, "g g j g s");
+    check_current_row(&f, 1);
+    press(&f, "g g j g l");
+    check_current_row(&f, 1);
+    press(&f, "g g j x");
+    check_current_row(&f, 1);
+    press(&f, "g g j o esc");
+    check_current_row(&f, 2);
+    press(&f, ";");
+    check_current_row(&f, 2);
     fixture_end(&f);
 }
 
@@ -316,12 +406,12 @@ static void test_view_whitespace(void) {
     command(&f, "set whitespace all");
     CHECK(draw(&f, &g, &cursor));
     CHECK(row_is(&g, 0, "   1 a\xC2\xB7" "b\xC2\xB7\xC2\xB7\xE2\x8F\x8E"));
-    CHECK(row_is(&g, 1, "   2 \xE2\x86\x92   c\xE2\x8F\x8E"));
-    CHECK(row_is(&g, 2, "   3 d")); // the last line has no line break
+    CHECK(row_is(&g, 1, "   1 \xE2\x86\x92   c\xE2\x8F\x8E"));
+    CHECK(row_is(&g, 2, "   2 d")); // the last line has no line break
     CHECK(grid_cell(&g, TEXT_X + 1, 0)->style.fg == f.ed.theme.whitespace.fg);
     command(&f, "set whitespace trailing");
     CHECK(draw(&f, &g, &cursor));
-    CHECK(row_is(&g, 0, "   1 a b\xC2\xB7\xC2\xB7") && row_is(&g, 1, "   2     c"));
+    CHECK(row_is(&g, 0, "   1 a b\xC2\xB7\xC2\xB7") && row_is(&g, 1, "   1     c"));
     fixture_end(&f);
 }
 
@@ -333,21 +423,21 @@ static void test_view_indent_guides(void) {
     ViewCursor cursor;
     if (!start_with(&f, "if\n    a\n        b\n\n    c\n\nd")) return;
 
-    CHECK(draw(&f, &g, &cursor) && row_is(&g, 1, "   2     a"));
+    CHECK(draw(&f, &g, &cursor) && row_is(&g, 1, "   1     a"));
     command(&f, "set indent-guides true");
     CHECK(draw(&f, &g, &cursor));
-    CHECK(row_is(&g, 1, "   2 \xE2\x94\x82   a"));
-    CHECK(row_is(&g, 2, "   3 \xE2\x94\x82   \xE2\x94\x82   b"));
-    CHECK(row_is(&g, 3, "   4 \xE2\x94\x82"));
-    CHECK(row_is(&g, 5, "   6")); // the block has ended
+    CHECK(row_is(&g, 1, "   1 \xE2\x94\x82   a"));
+    CHECK(row_is(&g, 2, "   2 \xE2\x94\x82   \xE2\x94\x82   b"));
+    CHECK(row_is(&g, 3, "   3 \xE2\x94\x82"));
+    CHECK(row_is(&g, 5, "   5")); // the block has ended
     CHECK(grid_cell(&g, TEXT_X, 1)->style.fg == f.ed.theme.indent_guide.fg);
     command(&f, "set indent 2");
     CHECK(draw(&f, &g, &cursor));
-    CHECK(row_is(&g, 1, "   2 \xE2\x94\x82 \xE2\x94\x82 a"));
+    CHECK(row_is(&g, 1, "   1 \xE2\x94\x82 \xE2\x94\x82 a"));
     // Where ambiguous characters are wide the guides are ASCII, one cell.
     command(&f, "set ambiguous-width wide");
     CHECK(draw(&f, &g, &cursor));
-    CHECK(row_is(&g, 1, "   2 | | a"));
+    CHECK(row_is(&g, 1, "   1 | | a"));
     fixture_end(&f);
 }
 
@@ -479,8 +569,8 @@ static void test_view_soft_wrap(void) {
     CHECK(draw(&f, &g, &cursor));
     CHECK(row_is(&g, 0, "   1 aaaa bbbb cccc dddd eeee"));
     CHECK(row_is(&g, 1, "     \xE2\x86\xAA ffff gggg"));
-    CHECK(row_is(&g, 2, "   2 short"));
-    CHECK(row_is(&g, 3, "   3   " X10 X10 "xxx"));
+    CHECK(row_is(&g, 2, "   1 short"));
+    CHECK(row_is(&g, 3, "   2   " X10 X10 "xxx"));
     CHECK(row_is(&g, 4, "       \xE2\x86\xAA xxxxxxx"));
     CHECK(grid_cell(&g, TEXT_X, 1)->style.fg == t->overflow.fg);
     CHECK(find_cursor(&f, &g, &cx, &cy) && cx == TEXT_X + 10 && cy == 1);
@@ -510,7 +600,7 @@ static void test_view_soft_wrap_scroll(void) {
     CHECK(draw(&f, &g, &cursor));
     CHECK(f.ed.view->top_line == 0 && f.ed.view->top_offset == 105);
     CHECK(row_is(&g, 0, "     \xE2\x86\xAA abcd abcd abcd abcd"));
-    CHECK(row_is(&g, 5, "   2 end"));
+    CHECK(row_is(&g, 5, "   1 end"));
     CHECK(find_cursor(&f, &g, &cx, &cy) && cx == TEXT_X + 16 && cy == 4);
     press(&f, "g g");
     CHECK(draw(&f, &g, &cursor) && f.ed.view->top_offset == 0);
@@ -859,7 +949,7 @@ static void test_view_decorations(void) {
     d = (Decoration){.from = 8, .to = 10, .ns = other, .kind = DECORATION_SIGN, .text = S("S")};
     CHECK(decoration_add(marks, &d, 11) == CX_OK);
     CHECK(draw(&f, &g, &cursor) && cell_is(&g, 1, 1, "S"));
-    CHECK(row_has(&g, 1, "2 xy") && cell_is(&g, TEXT_X + 1, 0, "a"));
+    CHECK(row_has(&g, 1, "1 xy") && cell_is(&g, TEXT_X + 1, 0, "a"));
 
     press(&f, "i");
     type(&f, "X");
@@ -933,6 +1023,7 @@ void test_view(void) {
     test_view_cursorcolumn();
     test_view_gutters();
     test_view_line_numbers();
+    test_view_whitespace_line_number();
     test_view_whitespace();
     test_view_indent_guides();
     test_view_matching_bracket();

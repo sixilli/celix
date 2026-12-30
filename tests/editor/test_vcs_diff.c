@@ -108,12 +108,12 @@ static void test_marks_and_moves(void) {
     press(&f, "esc");
     CHECK(text_is(&f, "one\nTWO\nthree\nfive\nsix\nnew\nseven\n"));
     CHECK(settle_and_draw(&f, &g));
-    CHECK(row_is(&g, 0, "    1 one"));
-    CHECK(row_is(&g, 1, " \xE2\x96\x8D  2 TWO") && style_at(&g, 1, 1, t->diff[DIFF_MARK_CHANGED]));
+    CHECK(row_is(&g, 0, "    5 one"));
+    CHECK(row_is(&g, 1, " \xE2\x96\x8D  4 TWO") && style_at(&g, 1, 1, t->diff[DIFF_MARK_CHANGED]));
     CHECK(row_is(&g, 2, "    3 three"));
-    CHECK(row_is(&g, 3, " \xE2\x96\x94  4 five") && style_at(&g, 1, 3, t->diff[DIFF_MARK_REMOVED]));
+    CHECK(row_is(&g, 3, " \xE2\x96\x94  2 five") && style_at(&g, 1, 3, t->diff[DIFF_MARK_REMOVED]));
     CHECK(row_is(&g, 5, " \xE2\x96\x8D  6 new") && style_at(&g, 1, 5, t->diff[DIFF_MARK_ADDED]));
-    CHECK(row_is(&g, 6, "    7 seven"));
+    CHECK(row_is(&g, 6, "    1 seven"));
 
     // Next and previous select a hunk's lines, or the line after lines
     // taken out; at the last there is no next.
@@ -174,7 +174,7 @@ static void test_marks_and_moves(void) {
     // Without the setting, no column; the commands still go.
     command(&f, "set diff-gutter false");
     CHECK(settle_and_draw(&f, &g));
-    CHECK(row_is(&g, 1, "   2 TWO"));
+    CHECK(row_is(&g, 1, "   1 TWO"));
     fixture_end(&f);
 }
 

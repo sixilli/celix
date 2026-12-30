@@ -446,12 +446,12 @@ static void test_syntax_background(Ctx *ctx) {
 
     // The update returns at once, with no tree; the tree comes later.
     syntax_init(&s, ctx->c);
-    CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, 50, &background, &err) == CX_OK);
+    CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, 0, &background, &err) == CX_OK);
     CHECK(syntax_is_parsing(&s) && !syntax_is_current(&s) && s.tree == NULL && !s.gave_up);
     CHECK(ctx->languages.parses_running == 1 && job_live_count(loop) == 1);
     CHECK(syntax_highlight(&s, &ctx->scratch, text, 0, 100, &scopes) == CX_OK && scopes == NULL);
     // Asking again while it runs starts nothing more.
-    CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, 50, &background, &err) == CX_OK);
+    CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, 0, &background, &err) == CX_OK);
     CHECK(ctx->languages.parses_running == 1 && wakes == 0);
     CHECK(loop_run(loop) == CX_OK);
     CHECK(wakes == 1 && !syntax_is_parsing(&s) && syntax_is_current(&s));
@@ -463,7 +463,7 @@ static void test_syntax_background(Ctx *ctx) {
     // is of the old text, hears of them, and one more update settles it.
     syntax_init(&s, ctx->c);
     wakes = 0;
-    CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, 50, &background, &err) == CX_OK);
+    CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, 0, &background, &err) == CX_OK);
     CHECK(syntax_is_parsing(&s));
     for (e = 0; e < 6; e++) {
         ChangeSet cs;
@@ -500,7 +500,7 @@ static void test_syntax_background(Ctx *ctx) {
     // comes to an end, and nobody is woken.
     syntax_init(&s, ctx->c);
     wakes = 0;
-    CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, 50, &background, &err) == CX_OK);
+    CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, 0, &background, &err) == CX_OK);
     CHECK(syntax_is_parsing(&s));
     syntax_destroy(&s);
     CHECK(ctx->languages.parses_running == 1); // still coming to a stop
@@ -510,10 +510,10 @@ static void test_syntax_background(Ctx *ctx) {
     // Text replaced while its parse runs: that parse is dropped and the
     // next update begins another, of the new text.
     syntax_init(&s, ctx->c);
-    CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, 50, &background, &err) == CX_OK);
+    CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, 0, &background, &err) == CX_OK);
     syntax_reset(&s);
     CHECK(!syntax_is_parsing(&s));
-    CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, 50, &background, &err) == CX_OK);
+    CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, 0, &background, &err) == CX_OK);
     CHECK(syntax_is_parsing(&s) && ctx->languages.parses_running == 2);
     CHECK(loop_run(loop) == CX_OK);
     CHECK(wakes == 1 && syntax_is_current(&s) && ctx->languages.parses_running == 0);
@@ -750,12 +750,10 @@ static void test_syntax_layers_background(Ctx *ctx) {
     Loop *loop = NULL;
     Err err = {0};
     SyntaxBackground background;
-    RopeBuilder builder;
     Syntax s;
     Rope text = {0}, next = {0};
     TextEdit edit = {0, 0, S_INIT("int z;\n")};
     ChangeSet cs;
-    Status st;
     u8 *scopes = NULL;
     int wakes = 0, i;
     isize inside = (isize)strlen("void f(void) { c(\"");
@@ -764,13 +762,29 @@ static void test_syntax_layers_background(Ctx *ctx) {
     CHECK(loop_create(&loop_arena, &loop, &err) == CX_OK);
     if (!loop) return;
     background = (SyntaxBackground){loop, count_wake, &wakes};
-    rope_builder_init(&builder, &ctx->pool);
-    st = rope_builder_append(&builder, S("void f(void) { c(\""));
-    for (i = 0; i < 2000 && st == CX_OK; i++) st = rope_builder_append(&builder, S("int a; "));
-    if (st == CX_OK) st = rope_builder_append(&builder, S("\"); }\n"));
-    CHECK(st == CX_OK && rope_builder_finish(&builder, &text) == CX_OK);
+    // Parse the outer tree first so the zero-budget update below parses the
+    // outer edit on the caller's thread and hands the large layer to the worker.
+    {
+        static const char STMT[] = "int a; ";
+        isize stmt_len = (isize)(sizeof(STMT) - 1);
+        isize body_len = 2000 * stmt_len;
+        u8 *body = arena_push(&ctx->scratch, (usize)body_len, 1);
+        TextEdit fill;
+        CHECK(body != NULL);
+        for (i = 0; body && i < 2000; i++) memcpy(body + i * stmt_len, STMT, (usize)stmt_len);
+        CHECK(rope_from_str(&ctx->pool, S("void f(void) { c(\"\"); }\n"), &text) == CX_OK);
+        syntax_init(&s, ctx->c);
+        CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, BUDGET_MS, &background,
+                            &err) == CX_OK);
+        CHECK(syntax_is_current(&s) && !syntax_is_parsing(&s) && s.layer_count == 0);
+        fill = (TextEdit){inside, inside, {body, body ? body_len : 0}};
+        CHECK(changeset_from_edits(&ctx->scratch, text.len, &fill, 1, &cs) == CX_OK);
+        CHECK(changeset_apply(&cs, text, &next) == CX_OK);
+        syntax_edit(&s, text, &cs);
+        rope_release(&text);
+        text = next;
+    }
 
-    syntax_init(&s, ctx->c);
     CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, 0, &background, &err) == CX_OK);
     CHECK(syntax_is_current(&s) && syntax_is_parsing(&s) && s.layer_count == 1);
     CHECK(syntax_highlight(&s, &ctx->scratch, text, 0, text.len, &scopes) == CX_OK && scopes &&

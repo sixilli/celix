@@ -229,6 +229,7 @@ static u8 theme_scope_of(const void *theme, Str capture) {
 void editor_theme_changed(Editor *ed) {
     languages_set_scopes(&ed->languages, theme_scope_of, &ed->theme);
     language_servers_theme_changed(ed);
+    oil_theme_changed(ed);
 }
 
 bool editor_set_terminal_light(Editor *ed, bool light) {
@@ -294,7 +295,7 @@ static Status reset_config(Editor *ed, Err *err) {
         {VIEW_GUTTER_DIAGNOSTICS, VIEW_GUTTER_SIGNS, VIEW_GUTTER_DIFF, VIEW_GUTTER_LINE_NUMBERS,
          VIEW_GUTTER_SPACER},
         5,
-        VIEW_NUMBERS_ABSOLUTE,
+        VIEW_NUMBERS_RELATIVE,
         false};
     ed->status_left = (EditorStatusList){
         {EDITOR_STATUS_MODE, EDITOR_STATUS_RECORDING, EDITOR_STATUS_FILE_NAME,
@@ -332,10 +333,12 @@ static Status reset_config(Editor *ed, Err *err) {
     if (ed->terminal_light) editor_set_terminal_light(ed, true);
     editor_theme_changed(ed);
     which_key_stop(ed);
-    ed->which_key = (WhichKey){true, 0, false, NULL, false};
+    ed->which_key = (WhichKey){.enabled = true};
     // A key sequence half typed against the old keymaps means nothing now.
     ed->key_state = 0;
     ed->pending_count = 0;
+    ed->oil_key_state = 0;
+    ed->oil_pending_count = 0;
     TRY(bind_defaults(ed, err));
     ed->config_is_default = true;
     return CX_OK;
@@ -553,6 +556,7 @@ static void buffer_destroy(Editor *ed, Buffer *b) {
     for (i = 0; i < LAYOUT_NODES_MAX; i++) {
         if (ed->windows[i]) jumps_forget_buffer(&ed->windows[i]->jumps, id);
     }
+    oil_buffer_destroy(&b->doc, &b->oil);
     document_destroy(&b->doc);
     for (i = 0; i < LAYOUT_NODES_MAX; i++) {
         if (ed->windows[i] && ed->windows[i]->last_buffer == b) ed->windows[i]->last_buffer = NULL;
@@ -577,6 +581,8 @@ Status editor_init(Editor *ed, Arena *perm, Arena *scratch, Err *err) {
     ed->width = 80;
     ed->height = 24;
     ed->shell.timeout_ms = SHELL_TIMEOUT_MS;
+    ed->oil_ns = -1;
+    ed->parse_budget_ms = PARSE_BUDGET_MS;
     line_edit_init(&ed->prompt, ed->prompt_buf, EDITOR_PROMPT_MAX);
     languages_init(&ed->languages);
     editor_theme_changed(ed);
@@ -760,6 +766,8 @@ Status editor_show_buffer(Editor *ed, Buffer *b) {
     // Whatever was half done belonged to the other buffer.
     ed->next_key = NULL;
     ed->goals_live = false;
+    ed->oil_key_state = 0;
+    ed->oil_pending_count = 0;
     disk_watch_check_buffer(ed, b);
     disk_watch_sync(ed);
     return CX_OK;
@@ -779,6 +787,15 @@ Status editor_new_buffer(Editor *ed) {
     return CX_OK;
 }
 
+static bool buffer_shown_elsewhere(const Editor *ed, const Buffer *b, const Window *except) {
+    isize i;
+    for (i = 0; i < LAYOUT_NODES_MAX; i++) {
+        const Window *w = ed->windows[i];
+        if (w && w != except && w->buffer == b) return true;
+    }
+    return false;
+}
+
 Status editor_close_buffer(Editor *ed, Buffer *b) {
     isize i;
     for (i = 0; i < LAYOUT_NODES_MAX; i++) {
@@ -786,17 +803,27 @@ Status editor_close_buffer(Editor *ed, Buffer *b) {
         if (w && w != ed->window && w->buffer == b) TRY(editor_close_window(ed, w));
     }
     if (b == ed->buffer) {
-        // Something must take its place before it goes.
+        // Something not already visible in another window takes its place; when
+        // another window is open and no unshown buffer remains, close this split
+        // instead of mirroring another window's buffer.
         isize at = editor_buffer_index(ed, b);
         Buffer *next = ed->window->last_buffer;
-        if (!next && ed->buffer_count > 1) {
-            next = ed->buffers[at + 1 < ed->buffer_count ? at + 1 : at - 1];
+        if (next && (next == b || buffer_shown_elsewhere(ed, next, ed->window))) next = NULL;
+        for (i = at + 1; !next && i < ed->buffer_count; i++) {
+            if (!buffer_shown_elsewhere(ed, ed->buffers[i], ed->window)) next = ed->buffers[i];
         }
-        if (!next) {
+        for (i = at - 1; !next && i >= 0; i--) {
+            if (!buffer_shown_elsewhere(ed, ed->buffers[i], ed->window)) next = ed->buffers[i];
+        }
+        if (next) {
+            TRY(editor_show_buffer(ed, next));
+        } else if (ed->layout.window_count > 1) {
+            TRY(editor_close_window(ed, ed->window));
+        } else {
             TRY(buffer_create(ed, &next));
             editor_raise(ed, (EditorEvent){.kind = EDITOR_EVENT_BUFFER_OPENED, .buffer = next->id});
+            TRY(editor_show_buffer(ed, next));
         }
-        TRY(editor_show_buffer(ed, next));
     }
     editor_raise(ed, (EditorEvent){.kind = EDITOR_EVENT_BUFFER_CLOSED, .buffer = b->id});
     buffer_destroy(ed, b);
@@ -830,7 +857,7 @@ static bool buffer_is_untouched(const Editor *ed, const Buffer *b) {
     for (i = 0; i < LAYOUT_NODES_MAX; i++) {
         if (ed->windows[i] && ed->windows[i]->buffer == b) shown++;
     }
-    return shown <= 1 && b->doc.path.len == 0 && b->doc.text.len == 0 &&
+    return shown <= 1 && !oil_is_buffer(b) && b->doc.path.len == 0 && b->doc.text.len == 0 &&
            !document_is_modified(&b->doc);
 }
 
@@ -1011,6 +1038,7 @@ isize editor_buffer_index(const Editor *ed, const Buffer *b) {
 }
 
 Str editor_buffer_name(const Buffer *b) {
+    if (oil_is_buffer(b)) return b->oil.display_dir.len > 0 ? b->oil.display_dir : b->oil.dir;
     return b->doc.path.len > 0 ? b->doc.path : S("[scratch]");
 }
 
@@ -1157,6 +1185,8 @@ Status editor_focus_window(Editor *ed, Window *w) {
     // Whatever was half done belonged to the other window.
     ed->next_key = NULL;
     ed->goals_live = false;
+    ed->oil_key_state = 0;
+    ed->oil_pending_count = 0;
     disk_watch_check_buffer(ed, w->buffer);
     disk_watch_sync(ed);
     return CX_OK;
@@ -1615,6 +1645,29 @@ static bool explorer_key(Editor *ed, Key key) {
     return false;
 }
 
+// An oil directory buffer, while focused in normal mode, takes the keys of
+// KEYMAP_OIL before falling through to the mode's own bindings.
+static bool oil_key(Editor *ed, Key key) {
+    i32 command = KEYMAP_NO_COMMAND;
+    KeymapStep step;
+    if (!oil_focused(ed) || ed->key_state != 0) {
+        ed->oil_key_state = 0;
+        ed->oil_pending_count = 0;
+        return false;
+    }
+    if (ed->oil_pending_count < KEYMAP_MAX_SEQUENCE) {
+        ed->oil_pending_keys[ed->oil_pending_count++] = key;
+    }
+    step = keymap_step(&ed->keymaps[KEYMAP_OIL], &ed->oil_key_state, key, &command);
+    if (step == KEYMAP_PENDING) return true;
+    ed->oil_pending_count = 0;
+    if (step == KEYMAP_MATCHED) {
+        run_command(ed, command);
+        return true;
+    }
+    return false;
+}
+
 // While shell commands run, the keys of their keymap stop them.
 static bool shell_key(Editor *ed, Key key) {
     return shell_running(ed) && ed->key_state == 0 &&
@@ -1782,7 +1835,9 @@ void editor_handle_key(Editor *ed, Key key) {
     i32 i;
 
     key = key_normalize(key);
+    ed->which_key.oil_was_listed = ed->which_key.oil_listed;
     ed->which_key.registers_listed = false;
+    ed->which_key.oil_listed = false;
     // The keys of the command in progress, with the count and register
     // given for it, for whoever needs to know what began something (below).
     if (ed->key_state == 0 && !ed->next_key && ed->count == 0 && ed->register_name == 0) {
@@ -1818,6 +1873,7 @@ void editor_handle_key(Editor *ed, Key key) {
     language_servers_settle_signature(ed);
     note_edits(ed);
     which_key_after_key(ed);
+    ed->which_key.oil_was_listed = false;
     disk_watch_sync(ed);
 }
 
@@ -2313,6 +2369,7 @@ bool editor_handle_mouse(Editor *ed, const InputEvent *e) {
     }
 
     if (e->action == MOUSE_PRESS) {
+        ed->next_key = NULL;
         ed->mouse_down = false;
         if (editor_view_top(ed) > 0 && e->row == 0) {
             if (topline_active(&ed->topline)) {
@@ -2461,7 +2518,23 @@ static Status render_bottom(Editor *ed, Grid *g, LayerFrame *f) {
     isize column;
     if (ed->height <= 2 && ed->mode != MODE_PROMPT) return CX_OK;
     grid_fill(g, 0, y, ed->width, 1, ed->theme.message);
-    if (ed->mode != MODE_PROMPT && message.len == 0) {
+    if (ed->mode != MODE_PROMPT && message.len == 0 && command_awaits_flash(ed)) {
+        StrBuf line;
+        strbuf_init(&line, ed->scratch);
+        if (ed->flash_query_len == 0) {
+            TRY(strbuf_append(&line, S("flash:")));
+            style = ed->theme.message;
+        } else if (ed->flash_nearest >= 0) {
+            TRY(strbuf_appendf(&line, "flash: %.*s", (int)ed->flash_query_len,
+                               (const char *)ed->flash_query));
+            style = ed->theme.message;
+        } else {
+            TRY(strbuf_appendf(&line, "flash: %.*s (no match)", (int)ed->flash_query_len,
+                               (const char *)ed->flash_query));
+            style = ed->theme.message_error;
+        }
+        message = strbuf_str(&line);
+    } else if (ed->mode != MODE_PROMPT && message.len == 0) {
         // Nothing else to say: what is said of the text under the cursor.
         Range primary = selection_primary(&ed->doc->selection);
         isize at = mode_has_block_cursor(ed) ? cursor_pos(ed->doc->text, primary) : primary.head;
@@ -2484,6 +2557,8 @@ static Status render_bottom(Editor *ed, Grid *g, LayerFrame *f) {
             }
             message = strbuf_str(&line);
             style = ed->theme.diagnostic[said->severity];
+        } else if (oil_is_buffer(ed->buffer)) {
+            return oil_render_bottom(ed, g, y);
         }
     }
     TRY(fit_message(ed, message, ed->mode == MODE_PROMPT ? ed->width / 2 : ed->width, kept,
@@ -2584,6 +2659,7 @@ void editor_focus_gained(Editor *ed) {
     ed->focus_events_seen = true;
     disk_watch_check_all(ed);
     explorer_focus_gained(ed);
+    oil_focus_gained(ed);
     st = vcs_refresh_branch(ed);
     if (st != CX_OK) editor_message(ed, true, "Branch not read: %s", status_name(st));
     editor_raise(ed, (EditorEvent){.kind = EDITOR_EVENT_FOCUS_GAINED});
@@ -2732,7 +2808,7 @@ Status editor_update_syntax(Editor *ed, Document *d, Err *err) {
     }
     if (ed->syntax_held) return CX_OK;
     return syntax_update(&d->syntax, &ed->languages, ed->scratch, d->text,
-                         ed->loop ? PARSE_BUDGET_MS : PARSE_BUDGET_ALONE_MS,
+                         ed->loop ? ed->parse_budget_ms : PARSE_BUDGET_ALONE_MS,
                          ed->loop ? &background : NULL, err);
 }
 
@@ -2836,14 +2912,18 @@ bool editor_syntax_ready(Editor *ed) {
 static Status render_windows(Editor *ed, Grid *g, LayerFrame *f) {
     LayoutRect rects[LAYOUT_NODES_MAX];
     bool fits = editor_place_windows(ed, rects), block = mode_has_block_cursor(ed);
+    bool flashing = command_awaits_flash(ed);
     i32 status_rows = ed->height > 2 ? 1 : 0;
     ViewOptions options = {editor_columns(ed), false, !block, ed->cursorline, ed->rulers,
                            ed->ruler_count, NULL,           ed->whitespace, 0, ed->soft_wrap,
-                           NULL,           0,               ed->cursorcolumn, ed->rainbow_brackets};
+                           NULL,           0,               ed->cursorcolumn, ed->rainbow_brackets,
+                           flashing};
     bool terminal_cursor = ed->mode == MODE_INSERT || (ed->mode <= MODE_SELECT &&
                                                        editor_cursor_shape(ed) != CURSOR_BLOCK);
     Theme theme = ed->theme, others = ed->theme;
-    Status highlight = search_shown_pattern(ed, &options.search);
+    Regex flash_re = {0};
+    Status highlight = flashing ? CX_OK : search_shown_pattern(ed, &options.search);
+    Status st = CX_OK;
     isize i;
 
     if (text_mode(ed) == MODE_SELECT) theme.cursor = theme.cursor_select;
@@ -2872,6 +2952,11 @@ static Status render_windows(Editor *ed, Grid *g, LayerFrame *f) {
     // it is on screen, and a document just shown is opened in it.
     language_servers_sync(ed);
 
+    if (flashing) {
+        st = command_flash_prepare(ed, &flash_re);
+        if (st != CX_OK) goto done;
+    }
+
     for (i = 0; i < LAYOUT_NODES_MAX; i++) {
         Window *w = ed->windows[i];
         bool focused = w == ed->window;
@@ -2885,13 +2970,18 @@ static Status render_windows(Editor *ed, Grid *g, LayerFrame *f) {
         o.cursorcolumn = focused && ed->cursorcolumn;
         o.cols = document_columns(ed, &w->buffer->doc);
         if (ed->indent_guides) o.indent_guides = document_indent_width(ed, &w->buffer->doc);
-        if (focused && command_awaits_jump_label(ed)) {
+        if (focused && flashing) {
+            o.search = flash_re.code ? &flash_re : NULL;
+            o.labels = ed->jump_labels;
+            o.label_count = ed->jump_label_count;
+        } else if (focused && command_awaits_jump_label(ed)) {
             o.labels = ed->jump_labels;
             o.label_count = ed->jump_label_count;
         }
-        TRY(view_render(&w->view, &w->buffer->doc, window_selection(w), focused ? &theme : &others,
-                        ed->scratch, o, g, r.x, r.y, r.width, r.height - status_rows,
-                        &text_cursor, &highlight));
+        st = view_render(&w->view, &w->buffer->doc, window_selection(w), focused ? &theme : &others,
+                         ed->scratch, o, g, r.x, r.y, r.width, r.height - status_rows,
+                         &text_cursor, &highlight);
+        if (st != CX_OK) goto done;
         if (highlight != CX_OK && ed->message[0] == 0) {
             editor_message_at(ed, MESSAGE_WARNING, "Text shown without colour: %s",
                               status_name(highlight));
@@ -2902,7 +2992,8 @@ static Status render_windows(Editor *ed, Grid *g, LayerFrame *f) {
         if (focused && terminal_cursor) f->cursor = text_cursor;
         if (focused) f->primary = text_cursor;
         if (status_rows > 0) {
-            TRY(render_status(ed, g, w, r.x, r.y + r.height - 1, r.width));
+            st = render_status(ed, g, w, r.x, r.y + r.height - 1, r.width);
+            if (st != CX_OK) goto done;
         }
     }
 
@@ -2912,12 +3003,15 @@ static Status render_windows(Editor *ed, Grid *g, LayerFrame *f) {
         for (child = ed->layout.nodes[i].first; ed->layout.nodes[child].next >= 0;
              child = ed->layout.nodes[child].next) {
             for (y = rects[i].y; y < rects[i].y + rects[i].height; y++) {
-                TRY(grid_put_cluster(g, rects[child].x + rects[child].width, y,
-                                     grid_line(g, GRID_LINE_VERTICAL), 1, ed->theme.status));
+                st = grid_put_cluster(g, rects[child].x + rects[child].width, y,
+                                      grid_line(g, GRID_LINE_VERTICAL), 1, ed->theme.status);
+                if (st != CX_OK) goto done;
             }
         }
     }
-    return CX_OK;
+done:
+    regex_destroy(&flash_re);
+    return st;
 }
 
 // The picker, in picker mode, with its query and the terminal's cursor: over
@@ -2967,6 +3061,7 @@ static const EditorLayer LAYERS[] = {
     {menu_render, menu_key},            // completions, code actions
     {NULL, shell_key},                  // shell commands running
     {NULL, explorer_key},               // the explorer while it has the focus
+    {NULL, oil_key},                    // an oil directory buffer while focused
     {NULL, ext_ui_take_key},            // a focused plugin window
     {popup_render, popup_key},          // the text popup and the signature
     {render_notifications, NULL},       // against the top right

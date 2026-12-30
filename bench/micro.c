@@ -2495,6 +2495,30 @@ static double bench_jump_labels(BenchCtx *ctx) {
     return (double)(end - start) / (double)((usize)N * PLACES);
 }
 
+// Per match scanned, for a screen's worth of flash matches and the default alphabet.
+static double bench_jump_label_matches(BenchCtx *ctx) {
+    enum { N = 20000, MATCHES = 200 };
+    static JumpMatch matches[MATCHES];
+    static JumpLabel labels[JUMP_LABEL_ALPHABET_MAX];
+    static isize targets[JUMP_LABEL_ALPHABET_MAX];
+    u64 start, end;
+    usize acc = 0;
+    int i;
+    (void)ctx;
+    for (i = 0; i < MATCHES; i++) {
+        matches[i] = (JumpMatch){(isize)i * 7, (isize)i * 7 + 2, (u8)('a' + (i % 6))};
+    }
+    start = clock_now_ns();
+    for (i = 0; i < N; i++) {
+        acc += (usize)jump_label_assign_matches(matches, MATCHES, (isize)(i % MATCHES) * 7,
+                                                S(JUMP_LABEL_ALPHABET_DEFAULT), true, labels,
+                                                targets);
+    }
+    end = clock_now_ns();
+    g_sink = acc;
+    return (double)(end - start) / (double)((usize)N * MATCHES);
+}
+
 // Per line, a 100,000-line file against itself with every thousandth line
 // changed and one put in after it: a file being worked on.
 static double bench_diff_lines(BenchCtx *ctx) {
@@ -4150,6 +4174,7 @@ static const struct {
     {"motion next sub-word start (per part)", bench_subword_starts},
     {"date find + add one day", bench_date_add},
     {"jump label assign", bench_jump_labels},
+    {"jump label assign matches", bench_jump_label_matches},
     {"diff 100000 lines, 100 hunks (per line)", bench_diff_lines},
     {"encode frame, 80x24, one line", bench_encode_frame},
     {"theme scope of a capture, 200 names", bench_theme_scope_for},

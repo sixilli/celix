@@ -385,15 +385,15 @@ static void test_highlight_background(void) {
     CHECK(ok && text.len >= (isize)SYNTAX_BACKGROUND_BYTES);
     CHECK(test_write_file(&f.check, S(PROBE), strbuf_str(&text)));
     CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
+    f.ed.parse_budget_ms = 0;
     command(&f, "o " PROBE);
 
-    // The frame waits neither for the language nor then for the parse, and
-    // says what it is waiting for.
+    // The language is loaded synchronously, while the parse goes straight to
+    // the background when the budget is zero and the status line says so.
     CHECK(draw(&f, &g, &cursor) && row_has(&g, 1, "int value_00001"));
-    CHECK(f.ed.doc->syntax.language->state == LANGUAGE_LOADING);
-    CHECK(loop_run(f.loop) == CX_OK && f.wakes == 1);
-    CHECK(draw(&f, &g, &cursor) && row_has(&g, 8, "parsing..."));
-    CHECK(syntax_is_parsing(&f.ed.doc->syntax) && f.wakes == 1);
+    CHECK(f.ed.doc->syntax.language->state == LANGUAGE_READY);
+    CHECK(row_has(&g, 8, "parsing..."));
+    CHECK(syntax_is_parsing(&f.ed.doc->syntax) && f.wakes == 0);
     CHECK(cells_are(&f, &g, x0 + 1, 1, 2, SCOPE_NONE));
     // Editing meanwhile is as ever, and still plain.
     press(&f, "i");
@@ -404,7 +404,8 @@ static void test_highlight_background(void) {
     CHECK(cells_are(&f, &g, x0 + 1, 1, 2, SCOPE_NONE));
     // The parse ends, the editor asks for a frame, and that frame has
     // colour, with the edit made meanwhile taken in.
-    CHECK(loop_run(f.loop) == CX_OK && f.wakes == 2);
+    CHECK(loop_run(f.loop) == CX_OK && f.wakes == 1);
+    f.ed.parse_budget_ms = 50;
     CHECK(draw(&f, &g, &cursor) && f.ed.message[0] == 0);
     // (On a very slow machine, taking in the edit may itself go to the
     // background: wait for that too.)
@@ -422,6 +423,7 @@ static void test_highlight_background(void) {
     CHECK(cells_are(&f, &g, x0 + 10, 0, 3, SCOPE_TYPE));   // "int", ten columns along
 
     // Closing the editor while a parse runs waits for the parse to stop.
+    f.ed.parse_budget_ms = 0;
     command(&f, "bc!"); // the file's buffer, changes and all
     command(&f, "o " PROBE);
     CHECK(draw(&f, &g, &cursor) && syntax_is_parsing(&f.ed.doc->syntax));
@@ -430,36 +432,41 @@ static void test_highlight_background(void) {
     fixture_end(&f);
 }
 
-// With an event loop, the first file of a language is drawn plain at once
-// while the language loads on a worker, and gets its colour and text
-// objects when it is ready. Closing the editor meanwhile waits for the load.
+// With an event loop, opening a file loads its language synchronously so
+// the very first frame has colour and text objects; and an explicit
+// background load via language_load_soon is waited for on shutdown.
 static void test_highlight_language_loading(void) {
     static Fixture f; // too big for the stack
     Grid g;
     ViewCursor cursor = {0, 0, false};
 
     if (!fixture_start(&f) || !fixture_attach_loop(&f, NULL, NULL)) return;
+    editor_resize(&f.ed, 60, 10);
     CHECK(test_write_file(&f.check, S(PROBE), str_from_cstr(SOURCE)));
     CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
     command(&f, "o " PROBE);
-    CHECK(draw(&f, &g, &cursor) && f.ed.doc->syntax.language->state == LANGUAGE_LOADING);
-    CHECK(f.ed.languages.loads_running == 1);
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 2, "return 42;"));
+    CHECK(f.ed.doc->syntax.language != NULL &&
+          f.ed.doc->syntax.language->state == LANGUAGE_READY);
+    CHECK(f.wakes == 0 && cells_are(&f, &g, TEXT_X + 4, 2, 6, SCOPE_KEYWORD));
+    f.ed.message[0] = 0;
+    press(&f, "j m a f");
+    CHECK(f.ed.message[0] == 0 && sel_is(&f, "8-41"));
+    remove_file(&f, PROBE);
     fixture_end(&f);
 
     if (!fixture_start(&f) || !fixture_attach_loop(&f, NULL, NULL)) return;
-    editor_resize(&f.ed, 60, 10);
     CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
-    command(&f, "o " PROBE);
-    CHECK(draw(&f, &g, &cursor) && row_has(&g, 2, "return 42;"));
-    CHECK(cells_are(&f, &g, TEXT_X + 4, 2, 6, SCOPE_NONE) && f.wakes == 0);
-    press(&f, "j m a f");
-    CHECK(f.ed.message_is_error && message_text(&f, "The c grammar is still being loaded"));
-    CHECK(loop_run(f.loop) == CX_OK && f.wakes == 1);
-    CHECK(draw(&f, &g, &cursor) && cells_are(&f, &g, TEXT_X + 4, 2, 6, SCOPE_KEYWORD));
-    f.ed.message[0] = 0;
-    press(&f, "m a f");
-    CHECK(f.ed.message[0] == 0 && sel_is(&f, "8-41"));
-    remove_file(&f, PROBE);
+    {
+        Language *c = languages_by_name(&f.ed.languages, S("c"));
+        Err err = {0};
+        CHECK(c != NULL);
+        if (c) {
+            CHECK(language_load_soon(&f.ed.languages, c, &(LanguageBackground){f.loop, NULL, NULL},
+                                     &f.scratch, &err) == CX_OK);
+            CHECK(c->state == LANGUAGE_LOADING && f.ed.languages.loads_running == 1);
+        }
+    }
     fixture_end(&f);
 }
 

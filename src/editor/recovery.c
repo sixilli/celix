@@ -26,7 +26,7 @@ Status recovery_write_all(Editor *ed, Str scratch_dir, isize *out_written) {
         Err err = {0};
         Status st = CX_OK;
 
-        if (!document_is_modified(d)) continue;
+        if (oil_is_buffer(b) || !document_is_modified(d)) continue;
         if (d->path.len > 0) {
             st = recovery_path(ed->scratch, d->path, &target);
         } else if (scratch_dir.len == 0) {

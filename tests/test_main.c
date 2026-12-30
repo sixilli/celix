@@ -215,7 +215,7 @@ int main(int argc, char **argv) {
         T(os), T(file), T(clipboard), T(dylib), T(loop), T(file_watch), T(job), T(process),
         T(tty), T(crash), T(watchdog), T(frame), T(position), T(edit), T(uri), T(settings),
         T(tokens), T(client), T(diagnostics), T(workspace_diagnostics), T(which_key), T(popup),
-        T(panel), T(explorer), T(menu), T(snippet_session), T(language_servers), T(scope),
+        T(panel), T(explorer), T(oil), T(menu), T(snippet_session), T(language_servers), T(scope),
         T(language), T(syntax), T(locals), T(grammars), T(encode), T(config), T(document),
         T(keymap), T(key_reference), T(editor), T(buffers), T(file_load), T(file_style),
         T(file_walk), T(global_search), T(grammar_install), T(jumps), T(marks), T(recent_files),
