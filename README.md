@@ -2,8 +2,6 @@
 
 A modal, selection-first terminal text editor in C, inspired in part by NeoVim, Helix and Kakoune.
 
-Multiple selections, tree-sitter syntax highlighting and text objects (18 languages bundled in releases), LSP diagnostics/completions/hover/rename/formatting, live project search (`space /`) and glob-aware file picking (`space f f`), git diff and blame, persistent undo and crash recovery, single-file TOML configuration, and Lua 5.4 plugins.
-
 ## Quick install
 
 1. **Download `cx`:** Grab the release archive for your OS (or standalone `cx` / `cx.exe` binary) and unpack it (keep `runtime/` beside `cx` if using a release archive).
