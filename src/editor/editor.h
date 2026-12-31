@@ -590,6 +590,7 @@ struct Editor {
     bool soft_wrap;            // long lines go on in the next rows (core/wrap), not off the edge
     bool format_on_save;       // a save has the language server format the document first
     bool inlay_hints;          // language servers' inlay hints are asked for and drawn
+    bool semantic_tokens;      // language servers' semantic tokens are asked for and drawn
     bool code_lens;            // language servers' code lenses are asked for and drawn
     // How many severities of diagnostics are drawn as text after their line,
     // the most severe first (0 for none): the `inline-diagnostics` setting,

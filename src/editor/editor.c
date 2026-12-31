@@ -317,6 +317,7 @@ static Status reset_config(Editor *ed, Err *err) {
     ed->rainbow_brackets = false;
     ed->soft_wrap = false;
     ed->inlay_hints = false;
+    ed->semantic_tokens = true;
     ed->code_lens = true;
     ed->inline_diagnostics = 0;
     ed->format_on_save = false;

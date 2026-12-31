@@ -1314,6 +1314,15 @@ static void test_language_servers_semantic_tokens(void) {
     command(&f, "theme terminal");
     CHECK(tokens_of(&f)->count == 0);
     CHECK(await(&f, &w, has_changed_tokens));
+    cursor_at(&f, 21);
+    CHECK(draw(&f, &g, &cursor) && drawn_as(&f, &g, 0, "int", "keyword"));
+    command(&f, "set semantic-tokens false");
+    CHECK(draw(&f, &g, &cursor) && tokens_of(&f)->count == 0 && tokens_of(&f)->answer_count == 0);
+    CHECK(!drawn_as(&f, &g, 0, "int", "keyword"));
+    command(&f, "set semantic-tokens true");
+    CHECK(await(&f, &w, has_both_tokens) &&
+          tokens_of(&f)->items[1].scope == scope_named(&f, "function.builtin"));
+    CHECK(draw(&f, &g, &cursor) && drawn_as(&f, &g, 0, "int", "keyword"));
     close_probe(&f);
 
     snprintf(server, sizeof server, "language-server = ['%s', 'tokensslow']", TEST_LSP_SERVER_PATH);

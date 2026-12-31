@@ -408,6 +408,14 @@ static i64 get_inlay_hints(const Editor *ed) {
     return ed->inlay_hints ? 1 : 0;
 }
 
+static void set_semantic_tokens(Editor *ed, i64 value) {
+    ed->semantic_tokens = value != 0;
+}
+
+static i64 get_semantic_tokens(const Editor *ed) {
+    return ed->semantic_tokens ? 1 : 0;
+}
+
 static void set_code_lens(Editor *ed, i64 value) {
     ed->code_lens = value != 0;
 }
@@ -718,6 +726,9 @@ static const Setting SETTINGS[] = {
      "Mark in the gutter the lines that differ from the last commit.", NULL},
     {"inlay-hints", 0, 1, set_inlay_hints, get_inlay_hints, true, NULL, 0, NULL, NULL, NULL, NULL,
      "Show the language server's inline hints, such as types and parameter names.", NULL},
+    {"semantic-tokens", 0, 1, set_semantic_tokens, get_semantic_tokens, true, NULL, 0, NULL, NULL,
+     NULL, NULL, "Paint the language server's semantic tokens over the syntax tree's colours.",
+     NULL},
     {"code-lens", 0, 1, set_code_lens, get_code_lens, true, NULL, 0, NULL, NULL, NULL, NULL,
      "Show the language server's code lenses, such as references and tests to run, after their "
      "lines.", NULL},

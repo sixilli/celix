@@ -947,8 +947,10 @@ static const struct {
 };
 
 // The server to ask for the semantic tokens of the document of `b`, if they
-// are due (shown_due): not asked since it last changed or the theme did.
+// are due (shown_due) and the `semantic-tokens` setting is on: not asked
+// since it last changed or the theme did.
 static LanguageServer *tokens_due(Editor *ed, const Buffer *b) {
+    if (!ed->semantic_tokens) return NULL;
     return shown_due(ed, b, CAN(can_tokens), b->server.tokens_asked, b->server.tokens_changes);
 }
 
@@ -1065,7 +1067,8 @@ static void decode_done(void *user, bool cancelled) {
     all->decodes_running--;
     if (b && b->server.tokens_decode == r) {
         b->server.tokens_decode = NULL;
-        if (told_text(&b->doc, &told) && told.root == r->text.root && told.len == r->text.len) {
+        if (ed->semantic_tokens && told_text(&b->doc, &told) && told.root == r->text.root &&
+            told.len == r->text.len) {
             tokens_take(ed, &b->server.tokens_server->client, b, r->status,
                         r->status == CX_ERR_INVALID_ARG ? S("tokens that cannot be read")
                                                         : (Str){0},
@@ -1169,7 +1172,7 @@ static void on_tokens(void *user, Status st, const LspTokensAnswer *answer, Str 
     Rope told;
 
     slot->ed = NULL;
-    if (st == CX_ERR_CANCELLED || ed->language_servers.quitting) return;
+    if (st == CX_ERR_CANCELLED || ed->language_servers.quitting || !ed->semantic_tokens) return;
     b = editor_buffer_by_id(ed, q.buffer);
     link = b ? open_link(&b->server, s) : NULL;
     if (!link || b->server.tokens_server != s) return;
@@ -1271,8 +1274,8 @@ static void on_tokens_due(void *user) {
 
 // Has the semantic tokens that are due asked for once the text has been left
 // alone for LANGUAGE_SERVERS_TOKENS_DELAY_MS. What a document keeps of a server
-// that is no longer the one to ask (it stopped, or another now comes first) is
-// dropped first: it is not that one's to change.
+// that is no longer the one to ask (it stopped, or another now comes first),
+// or with the setting off, is dropped first: it is not that one's to change.
 static void sync_tokens(Editor *ed) {
     LanguageServers *all = &ed->language_servers;
     u64 stamp = 0;
@@ -1281,7 +1284,8 @@ static void sync_tokens(Editor *ed) {
         Buffer *b = ed->buffers[i];
         BufferServer *bs = &b->server;
         const LanguageServer *s = able_server(bs, CAN(can_tokens));
-        if (bs->tokens_server && (bs->tokens_server != s || bs->tokens_generation != s->generation)) {
+        if (bs->tokens_server && (!ed->semantic_tokens || bs->tokens_server != s ||
+                                  bs->tokens_generation != s->generation)) {
             call_off_tokens(all, b->id, bs);
             semantic_tokens_forget(&b->doc.semantic_tokens);
             bs->tokens_server = NULL;

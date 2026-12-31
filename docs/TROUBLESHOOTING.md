@@ -163,7 +163,9 @@ Installed grammars go in `runtime/grammars` in your configuration directory;
 
 A language server that offers semantic tokens paints them over the
 grammar's colours, so a name can change colour a moment after the file
-opens, or after an edit. That is the server, not the grammar.
+opens, or after an edit. That is the server, not the grammar; set
+`semantic-tokens = false` under `[editor]` (or `:set semantic-tokens false`)
+to keep the tree-sitter colours alone.
 
 If the grammar is installed and the colours are still missing or odd,
 `:tree-sitter-scopes` shows the highlight scopes under the cursor, and

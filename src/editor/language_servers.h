@@ -383,8 +383,9 @@ typedef struct LanguageServers {
     PullQuestion pulls[LANGUAGE_SERVERS_PULLS_MAX];
     LoopTimer *pull_timer;
     u64 pull_stamp;
-    // Semantic tokens, as pull diagnostics: the questions waiting, and the
-    // timer that asks those that are due once the text is left alone.
+    // Semantic tokens (the `semantic-tokens` setting), as pull diagnostics:
+    // the questions waiting, and the timer that asks those that are due once
+    // the text is left alone.
     TokensQuestion tokens[LANGUAGE_SERVERS_TOKENS_MAX];
     LoopTimer *tokens_timer;
     u64 tokens_stamp;
@@ -415,9 +416,10 @@ typedef struct LanguageServers {
 // document it has open, on its own, LANGUAGE_SERVERS_PULL_DELAY_MS after the
 // document was opened or last changed, or when the server says to ask again; its
 // answer replaces only what it said before.
-// Without the setting, every document's hints are dropped. The first server
-// of each document a window shows that gives semantic tokens is asked for
-// them LANGUAGE_SERVERS_TOKENS_DELAY_MS after the document was opened, last
+// Without the setting, every document's hints are dropped. With the
+// `semantic-tokens` setting, the first server of each document a window shows
+// that gives semantic tokens is asked for them
+// LANGUAGE_SERVERS_TOKENS_DELAY_MS after the document was opened, last
 // changed or shown, or the theme changed, or when the server says to ask
 // again: as changes to its last answer, if it can. The answer replaces the
 // document's tokens, each drawn in the theme's style of what its type is
@@ -426,12 +428,12 @@ typedef struct LanguageServers {
 // since is kept to be changed by the next, but not drawn. An answer of
 // LANGUAGE_SERVERS_TOKENS_JOB_MIN tokens or more is decoded on a worker, and
 // dropped when done if another has come since or the text the server knew has
-// changed. With the `code-lens` setting, the first server of each document a
-// window shows that gives code lenses is asked for them
-// LANGUAGE_SERVERS_LENS_DELAY_MS after the document was opened, last changed
-// or shown, or when the server says to ask again; the answer replaces the
-// document's lenses, and an answer about a text that has changed since is
-// dropped. The command of a lens on screen in any window that the server
+// changed. Without the setting, every document's tokens are dropped. With the
+// `code-lens` setting, the first server of each document a window shows that
+// gives code lenses is asked for them LANGUAGE_SERVERS_LENS_DELAY_MS after
+// the document was opened, last changed or shown, or when the server says to
+// ask again; the answer replaces the document's lenses, and an answer about a
+// text that has changed since is dropped. The command of a lens on screen in any window that the server
 // left out is asked for (codeLens/resolve), once. Without the setting, every
 // document's lenses are dropped. Called before every frame, after the views
 // are scrolled; cheap when there is nothing to do.

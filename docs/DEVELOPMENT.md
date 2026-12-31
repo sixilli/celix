@@ -1299,12 +1299,13 @@ it, soft wrap counts its width, and selections draw around it.
   attaches to them are not used; a label over 48 columns is cut; a
   document holds at most 4096. They are asked for the focused window
   only, so a second window on another file shows none until it is focused.
-- **Semantic tokens** from the first server that offers them are drawn
-  over the tree's colours, asked for 100 ms after the last change for the
-  documents on screen; an edit drops the tokens it touches until the next
-  answer. An answer of 4096 tokens or more is decoded on a worker
-  against a snapshot of the text, and dropped if the text has moved on.
-  `space c C` lists incoming and outgoing calls.
+- **Semantic tokens** (`semantic-tokens`, on by default) from the first
+  server that offers them are drawn over the tree's colours, asked for
+  100 ms after the last change for the documents on screen; an edit drops
+  the tokens it touches until the next answer. An answer of 4096 tokens
+  or more is decoded on a worker against a snapshot of the text, and
+  dropped if the text has moved on. `space c C` lists incoming and
+  outgoing calls.
 - **Code lenses** (`code-lens`, on by default) are drawn after the end
   of their line in the inlay-hint style, asked for 250 ms after a change
   for the documents on screen and resolved for the lines in view.
