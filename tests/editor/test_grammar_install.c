@@ -23,7 +23,8 @@
 #define ORIGIN ROOT "/origin"
 #define SHIPPED ROOT "/shipped"
 
-static const char PARSER[] = "#ifdef _WIN32\n"
+static const char PARSER[] = "_Static_assert(1, \"c11\");\n"
+                             "#ifdef _WIN32\n"
                              "__declspec(dllexport)\n"
                              "#endif\n"
                              "const void *tree_sitter_tiny(void) { return 0; }\n";

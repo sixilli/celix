@@ -420,6 +420,8 @@ static bool compile(GrammarInstall *g) {
         args[n++] = S("/nologo");
         args[n++] = S("/LD"); // a library to be loaded
         args[n++] = S("/O2");
+        // MSVC defaults to legacy C; grammars such as Kotlin use C11 (_Static_assert).
+        args[n++] = S("/std:c11");
         args[n++] = S("/utf-8");
         if (has_cxx) args[n++] = S("/EHsc");
         args[n++] = S("/Isrc");
