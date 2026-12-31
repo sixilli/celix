@@ -110,10 +110,10 @@ if(CELIX_ANALYZE)
     # 0/1/2 in the child right before execv.
     set_source_files_properties(src/platform/tty_win32.c src/platform/tty_posix.c tests/pty_host.c PROPERTIES
       COMPILE_OPTIONS -Wno-analyzer-fd-leak)
-    # GCC 13 and 14 hit an internal compiler error in -fanalyzer
+    # GCC 13 through 15 hit an internal compiler error in -fanalyzer
     # (get_or_create_widening_svalue) on path_normalize's decrementing loop;
-    # path.c is still checked by MSVC /analyze, clang-tidy, ASan and UBSan.
-    if(CMAKE_C_COMPILER_VERSION VERSION_LESS 15)
+    # path.c is still checked by GCC 16, MSVC /analyze, clang-tidy, ASan and UBSan.
+    if(CMAKE_C_COMPILER_VERSION VERSION_LESS 16)
       set_source_files_properties(src/core/path.c PROPERTIES
         COMPILE_OPTIONS -fno-analyzer)
     endif()
