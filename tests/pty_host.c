@@ -82,9 +82,22 @@ typedef struct Host {
     int master;
     int slave;
     pid_t pid;
+    pid_t session;
     bool hung_up;
     struct termios before;
 } Host;
+
+static bool read_all(int fd, void *buf, size_t len) {
+    char *p = buf;
+    while (len > 0) {
+        ssize_t n = read(fd, p, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        p += n;
+        len -= (size_t)n;
+    }
+    return true;
+}
 
 static bool write_all(int fd, const char *bytes, size_t len) {
     while (len > 0) {
@@ -249,12 +262,11 @@ static bool copy_output(Host *h) {
     return n > 0 && write_all(STDOUT_FILENO, buf, (size_t)n);
 }
 
-// In the child: becomes the program, on the terminal. Never returns.
-static void become_program(const Host *h, bool controlling, char **argv) {
+// In the grandchild: becomes the program, on the terminal. Never returns.
+static void become_program(const Host *h, char **argv) {
     // No core file, as tests/crash_child.c explains (one byte, for WSL).
     struct rlimit core = {1, 1};
-    if (setsid() < 0 || (controlling && ioctl(h->slave, TIOCSCTTY, 0) != 0) ||
-        dup2(h->slave, STDIN_FILENO) < 0 || dup2(h->slave, STDOUT_FILENO) < 0 ||
+    if (dup2(h->slave, STDIN_FILENO) < 0 || dup2(h->slave, STDOUT_FILENO) < 0 ||
         dup2(h->slave, STDERR_FILENO) < 0 || setrlimit(RLIMIT_CORE, &core) != 0) {
         _exit(126);
     }
@@ -264,11 +276,58 @@ static void become_program(const Host *h, bool controlling, char **argv) {
     _exit(127);
 }
 
+// In the session leader: owns the session and controlling terminal so the
+// program runs as a non-leader child (as it would under a shell). On macOS,
+// a session leader exiting revokes the controlling tty's slave vnode, which
+// would make tcgetattr fail before the parent can inspect restored modes.
+static void run_session(const Host *h, bool controlling, char **argv, int report_fd, int hold_fd) {
+    pid_t child;
+    int status = 0;
+    char done;
+
+    if (setsid() < 0 || (controlling && ioctl(h->slave, TIOCSCTTY, 0) != 0)) _exit(126);
+    child = fork();
+    if (child < 0) _exit(126);
+    if (child == 0) {
+        close(report_fd);
+        close(hold_fd);
+        become_program(h, argv);
+    }
+
+    (void)signal(SIGHUP, SIG_IGN);
+    (void)signal(SIGTERM, SIG_IGN);
+    (void)signal(SIGINT, SIG_IGN);
+    (void)signal(SIGWINCH, SIG_IGN);
+    (void)signal(SIGTSTP, SIG_IGN);
+    (void)signal(SIGTTIN, SIG_IGN);
+    (void)signal(SIGTTOU, SIG_IGN);
+
+    close(h->master);
+    if (!write_all(report_fd, (const char *)&child, sizeof child)) {
+        kill(child, SIGKILL);
+        _exit(126);
+    }
+    while (waitpid(child, &status, 0) < 0) {
+        if (errno != EINTR) _exit(126);
+    }
+    (void)write_all(report_fd, (const char *)&status, sizeof status);
+    close(report_fd);
+    while (read(hold_fd, &done, 1) < 0 && errno == EINTR) continue;
+    close(hold_fd);
+    close(h->slave);
+    _exit(0);
+}
+
+static void reap_session(pid_t session) {
+    while (waitpid(session, NULL, 0) < 0 && errno == EINTR) continue;
+}
+
 int main(int argc, char **argv) {
     static Commands commands;
     Host h = {0};
-    bool controlling = true, input_open = true, ok = true;
+    bool controlling = true, input_open = true, master_eof = false, ok = true;
     int status = 0, first = 1;
+    int report_pipe[2], hold_pipe[2];
     char *slave_name;
 
     if (argc > 1 && strcmp(argv[1], "--no-ctty") == 0) {
@@ -305,23 +364,49 @@ int main(int argc, char **argv) {
         tcgetattr(h.slave, &h.before) != 0) {
         return give_up("cannot set the terminal up");
     }
-    h.pid = fork();
-    if (h.pid < 0) return give_up("cannot fork");
-    if (h.pid == 0) become_program(&h, controlling, argv + first + 3);
+    if (pipe(report_pipe) != 0) return give_up("cannot create pipe");
+    if (pipe(hold_pipe) != 0) {
+        close(report_pipe[0]);
+        close(report_pipe[1]);
+        return give_up("cannot create pipe");
+    }
+    h.session = fork();
+    if (h.session < 0) {
+        close(report_pipe[0]);
+        close(report_pipe[1]);
+        close(hold_pipe[0]);
+        close(hold_pipe[1]);
+        return give_up("cannot fork");
+    }
+    if (h.session == 0) {
+        close(report_pipe[0]);
+        close(hold_pipe[1]);
+        run_session(&h, controlling, argv + first + 3, report_pipe[1], hold_pipe[0]);
+    }
+    close(report_pipe[1]);
+    close(hold_pipe[0]);
+    if (!read_all(report_pipe[0], &h.pid, sizeof h.pid)) {
+        close(report_pipe[0]);
+        close(hold_pipe[1]);
+        reap_session(h.session);
+        return give_up("cannot start program");
+    }
 
     for (;;) {
-        struct pollfd fds[2] = {{STDIN_FILENO, POLLIN, 0}, {h.master, POLLIN, 0}};
-        pid_t done;
-        fds[0].fd = input_open ? STDIN_FILENO : -1;
-        fds[1].fd = h.hung_up ? -1 : h.master;
-        if (poll(fds, 2, 20) < 0 && errno != EINTR) return give_up("poll failed");
-        if ((fds[1].revents & (POLLIN | POLLHUP | POLLERR)) && !copy_output(&h) && h.master >= 0) {
-            // The child may close the slave side and trigger EOF on the master
-            // before waitpid reaps it (notably on macOS); stop reading the
-            // master without treating it as a terminal hangup so tcgetattr on
-            // the slave still verifies the restored modes.
-            close(h.master);
-            h.master = -1;
+        struct pollfd fds[3] = {
+            {input_open ? STDIN_FILENO : -1, POLLIN, 0},
+            {h.hung_up || master_eof ? -1 : h.master, POLLIN, 0},
+            {report_pipe[0], POLLIN, 0},
+        };
+        if (poll(fds, 3, 20) < 0 && errno != EINTR) {
+            kill(h.pid, SIGKILL);
+            close(report_pipe[0]);
+            close(hold_pipe[1]);
+            reap_session(h.session);
+            return give_up("poll failed");
+        }
+        if ((fds[1].revents & (POLLIN | POLLHUP | POLLERR)) && !copy_output(&h)) {
+            master_eof = true;
         }
         if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
             ssize_t n = read(STDIN_FILENO, commands.bytes + commands.len,
@@ -330,6 +415,9 @@ int main(int argc, char **argv) {
                 commands.len += (size_t)n;
                 if (!run_commands(&h, &commands)) {
                     kill(h.pid, SIGKILL);
+                    close(report_pipe[0]);
+                    close(hold_pipe[1]);
+                    reap_session(h.session);
                     return give_up("bad command");
                 }
             } else if (n == 0 || errno != EINTR) {
@@ -337,12 +425,19 @@ int main(int argc, char **argv) {
                 kill(h.pid, SIGKILL);
             }
         }
-        done = waitpid(h.pid, &status, WNOHANG);
-        if (done == h.pid) break;
-        if (done < 0 && errno != EINTR) return give_up("waitpid failed");
+        if (fds[2].revents & (POLLIN | POLLHUP | POLLERR)) {
+            if (!read_all(report_pipe[0], &status, sizeof status)) {
+                kill(h.pid, SIGKILL);
+                close(report_pipe[0]);
+                close(hold_pipe[1]);
+                reap_session(h.session);
+                return give_up("waitpid failed");
+            }
+            break;
+        }
     }
     // What the program wrote before it ended is in the terminal already.
-    while (!h.hung_up && h.master >= 0) {
+    while (!h.hung_up && !master_eof && h.master >= 0) {
         struct pollfd fd = {h.master, POLLIN, 0};
         if (poll(&fd, 1, 50) <= 0 || !copy_output(&h)) break;
     }
@@ -353,12 +448,32 @@ int main(int argc, char **argv) {
     }
     if (!h.hung_up) {
         struct termios after;
-        bool kept = tcgetattr(h.slave, &after) == 0 && after.c_iflag == h.before.c_iflag &&
+        int rc = tcgetattr(h.slave, &after);
+        int err = rc == 0 ? 0 : errno;
+        bool kept = rc == 0 && after.c_iflag == h.before.c_iflag &&
                     after.c_oflag == h.before.c_oflag && after.c_cflag == h.before.c_cflag &&
                     after.c_lflag == h.before.c_lflag &&
                     memcmp(after.c_cc, h.before.c_cc, sizeof after.c_cc) == 0;
-        fprintf(stderr, "modes %s\n", kept ? "kept" : "changed");
+        if (kept) {
+            fprintf(stderr, "modes kept\n");
+        } else if (rc != 0) {
+            fprintf(stderr, "modes changed (tcgetattr: %s)\n", strerror(err));
+        } else {
+            fprintf(stderr,
+                    "modes changed (iflag %#llx->%#llx oflag %#llx->%#llx cflag %#llx->%#llx "
+                    "lflag %#llx->%#llx cc=%s)\n",
+                    (unsigned long long)h.before.c_iflag, (unsigned long long)after.c_iflag,
+                    (unsigned long long)h.before.c_oflag, (unsigned long long)after.c_oflag,
+                    (unsigned long long)h.before.c_cflag, (unsigned long long)after.c_cflag,
+                    (unsigned long long)h.before.c_lflag, (unsigned long long)after.c_lflag,
+                    memcmp(after.c_cc, h.before.c_cc, sizeof after.c_cc) == 0 ? "same" : "diff");
+        }
     }
+    close(report_pipe[0]);
+    close(hold_pipe[1]);
+    reap_session(h.session);
+    if (h.master >= 0) close(h.master);
+    close(h.slave);
     return 0;
 }
 
