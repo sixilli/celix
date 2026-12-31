@@ -164,7 +164,7 @@ typedef struct Str {
 #define S_INIT(lit) {(const u8 *)("" lit), (isize)sizeof("" lit) - 1}
 
 static inline bool str_eq(Str a, Str b) {
-    return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, (usize)a.len) == 0);
+    return a.len == b.len && (a.len <= 0 || memcmp(a.ptr, b.ptr, (usize)a.len) == 0);
 }
 
 #endif
