@@ -106,8 +106,9 @@ if(CELIX_ANALYZE)
     target_compile_options(celix_options INTERFACE -fanalyzer)
     # tty_reopen_input makes the console descriptor 0 for the rest of the
     # process on purpose; the analyzer reports `_dup2(fd, 0)` as a
-    # descriptor that is never closed.
-    set_source_files_properties(src/platform/tty_win32.c PROPERTIES
+    # descriptor that is never closed. pty_host.c does the same onto fds
+    # 0/1/2 in the child right before execv.
+    set_source_files_properties(src/platform/tty_win32.c tests/pty_host.c PROPERTIES
       COMPILE_OPTIONS -Wno-analyzer-fd-leak)
   else()
     message(WARNING "CELIX_ANALYZE: use CELIX_CLANG_TIDY with Clang")

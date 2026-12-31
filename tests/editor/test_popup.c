@@ -138,7 +138,8 @@ void test_popup(void) {
     ViewCursor cursor = {0, 0, false};
     i32 x = 0, y = 0;
     const Cell *corner;
-    char lines[400] = "";
+    StrBuf lines;
+    char *lines_cstr = NULL;
     int i;
 
     if (!start_with(&f, "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n")) return;
@@ -189,11 +190,12 @@ void test_popup(void) {
     // More than fits: scrolled by half a box with its keys, no further
     // than the text goes, and how far it has got shown in the frame.
     editor_resize(&f.ed, 40, 12);
+    strbuf_init(&lines, &f.perm);
     for (i = 1; i <= 30; i++) {
-        snprintf(lines + strlen(lines), sizeof lines - strlen(lines), "%sline %d", i > 1 ? "\n" : "",
-                 i);
+        CHECK(strbuf_appendf(&lines, "%sline %d", i > 1 ? "\n" : "", i) == CX_OK);
     }
-    show(&f, lines);
+    CHECK(str_to_cstr(&f.perm, strbuf_str(&lines), &lines_cstr) == CX_OK);
+    show(&f, lines_cstr);
     CHECK(draw(&f, &g, &cursor) && row_has(&g, 2, "line 1") && row_has(&g, 9, "7/30"));
     press(&f, "C-d");
     CHECK(draw(&f, &g, &cursor) && row_has(&g, 2, "line 4") && row_has(&g, 9, "10/30"));

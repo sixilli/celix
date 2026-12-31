@@ -263,6 +263,17 @@ static bool run_until_wake(Fixture *f, u64 ms) {
     return f->wakes > before;
 }
 
+// Runs the loop until `want` appears on screen or `ms` have passed. Handles
+// platforms (macOS FSEvents) that may deliver an earlier wake before the new
+// entry is picked up.
+static bool wait_for_screen(Fixture *f, const char *want, u64 ms) {
+    TestTimeout timeout;
+    if (!test_timeout_start(&timeout, f->loop, ms)) return false;
+    while (!screen_has(f, want) && !timeout.expired) loop_turn(f->loop);
+    test_timeout_cancel(&timeout);
+    return screen_has(f, want);
+}
+
 // Runs the loop until no directory is being listed on a job. A change the
 // watches hear may read the tree again meanwhile and start the job over.
 static bool wait_for_listings(Fixture *f) {
@@ -458,13 +469,13 @@ static void test_explorer_watch(void) {
     CHECK(chosen_is(&f, "b.txt"));
 
     CHECK(test_write_file(&f.check, S("a.txt"), S("a")));
-    CHECK(run_until_wake(&f, WAKE_WAIT_MS) && screen_has(&f, "a.txt") && chosen_is(&f, "b.txt"));
+    CHECK(wait_for_screen(&f, "a.txt", WAKE_WAIT_MS) && chosen_is(&f, "b.txt"));
     CHECK(!run_until_wake(&f, QUIET_WAIT_MS));
 
     press(&f, "g g l");
     CHECK(chosen_is(&f, "sub") && watched(&f) == 2);
     CHECK(test_write_file(&f.check, S("sub/t.txt"), S("t")));
-    CHECK(run_until_wake(&f, WAKE_WAIT_MS) && screen_has(&f, "t.txt") && chosen_is(&f, "sub"));
+    CHECK(wait_for_screen(&f, "t.txt", WAKE_WAIT_MS) && chosen_is(&f, "sub"));
     press(&f, "h");
     CHECK(watched(&f) == 1);
     press(&f, "l");

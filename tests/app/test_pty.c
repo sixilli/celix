@@ -354,10 +354,11 @@ void test_pty(void) {
         ProcessOptions o = {0};
         CHECK(big_buf != NULL);
         if (big_buf) {
+            Str head = S("loaded_large_head\n");
             isize k;
             memset(big_buf, 'x', (usize)big_len);
             for (k = 79; k < big_len; k += 80) big_buf[k] = '\n';
-            memcpy(big_buf, "loaded_large_head\n", 18);
+            memcpy(big_buf, head.ptr, (usize)head.len);
             p = (Pty){.loop = loop, .a = &a};
             strbuf_init(&p.out, &a);
             strbuf_init(&p.report, &a);

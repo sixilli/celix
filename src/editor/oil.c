@@ -1023,19 +1023,17 @@ static Status preflight_ops(Editor *ed, const OilOps *ops) {
     for (i = 0; i < ops->len; i++) {
         const OilOp *op = &ops->items[i];
         Str within = {0};
-        if (op->kind == OIL_OP_DELETE && op->is_dir && !op->is_link) {
-            if (ed->cwd.len > 0 && path_relative(ed->cwd, op->from, &within)) {
-                editor_message(ed, true, "'%.*s' holds the working directory",
-                               (int)op->from_rel.len, (const char *)op->from_rel.ptr);
-                return CX_ERR_UNSUPPORTED;
-            }
+        if (op->kind == OIL_OP_DELETE && op->is_dir && !op->is_link && ed->cwd.len > 0 &&
+            path_relative(ed->cwd, op->from, &within)) {
+            editor_message(ed, true, "'%.*s' holds the working directory", (int)op->from_rel.len,
+                           (const char *)op->from_rel.ptr);
+            return CX_ERR_UNSUPPORTED;
         }
-        if (op->kind == OIL_OP_RENAME && op->is_dir && !op->is_link) {
-            if (path_relative(op->to, op->from, &within) && !str_eq(within, S("."))) {
-                editor_message(ed, true, "Cannot move directory '%.*s' into itself",
-                               (int)op->from_rel.len, (const char *)op->from_rel.ptr);
-                return CX_ERR_INVALID_ARG;
-            }
+        if (op->kind == OIL_OP_RENAME && op->is_dir && !op->is_link &&
+            path_relative(op->to, op->from, &within) && !str_eq(within, S("."))) {
+            editor_message(ed, true, "Cannot move directory '%.*s' into itself",
+                           (int)op->from_rel.len, (const char *)op->from_rel.ptr);
+            return CX_ERR_INVALID_ARG;
         }
         if (op->kind == OIL_OP_CREATE || op->kind == OIL_OP_RENAME) {
             bool exists = file_exists(ed->scratch, op->to) || dir_exists(ed->scratch, op->to) ||

@@ -909,7 +909,9 @@ static void test_file_picker_streaming(void) {
 
     CHECK(file_picker_open(&f.ed, S(STREAM_TREE), false) == CX_OK);
     CHECK(f.ed.picker.count == 1 && file_picker_running(&f.ed) == 1);
-    loop_turn(f.loop);
+    // An unrelated timer or wake may turn the loop before the first batch
+    // lands, so turn until the first batch arrives.
+    while (file_picker_running(&f.ed) && f.ed.picker.count == 1) loop_turn(f.loop);
     CHECK(f.ed.mode == MODE_PICKER && file_picker_running(&f.ed) == 1);
     CHECK(f.ed.picker.count > 1 && f.ed.picker.count < STREAM_FILES);
     CHECK(str_eq(f.ed.picker.items[0].text, S("f2000.txt")) && str_eq(f.ed.picker.note, S("(listing)")));

@@ -711,15 +711,127 @@ static void test_command_line_completion(void) {
     CHECK(dir_remove(a, alps) == CX_OK);
     CHECK(dir_remove(a, S(COMPLETE_DIR)) == CX_OK);
 
-    // The doc string, while the first word names a command.
+    // While typing the first word, matching commands are listed with the
+    // exact match first; once a space follows, only that command's doc shows.
     press(&f, ":");
     type(&f, "w");
-    CHECK(draw(&f, &g, &cursor) && row_has(&g, 3, "write") && row_has(&g, 4, "Save, to a file"));
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 0, ":w") && row_has(&g, 1, "write (w)"));
     type(&f, " a/b");
-    CHECK(draw(&f, &g, &cursor) && row_has(&g, 4, "Save, to a file"));
+    CHECK(draw(&f, &g, &cursor) && row_has(&g, 3, "write") && row_has(&g, 4, "Save, to a file"));
     press(&f, "C-u");
     type(&f, "wx");
     CHECK(draw(&f, &g, &cursor) && row_is(&g, 4, "~"));
+    press(&f, "esc");
+
+    fixture_end(&f);
+}
+
+static bool hint_area_has(const Fixture *f, const Grid *g, const char *part) {
+    i32 y, end = editor_view_top(&f->ed) + editor_view_height(&f->ed);
+    for (y = editor_view_top(&f->ed); y < end; y++) {
+        char row[512];
+        if (row_text(g, y, row) && strstr(row, part)) return true;
+    }
+    return false;
+}
+
+static i32 hint_area_row(const Fixture *f, const Grid *g, const char *part) {
+    i32 y, end = editor_view_top(&f->ed) + editor_view_height(&f->ed);
+    for (y = editor_view_top(&f->ed); y < end; y++) {
+        char row[512];
+        if (row_text(g, y, row) && strstr(row, part)) return y;
+    }
+    return -1;
+}
+
+static Status stub_registered_command(const CommandContext *cc, void *user) {
+    (void)cc;
+    (void)user;
+    return CX_OK;
+}
+
+// The hint box while typing a ":" command: all commands when empty, every
+// command whose name or alias contains the typed text (case-insensitively,
+// exact and prefix matches first), narrowing to the chosen command's doc
+// once arguments follow.
+static void test_command_line_hints(void) {
+    static Fixture f; // too big for the stack
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+
+    if (!start_with(&f, "hello\n")) return;
+    editor_resize(&f.ed, 100, 30);
+
+    // Empty ":": lists available commands in a bounded box.
+    press(&f, ":");
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(hint_area_has(&f, &g, ": commands") && hint_area_has(&f, &g, "... and "));
+
+    // ":le" shows every command whose name or alias contains "le".
+    type(&f, "le");
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(hint_area_has(&f, &g, ":le"));
+    CHECK(hint_area_has(&f, &g, "clear-register") && hint_area_has(&f, &g, "Clear a register"));
+    CHECK(hint_area_has(&f, &g, "config-problems") && hint_area_has(&f, &g, "explorer-delete"));
+    CHECK(hint_area_has(&f, &g, "explorer-delete!") && hint_area_has(&f, &g, "indent-style"));
+    CHECK(hint_area_has(&f, &g, "toggle") && hint_area_has(&f, &g, "Toggle a boolean setting"));
+    CHECK(hint_area_has(&f, &g, "buffer-close (bdelete)") &&
+          hint_area_has(&f, &g, "buffer-close! (bdelete!)"));
+    CHECK(!hint_area_has(&f, &g, "write (w)") && !hint_area_has(&f, &g, "quit (q)"));
+    // Name matches come before alias-only matches.
+    CHECK(hint_area_row(&f, &g, "toggle") >= 0 &&
+          hint_area_row(&f, &g, "buffer-close (bdelete)") >= 0 &&
+          hint_area_row(&f, &g, "toggle") < hint_area_row(&f, &g, "buffer-close (bdelete)"));
+
+    // ASCII case-insensitive matching.
+    press(&f, "C-u");
+    type(&f, "LE");
+    CHECK(draw(&f, &g, &cursor) && hint_area_has(&f, &g, ":LE") &&
+          hint_area_has(&f, &g, "clear-register") &&
+          hint_area_has(&f, &g, "buffer-close (bdelete)"));
+
+    // Exact match ranks ahead of prefix matches, which rank ahead of substring matches.
+    press(&f, "C-u");
+    type(&f, "open");
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(hint_area_row(&f, &g, "open (o)") >= 0 && hint_area_row(&f, &g, "open! (o!)") >= 0 &&
+          hint_area_row(&f, &g, "config-open") >= 0);
+    CHECK(hint_area_row(&f, &g, "open (o)") < hint_area_row(&f, &g, "open! (o!)") &&
+          hint_area_row(&f, &g, "open! (o!)") < hint_area_row(&f, &g, "config-open"));
+
+    // Typing a space and argument narrows the box to that command's own doc;
+    // moving the cursor back onto the command name shows hints again.
+    type(&f, " file.txt");
+    CHECK(draw(&f, &g, &cursor) && hint_area_has(&f, &g, "Open the named file") &&
+          !hint_area_has(&f, &g, "config-open"));
+    press(&f, "home right");
+    CHECK(draw(&f, &g, &cursor) && hint_area_has(&f, &g, ":open") &&
+          hint_area_has(&f, &g, "config-open"));
+
+    // Registered commands appear in the hints, and one replacing a built-in
+    // takes its name without duplicating it.
+    CHECK(command_register(&f.ed, &f.perm, S("sample-toggle"), S("Custom sample toggle"),
+                           stub_registered_command, NULL) == CX_OK);
+    CHECK(command_register(&f.ed, &f.perm, S("toggle"), S("Custom toggle"),
+                           stub_registered_command, NULL) == CX_OK);
+    press(&f, "C-u");
+    type(&f, "le");
+    CHECK(draw(&f, &g, &cursor) && hint_area_has(&f, &g, "sample-toggle") &&
+          hint_area_has(&f, &g, "Custom sample toggle") &&
+          hint_area_has(&f, &g, "Custom toggle") && hint_area_has(&f, &g, "toggle-option"));
+
+    // Waiting for a register (C-r) leaves room for the register hints.
+    press(&f, "esc % y :");
+    type(&f, "le");
+    press(&f, "C-r");
+    CHECK(draw(&f, &g, &cursor) && hint_area_has(&f, &g, "register") &&
+          !hint_area_has(&f, &g, ":le"));
+    press(&f, "esc esc");
+
+    // Non-command prompts do not show command hints.
+    press(&f, "/");
+    type(&f, "le");
+    CHECK(draw(&f, &g, &cursor) && !hint_area_has(&f, &g, "clear-register"));
     press(&f, "esc");
 
     fixture_end(&f);
@@ -1259,6 +1371,7 @@ void test_editor(void) {
     test_command_line_cursor();
     test_command_line_history();
     test_command_line_completion();
+    test_command_line_hints();
     test_files_and_quit();
     test_full_history();
     test_editor_commands();

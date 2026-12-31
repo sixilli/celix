@@ -29,21 +29,43 @@ Status info_box_render(Str title, const InfoRow *rows, isize count, const Theme 
                       (width - 2 - 2 * PAD + COLUMN_GAP) / (cell + COLUMN_GAP));
     columns = num_max(columns, 1);
     per = num_min((count + columns - 1) / columns, height - 2);
+    // The lines there is room for; if not all, the last place says how many more.
+    shown = num_min(count, per * columns);
+    if (shown < count) {
+        StrBuf more;
+        shown--;
+        // Measure only the rows that will be drawn so off-screen rows do not
+        // widen the key column and crowd out visible descriptions.
+        key_width = 0;
+        text_width = 0;
+        for (i = 0; i < shown; i++) {
+            key_width = num_max(key_width, grapheme_str_width(rows[i].key, g->ambiguous_wide));
+            text_width = num_max(text_width, grapheme_str_width(rows[i].text, g->ambiguous_wide));
+        }
+        strbuf_init(&more, scratch);
+        st = strbuf_appendf(&more, "... and %d more", (int)(count - shown));
+        if (st != CX_OK) {
+            arena_rewind(mark);
+            return st;
+        }
+        cell = num_max(key_width + GAP + text_width,
+                       grapheme_str_width(strbuf_str(&more), g->ambiguous_wide));
+    }
     // Wide enough for its lines and its title; no wider than allowed.
     inner = (i32)num_max(PAD + columns * cell + (columns - 1) * COLUMN_GAP + PAD,
                          grapheme_str_width(title, g->ambiguous_wide) + (isize)2 * PAD + 2);
     box_width = (i32)num_min(inner + 2, columns > 1 ? width : num_min(INFO_BOX_MAX_WIDTH, width));
     box_height = (i32)per + 2;
-    if (box_width < 10) return CX_OK;
+    if (box_width < 10) {
+        arena_rewind(mark);
+        return CX_OK;
+    }
     inner = box_width - 2;
     left = x + width - box_width;
     top = y + height - box_height;
-    // The lines there is room for; if not all, the last place says how many more.
-    shown = num_min(count, per * columns);
-    if (shown < count) shown--;
 
     grid_fill(g, left, top, box_width, box_height, theme->info);
-    TRY(grid_put_frame(g, left, top, box_width, box_height, title, theme->info));
+    st = grid_put_frame(g, left, top, box_width, box_height, title, theme->info);
     for (i = 0; i <= shown && i < per * columns && st == CX_OK; i++) {
         i32 row = top + 1 + (i32)(i % per);
         i32 at = PAD + (i32)((i / per) * (cell + COLUMN_GAP));

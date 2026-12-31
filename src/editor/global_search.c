@@ -575,14 +575,16 @@ bool global_search_use_last_pattern(Editor *ed) {
     strbuf_init(&prepared, ed->scratch);
     while (at < saved.len) {
         Utf8Decoded d = utf8_decode(saved, at);
+        Str piece = {0};
         if (d.codepoint == '\n' || d.codepoint == '\r') break;
         if (d.codepoint == '\t' && !options.literal) {
-            if (strbuf_append(&prepared, S("\\t")) != CX_OK) break;
+            piece = S("\\t");
         } else if (d.codepoint == ' ' && prepared.len == 0 && !options.literal) {
-            if (strbuf_append(&prepared, S("\\ ")) != CX_OK) break;
+            piece = S("\\ ");
         } else if (d.valid && d.codepoint >= ' ') {
-            if (strbuf_append(&prepared, (Str){saved.ptr + at, d.len}) != CX_OK) break;
+            piece = (Str){saved.ptr + at, d.len};
         }
+        if (piece.len > 0 && strbuf_append(&prepared, piece) != CX_OK) break;
         at += d.len;
     }
     if (prepared.len == 0) {

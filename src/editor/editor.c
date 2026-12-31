@@ -9,6 +9,7 @@
 #include "core/input.h"
 #include "core/num.h"
 #include "core/path.h"
+#include "core/sort.h"
 #include "core/str.h"
 #include "core/strbuf.h"
 #include "core/text.h"
@@ -2603,32 +2604,153 @@ static Status render_notifications(Editor *ed, Grid *g, LayerFrame *f) {
     return CX_OK;
 }
 
-// While a typed command line is being written and its first word names a
-// command (a registered one first, as typed_command_run looks): the
-// command's name, its other names and what it does, in a box against the
-// bottom right of the text.
-static Status render_command_doc(Editor *ed, Grid *g, LayerFrame *f) {
-    Str line = line_edit_text(&ed->prompt), word, name;
-    isize at = 0, index;
-    InfoRow row;
+// The most rows of matching commands shown per column in the ":" hint box.
+#define COMMAND_HINT_ROWS_MAX 14
+
+typedef enum CommandHintRank {
+    COMMAND_HINT_EXACT,
+    COMMAND_HINT_NAME_PREFIX,
+    COMMAND_HINT_ALIAS_PREFIX,
+    COMMAND_HINT_NAME_CONTAINS,
+    COMMAND_HINT_ALIAS_CONTAINS,
+    COMMAND_HINT_NONE
+} CommandHintRank;
+
+typedef struct CommandHint {
+    CommandHintRank rank;
+    Str name; // for ordering within a rank
+    Str key;  // what is drawn in the left column
+    Str doc;
+} CommandHint;
+
+static CommandHintRank match_command_word(Str candidate, Str word, bool is_alias) {
+    isize pos;
+    if (word.len == 0) return COMMAND_HINT_EXACT;
+    pos = str_find_ascii_case(candidate, word);
+    if (pos < 0) return COMMAND_HINT_NONE;
+    if (pos == 0 && candidate.len == word.len) return COMMAND_HINT_EXACT;
+    if (pos == 0) return is_alias ? COMMAND_HINT_ALIAS_PREFIX : COMMAND_HINT_NAME_PREFIX;
+    return is_alias ? COMMAND_HINT_ALIAS_CONTAINS : COMMAND_HINT_NAME_CONTAINS;
+}
+
+static int compare_command_hints(const void *a, const void *b, void *ctx) {
+    const CommandHint *x = a, *y = b;
+    (void)ctx;
+    if (x->rank != y->rank) return x->rank < y->rank ? -1 : 1;
+    return str_compare(x->name, y->name);
+}
+
+// While a typed command line is being written: while the command name is
+// still being typed, a hint box against the bottom right shows every typed
+// or registered command whose name or alias contains it (all commands when
+// nothing has been typed yet), exact and prefix matches first. Once a space
+// follows the command name, the box narrows to that command's own doc line.
+static Status render_command_hints(Editor *ed, Grid *g, LayerFrame *f) {
+    Str line = line_edit_text(&ed->prompt), word;
+    isize at = 0, i;
+    i32 view_top = editor_view_top(ed), view_height = editor_view_height(ed);
+    i32 box_height, box_top;
+    ARRAY_OF(CommandHint) hints = {0};
+    InfoRow *rows;
+    StrBuf title;
+
     (void)f;
     if (ed->mode != MODE_PROMPT || ed->prompt_kind != PROMPT_COMMAND) return CX_OK;
+    if (command_awaits_register(ed) || ed->key_state != 0) return CX_OK;
     word = str_next_word(line, &at);
-    index = command_typed_lookup(ed, word);
-    if (index >= 0) {
-        CommandInfo info = command_info(ed, index);
-        name = str_from_cstr(info.name);
-        row = (InfoRow){S(""), str_from_cstr(info.doc)};
-    } else {
-        const TypedCommand *c;
-        index = typed_command_find(word);
-        if (index < 0) return CX_OK;
-        c = typed_command_at(index);
-        name = str_from_cstr(c->name);
-        row = (InfoRow){str_from_cstr(c->aliases), str_from_cstr(c->doc)};
+    // Past the first word: show only the doc of the command being given arguments.
+    if (word.len > 0 && at < line.len && ed->prompt.cursor > at) {
+        Str name;
+        InfoRow row;
+        isize index = command_typed_lookup(ed, word);
+        if (index >= 0) {
+            CommandInfo info = command_info(ed, index);
+            name = str_from_cstr(info.name);
+            row = (InfoRow){S(""), str_from_cstr(info.doc)};
+        } else {
+            const TypedCommand *c;
+            index = typed_command_find(word);
+            if (index < 0) return CX_OK;
+            c = typed_command_at(index);
+            name = str_from_cstr(c->name);
+            row = (InfoRow){str_from_cstr(c->aliases), str_from_cstr(c->doc)};
+        }
+        return info_box_render(name, &row, 1, &ed->theme, ed->scratch, g, 0, view_top, ed->width,
+                               view_height);
     }
-    return info_box_render(name, &row, 1, &ed->theme, ed->scratch, g, 0, editor_view_top(ed),
-                           ed->width, editor_view_height(ed));
+    TRY(ARRAY_RESERVE(ed->scratch, &hints, typed_command_count() + 16));
+    for (i = 0; i < typed_command_count(); i++) {
+        const TypedCommand *c = typed_command_at(i);
+        Str name = str_from_cstr(c->name);
+        bool name_live = command_typed_lookup(ed, name) < 0;
+        CommandHintRank rank = name_live ? match_command_word(name, word, false)
+                                         : COMMAND_HINT_NONE;
+        CommandHintRank alias_rank = COMMAND_HINT_NONE;
+        Str aliases = str_from_cstr(c->aliases), alias, first_alias = {0}, matched_alias = {0};
+        isize pos = 0;
+        CommandHint hint;
+
+        while ((alias = str_next_word(aliases, &pos)).len > 0) {
+            CommandHintRank r;
+            if (command_typed_lookup(ed, alias) >= 0) continue;
+            if (first_alias.len == 0) first_alias = alias;
+            r = match_command_word(alias, word, true);
+            if (r < alias_rank) {
+                alias_rank = r;
+                matched_alias = alias;
+            }
+        }
+        if (alias_rank < rank) rank = alias_rank;
+        if (rank == COMMAND_HINT_NONE) continue;
+        hint.rank = rank;
+        hint.doc = str_from_cstr(c->doc);
+        if (name_live) {
+            Str shown_alias = matched_alias.len > 0 ? matched_alias : first_alias;
+            hint.name = name;
+            if (shown_alias.len > 0) {
+                StrBuf key;
+                strbuf_init(&key, ed->scratch);
+                TRY(strbuf_appendf(&key, "%.*s (%.*s)", (int)name.len, (const char *)name.ptr,
+                                   (int)shown_alias.len, (const char *)shown_alias.ptr));
+                hint.key = strbuf_str(&key);
+            } else {
+                hint.key = name;
+            }
+        } else {
+            hint.name = matched_alias;
+            hint.key = matched_alias;
+        }
+        TRY(ARRAY_PUSH(ed->scratch, &hints, &hint));
+    }
+    for (i = 0; i < command_id_count(ed); i++) {
+        CommandInfo info = command_info(ed, i);
+        Str name;
+        CommandHintRank rank;
+        CommandHint hint;
+        if (!info.registered || !info.available) continue;
+        name = str_from_cstr(info.name);
+        rank = match_command_word(name, word, false);
+        if (rank == COMMAND_HINT_NONE) continue;
+        hint = (CommandHint){rank, name, name, str_from_cstr(info.doc)};
+        TRY(ARRAY_PUSH(ed->scratch, &hints, &hint));
+    }
+    if (hints.len == 0) return CX_OK;
+    sort_array(hints.items, hints.len, sizeof hints.items[0], compare_command_hints, NULL);
+    rows = ARENA_ARRAY(ed->scratch, InfoRow, hints.len);
+    if (!rows) return CX_ERR_OOM;
+    for (i = 0; i < hints.len; i++) rows[i] = (InfoRow){hints.items[i].key, hints.items[i].doc};
+
+    strbuf_init(&title, ed->scratch);
+    if (word.len == 0) {
+        TRY(strbuf_append(&title, S(": commands")));
+    } else {
+        TRY(strbuf_append_byte(&title, ':'));
+        TRY(strbuf_append(&title, word));
+    }
+    box_height = (i32)num_min(view_height, COMMAND_HINT_ROWS_MAX + 2);
+    box_top = view_top + view_height - box_height;
+    return info_box_render(strbuf_str(&title), rows, hints.len, &ed->theme, ed->scratch, g, 0,
+                           box_top, ed->width, box_height);
 }
 
 void editor_attach_loop(Editor *ed, Loop *loop, EditorWakeFn wake, void *user) {
@@ -3070,7 +3192,7 @@ static const EditorLayer LAYERS[] = {
     {render_bottom, NULL},              // the message, or the command line
     {render_picker, NULL},              // with its preview
     {which_key_render, NULL},           // what the keys that can follow do
-    {render_command_doc, NULL},         // what the typed command does
+    {render_command_hints, NULL},       // matching typed commands and their docs
     {NULL, argument_key},               // a command waiting for its argument key
     {popup_render_dialog, dialog_key},  // a question
 };

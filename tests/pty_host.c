@@ -109,7 +109,10 @@ static bool host_resize(Host *h, int columns, int rows) {
 }
 
 static bool host_hang_up(Host *h) {
-    if (!h->hung_up) close(h->master);
+    if (h->master >= 0) {
+        close(h->master);
+        h->master = -1;
+    }
     h->hung_up = true;
     return true;
 }
@@ -312,7 +315,14 @@ int main(int argc, char **argv) {
         fds[0].fd = input_open ? STDIN_FILENO : -1;
         fds[1].fd = h.hung_up ? -1 : h.master;
         if (poll(fds, 2, 20) < 0 && errno != EINTR) return give_up("poll failed");
-        if ((fds[1].revents & (POLLIN | POLLHUP | POLLERR)) && !copy_output(&h)) host_hang_up(&h);
+        if ((fds[1].revents & (POLLIN | POLLHUP | POLLERR)) && !copy_output(&h) && h.master >= 0) {
+            // The child may close the slave side and trigger EOF on the master
+            // before waitpid reaps it (notably on macOS); stop reading the
+            // master without treating it as a terminal hangup so tcgetattr on
+            // the slave still verifies the restored modes.
+            close(h.master);
+            h.master = -1;
+        }
         if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
             ssize_t n = read(STDIN_FILENO, commands.bytes + commands.len,
                              sizeof commands.bytes - commands.len);
@@ -332,7 +342,7 @@ int main(int argc, char **argv) {
         if (done < 0 && errno != EINTR) return give_up("waitpid failed");
     }
     // What the program wrote before it ended is in the terminal already.
-    while (!h.hung_up) {
+    while (!h.hung_up && h.master >= 0) {
         struct pollfd fd = {h.master, POLLIN, 0};
         if (poll(&fd, 1, 50) <= 0 || !copy_output(&h)) break;
     }

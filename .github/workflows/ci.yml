@@ -1,10 +1,14 @@
-# Builds celix and runs its tests on Windows, Linux and macOS, runs the
-# static analysers, and on a tag `v<version>` builds the release archives
-# and attaches them to a draft release.
+# Staged CI and release pipeline for celix:
 #
-# Every command here is one the README's "Building" section gives, so a
-# job that fails can be run again by hand. Actions are pinned to a commit;
-# the version it belongs to is in the comment after it.
+#   Stage 1 (rules)         — fast structural & licence checks (~15s)
+#   Stage 2 (vet-*)         — debug tests per platform, sanitizers, static analysers
+#   Stage 3 (release-build) — optimised release builds, tests, standalone binaries,
+#                             and (on v* tags or workflow_dispatch) full grammar archives
+#   Stage 4 (release)       — draft GitHub release on v* tags
+#
+# Every command here is one docs/DEVELOPMENT.md gives, so a job that fails
+# can be reproduced locally. Actions are pinned to a commit; the version is
+# noted in the trailing comment.
 name: CI
 
 on:
@@ -26,12 +30,11 @@ defaults:
     shell: bash
 
 jobs:
-  # The two checks that need no build, first to fail: layering, includes
-  # and the heap (tools/check_rules.cmake), and the licence inventory.
-  # CTest runs them again in every job below as `structural-rules` and
-  # `third-party-inventory`.
+  # -------------------------------------------------------------------------
+  # Stage 1: fast gate (no compiler needed)
+  # -------------------------------------------------------------------------
   rules:
-    name: structural rules
+    name: Stage 1 · Structural rules
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -41,44 +44,40 @@ jobs:
       - name: Third-party inventory
         run: cmake -DTHIRD_PARTY_DIR="$PWD/third_party" -P tools/check_third_party.cmake
 
-  windows-msvc:
-    name: Windows, ${{ matrix.preset }}
+  # -------------------------------------------------------------------------
+  # Stage 2: vetting (debug tests per platform, sanitizers, static analysers)
+  # -------------------------------------------------------------------------
+  vet-windows-msvc:
+    name: Stage 2 · Vet Windows (MSVC debug)
+    needs: [rules]
     runs-on: windows-latest
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        preset: [msvc-debug, msvc-release]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Configure
         shell: cmd
-        run: tools\msvc.cmd cmake --preset ${{ matrix.preset }}
+        run: tools\msvc.cmd cmake --preset msvc-debug
       - name: Build
         shell: cmd
-        run: tools\msvc.cmd cmake --build --preset ${{ matrix.preset }}
+        run: tools\msvc.cmd cmake --build --preset msvc-debug
       - name: What celix finds on this machine
-        run: build/${{ matrix.preset }}/cx.exe --health --config tests/data/empty.toml
+        run: build/msvc-debug/cx.exe --health --config tests/data/empty.toml
       - name: Test
         shell: cmd
-        run: tools\msvc.cmd ctest --preset ${{ matrix.preset }}
-      - name: Install, and run what was installed
-        if: matrix.preset == 'msvc-release'
-        run: |
-          cmake --install build/${{ matrix.preset }} --prefix build/installed
-          bash tools/install_check.sh build/installed
+        run: tools\msvc.cmd ctest --preset msvc-debug
       - name: Keep the test logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: logs-windows-${{ matrix.preset }}
+          name: logs-windows-msvc-debug
           path: |
             build/*/Testing/Temporary/
             build/*/celix_pty_test/
           if-no-files-found: ignore
 
-  windows-mingw:
-    name: Windows, MinGW debug
+  vet-windows-mingw:
+    name: Stage 2 · Vet Windows (MinGW debug)
+    needs: [rules]
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -97,56 +96,81 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: logs-windows-mingw
+          name: logs-windows-mingw-debug
           path: |
             build/*/Testing/Temporary/
             build/*/celix_pty_test/
           if-no-files-found: ignore
 
-  linux:
-    name: Linux, ${{ matrix.cc }} ${{ matrix.preset }}
+  vet-linux:
+    name: Stage 2 · Vet Linux (${{ matrix.cc }} debug)
+    needs: [rules]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { cc: gcc, preset: debug }
-          - { cc: gcc, preset: release }
-          - { cc: clang, preset: debug }
-          - { cc: clang, preset: release }
+        cc: [gcc, clang]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Tools
         run: sudo apt-get update && sudo apt-get install -y ninja-build ripgrep
       - name: Configure
-        run: cmake --preset ${{ matrix.preset }} -DCMAKE_C_COMPILER=${{ matrix.cc }}
+        run: cmake --preset debug -DCMAKE_C_COMPILER=${{ matrix.cc }}
       - name: Build
-        run: cmake --build --preset ${{ matrix.preset }}
+        run: cmake --build --preset debug
       - name: What celix finds on this machine
-        run: build/${{ matrix.preset }}/cx --health --config tests/data/empty.toml
+        run: build/debug/cx --health --config tests/data/empty.toml
       - name: Test
-        run: ctest --preset ${{ matrix.preset }}
-      - name: Install, and run what was installed
-        if: matrix.preset == 'release'
-        run: |
-          cmake --install build/${{ matrix.preset }} --prefix build/installed --strip
-          bash tools/install_check.sh build/installed
+        run: ctest --preset debug
       - name: Keep the test logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: logs-linux-${{ matrix.cc }}-${{ matrix.preset }}
+          name: logs-linux-${{ matrix.cc }}-debug
           path: |
             build/*/Testing/Temporary/
             build/*/celix_pty_test/
           if-no-files-found: ignore
 
-  # The sanitizers, as tools/linux_check.sh runs them: it ends with 1 if the
-  # build, a test or a sanitizer's report says so. Its build directory is
-  # put in the workspace so that the whole of unit.log can be kept.
-  linux-sanitizers:
-    name: Linux, ${{ matrix.name }}
+  vet-macos:
+    name: Stage 2 · Vet macOS (debug)
+    needs: [rules]
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Tools
+        run: |
+          ninja --version || brew install ninja
+          rg --version || brew install ripgrep
+      - name: The machine
+        run: |
+          sw_vers
+          uname -m
+          cc --version
+          cmake --version
+      - name: Configure
+        run: cmake --preset debug
+      - name: Build
+        run: cmake --build --preset debug -- -k 0
+      - name: What celix finds on this machine
+        run: build/debug/cx --health --config tests/data/empty.toml
+      - name: Test
+        run: ctest --preset debug
+      - name: Keep the test logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-macos-debug
+          path: |
+            build/*/Testing/Temporary/
+            build/*/celix_pty_test/
+          if-no-files-found: ignore
+
+  vet-sanitizers:
+    name: Stage 2 · Vet Linux (${{ matrix.name }})
+    needs: [rules]
     runs-on: ubuntu-latest
     timeout-minutes: ${{ matrix.minutes }}
     strategy:
@@ -179,54 +203,9 @@ jobs:
             build/*/celix_pty_test/
           if-no-files-found: ignore
 
-  # The suite had never run on macOS before this job: the build goes on
-  # past the first file that fails (-k 0) so that one run lists them all,
-  # and the logs are kept whatever happens.
-  macos:
-    name: macOS, ${{ matrix.preset }}
-    runs-on: macos-latest
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        preset: [debug, release]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Tools
-        run: |
-          ninja --version || brew install ninja
-          rg --version || brew install ripgrep
-      - name: The machine
-        run: |
-          sw_vers
-          uname -m
-          cc --version
-          cmake --version
-      - name: Configure
-        run: cmake --preset ${{ matrix.preset }}
-      - name: Build
-        run: cmake --build --preset ${{ matrix.preset }} -- -k 0
-      - name: What celix finds on this machine
-        run: build/${{ matrix.preset }}/cx --health --config tests/data/empty.toml
-      - name: Test
-        run: ctest --preset ${{ matrix.preset }}
-      - name: Install, and run what was installed
-        if: ${{ !cancelled() && matrix.preset == 'release' }}
-        run: |
-          cmake --install build/${{ matrix.preset }} --prefix build/installed
-          bash tools/install_check.sh build/installed
-      - name: Keep the test logs
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: logs-macos-${{ matrix.preset }}
-          path: |
-            build/*/Testing/Temporary/
-            build/*/celix_pty_test/
-          if-no-files-found: ignore
-
-  analyze-gcc:
-    name: GCC -fanalyzer
+  vet-analyze-gcc:
+    name: Stage 2 · Vet GCC -fanalyzer
+    needs: [rules]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -238,8 +217,9 @@ jobs:
       - name: Build
         run: cmake --build --preset analyze -- -k 0
 
-  analyze-msvc:
-    name: MSVC /analyze
+  vet-analyze-msvc:
+    name: Stage 2 · Vet MSVC /analyze
+    needs: [rules]
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -251,11 +231,11 @@ jobs:
         shell: cmd
         run: tools\msvc.cmd cmake --build --preset msvc-analyze
 
-  # clang-tidy of the version the tree is kept clean under (README,
-  # "Building"), from the LLVM project's own packages: Ubuntu's is older
-  # and knows fewer checks.
-  tidy:
-    name: clang-tidy
+  # clang-tidy of the version the tree is kept clean under, from the LLVM
+  # project's own packages: Ubuntu's is older and knows fewer checks.
+  vet-tidy:
+    name: Stage 2 · Vet clang-tidy
+    needs: [rules]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -273,80 +253,167 @@ jobs:
       - name: Build
         run: cmake --build --preset tidy -- -k 0
 
-  # The release archives: one per system, made by `package-grammars` and the
-  # `package` target, then unpacked somewhere else and run. On a tag, and by
-  # hand (workflow_dispatch) to try the packaging without releasing anything.
-  # Linux is compiled with Zig targeting glibc 2.28 so the archive runs on
-  # older distributions (RHEL 8, Debian 10, Ubuntu 20.04 and newer).
-  package:
-    name: Archive, ${{ matrix.system }}
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+  # -------------------------------------------------------------------------
+  # Stage 3: release builds per platform (runs only after all vetting passes)
+  #
+  # Builds and tests the optimised release binary on each OS, uploads the
+  # standalone executable artifact on every green run, and on `v*` tags (or
+  # workflow_dispatch) also builds and verifies the 20-grammar release archive.
+  # Linux is compiled with Zig targeting glibc 2.28 so binaries run on older
+  # distributions (RHEL 8, Debian 10, Ubuntu 20.04 and newer).
+  # -------------------------------------------------------------------------
+  release-build:
+    name: Stage 3 · Release (${{ matrix.target }})
+    needs:
+      - vet-windows-msvc
+      - vet-windows-mingw
+      - vet-linux
+      - vet-macos
+      - vet-sanitizers
+      - vet-analyze-gcc
+      - vet-analyze-msvc
+      - vet-tidy
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { system: windows, runner: windows-latest, preset: msvc-release }
-          - { system: linux, runner: ubuntu-24.04, preset: release }
-          - { system: macos, runner: macos-latest, preset: release }
+          - system: windows
+            target: windows-x86_64
+            runner: windows-latest
+            preset: msvc-release
+            binary: build/msvc-release/cx.exe
+          - system: linux
+            target: linux-x86_64
+            runner: ubuntu-24.04
+            preset: release
+            binary: build/release/cx
+          - system: macos
+            target: macos-arm64
+            runner: macos-latest
+            preset: release
+            binary: build/release/cx
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - name: Tools (Linux)
         if: matrix.system == 'linux'
         run: |
-          sudo apt-get update && sudo apt-get install -y ninja-build git xz-utils
+          sudo apt-get update && sudo apt-get install -y ninja-build git ripgrep xz-utils
           curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
           echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  /tmp/zig.tar.xz" | sha256sum -c -
           tar -xf /tmp/zig.tar.xz -C /tmp
           echo "/tmp/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
           chmod +x tools/linux_glibc_cc.sh tools/linux_glibc_cxx.sh
+
       - name: Tools (macOS)
         if: matrix.system == 'macos'
-        run: ninja --version || brew install ninja
-      - name: Configure, build, test and package (Windows)
+        run: |
+          ninja --version || brew install ninja
+          rg --version || brew install ripgrep
+
+      - name: Configure, build and test (Windows)
         if: matrix.system == 'windows'
         shell: cmd
         run: >-
           tools\msvc.cmd cmake --preset ${{ matrix.preset }}
-          && tools\msvc.cmd cmake --build --preset ${{ matrix.preset }} --target package-grammars
-          && tools\msvc.cmd cmake --build --preset ${{ matrix.preset }} --target package
+          && tools\msvc.cmd cmake --build --preset ${{ matrix.preset }}
           && tools\msvc.cmd ctest --preset ${{ matrix.preset }}
-      - name: Configure, build, test and package (Linux)
+
+      - name: Configure, build and test (Linux)
         if: matrix.system == 'linux'
         run: |
           cmake --preset ${{ matrix.preset }} -DCMAKE_C_COMPILER="$PWD/tools/linux_glibc_cc.sh"
-          CC="$PWD/tools/linux_glibc_cc.sh" CXX="$PWD/tools/linux_glibc_cxx.sh" \
-            cmake --build --preset ${{ matrix.preset }} --target package-grammars
-          cmake --build --preset ${{ matrix.preset }} --target package
+          cmake --build --preset ${{ matrix.preset }}
           ctest --preset ${{ matrix.preset }}
-      - name: Configure, build, test and package (macOS)
+
+      - name: Configure, build and test (macOS)
         if: matrix.system == 'macos'
         run: |
           cmake --preset ${{ matrix.preset }}
+          cmake --build --preset ${{ matrix.preset }}
+          ctest --preset ${{ matrix.preset }}
+
+      - name: Install, and run what was installed
+        run: |
+          if [ "${{ matrix.system }}" = "linux" ]; then
+            cmake --install build/${{ matrix.preset }} --prefix build/installed --strip
+          else
+            cmake --install build/${{ matrix.preset }} --prefix build/installed
+          fi
+          bash tools/install_check.sh build/installed
+
+      - name: Verify glibc floor (Linux binary)
+        if: matrix.system == 'linux'
+        run: |
+          ldd build/installed/lib/celix/cx
+          max_glibc="$(objdump -T build/installed/lib/celix/cx | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1)"
+          echo "max glibc symbol: $max_glibc"
+          newest="$(printf '%s\nGLIBC_2.28\n' "$max_glibc" | sort -V | tail -1)"
+          test "$newest" = "GLIBC_2.28"
+
+      - name: Stage standalone executable
+        run: |
+          mkdir -p build/standalone
+          if [ "${{ matrix.system }}" = "linux" ]; then
+            cp build/installed/lib/celix/cx build/standalone/cx
+          else
+            cp "${{ matrix.binary }}" build/standalone/
+          fi
+
+      - name: Upload standalone executable
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cx-${{ matrix.target }}
+          path: build/standalone/*
+          if-no-files-found: error
+
+      - name: Build release archive with grammars (Windows)
+        if: matrix.system == 'windows' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+        shell: cmd
+        run: >-
+          tools\msvc.cmd cmake --build --preset ${{ matrix.preset }} --target package-grammars
+          && tools\msvc.cmd cmake --build --preset ${{ matrix.preset }} --target package
+
+      - name: Build release archive with grammars (Linux)
+        if: matrix.system == 'linux' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+        run: |
+          CC="$PWD/tools/linux_glibc_cc.sh" CXX="$PWD/tools/linux_glibc_cxx.sh" \
+            cmake --build --preset ${{ matrix.preset }} --target package-grammars
+          cmake --build --preset ${{ matrix.preset }} --target package
+
+      - name: Build release archive with grammars (macOS)
+        if: matrix.system == 'macos' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+        run: |
           cmake --build --preset ${{ matrix.preset }} --target package-grammars
           cmake --build --preset ${{ matrix.preset }} --target package
-          ctest --preset ${{ matrix.preset }}
+
       - name: The archive is the tagged version
         if: startsWith(github.ref, 'refs/tags/v')
         run: ls -l build/${{ matrix.preset }}/package/celix-"${GITHUB_REF_NAME#v}"-${{ matrix.system }}-*
-      - name: Unpack it elsewhere and run it
+
+      - name: Unpack release archive and verify all grammars
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         run: |
           mkdir build/unpacked
           cd build/unpacked
           cmake -E tar xf ../${{ matrix.preset }}/package/celix-*-${{ matrix.system }}-*[pz]
           cd ../..
           bash tools/install_check.sh --all-grammars build/unpacked/celix-*
-      - name: What it links
-        if: matrix.system == 'linux'
+
+      - name: Verify glibc floor (Linux archive and grammars)
+        if: matrix.system == 'linux' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
         run: |
-          ldd build/unpacked/celix-*/lib/celix/cx
           max_glibc="$(objdump -T build/unpacked/celix-*/lib/celix/cx build/unpacked/celix-*/lib/celix/runtime/grammars/*.so \
             | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1)"
           echo "max glibc symbol: $max_glibc"
           newest="$(printf '%s\nGLIBC_2.28\n' "$max_glibc" | sort -V | tail -1)"
           test "$newest" = "GLIBC_2.28"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+
+      - name: Upload release archive
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: celix-${{ matrix.system }}
           path: |
@@ -355,11 +422,23 @@ jobs:
             build/${{ matrix.preset }}/package/celix-*.sha256
           if-no-files-found: error
 
-  # A draft, for the maintainer to read and publish.
+      - name: Keep the test logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-release-${{ matrix.target }}
+          path: |
+            build/*/Testing/Temporary/
+            build/*/celix_pty_test/
+          if-no-files-found: ignore
+
+  # -------------------------------------------------------------------------
+  # Stage 4: draft GitHub release (v* tags only)
+  # -------------------------------------------------------------------------
   release:
-    name: Draft release
+    name: Stage 4 · Draft release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [rules, package]
+    needs: [release-build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

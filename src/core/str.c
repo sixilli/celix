@@ -45,6 +45,16 @@ isize str_find(Str s, Str needle) {
     return -1;
 }
 
+isize str_find_ascii_case(Str s, Str needle) {
+    isize at;
+    if (needle.len <= 0) return needle.len == 0 && s.len >= 0 ? 0 : -1;
+    if (needle.len > s.len) return -1;
+    for (at = 0; at <= s.len - needle.len; at++) {
+        if (str_eq_ascii_case((Str){s.ptr + at, needle.len}, needle)) return at;
+    }
+    return -1;
+}
+
 static bool is_blank_or_break(u8 c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }

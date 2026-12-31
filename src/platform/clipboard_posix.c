@@ -115,11 +115,6 @@ static Status choose(Arena *a, const Tool *tools, isize count, const Tool **out_
     return CX_ERR_UNSUPPORTED;
 }
 
-static void close_fd(int *fd) {
-    if (*fd >= 0) close(*fd);
-    *fd = -1;
-}
-
 // Waits until `fd` is ready for `events` or `deadline_ns` passes.
 static bool wait_ready(int fd, short events, u64 deadline_ns) {
     for (;;) {
@@ -228,8 +223,8 @@ static Status run(Arena *a, const Tool *tool, Str path, Str input, Str *out, int
 
     if (pipe(to_child) != 0) return CX_ERR_IO;
     if (out && pipe(from_child) != 0) {
-        close_fd(&to_child[0]);
-        close_fd(&to_child[1]);
+        close(to_child[0]);
+        close(to_child[1]);
         return CX_ERR_IO;
     }
     // Where nothing is wanted, nowhere.
@@ -254,20 +249,21 @@ static Status run(Arena *a, const Tool *tool, Str path, Str input, Str *out, int
         posix_spawn_file_actions_destroy(&actions);
     }
     if (rc != 0) st = CX_ERR_IO;
-    close_fd(&to_child[0]);
-    close_fd(&from_child[1]);
+    close(to_child[0]);
+    if (out) close(from_child[1]);
     if (st == CX_OK) {
         // Never block on a full pipe: the deadline has to hold.
         int flags = fcntl(to_child[1], F_GETFL);
         if (flags >= 0) fcntl(to_child[1], F_SETFL, flags | O_NONBLOCK);
         st = feed(to_child[1], input, deadline_ns);
-        close_fd(&to_child[1]); // end of input: the tool can finish
+        close(to_child[1]); // end of input: the tool can finish
         if (st == CX_OK && out) st = drain(a, from_child[0], deadline_ns, out);
-        close_fd(&from_child[0]);
+        if (out) close(from_child[0]);
         reap(pid, deadline_ns, out_code);
+    } else {
+        close(to_child[1]);
+        if (out) close(from_child[0]);
     }
-    close_fd(&to_child[1]);
-    close_fd(&from_child[0]);
     return st;
 }
 

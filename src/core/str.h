@@ -20,6 +20,8 @@ bool str_ends_with(Str s, Str suffix);
 // The place of the first `needle` in `s`, byte for byte; -1 if there is none.
 // The empty string is found at 0.
 isize str_find(Str s, Str needle);
+// str_find, with the case of ASCII letters not counting (str_eq_ascii_case).
+isize str_find_ascii_case(Str s, Str needle);
 // `s` without the spaces, tabs and line breaks at its ends, as a view into it.
 Str str_trim(Str s);
 // Orders `x` and `y` byte by byte, as unsigned values, a prefix before the

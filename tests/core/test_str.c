@@ -51,6 +51,10 @@ void test_str(void) {
     CHECK(str_find(S("a, b, c"), S("b")) == 3 && str_find(S("a, b"), S("")) == 0);
     CHECK(str_find(S("a, b"), S("b, ")) == -1 && str_find((Str){0}, S("a")) == -1);
     CHECK(str_find((Str){0}, (Str){0}) == 0);
+    CHECK(str_find_ascii_case(S("Toggle-Option"), S("le")) == 4);
+    CHECK(str_find_ascii_case(S("clear-register"), S("LE")) == 1);
+    CHECK(str_find_ascii_case(S("abc"), S("")) == 0 && str_find_ascii_case(S("ab"), S("abc")) == -1);
+    CHECK(str_find_ascii_case((Str){0}, S("a")) == -1 && str_find_ascii_case((Str){0}, (Str){0}) == 0);
     CHECK(str_compare(S("ab"), S("abc")) < 0 && str_compare(S("b"), S("abc")) > 0);
     CHECK(str_compare(S("abc"), S("abc")) == 0 && str_compare((Str){0}, S("")) == 0);
     CHECK(str_eq_ascii_case(S("Content-Length"), S("content-LENGTH")) && str_eq_ascii_case(S(""), S("")));
