@@ -2,6 +2,8 @@
 
 A reproducible, apples-to-apples startup benchmark comparing `cx` (celix) and `hx` (Helix) on real terminal **time-to-first-rendered-frame**.
 
+This is purely a litmus test and should not be taken seriously. It loosely serves as a proof of concept so I can say celix feels responsive with some proof. :)
+
 ## Files
 
 - `pty_bench.c` — Small standalone C harness (Windows ConPTY and POSIX `forkpty`) that spawns an editor in a 120×40 pseudo-terminal and times how long it takes for actual rendered frame text to appear.
