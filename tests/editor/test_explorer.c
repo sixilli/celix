@@ -465,6 +465,7 @@ static void test_explorer_watch(void) {
     CHECK(file_watch_live_count(f.loop) == 0);
     press(&f, "space e e");
     CHECK(watched(&f) == 1);
+    test_watch_settle(f.loop);
     press(&f, "j");
     CHECK(chosen_is(&f, "b.txt"));
 
@@ -474,6 +475,7 @@ static void test_explorer_watch(void) {
 
     press(&f, "g g l");
     CHECK(chosen_is(&f, "sub") && watched(&f) == 2);
+    test_watch_settle(f.loop);
     CHECK(test_write_file(&f.check, S("sub/t.txt"), S("t")));
     CHECK(wait_for_screen(&f, "t.txt", WAKE_WAIT_MS) && chosen_is(&f, "sub"));
     press(&f, "h");

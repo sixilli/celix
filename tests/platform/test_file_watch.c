@@ -78,6 +78,7 @@ void test_file_watch(void) {
     CHECK(missing == NULL && err.msg[0] != 0);
 
     CHECK(file_watch_start(loop, &scratch, dir, on_change, &seen, &seen.watch, &err) == CX_OK);
+    test_watch_settle(loop);
     CHECK(test_write_file(&scratch, file, S("one\n")));
     CHECK(wait_for_call(&seen));
     drain(&seen);

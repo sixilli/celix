@@ -22,6 +22,13 @@ bool test_watch_dir(Arena *a, const char *name, Str *out) {
     return path_join(a, base, *out, out) == CX_OK && dir_create_all(a, *out) == CX_OK;
 }
 
+void test_watch_settle(Loop *loop) {
+    TestTimeout timeout;
+    if (!test_timeout_start(&timeout, loop, 250)) return;
+    while (!timeout.expired) loop_turn(loop);
+    test_timeout_cancel(&timeout);
+}
+
 bool test_read_file(Arena *a, Str path, Str *out) {
     Err err = {0};
     return file_read_all(a, path, (isize)MB(1), out, &err) == CX_OK;

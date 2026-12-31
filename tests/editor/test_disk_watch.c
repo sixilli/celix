@@ -269,6 +269,7 @@ static bool start_watching(Fixture *f, const char *text) {
     CHECK(editor_open(&f->ed, g_watched, &err) == CX_OK);
     if (!fixture_attach_loop(f, stop_on_wake, f)) return false;
     CHECK(f->ed.buffer->disk_dir && f->ed.buffer->disk_dir->watch);
+    test_watch_settle(f->loop);
     return true;
 }
 

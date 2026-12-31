@@ -39,6 +39,11 @@ extern int g_test_failures;
 // since inotify does not report every change on a Windows drive mounted in
 // WSL. `out` is in `a`. False if it cannot be made.
 bool test_watch_dir(Arena *a, const char *name, Str *out);
+// Lets a newly started FileWatch finish attaching before the test writes: on
+// macOS libuv schedules FSEventStream asynchronously on a background thread
+// with kFSEventStreamEventIdSinceNow, so a write straight after
+// file_watch_start can land before FSEventStreamStart and be missed.
+void test_watch_settle(Loop *loop);
 
 // Reads or writes a whole file (up to 1 MiB when reading), for tests that
 // need to check what is on disk. False on any failure. What is written is
