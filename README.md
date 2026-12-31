@@ -12,7 +12,7 @@ A modal, selection-first terminal text editor in C, inspired in part by NeoVim, 
    - `rg` (ripgrep) — live project search (`space /`)
    - Language servers (`clangd`, `rust-analyzer`, `gopls`, `pyright-langserver`, `typescript-language-server`, …) — LSP diagnostics, completions, `g d`, `K`
    - `git` — diff gutter, blame, `:plugin-install`, and fetching extra grammars
-   - C/C++ compiler (`zig`, `gcc`, `clang`, or `cl`) — compiling extra grammars (`cx --grammar install <lang>`); release archives already bundle 20 languages
+   - C/C++ compiler (`zig`, `gcc`, `clang`, or `cl`) — compiling extra grammars (`cx --grammar install <lang>`); release archives already bundle 41 languages
    - Linux clipboard helper — `wl-clipboard` (Wayland) or `xclip` / `xsel` (X11)
 
 Verify your setup and open files:

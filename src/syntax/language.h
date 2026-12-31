@@ -258,7 +258,8 @@ typedef struct Language {
     // `auto_pairs_set` is a language that has none.
     Str auto_pairs;
     bool auto_pairs_set;
-    bool missing_noted; // see language_note_missing
+    bool missing_noted;    // see language_note_missing
+    bool missing_prompted; // see language_note_prompted
     // A load on a worker that found the language unusable, and why, until
     // the next language_load_soon passes it on; CX_OK if there is none.
     Status load_failure;
@@ -419,6 +420,9 @@ LanguageInfo language_info(const Language *language);
 // True the first time it is asked of a language that turned out to have
 // no grammar installed: for telling the user so once, not at every frame.
 bool language_note_missing(Language *language);
+// True the first time it is asked of a language that turned out to have
+// no grammar installed: for prompting the user to install it once per session.
+bool language_note_prompted(Language *language);
 // The first time it is asked of a language whose load left something out
 // of its queries (`problems`), that text; NULL after, and when there is
 // nothing: for telling the user once.

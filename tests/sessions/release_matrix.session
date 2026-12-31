@@ -2,6 +2,7 @@
 # mouse click and scroll, focus notices, soft wrap across a resize, and the
 # file picker's glob matching (`*.go`), with no optional external tools needed.
 size 100 18
+write {home}/celix/config.toml [editor]\ngrammar-prompt = false\n
 write notes.txt alpha line\nbeta line\ngamma line\n
 write cmd/server/main.go package main\nfunc main() {}\n
 write go.mod module example\n

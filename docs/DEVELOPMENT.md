@@ -112,13 +112,15 @@ Grammars are loaded dynamically per language:
 - Each grammar is a shared library, loaded the first time a file of that
   language is opened. None are linked into the binary, so the executable
   stays small and startup does not pay for languages that are not used.
-- Release packages ship prebuilt grammars for all 20 built-in languages
+- Release packages ship prebuilt grammars for all 41 built-in languages
   for each platform (alongside their upstream licences under
   `licenses/grammars/`), so users need no C compiler out of the box.
 - Installing one is never automatic. Opening a file whose language has no
-  grammar says so once, with the command that gets it; nothing is fetched
-  until that command is given. A grammar is code the editor runs, and
-  fetching code is not something to do as a side effect of opening a file.
+  installed grammar prompts with `Yes`, `No`, and `No (don't ask again)`
+  (controlled by the `grammar-prompt` setting, on by default); nothing is
+  fetched until the user confirms or runs `:grammar-install`. A grammar is
+  code the editor runs, and fetching code is not something to do silently as
+  a side effect of opening a file.
 
 **The list of languages** is a file, `languages.toml`, in a runtime
 directory. For each language it gives the name, the file types, and
@@ -131,10 +133,11 @@ source = "https://github.com/tree-sitter/tree-sitter-rust"
 rev = "77a3747266f4d621d0757825e6b11edcbf991ca5"
 ```
 
-celix comes with a list of twenty: bash, c, cpp, css, go, html, java,
-javascript, json, lua, markdown, markdown_inline (only ever inside
-Markdown), ocaml, ocaml_interface, python, rust, toml, typescript, tsx,
-zig. A
+celix comes with a list of forty-one: bash, c, c_sharp, cmake, cpp, css,
+dart, dockerfile, elixir, go, haskell, html, java, javascript, json, kotlin,
+lua, make, markdown, markdown_inline (only ever inside Markdown), nix, nu,
+ocaml, ocaml_interface, php, powershell, python, r, ruby, rust, scala, scss,
+sql, svelte, toml, typescript, tsx, vue, xml, yaml, zig. A
 `languages.toml` in your own runtime directory is read after it and can
 add languages or change these.
 
@@ -234,8 +237,8 @@ kept apart from the grammar.
   repositories do not have such queries, so each is written here.
 - **A grammar with a part written in C++** needs a C++ compiler (`$CXX`,
   then `cl`, `c++`, `g++`, `clang++`, `zig`); without one its install
-  ends with a message. None of the twenty has such a part. A grammar
-  that needs `tree-sitter generate` is refused.
+  ends with a message. None of the built-in languages has such a part. A
+  grammar that needs `tree-sitter generate` is refused.
 - **A query file in your runtime directory is kept** when a grammar is
   built again, if you put it there or changed it, and it is used ahead of
   the one celix comes with.

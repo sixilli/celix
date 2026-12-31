@@ -48,7 +48,7 @@ The same rules apply: unmodified, licence beside them.
 
 | What | Version | Upstream | Licence | Files taken |
 |---|---|---|---|---|
-| Highlight, injection, indent and locals queries | `main`, commit `a7250f6` (2026-12-08) | https://github.com/nvim-treesitter/nvim-treesitter | Apache 2.0 (see `nvim-treesitter/LICENSE`) | `runtime/queries/<language>/highlights.scm`, `injections.scm` and `indents.scm` (as `queries/<language>/...`) for the twenty languages of `runtime/languages.toml` (`markdown_inline` has no `indents.scm`), and for `ecma`, `jsx` and `html_tags`, which those of JavaScript, TypeScript, TSX and HTML add to; `locals.scm` of every one of those directories that has one (all but `css`, `markdown`, `markdown_inline`, `jsx` and `html_tags`); `LICENSE` |
+| Highlight, injection, indent and locals queries | `main`, commit `a7250f6` (2026-12-08) | https://github.com/nvim-treesitter/nvim-treesitter | Apache 2.0 (see `nvim-treesitter/LICENSE`) | `runtime/queries/<language>/highlights.scm`, `injections.scm`, `indents.scm` and `locals.scm` (where present, as `queries/<language>/...`) for the forty-one languages of `runtime/languages.toml`, and for `ecma`, `jsx`, `html_tags` and `php_only`, which those of JavaScript, TypeScript, TSX, HTML, Svelte, Vue and PHP add to; `LICENSE` |
 
 Each query is written for one commit of its grammar: the `revision` in
 nvim-treesitter's `lua/nvim-treesitter/parsers.lua`. To update: replace

@@ -100,10 +100,12 @@ Status popup_show_centred(Editor *ed, Str text) {
     return CX_OK;
 }
 
-Status popup_ask(Editor *ed, Str question, const PopupAnswer *answers, i32 count) {
+Status popup_ask_choices(Editor *ed, Str question, const PopupAnswer *answers, i32 count,
+                         i32 cancel) {
     PopupDialog *d = &ed->dialog;
     i32 i;
-    ASSERT(count >= 1 && count <= POPUP_ANSWERS_MAX);
+    ASSERT(count >= 1 && count <= POPUP_ANSWERS_MAX + 1);
+    ASSERT(cancel >= 0 && cancel < count);
     for (i = 0; i < count; i++) {
         if (answers[i].label.len >= POPUP_LABEL_MAX || answers[i].line.len >= POPUP_LINE_MAX) {
             return CX_ERR_OVERFLOW;
@@ -113,17 +115,27 @@ Status popup_ask(Editor *ed, Str question, const PopupAnswer *answers, i32 count
     d->box.centred = true;
     for (i = 0; i < count; i++) {
         PopupChoice *c = &d->choices[i];
-        ASSERT(answers[i].label.len > 0 && answers[i].line.len > 0);
+        ASSERT(answers[i].label.len > 0 && (i == cancel || answers[i].line.len > 0));
         memcpy(c->label, answers[i].label.ptr, (usize)answers[i].label.len);
         c->label[answers[i].label.len] = 0;
-        memcpy(c->line, answers[i].line.ptr, (usize)answers[i].line.len);
+        if (answers[i].line.len > 0) {
+            memcpy(c->line, answers[i].line.ptr, (usize)answers[i].line.len);
+        }
         c->line[answers[i].line.len] = 0;
     }
-    memcpy(d->choices[count].label, "Cancel", sizeof "Cancel");
-    d->choices[count].line[0] = 0;
-    d->count = count + 1;
+    d->count = count;
     d->chosen = 0;
+    d->cancel = cancel;
     return CX_OK;
+}
+
+Status popup_ask(Editor *ed, Str question, const PopupAnswer *answers, i32 count) {
+    PopupAnswer all[POPUP_ANSWERS_MAX + 1];
+    i32 i;
+    ASSERT(count >= 1 && count <= POPUP_ANSWERS_MAX);
+    for (i = 0; i < count; i++) all[i] = answers[i];
+    all[count] = (PopupAnswer){S("Cancel"), (Str){0}};
+    return popup_ask_choices(ed, question, all, count + 1, count);
 }
 
 Status popup_show_signature(Editor *ed, Str text, isize mark_from, isize mark_to, isize anchor) {
@@ -398,7 +410,7 @@ Status popup_dialog_yes(const CommandContext *cc) {
 }
 
 Status popup_dialog_no(const CommandContext *cc) {
-    return answer(cc->ed, cc->ed->dialog.count - 1);
+    return answer(cc->ed, cc->ed->dialog.cancel);
 }
 
 Status popup_dialog_accept(const CommandContext *cc) {

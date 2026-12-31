@@ -571,8 +571,105 @@ done:
     fixture_end(&f);
 }
 
+#define PROMPT_STATE "celix_prompt_state"
+
+static const char *const PROMPT_FILES[] = {
+    USER_RUNTIME "/",
+    USER_RUNTIME "/languages.toml=",
+    PROMPT_STATE "/",
+    PROMPT_STATE "/no-grammar-prompt=",
+    "celix_prompt_probe.rs=",
+    "celix_prompt_probe.go=",
+    "celix_prompt_probe.py=",
+    "celix_prompt_probe.nsrc=",
+};
+
+// Opening a file whose language has no installed grammar prompts with
+// [Yes] [No] [No (don't ask again)]: Yes runs grammar-install, No dismisses
+// for that language for this session, and No (don't ask again) persists
+// across sessions until re-enabled with `:set grammar-prompt true`.
+static void test_grammar_prompt(void) {
+    static Fixture f;
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    Status st;
+
+    if (!fixture_start(&f)) return;
+    CHECK(test_remove_tree(&f.check, PROMPT_FILES, ARRAY_COUNT(PROMPT_FILES)));
+    st = dir_create(&f.check, S(USER_RUNTIME));
+    CHECK(st == CX_OK || st == CX_ERR_EXISTS);
+    CHECK(test_write_file(&f.check, S(USER_RUNTIME "/languages.toml"),
+                          S("[nosource]\nfile-types = [\"nsrc\"]\npath = \"not/full\"\n")));
+    CHECK(editor_add_runtime_dir(&f.ed, S(USER_RUNTIME)) == CX_OK);
+    CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
+    f.ed.grammar_prompt_dir = S(PROMPT_STATE);
+    if (!fixture_attach_loop(&f, NULL, NULL)) goto done;
+
+    // Missing grammar opens the 3-button dialog; `n` chooses No without
+    // disabling future prompts for other languages.
+    CHECK(test_write_file(&f.check, S("celix_prompt_probe.rs"), S("fn main() {}\n")));
+    command(&f, "o celix_prompt_probe.rs");
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(f.ed.dialog.box.shown && f.ed.dialog.count == 3 && f.ed.dialog.cancel == 1);
+    CHECK(strcmp(f.ed.dialog.choices[0].label, "Yes") == 0);
+    CHECK(strcmp(f.ed.dialog.choices[1].label, "No") == 0);
+    CHECK(strcmp(f.ed.dialog.choices[2].label, "No (don't ask again)") == 0);
+    press(&f, "n");
+    CHECK(!f.ed.dialog.box.shown && f.ed.grammar_prompt);
+    CHECK(draw(&f, &g, &cursor) && !f.ed.dialog.box.shown);
+
+    // Another missing language prompts again; choosing "No (don't ask again)"
+    // turns prompts off and saves the marker file.
+    CHECK(test_write_file(&f.check, S("celix_prompt_probe.go"), S("package main\n")));
+    command(&f, "o celix_prompt_probe.go");
+    CHECK(draw(&f, &g, &cursor) && f.ed.dialog.box.shown);
+    press(&f, "right");
+    press(&f, "right");
+    press(&f, "enter");
+    CHECK(!f.ed.dialog.box.shown && !f.ed.grammar_prompt);
+    CHECK(file_exists(&f.check, S(PROMPT_STATE "/no-grammar-prompt")));
+
+    // A third missing language no longer pops up the dialog.
+    CHECK(test_write_file(&f.check, S("celix_prompt_probe.py"), S("x = 1\n")));
+    command(&f, "o celix_prompt_probe.py");
+    f.ed.message[0] = 0;
+    CHECK(draw(&f, &g, &cursor) && !f.ed.dialog.box.shown);
+    CHECK(message_text(&f, "No grammar for python is installed"));
+
+    fixture_end(&f);
+
+    // A fresh session with the same state dir respects the saved dismissal,
+    // and `:set grammar-prompt true` removes the marker and re-enables it.
+    if (!fixture_start(&f)) return;
+    CHECK(editor_add_runtime_dir(&f.ed, S(USER_RUNTIME)) == CX_OK);
+    CHECK(editor_add_runtime_dir(&f.ed, S(TEST_RUNTIME_DIR)) == CX_OK);
+    f.ed.grammar_prompt_dir = S(PROMPT_STATE);
+    if (!fixture_attach_loop(&f, NULL, NULL)) goto done;
+
+    command(&f, "o celix_prompt_probe.rs");
+    CHECK(draw(&f, &g, &cursor) && !f.ed.dialog.box.shown && !f.ed.grammar_prompt);
+
+    command(&f, "set grammar-prompt true");
+    CHECK(f.ed.grammar_prompt && !file_exists(&f.check, S(PROMPT_STATE "/no-grammar-prompt")));
+
+    // Choosing Yes starts grammar-install for the language.
+    CHECK(test_write_file(&f.check, S("celix_prompt_probe.nsrc"), S("hello\n")));
+    command(&f, "o celix_prompt_probe.nsrc");
+    CHECK(draw(&f, &g, &cursor) && f.ed.dialog.box.shown);
+    press(&f, "y");
+    CHECK(!f.ed.dialog.box.shown);
+    CHECK(f.ed.message_is_error &&
+          message_text(&f, "nosource: languages.toml gives a path with no source"));
+    CHECK(loop_run(f.loop) == CX_OK);
+
+done:
+    CHECK(test_remove_tree(&f.check, PROMPT_FILES, ARRAY_COUNT(PROMPT_FILES)));
+    fixture_end(&f);
+}
+
 void test_languages_file(void) {
     test_grammar_install_command();
+    test_grammar_prompt();
     test_languages_file_shipped();
     test_languages_file_problems();
     test_languages_file_merge();

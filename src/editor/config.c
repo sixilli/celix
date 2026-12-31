@@ -424,6 +424,14 @@ static i64 get_code_lens(const Editor *ed) {
     return ed->code_lens ? 1 : 0;
 }
 
+static void set_grammar_prompt(Editor *ed, i64 value) {
+    editor_set_grammar_prompt(ed, value != 0);
+}
+
+static i64 get_grammar_prompt(const Editor *ed) {
+    return ed->grammar_prompt ? 1 : 0;
+}
+
 static void set_ambiguous_width(Editor *ed, i64 value) {
     ed->ambiguous_wide = value == 1;
 }
@@ -732,6 +740,10 @@ static const Setting SETTINGS[] = {
     {"code-lens", 0, 1, set_code_lens, get_code_lens, true, NULL, 0, NULL, NULL, NULL, NULL,
      "Show the language server's code lenses, such as references and tests to run, after their "
      "lines.", NULL},
+    {"grammar-prompt", 0, 1, set_grammar_prompt, get_grammar_prompt, true, NULL, 0, NULL, NULL,
+     NULL, NULL,
+     "Ask whether to install a missing tree-sitter grammar when opening a file in that language.",
+     NULL},
     {"inline-diagnostics", 0, 0, set_inline_diagnostics, get_inline_diagnostics, false,
      "off error warning info hint", 0, NULL, NULL, NULL, NULL,
      "Show a diagnostic's message after the end of its line, from this severity up.", NULL},

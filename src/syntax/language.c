@@ -228,6 +228,12 @@ bool language_note_missing(Language *language) {
     return true;
 }
 
+bool language_note_prompted(Language *language) {
+    if (language->state != LANGUAGE_MISSING || language->missing_prompted) return false;
+    language->missing_prompted = true;
+    return true;
+}
+
 const char *language_note_problems(Language *language) {
     if (!language->problems || language->problems_noted) return NULL;
     language->problems_noted = true;
@@ -238,6 +244,7 @@ void language_retry(Language *language) {
     if (language->state != LANGUAGE_MISSING && language->state != LANGUAGE_BROKEN) return;
     language->state = LANGUAGE_UNLOADED;
     language->missing_noted = false;
+    language->missing_prompted = false;
     language->problems_noted = false;
     language->load_failure = CX_OK;
 }

@@ -20,6 +20,7 @@ write tabs.json {\n\t"a": [\n\t\t1\n\t]\n}\n
 run git init -q
 run git add path.c str.c command.c view.c big.c tabs.json
 run git -c user.name=celix -c user.email=test@example.invalid -c commit.gpgsign=false commit -q -m base
+write {home}/celix/config.toml [editor]\ngrammar-prompt = false\n
 write {home}/celix/runtime/languages.toml [c]\nfile-types = ["c", "h"]\nlanguage-server = ['celix-no-such-server']\n
 
 frames

@@ -714,6 +714,11 @@ static Status typed_grammar_install(const CommandContext *cc, Str argument) {
     return editor_install_grammar(ed, language);
 }
 
+static Status typed_grammar_prompt_dismiss(const CommandContext *cc, Str argument) {
+    (void)argument;
+    return editor_dismiss_grammar_prompt(cc->ed);
+}
+
 // Reads the configuration file again and applies it from scratch.
 static Status typed_config_reload(const CommandContext *cc, Str argument) {
     Editor *ed = cc->ed;
@@ -1613,6 +1618,8 @@ static const TypedCommand TYPED_COMMANDS[] = {
     {"nohlsearch", "noh", typed_nohlsearch, "Hide search matches"},
     {"pwd", "show-directory", typed_pwd, "Show the current directory"},
     {"grammar-install", "", typed_grammar_install, "Install a grammar, named or for this file"},
+    {"grammar-prompt-dismiss", "", typed_grammar_prompt_dismiss,
+     "Stop asking to install missing grammars"},
     {"lsp-log", "", typed_lsp_log, "Show language server logs, or one named"},
     {"lsp-restart", "", typed_lsp_restart, "Restart language servers, or the named one"},
     {"lsp-stop", "", typed_lsp_stop, "Stop language servers, or the named one"},

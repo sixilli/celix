@@ -98,6 +98,25 @@ language-server = ["clangd"]
 source = "https://github.com/tree-sitter-grammars/tree-sitter-c"
 rev = "f3202ac4f1041e0b0a2b908147d5dd0e951da7b1" # v0.24.3
 
+[c_sharp]
+file-types = ["cs"]
+language-id = "csharp"
+indent = { tab-width = 4, unit = "    " }
+comment-token = "//"
+block-comment-tokens = { start = "/*", end = "*/" }
+language-server = ["csharp-ls"]
+source = "https://github.com/tree-sitter/tree-sitter-c-sharp"
+rev = "df5e308465cad14b13663409b82466b45ba28220" # v0.24.0
+
+[cmake]
+file-types = ["cmake"]
+file-names = ["CMakeLists.txt"]
+indent = { tab-width = 2, unit = "  " }
+comment-token = "#"
+language-server = ["neocmakelsp", "stdio"]
+source = "https://github.com/uyha/tree-sitter-cmake"
+rev = "a3ec2b2144daf7132e7ee824d8cab9610523d10f"
+
 [cpp]
 file-types = ["cc", "cpp", "cxx", "hh", "hpp", "hxx"]
 comment-token = "//"
@@ -114,6 +133,32 @@ language-server = ["vscode-css-language-server", "--stdio"]
 source = "https://github.com/tree-sitter/tree-sitter-css"
 rev = "dda5cfc5722c429eaba1c910ca32c2c0c5bb1a3f" # v0.25.0
 
+[dart]
+file-types = ["dart"]
+indent = { tab-width = 2, unit = "  " }
+comment-token = "//"
+block-comment-tokens = { start = "/*", end = "*/" }
+language-server = ["dart", "language-server", "--client-id", "celix"]
+source = "https://github.com/UserNobody14/tree-sitter-dart"
+rev = "0038280b774b65c1b89ba7fec50624d8baed9fe1"
+
+[dockerfile]
+file-types = ["dockerfile"]
+file-names = ["Dockerfile", "Containerfile"]
+comment-token = "#"
+language-server = ["docker-langserver", "--stdio"]
+source = "https://github.com/camdencheek/tree-sitter-dockerfile"
+rev = "971acdd908568b4531b0ba28a445bf0bb720aba5"
+
+[elixir]
+file-types = ["ex", "exs"]
+shebangs = ["elixir"]
+indent = { tab-width = 2, unit = "  " }
+comment-token = "#"
+language-server = ["elixir-ls"]
+source = "https://github.com/elixir-lang/tree-sitter-elixir"
+rev = "549a016863d32733e3ec0e6d47a05d8f8076d2d6"
+
 [go]
 file-types = ["go"]
 indent = { tab-width = 4, unit = "\t" }
@@ -122,6 +167,15 @@ block-comment-tokens = { start = "/*", end = "*/" }
 language-server = ["gopls"]
 source = "https://github.com/stefanvanburen/tree-sitter-go"
 rev = "8a58344a705a0a2bc6cbfe8a47889505c7e989d5"
+
+[haskell]
+file-types = ["hs"]
+indent = { tab-width = 2, unit = "  " }
+comment-token = "--"
+block-comment-tokens = { start = "{-", end = "-}" }
+language-server = ["haskell-language-server-wrapper", "--lsp"]
+source = "https://github.com/tree-sitter-grammars/tree-sitter-haskell"
+rev = "98aedbd2d6947a168ba3ba3755d70b0cb6b78395"
 
 [html]
 file-types = ["html", "htm"]
@@ -158,6 +212,15 @@ language-server = ["vscode-json-language-server", "--stdio"]
 source = "https://github.com/tree-sitter/tree-sitter-json"
 rev = "254c42a6476413b776221e03982ac8ae159eeb72"
 
+[kotlin]
+file-types = ["kt", "kts"]
+indent = { tab-width = 4, unit = "    " }
+comment-token = "//"
+block-comment-tokens = { start = "/*", end = "*/" }
+language-server = ["kotlin-language-server"]
+source = "https://github.com/fwcd/tree-sitter-kotlin"
+rev = "d6af96d2e23ef0a8ff5ab512864378cf08fba311"
+
 [lua]
 file-types = ["lua"]
 file-names = [".luacheckrc"]
@@ -168,6 +231,16 @@ block-comment-tokens = { start = "--[[", end = "]]" }
 language-server = ["lua-language-server"]
 source = "https://github.com/tree-sitter-grammars/tree-sitter-lua"
 rev = "10fe0054734eec83049514ea2e718b2a56acd0c9" # v0.5.0
+
+[make]
+file-types = ["mk", "mak"]
+file-names = ["Makefile", "GNUmakefile", "makefile"]
+language-id = "makefile"
+indent = { tab-width = 4, unit = "\t" }
+comment-token = "#"
+language-server = ["autotools-language-server"]
+source = "https://github.com/tree-sitter-grammars/tree-sitter-make"
+rev = "70613f3d812cbabbd7f38d104d60a409c4008b43"
 
 [markdown]
 file-types = ["md", "markdown", "mkd", "mdown"]
@@ -184,6 +257,24 @@ path = "tree-sitter-markdown"
 source = "https://github.com/tree-sitter-grammars/tree-sitter-markdown"
 rev = "41ff24a6c775492c543b09228aeb98d1cd2b3a0f"
 path = "tree-sitter-markdown-inline"
+
+[nix]
+file-types = ["nix"]
+indent = { tab-width = 2, unit = "  " }
+comment-token = "#"
+block-comment-tokens = { start = "/*", end = "*/" }
+language-server = ["nil"]
+source = "https://github.com/nix-community/tree-sitter-nix"
+rev = "5c5a01a977ff641f8a239fa543a0e1ef2b0c5511"
+
+[nu]
+file-types = ["nu"]
+shebangs = ["nu"]
+indent = { tab-width = 2, unit = "  " }
+comment-token = "#"
+language-server = ["nu", "--lsp"]
+source = "https://github.com/nushell/tree-sitter-nu"
+rev = "5a5f9c25f9c356f703a637bb3658248a29713684"
 
 [ocaml]
 file-types = ["ml"]
@@ -208,6 +299,27 @@ source = "https://github.com/tree-sitter/tree-sitter-ocaml"
 rev = "a1c562e73ab787dcc69fdc2e5510c53bbce5364f"
 path = "grammars/interface"
 
+[php]
+file-types = ["php"]
+shebangs = ["php"]
+indent = { tab-width = 4, unit = "    " }
+comment-token = "//"
+block-comment-tokens = { start = "/*", end = "*/" }
+language-server = ["intelephense", "--stdio"]
+source = "https://github.com/tree-sitter/tree-sitter-php"
+rev = "c1e13490bd656b8869cd47e6f74997ed46750a08"
+path = "php"
+
+[powershell]
+file-types = ["ps1", "psm1", "psd1"]
+shebangs = ["pwsh"]
+indent = { tab-width = 4, unit = "    " }
+comment-token = "#"
+block-comment-tokens = { start = "<#", end = "#>" }
+language-server = ["powershell-editor-services"]
+source = "https://github.com/airbus-cert/tree-sitter-powershell"
+rev = "65ea6919e816a7ac142acec7ee72757f89db8439"
+
 [python]
 file-types = ["py", "pyi"]
 file-names = ["SConstruct", "SConscript"]
@@ -217,6 +329,25 @@ comment-token = "#"
 language-server = ["pyright-langserver", "--stdio"]
 source = "https://github.com/tree-sitter/tree-sitter-python"
 rev = "293fdc02038ee2bf0e2e206711b69c90ac0d413f" # v0.25.0
+
+[r]
+file-types = ["r"]
+shebangs = ["Rscript"]
+indent = { tab-width = 2, unit = "  " }
+comment-token = "#"
+language-server = ["R", "--slave", "-e", "languageserver::run()"]
+source = "https://github.com/r-lib/tree-sitter-r"
+rev = "58a22794466c0fc15b0d3b40531db751593721e8"
+
+[ruby]
+file-types = ["rb", "rake", "gemspec"]
+file-names = ["Rakefile", "Gemfile"]
+shebangs = ["ruby"]
+indent = { tab-width = 2, unit = "  " }
+comment-token = "#"
+language-server = ["ruby-lsp"]
+source = "https://github.com/tree-sitter/tree-sitter-ruby"
+rev = "ad907a69da0c8a4f7a943a7fe012712208da6dee"
 
 [rust]
 file-types = ["rs"]
@@ -228,6 +359,41 @@ auto-pairs = ["()", "[]", "{}", "\"\""]
 language-server = ["rust-analyzer"]
 source = "https://github.com/tree-sitter/tree-sitter-rust"
 rev = "77a3747266f4d621d0757825e6b11edcbf991ca5" # v0.24.2
+
+[scala]
+file-types = ["scala", "sbt", "sc"]
+indent = { tab-width = 2, unit = "  " }
+comment-token = "//"
+block-comment-tokens = { start = "/*", end = "*/" }
+language-server = ["metals"]
+source = "https://github.com/tree-sitter/tree-sitter-scala"
+rev = "5bcbc364dd22214a2b7266da7fb9f8150846845a"
+
+[scss]
+file-types = ["scss"]
+indent = { tab-width = 2, unit = "  " }
+comment-token = "//"
+block-comment-tokens = { start = "/*", end = "*/" }
+language-server = ["vscode-css-language-server", "--stdio"]
+source = "https://github.com/serenadeai/tree-sitter-scss"
+rev = "c478c6868648eff49eb04a4df90d703dc45b312a"
+
+[sql]
+file-types = ["sql"]
+indent = { tab-width = 2, unit = "  " }
+comment-token = "--"
+block-comment-tokens = { start = "/*", end = "*/" }
+language-server = ["sqls"]
+source = "https://github.com/derekstride/tree-sitter-sql"
+rev = "2d088525f3f986108d969dab526a0d7129281e24"
+
+[svelte]
+file-types = ["svelte"]
+indent = { tab-width = 2, unit = "  " }
+block-comment-tokens = { start = "<!--", end = "-->" }
+language-server = ["svelteserver", "--stdio"]
+source = "https://github.com/tree-sitter-grammars/tree-sitter-svelte"
+rev = "ae5199db47757f785e43a14b332118a5474de1a2"
 
 [toml]
 file-types = ["toml"]
@@ -256,6 +422,31 @@ language-server = ["typescript-language-server", "--stdio"]
 source = "https://github.com/tree-sitter/tree-sitter-typescript"
 rev = "75b3874edb2dc714fb1fd77a32013d0f8699989f"
 path = "tsx"
+
+[vue]
+file-types = ["vue"]
+indent = { tab-width = 2, unit = "  " }
+block-comment-tokens = { start = "<!--", end = "-->" }
+language-server = ["vue-language-server", "--stdio"]
+source = "https://github.com/tree-sitter-grammars/tree-sitter-vue"
+rev = "ce8011a414fdf8091f4e4071752efc376f4afb08"
+
+[xml]
+file-types = ["xml", "svg", "xsd", "xsl", "xslt", "plist", "csproj", "fsproj", "vbproj"]
+indent = { tab-width = 2, unit = "  " }
+block-comment-tokens = { start = "<!--", end = "-->" }
+language-server = ["lemminx"]
+source = "https://github.com/tree-sitter-grammars/tree-sitter-xml"
+rev = "5000ae8f22d11fbe93939b05c1e37cf21117162d"
+path = "xml"
+
+[yaml]
+file-types = ["yaml", "yml"]
+indent = { tab-width = 2, unit = "  " }
+comment-token = "#"
+language-server = ["yaml-language-server", "--stdio"]
+source = "https://github.com/tree-sitter-grammars/tree-sitter-yaml"
+rev = "a1c4812a73ec5e089de8e441fdea3a921e8d5079"
 
 [zig]
 file-types = ["zig"]

@@ -46,6 +46,7 @@ Each is set under `[editor]` in the configuration file, or for the session with 
 | `inlay-hints` | `true` or `false` | `false` | Show the language server's inline hints, such as types and parameter names. |
 | `semantic-tokens` | `true` or `false` | `true` | Paint the language server's semantic tokens over the syntax tree's colours. |
 | `code-lens` | `true` or `false` | `true` | Show the language server's code lenses, such as references and tests to run, after their lines. |
+| `grammar-prompt` | `true` or `false` | `true` | Ask whether to install a missing tree-sitter grammar when opening a file in that language. |
 | `inline-diagnostics` | `"off"`, `"error"`, `"warning"`, `"info"`, `"hint"` | `off` | Show a diagnostic's message after the end of its line, from this severity up. |
 | `cursorcolumn` | `true` or `false` | `false` | Highlight the column the cursor is in. |
 | `gutters` | a list of up to 8 of: `"diagnostics"`, `"line-numbers"`, `"diff"`, `"spacer"`, `"signs"` | `["diagnostics", "signs", "diff", "line-numbers", "spacer"]` | The columns drawn left of the text, in order. |

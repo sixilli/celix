@@ -319,6 +319,9 @@ static Status reset_config(Editor *ed, Err *err) {
     ed->inlay_hints = false;
     ed->semantic_tokens = true;
     ed->code_lens = true;
+    ed->grammar_prompt = true;
+    ed->grammar_prompt_configured = false;
+    ed->grammar_prompt_checked = false;
     ed->inline_diagnostics = 0;
     ed->format_on_save = false;
     ed->auto_reload = true;
@@ -2754,6 +2757,8 @@ static Status render_command_hints(Editor *ed, Grid *g, LayerFrame *f) {
                            box_top, ed->width, box_height);
 }
 
+static bool prompt_missing_grammar(Editor *ed, Document *d);
+
 void editor_attach_loop(Editor *ed, Loop *loop, EditorWakeFn wake, void *user) {
     i32 i;
     ed->loop = loop;
@@ -2769,6 +2774,7 @@ void editor_attach_loop(Editor *ed, Loop *loop, EditorWakeFn wake, void *user) {
     if (ed->notification_count > 0) arm_notifications(ed);
     file_load_resume(ed);
     undo_log_attach_waiting(ed);
+    if (prompt_missing_grammar(ed, ed->doc)) editor_wake(ed);
 }
 
 Status editor_probe_health(Editor *ed) {
@@ -2936,6 +2942,109 @@ Status editor_update_syntax(Editor *ed, Document *d, Err *err) {
                          ed->loop ? &background : NULL, err);
 }
 
+#define GRAMMAR_PROMPT_MARKER "no-grammar-prompt"
+
+Status editor_grammar_prompt_keep(Editor *ed) {
+    return std_dir_get(ed->perm, STD_DIR_STATE, &ed->grammar_prompt_dir);
+}
+
+void editor_set_grammar_prompt(Editor *ed, bool enabled) {
+    ed->grammar_prompt = enabled;
+    ed->grammar_prompt_configured = true;
+    ed->grammar_prompt_checked = true;
+    if (enabled && ed->loop && ed->grammar_prompt_dir.len > 0) {
+        ArenaMark mark = arena_mark(ed->scratch);
+        Str path = {0};
+        if (path_join(ed->scratch, ed->grammar_prompt_dir, S(GRAMMAR_PROMPT_MARKER), &path) ==
+            CX_OK) {
+            Status ignored = file_remove(ed->scratch, path);
+            (void)ignored; // absent when never dismissed
+        }
+        arena_rewind(mark);
+    }
+}
+
+Status editor_dismiss_grammar_prompt(Editor *ed) {
+    ed->grammar_prompt = false;
+    ed->grammar_prompt_configured = true;
+    ed->grammar_prompt_checked = true;
+    if (ed->grammar_prompt_dir.len > 0) {
+        ArenaMark mark = arena_mark(ed->scratch);
+        Str path = {0};
+        Status st = dir_create_all(ed->scratch, ed->grammar_prompt_dir);
+        if (st == CX_OK) {
+            st = path_join(ed->scratch, ed->grammar_prompt_dir, S(GRAMMAR_PROMPT_MARKER), &path);
+        }
+        if (st == CX_OK) {
+            Err ignored = {0};
+            st = file_write_replacing(ed->scratch, path, S("1\n"), &ignored);
+        }
+        if (st != CX_OK) {
+            log_write(&ed->log, LOG_WARN, "grammar prompt choice not saved: %s", status_name(st));
+        }
+        arena_rewind(mark);
+    }
+    editor_message(ed, false,
+                   "Grammar install prompts off (:set grammar-prompt true to turn back on)");
+    return CX_OK;
+}
+
+static bool grammar_prompt_allowed(Editor *ed) {
+    if (!ed->grammar_prompt) return false;
+    if (!ed->grammar_prompt_configured && !ed->grammar_prompt_checked &&
+        ed->grammar_prompt_dir.len > 0) {
+        ArenaMark mark = arena_mark(ed->scratch);
+        Str path = {0};
+        ed->grammar_prompt_checked = true;
+        if (path_join(ed->scratch, ed->grammar_prompt_dir, S(GRAMMAR_PROMPT_MARKER), &path) ==
+                CX_OK &&
+            file_exists(ed->scratch, path)) {
+            ed->grammar_prompt = false;
+        }
+        arena_rewind(mark);
+    }
+    return ed->grammar_prompt;
+}
+
+static bool prompt_missing_grammar(Editor *ed, Document *d) {
+    Language *lang = d ? d->syntax.language : NULL;
+    ArenaMark mark;
+    StrBuf question, install;
+    PopupAnswer answers[3];
+    Status st;
+    if (!ed->loop || !lang || lang->state != LANGUAGE_MISSING ||
+        (!lang->source[0] && !lang->path[0])) {
+        return false;
+    }
+    if (d != ed->doc || ed->mode != MODE_NORMAL || ed->dialog.box.shown ||
+        ed->grammar_install.running || editor_install_dir(ed).len == 0) {
+        return false;
+    }
+    if (!grammar_prompt_allowed(ed)) return false;
+    if (!language_note_prompted(lang)) return false;
+    (void)language_note_missing(lang);
+    mark = arena_mark(ed->scratch);
+    strbuf_init(&question, ed->scratch);
+    strbuf_init(&install, ed->scratch);
+    st = strbuf_appendf(&question,
+                        "No grammar for %s is installed.\n"
+                        "Install it now? (needs git and a compiler)",
+                        lang->name);
+    if (st == CX_OK) st = strbuf_appendf(&install, "grammar-install %s", lang->name);
+    answers[0] = (PopupAnswer){S("Yes"), strbuf_str(&install)};
+    answers[1] = (PopupAnswer){S("No"), (Str){0}};
+    answers[2] = (PopupAnswer){S("No (don't ask again)"), S("grammar-prompt-dismiss")};
+    if (st == CX_OK) st = popup_ask_choices(ed, strbuf_str(&question), answers, 3, 1);
+    arena_rewind(mark);
+    if (st != CX_OK) {
+        editor_message_at(ed, MESSAGE_WARNING,
+                          "No grammar for %s is installed: :grammar-install %s", lang->name,
+                          lang->name);
+        return false;
+    }
+    return true;
+}
+
 void editor_refresh_syntax(Editor *ed, Document *d) {
     Err err = {0};
     Status st = editor_update_syntax(ed, d, &err);
@@ -2946,6 +3055,8 @@ void editor_refresh_syntax(Editor *ed, Document *d) {
     } else if (problems) {
         editor_message_at(ed, MESSAGE_WARNING, "%s: some of its queries are not used: %s",
                           d->syntax.language->name, problems);
+    } else if (prompt_missing_grammar(ed, d)) {
+        return;
     } else if (d->syntax.language &&
                (d->syntax.language->source[0] || d->syntax.language->path[0]) &&
                language_note_missing(d->syntax.language) && ed->message[0] == 0) {

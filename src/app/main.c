@@ -1116,6 +1116,10 @@ static Status start_editor(App *app, Err *err) {
     if (undo_log_keep(&app->editor) != CX_OK) {
         log_write(&app->editor.log, LOG_WARN, "undo history is not kept: no state directory");
     }
+    if (editor_grammar_prompt_keep(&app->editor) != CX_OK) {
+        log_write(&app->editor.log, LOG_WARN,
+                  "grammar prompt preference is not kept: no state directory");
+    }
     // What entering turns on; a later change of the setting is applied by
     // each frame.
     app->screen.modes.mouse = app->editor.mouse;

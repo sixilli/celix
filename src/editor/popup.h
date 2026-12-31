@@ -100,13 +100,14 @@ typedef struct PopupChoice {
     char line[POPUP_LINE_MAX];
 } PopupChoice;
 
-// The dialog: its text in `box`, which is centred, and its buttons, the last
-// of which is Cancel, with an empty line.
+// The dialog: its text in `box`, which is centred, and its buttons; `cancel`
+// is the index chosen by dialog_no (n / Esc / C-c), usually the last button.
 typedef struct PopupDialog {
     Popup box;
     PopupChoice choices[POPUP_ANSWERS_MAX + 1];
     i32 count;
     i32 chosen;
+    i32 cancel;
 } PopupDialog;
 
 // Shows `text`, which is not empty, in the text popup in place of anything
@@ -127,6 +128,11 @@ MUST_CHECK Status popup_show_centred(Editor *ed, Str text);
 // POPUP_ANSWERS_MAX), then Cancel. CX_ERR_OVERFLOW, and nothing asked, if a
 // label or a line is longer than the dialog keeps.
 MUST_CHECK Status popup_ask(Editor *ed, Str question, const PopupAnswer *answers, i32 count);
+// The same, with all `count` buttons (1 to POPUP_ANSWERS_MAX + 1) given by
+// the caller; `cancel` (0 to count - 1) is the button dialog_no chooses and
+// may have an empty command line.
+MUST_CHECK Status popup_ask_choices(Editor *ed, Str question, const PopupAnswer *answers, i32 count,
+                                    i32 cancel);
 // Shows `text`, which is not empty, as the signature of the call whose
 // opening bracket is at `anchor` in the document being edited, in place of
 // the signature shown before. [mark_from, mark_to) of `text` is drawn marked;

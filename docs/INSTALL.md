@@ -306,7 +306,8 @@ cx --grammar install                     # every language celix knows
 ```
 
 or, in the editor, `:grammar-install rust`. Opening a file whose language
-has no grammar tells you the command to use.
+has no grammar installed prompts to install it (`Yes`, `No`, or
+`No (don't ask again)`; controlled by `grammar-prompt` under `[editor]`).
 
 Grammars are installed for your user, into the `runtime` directory beside
 your `config.toml` (`%APPDATA%\celix\runtime` on Windows,

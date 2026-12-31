@@ -328,7 +328,8 @@ void test_pty(void) {
         o.on_exit = on_exit;
         o.user = &p;
         CHECK(process_spawn(loop, &a, &o, &p.process, &err) == CX_OK);
-        ok = pty_wait(&p, S("config.toml"));
+        ok = pty_wait(&p, S("config.toml")) && pty_wait(&p, S("Install it now?")) &&
+             pty_send(&p, NULL, S("n"));
         ok = ok && pty_send(&p, NULL, S("i[editor]\rscrolloff = 5")) &&
              pty_wait(&p, S("scrolloff = 5"));
         ok = ok && pty_send(&p, NULL, S("\x1b")) && pty_wait(&p, S("NOR"));

@@ -592,6 +592,14 @@ struct Editor {
     bool inlay_hints;          // language servers' inlay hints are asked for and drawn
     bool semantic_tokens;      // language servers' semantic tokens are asked for and drawn
     bool code_lens;            // language servers' code lenses are asked for and drawn
+    // Missing-grammar onboarding prompt (`grammar-prompt`, on by default):
+    // when a file's language has no installed grammar, offer to install it.
+    // `grammar_prompt_dir` is the state directory holding the saved dismissal
+    // from "No (don't ask again)"; empty in tests.
+    bool grammar_prompt;
+    bool grammar_prompt_configured;
+    bool grammar_prompt_checked;
+    Str grammar_prompt_dir;
     // How many severities of diagnostics are drawn as text after their line,
     // the most severe first (0 for none): the `inline-diagnostics` setting,
     // which each document is given (Document.inline_diagnostics).
@@ -1183,6 +1191,15 @@ MUST_CHECK Status editor_install_grammar(Editor *ed, Language *language);
 // directories, which is $CELIX_RUNTIME if that is set and the user's own
 // otherwise. Empty before editor_find_runtime.
 Str editor_install_dir(const Editor *ed);
+// Keeps the "don't ask again" choice of the missing-grammar prompt in the
+// system's state directory (STD_DIR_STATE). Reads nothing from disk.
+MUST_CHECK Status editor_grammar_prompt_keep(Editor *ed);
+// Turns the missing-grammar prompt on or off (for `grammar-prompt` in config
+// and `:set`). Turning it on while the loop runs removes a saved dismissal.
+void editor_set_grammar_prompt(Editor *ed, bool enabled);
+// Turns the missing-grammar prompt off for this session and saves that choice
+// in `grammar_prompt_dir` (for the dialog's "No (don't ask again)" button).
+MUST_CHECK Status editor_dismiss_grammar_prompt(Editor *ed);
 
 // Brings the syntax tree of the document on screen up to date, for a
 // command about to read it. False, having said why in the message line,
