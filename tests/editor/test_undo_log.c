@@ -34,20 +34,26 @@ static bool session(Fixture *f, bool first_frame, bool fresh) {
 }
 
 // The path of the one log in the logs directory, put-aside ones and lock
-// files apart, in `f->check`; empty if there is none.
+// files apart, in `f->perm` (survives `text_is` resets of `f->check`); empty
+// if there is none.
 static Str log_file(Fixture *f) {
+    ArenaMark mark = arena_mark(&f->check);
     DirList list = {0};
     Str path = {0};
     isize i;
-    if (dir_read(&f->check, S(UNDO_LOGS), &list, NULL) != CX_OK) return path;
+    if (dir_read(&f->check, S(UNDO_LOGS), &list, NULL) != CX_OK) {
+        arena_rewind(mark);
+        return path;
+    }
     for (i = 0; i < list.len; i++) {
         if (str_ends_with(list.items[i].name, S(UNDO_LOG_ASIDE)) ||
             str_ends_with(list.items[i].name, S(UNDO_LOG_LOCK))) {
             continue;
         }
         CHECK(path.len == 0);
-        CHECK(path_join(&f->check, S(UNDO_LOGS), list.items[i].name, &path) == CX_OK);
+        CHECK(path_join(&f->perm, S(UNDO_LOGS), list.items[i].name, &path) == CX_OK);
     }
+    arena_rewind(mark);
     return path;
 }
 

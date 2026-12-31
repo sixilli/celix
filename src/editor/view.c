@@ -552,7 +552,7 @@ static Style cell_style(const Theme *theme, CellKind kind, u8 scope, u8 diagnost
         if (layers & LAYER_CURSORCOLUMN) style = style_over(style, theme->cursorcolumn);
         if (layers & LAYER_RULER) style = style_over(style, theme->ruler);
         break;
-    case CELL_SELECTED: style = theme->selection; break;
+    case CELL_SELECTED: style = style_over(style, theme->selection); break;
     case CELL_CURSOR: return theme->cursor_secondary;
     case CELL_CURSOR_PRIMARY: return theme->cursor;
     }

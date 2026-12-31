@@ -290,6 +290,7 @@ static Status reset_config(Editor *ed, Err *err) {
     ed->search_highlight = true;
     ed->search_smart_case = true;
     ed->search_wrap_around = true;
+    ed->search_center = true;
     ed->ruler_count = 0;
     ed->gutters = (ViewGutters){
         {VIEW_GUTTER_DIAGNOSTICS, VIEW_GUTTER_SIGNS, VIEW_GUTTER_DIFF, VIEW_GUTTER_LINE_NUMBERS,

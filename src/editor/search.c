@@ -208,7 +208,7 @@ Status search_next(Editor *ed, bool forward, bool extend, isize count) {
     Str pattern = search_last_pattern(ed);
     Regex re = {0};
     RegexScan scan;
-    bool ok = false, found = true, wrapped = false, any_wrapped = false;
+    bool ok = false, found = true, moved = false, wrapped = false, any_wrapped = false;
     Status st = CX_OK;
     isize i;
 
@@ -222,9 +222,11 @@ Status search_next(Editor *ed, bool forward, bool extend, isize count) {
     regex_scan_init(&scan, &re, ed->scratch, ed->doc->text, REGEX_SCAN_WINDOW);
     for (i = 0; st == CX_OK && found && i < count; i++) {
         st = step(ed, &scan, forward, extend, true, -1, &found, &wrapped);
+        if (found) moved = true;
         any_wrapped = any_wrapped || wrapped;
     }
     regex_destroy(&re);
+    if (st == CX_OK && moved && ed->search_center) editor_center_view(ed);
     if (st == CX_OK && !found) say_no_match(ed, pattern, !ed->search_wrap_around);
     if (st == CX_OK && found && any_wrapped) editor_message(ed, false, "Wrapped around the document");
     return settle_search(ed, st, true);

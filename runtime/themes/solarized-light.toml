@@ -3,7 +3,7 @@ inherits = "paper"
 
 "ui.background" = { bg = "base3" }
 "ui.text" = "base00"
-"ui.selection" = { bg = "base2" }
+"ui.selection" = { bg = "selection" }
 "ui.cursor" = { fg = "base3", bg = "base1" }
 "ui.cursor.primary" = { fg = "base3", bg = "base01" }
 "ui.cursor.select" = { fg = "base3", bg = "violet" }
@@ -39,7 +39,7 @@ inherits = "paper"
 "ui.popup.active" = { fg = "orange", bg = "base2", modifiers = ["bold", "underlined"] }
 "ui.menu" = { fg = "base00", bg = "base2" }
 "ui.menu.selected" = { fg = "base01", bg = "highlight" }
-"ui.search.match" = { fg = "base01", bg = "highlight" }
+"ui.search.match" = { bg = "highlight" }
 
 "diff.plus" = "green"
 "diff.delta" = "yellow"
@@ -101,10 +101,11 @@ tag = "blue"
 [palette]
 base3 = "#fdf6e3"
 base2 = "#eee8d5"
+selection = "#dfd7c0"
 base1 = "#93a1a1"
 base00 = "#657b83"
 base01 = "#586e75"
-highlight = "#f2d87c"
+highlight = "#f3e3a3"
 yellow = "#b58900"
 orange = "#cb4b16"
 red = "#dc322f"

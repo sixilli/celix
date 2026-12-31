@@ -1,7 +1,9 @@
 #include "mem/pool.h"
 
+#include "mem/asan_internal.h"
+
 void pool_init(Pool *p, Arena *a, usize block_size, usize align) {
-    ASSERT(align != 0 && (align & (align - 1)) == 0);
+    ASSERT(align != 0 && (align & (align - 1)) == 0 && align <= KB(4));
     memset(p, 0, sizeof *p);
     if (align < _Alignof(void *)) align = _Alignof(void *);
     if (block_size < sizeof(void *)) block_size = sizeof(void *);
@@ -13,6 +15,7 @@ void pool_init(Pool *p, Arena *a, usize block_size, usize align) {
 void *pool_alloc(Pool *p) {
     void *block = p->free_list;
     if (block) {
+        MEM_ASAN_UNPOISON(block, p->block_size);
         // A free block stores the next free block in its first bytes.
         memcpy(&p->free_list, block, sizeof p->free_list);
     } else {
@@ -33,6 +36,7 @@ void *pool_alloc_zero(Pool *p) {
 void pool_free(Pool *p, void *block) {
     ASSERT(block != NULL && p->live > 0);
     memcpy(block, &p->free_list, sizeof p->free_list);
+    MEM_ASAN_POISON(block, p->block_size);
     p->free_list = block;
     p->live--;
 }

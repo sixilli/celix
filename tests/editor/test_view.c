@@ -159,7 +159,8 @@ static void test_view_cursor_on_tab(void) {
     if (!start_with(&f, "\tx")) return;
     CHECK(draw(&f, &g, &cursor));
     CHECK(style_eq(grid_cell(&g, TEXT_X, 0)->style, f.ed.theme.cursor));
-    CHECK(style_eq(grid_cell(&g, TEXT_X + 1, 0)->style, f.ed.theme.selection));
+    CHECK(style_eq(grid_cell(&g, TEXT_X + 1, 0)->style,
+                   style_over(f.ed.theme.text, f.ed.theme.selection)));
     fixture_end(&f);
 }
 
@@ -479,8 +480,8 @@ static void test_view_search_matches(void) {
     CHECK(style_at(&g, TEXT_X + 1, 0, style_over(t->text, t->search_match)));
     CHECK(style_at(&g, TEXT_X + 2, 0, t->text));
     CHECK(style_at(&g, TEXT_X, 1, style_over(t->text, t->search_match)));
-    // The match that is selected looks selected.
-    CHECK(style_at(&g, TEXT_X + 5, 0, t->selection));
+    // The match that is selected looks selected (keeping the text's foreground).
+    CHECK(style_at(&g, TEXT_X + 5, 0, style_over(t->text, t->selection)));
     // A new pattern, by whatever way it is given, is compiled afresh.
     cursor_at(&f, 3);
     press(&f, "*");

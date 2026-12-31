@@ -356,10 +356,23 @@ static Status remember(LspClient *c, LspPending sent) {
     return CX_OK;
 }
 
+// yyjson_mut_obj_add_strn/strncpy return false for a NULL pointer even when
+// len is 0, whereas an empty Str may be {NULL, 0} (pure deletions in
+// didChange, empty buffers in didOpen/didSave, empty workspace/symbol query).
+static bool add_str(yyjson_mut_doc *doc, yyjson_mut_val *obj, const char *key, Str s) {
+    return yyjson_mut_obj_add_strn(doc, obj, key, s.len > 0 ? (const char *)s.ptr : "",
+                                   (size_t)s.len);
+}
+
+static bool add_str_copy(yyjson_mut_doc *doc, yyjson_mut_val *obj, const char *key, Str s) {
+    return yyjson_mut_obj_add_strncpy(doc, obj, key, s.len > 0 ? (const char *)s.ptr : "",
+                                      (size_t)s.len);
+}
+
 // {"uri": ...} under `key` of `parent`.
 static void add_document(Outgoing *out, yyjson_mut_val *parent, const char *key, Str uri) {
     yyjson_mut_val *document = yyjson_mut_obj(out->doc);
-    yyjson_mut_obj_add_strn(out->doc, document, "uri", (const char *)uri.ptr, (size_t)uri.len);
+    add_str(out->doc, document, "uri", uri);
     yyjson_mut_obj_add_val(out->doc, parent, key, document);
 }
 
@@ -403,10 +416,8 @@ static Status begin_with_params(LspClient *c, const char *method, i64 id, Str pa
 static yyjson_mut_val *folders_json(const LspClient *c, yyjson_mut_doc *doc) {
     yyjson_mut_val *folders = yyjson_mut_arr(doc), *folder = yyjson_mut_obj(doc);
     Str root_name = path_base(c->root_uri);
-    yyjson_mut_obj_add_strn(doc, folder, "uri", (const char *)c->root_uri.ptr,
-                            (size_t)c->root_uri.len);
-    yyjson_mut_obj_add_strn(doc, folder, "name", (const char *)root_name.ptr,
-                            (size_t)root_name.len);
+    add_str(doc, folder, "uri", c->root_uri);
+    add_str(doc, folder, "name", root_name);
     yyjson_mut_arr_add_val(folders, folder);
     return folders;
 }
@@ -440,8 +451,7 @@ static Status send_initialize(LspClient *c) {
     info = yyjson_mut_obj(out.doc);
     yyjson_mut_obj_add_str(out.doc, info, "name", "celix");
     yyjson_mut_obj_add_val(out.doc, out.params, "clientInfo", info);
-    yyjson_mut_obj_add_strn(out.doc, out.params, "rootUri", (const char *)c->root_uri.ptr,
-                            (size_t)c->root_uri.len);
+    add_str(out.doc, out.params, "rootUri", c->root_uri);
 
     // What the editor can do with what a server sends: little, so far,
     // and said plainly so that a server sends nothing else.
@@ -2221,9 +2231,7 @@ static Status add_text(LspClient *c, Outgoing *out, yyjson_mut_val *parent, cons
                        Rope text) {
     Str flat;
     TRY(rope_to_str(&c->message, text, &flat));
-    return yyjson_mut_obj_add_strn(out->doc, parent, key, (const char *)flat.ptr, (size_t)flat.len)
-               ? CX_OK
-               : CX_ERR_OOM;
+    return add_str(out->doc, parent, key, flat) ? CX_OK : CX_ERR_OOM;
 }
 
 Status lsp_did_open(LspClient *c, Str uri, Str language, i64 version, Rope text) {
@@ -2233,9 +2241,8 @@ Status lsp_did_open(LspClient *c, Str uri, Str language, i64 version, Rope text)
     if (c->sync_none) return CX_OK;
     TRY(begin(c, "textDocument/didOpen", 0, &out));
     document = yyjson_mut_obj(out.doc);
-    yyjson_mut_obj_add_strn(out.doc, document, "uri", (const char *)uri.ptr, (size_t)uri.len);
-    yyjson_mut_obj_add_strn(out.doc, document, "languageId", (const char *)language.ptr,
-                            (size_t)language.len);
+    add_str(out.doc, document, "uri", uri);
+    add_str(out.doc, document, "languageId", language);
     yyjson_mut_obj_add_sint(out.doc, document, "version", version);
     TRY(add_text(c, &out, document, "text", text));
     yyjson_mut_obj_add_val(out.doc, out.params, "textDocument", document);
@@ -2249,7 +2256,7 @@ static Status begin_change(LspClient *c, Str uri, i64 version, Outgoing *out,
     yyjson_mut_val *document;
     TRY(begin(c, "textDocument/didChange", 0, out));
     document = yyjson_mut_obj(out->doc);
-    yyjson_mut_obj_add_strn(out->doc, document, "uri", (const char *)uri.ptr, (size_t)uri.len);
+    add_str(out->doc, document, "uri", uri);
     yyjson_mut_obj_add_sint(out->doc, document, "version", version);
     yyjson_mut_obj_add_val(out->doc, out->params, "textDocument", document);
     *out_changes = yyjson_mut_arr(out->doc);
@@ -2272,9 +2279,10 @@ Status lsp_did_change(LspClient *c, Str uri, i64 version, const LspChange *chang
                                position_json(&out, changes[i].range.start));
         yyjson_mut_obj_add_val(out.doc, range, "end", position_json(&out, changes[i].range.end));
         yyjson_mut_obj_add_val(out.doc, change, "range", range);
-        yyjson_mut_obj_add_strn(out.doc, change, "text", (const char *)changes[i].text.ptr,
-                                (size_t)changes[i].text.len);
-        if (!yyjson_mut_arr_add_val(list, change)) return CX_ERR_OOM;
+        if (!add_str(out.doc, change, "text", changes[i].text) ||
+            !yyjson_mut_arr_add_val(list, change)) {
+            return CX_ERR_OOM;
+        }
     }
     return send_doc(c, out.doc);
 }
@@ -2422,8 +2430,7 @@ Status lsp_rename(LspClient *c, Str uri, LspPosition position, Str name, LspWork
     TRY(begin(c, "textDocument/rename", id, &out));
     add_document(&out, out.params, "textDocument", uri);
     yyjson_mut_obj_add_val(out.doc, out.params, "position", position_json(&out, position));
-    yyjson_mut_obj_add_strn(out.doc, out.params, "newName", (const char *)name.ptr,
-                            (size_t)name.len);
+    add_str(out.doc, out.params, "newName", name);
     TRY(send_doc(c, out.doc));
     return remember(
         c, (LspPending){.id = id, .kind = PENDING_RENAME, .workspace_edit = fn, .user = user});
@@ -2499,8 +2506,7 @@ Status lsp_workspace_symbols(LspClient *c, Str query, LspSymbolsFn fn, void *use
     if (!c->can_workspace_symbols) return CX_ERR_UNSUPPORTED;
     id = ++c->next_id;
     TRY(begin(c, "workspace/symbol", id, &out));
-    yyjson_mut_obj_add_strn(out.doc, out.params, "query", (const char *)query.ptr,
-                            (size_t)query.len);
+    add_str(out.doc, out.params, "query", query);
     TRY(send_doc(c, out.doc));
     return remember(c,
                     (LspPending){.id = id, .kind = PENDING_SYMBOLS, .symbols = fn, .user = user});
@@ -2693,8 +2699,7 @@ Status lsp_code_actions(LspClient *c, Str uri, LspRange range, const LspDiagnost
             yyjson_mut_obj_add_strncpy(out.doc, item, "source", (const char *)d->source.ptr,
                                        (size_t)d->source.len);
         }
-        yyjson_mut_obj_add_strncpy(out.doc, item, "message", (const char *)d->message.ptr,
-                                   (size_t)d->message.len);
+        add_str_copy(out.doc, item, "message", d->message);
         if (d->unnecessary || d->deprecated) {
             yyjson_mut_val *tags = yyjson_mut_arr(out.doc);
             if (d->unnecessary) yyjson_mut_arr_add_sint(out.doc, tags, 1);

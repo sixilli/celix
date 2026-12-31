@@ -166,7 +166,7 @@ void test_path(void) {
             isize k, n = (isize)strlen(want);
             // "//a" is a network path where there are drives; here it is not
             // the case being tested.
-            if (CX_BACKSLASH_IS_SEP && memcmp(CASES[i][0], "//", 2) == 0) continue;
+            if (CX_BACKSLASH_IS_SEP && in.len >= 2 && memcmp(CASES[i][0], "//", 2) == 0) continue;
             for (k = 0; k < n; k++) native[k] = want[k] == '/' ? (u8)CX_DIR_SEP : (u8)want[k];
             CHECK(path_normalize(&a, in, &out) == CX_OK && str_eq(out, (Str){native, n}));
             if (!str_eq(out, (Str){native, n})) {

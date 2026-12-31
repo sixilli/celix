@@ -307,10 +307,23 @@ void test_client(void) {
         CHECK(await(s, &s->diagnostics, 2) && s->diag_count == 1);
         CHECK(strcmp(s->diag_message[0], "v2 change [x\ny\tz]") == 0);
         CHECK(s->diag[0].range.start.line == 2 && s->diag[0].range.start.character == 3);
-        CHECK(lsp_did_change(&c, uri, 3, &change, 0) == CX_OK); // no changes: nothing sent
-        CHECK(lsp_did_change_whole(&c, uri, 4, text) == CX_OK);
-        CHECK(await(s, &s->diagnostics, 3));
-        CHECK(strcmp(s->diag_message[0], "v4 whole [int a;\nint b;\n]") == 0);
+        // A pure deletion carries a NULL/0 Str and must still send "text":""
+        // so servers do not reject the change event.
+        {
+            LspChange del = {{{1, 0}, {1, 4}}, {0}};
+            CHECK(lsp_did_change(&c, uri, 3, &del, 1) == CX_OK);
+            CHECK(await(s, &s->diagnostics, 3) && s->diag_count == 1);
+            CHECK(strcmp(s->diag_message[0], "v3 change []") == 0);
+            CHECK(s->diag[0].range.start.line == 1 && s->diag[0].range.start.character == 0);
+        }
+        CHECK(lsp_did_change(&c, uri, 4, &change, 0) == CX_OK); // no changes: nothing sent
+        // An empty document whole-text change must also send "text":"".
+        CHECK(lsp_did_change_whole(&c, uri, 5, rope_empty(&pool)) == CX_OK);
+        CHECK(await(s, &s->diagnostics, 4));
+        CHECK(strcmp(s->diag_message[0], "v5 whole []") == 0);
+        CHECK(lsp_did_change_whole(&c, uri, 6, text) == CX_OK);
+        CHECK(await(s, &s->diagnostics, 5));
+        CHECK(strcmp(s->diag_message[0], "v6 whole [int a;\nint b;\n]") == 0);
 
         // It asked to hear of saves, with the text.
         CHECK(c.save && c.save_text);
@@ -359,7 +372,7 @@ void test_client(void) {
         CHECK(s->locations[2].range.start.line == 2 && s->locations[3].range.start.line == 3);
 
         CHECK(lsp_did_close(&c, uri) == CX_OK);
-        CHECK(await(s, &s->diagnostics, 4) && s->diag_count == 0);
+        CHECK(await(s, &s->diagnostics, 6) && s->diag_count == 0);
 
         // Goodbye, the polite way: the server ends itself.
         lsp_client_stop(&c);

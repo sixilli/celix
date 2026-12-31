@@ -360,6 +360,14 @@ static i64 get_search_wrap_around(const Editor *ed) {
     return ed->search_wrap_around ? 1 : 0;
 }
 
+static void set_search_center(Editor *ed, i64 value) {
+    ed->search_center = value != 0;
+}
+
+static i64 get_search_center(const Editor *ed) {
+    return ed->search_center ? 1 : 0;
+}
+
 static void set_whitespace(Editor *ed, i64 value) {
     ed->whitespace = (ViewWhitespace)value;
 }
@@ -704,6 +712,8 @@ static const Setting SETTINGS[] = {
      NULL, NULL, NULL, "Match case only when the search has a capital letter in it.", NULL},
     {"search-wrap-around", 0, 1, set_search_wrap_around, get_search_wrap_around, true, NULL, 0,
      NULL, NULL, NULL, NULL, "Carry on a search from the other end of the file.", NULL},
+    {"search-center", 0, 1, set_search_center, get_search_center, true, NULL, 0, NULL, NULL, NULL,
+     NULL, "Center the view on the match when jumping to the next or previous one.", NULL},
     {"diff-gutter", 0, 1, set_diff_gutter, get_diff_gutter, true, NULL, 0, NULL, NULL, NULL, NULL,
      "Mark in the gutter the lines that differ from the last commit.", NULL},
     {"inlay-hints", 0, 1, set_inlay_hints, get_inlay_hints, true, NULL, 0, NULL, NULL, NULL, NULL,

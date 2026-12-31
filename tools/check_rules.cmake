@@ -23,6 +23,8 @@ set(SYSTEM_HEADERS_ALLOWED
     stdarg.h stdbool.h stddef.h stdint.h stdio.h string.h limits.h)
 # Extra <...> headers for specific packages.
 set(SYSTEM_HEADERS_base sal.h stdlib.h intrin.h) # intrin.h: compiler intrinsics for atomics
+# sanitizer/asan_interface.h: manual poisoning for arenas, pools and heaps.
+set(SYSTEM_HEADERS_mem sanitizer/asan_interface.h)
 set(SYSTEM_HEADERS_prof tracy/TracyC.h)
 # utf8proc: Unicode tables. pcre2: regular expressions. Both pure, no I/O.
 set(SYSTEM_HEADERS_core utf8proc.h pcre2.h)

@@ -103,7 +103,7 @@ static Theme terminal_theme(void) {
     t.ruler = (Style){COLOR_DEFAULT, color_indexed(8), 0, COLOR_DEFAULT};
     t.cursor_match =
         (Style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_BOLD | ATTR_UNDERLINE, COLOR_DEFAULT};
-    t.search_match = (Style){color_indexed(0), color_indexed(11), 0, COLOR_DEFAULT};
+    t.search_match = (Style){color_indexed(0), color_indexed(3), 0, COLOR_DEFAULT};
     set_rows(&t, rows, ARRAY_COUNT(rows));
     return t;
 }
@@ -119,7 +119,8 @@ static Theme terminal_theme(void) {
 #define ONE_MONO_4 color_rgb(0x4b, 0x52, 0x63)
 #define ONE_GUTTER color_rgb(0x63, 0x6d, 0x83)
 #define ONE_CURSOR_LINE color_rgb(0x2c, 0x32, 0x3c)
-#define ONE_VISUAL color_rgb(0x3e, 0x44, 0x52)
+#define ONE_VISUAL color_rgb(0x4a, 0x55, 0x6b)
+#define ONE_SEARCH color_rgb(0x47, 0x40, 0x30)
 #define ONE_ACCENT color_rgb(0x52, 0x8b, 0xff)
 #define ONE_CYAN color_rgb(0x56, 0xb6, 0xc2)
 #define ONE_BLUE color_rgb(0x61, 0xaf, 0xef)
@@ -211,7 +212,7 @@ static Theme one_dark_theme(void) {
     t.cursorcolumn = (Style){COLOR_DEFAULT, ONE_CURSOR_LINE, 0, COLOR_DEFAULT};
     t.ruler = (Style){COLOR_DEFAULT, ONE_CURSOR_LINE, 0, COLOR_DEFAULT};
     t.cursor_match = (Style){COLOR_DEFAULT, ONE_MONO_4, ATTR_BOLD, COLOR_DEFAULT};
-    t.search_match = (Style){ONE_BG, ONE_YELLOW, 0, COLOR_DEFAULT};
+    t.search_match = (Style){COLOR_DEFAULT, ONE_SEARCH, 0, COLOR_DEFAULT};
     set_rows(&t, rows, ARRAY_COUNT(rows));
     return t;
 }
@@ -222,7 +223,7 @@ static Theme one_dark_theme(void) {
 #define PAPER_FG color_rgb(0x2f, 0x32, 0x37)
 #define PAPER_PANEL color_rgb(0xeb, 0xe7, 0xde)
 #define PAPER_BAR color_rgb(0xdf, 0xda, 0xce)
-#define PAPER_SELECTION color_rgb(0xd5, 0xdc, 0xea)
+#define PAPER_SELECTION color_rgb(0xc4, 0xd1, 0xe8)
 #define PAPER_RULE color_rgb(0xd6, 0xd1, 0xc5)
 #define PAPER_FAINT color_rgb(0x9a, 0x96, 0x8b)
 #define PAPER_COMMENT color_rgb(0x84, 0x7f, 0x71)
@@ -231,7 +232,7 @@ static Theme one_dark_theme(void) {
 #define PAPER_BROWN color_rgb(0x8c, 0x4a, 0x2f)
 #define PAPER_ORANGE color_rgb(0xa8, 0x5a, 0x12)
 #define PAPER_OCHRE color_rgb(0x95, 0x6c, 0x00)
-#define PAPER_HIGHLIGHT color_rgb(0xf2, 0xd8, 0x7c)
+#define PAPER_HIGHLIGHT color_rgb(0xf0, 0xe0, 0xa0)
 #define PAPER_GREEN color_rgb(0x3f, 0x7d, 0x2c)
 #define PAPER_TEAL color_rgb(0x17, 0x76, 0x7d)
 #define PAPER_BLUE color_rgb(0x2b, 0x5c, 0xb8)
@@ -319,7 +320,7 @@ static Theme paper_theme(void) {
     t.cursorcolumn = (Style){COLOR_DEFAULT, PAPER_PANEL, 0, COLOR_DEFAULT};
     t.ruler = (Style){COLOR_DEFAULT, PAPER_PANEL, 0, COLOR_DEFAULT};
     t.cursor_match = (Style){COLOR_DEFAULT, PAPER_RULE, ATTR_BOLD, COLOR_DEFAULT};
-    t.search_match = (Style){PAPER_FG, PAPER_HIGHLIGHT, 0, COLOR_DEFAULT};
+    t.search_match = (Style){COLOR_DEFAULT, PAPER_HIGHLIGHT, 0, COLOR_DEFAULT};
     set_rows(&t, rows, ARRAY_COUNT(rows));
     return t;
 }

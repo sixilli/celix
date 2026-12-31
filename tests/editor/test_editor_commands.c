@@ -1405,8 +1405,10 @@ static void test_flash(void) {
     CHECK(row_is(&g, 0, "\xE2\x97\x8F  1 one fod two fob three foc"));
     CHECK(row_has(&g, f.ed.height - 1, "flash: fo"));
     CHECK(style_eq(grid_cell(&g, 6, 0)->style, backdrop));
-    CHECK(style_eq(grid_cell(&g, 9, 0)->style, f.ed.theme.search_match));
-    CHECK(style_eq(grid_cell(&g, 10, 0)->style, f.ed.theme.search_match));
+    CHECK(style_eq(grid_cell(&g, 9, 0)->style,
+                   style_over(f.ed.theme.text, f.ed.theme.search_match)));
+    CHECK(style_eq(grid_cell(&g, 10, 0)->style,
+                   style_over(f.ed.theme.text, f.ed.theme.search_match)));
     CHECK(style_eq(grid_cell(&g, 11, 0)->style, f.ed.theme.jump_label));
 
     // Pressing blocked 'b' extends the query to "fob" instead of jumping;
@@ -1415,7 +1417,8 @@ static void test_flash(void) {
     CHECK(command_awaits_flash(&f.ed));
     CHECK(draw(&f, &g, &cursor));
     CHECK(row_is(&g, 0, "\xE2\x97\x8F  1 one foa two fobathree foc"));
-    CHECK(style_eq(grid_cell(&g, 17, 0)->style, f.ed.theme.search_match));
+    CHECK(style_eq(grid_cell(&g, 17, 0)->style,
+                   style_over(f.ed.theme.text, f.ed.theme.search_match)));
     CHECK(style_eq(grid_cell(&g, 20, 0)->style, f.ed.theme.jump_label));
 
     // Pressing label 'a' jumps to the start of "fob" (1-char cursor), ends

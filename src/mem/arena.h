@@ -23,7 +23,8 @@ void arena_destroy(Arena *a);
 
 // Allocation primitives return a pointer, NULL on failure (the documented
 // exception to "return Status"). Callers turn NULL into CX_ERR_OOM.
-// Memory from arena_push is NOT zeroed.
+// Memory from arena_push is NOT zeroed. `align` must be a power of two at
+// most 4 KiB (the smallest OS page size across targets).
 void *arena_push(Arena *a, usize size, usize align);
 void *arena_push_zero(Arena *a, usize size, usize align);
 void *arena_push_array(Arena *a, usize elem_size, usize count, usize align);
@@ -39,6 +40,10 @@ bool arena_holds(const Arena *a, const void *ptr);
 void arena_reset(Arena *a);
 ArenaMark arena_mark(Arena *a);
 void arena_rewind(ArenaMark mark);
+// Rewinds to `mark`, keeping `size` bytes copied from `src` (which may lie
+// inside the rewound region) in a freshly aligned block at `mark`. Returns
+// NULL without changing the arena if the block does not fit.
+void *arena_rewind_keep(ArenaMark mark, const void *src, usize size, usize align);
 
 #define ARENA_NEW(a, T) ((T *)arena_push_zero((a), sizeof(T), _Alignof(T)))
 #define ARENA_ARRAY(a, T, n) ((T *)arena_push_array((a), sizeof(T), (usize)(n), _Alignof(T)))

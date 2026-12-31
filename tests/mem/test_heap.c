@@ -2,6 +2,22 @@
 
 #include "test.h"
 
+#ifdef __SANITIZE_ADDRESS__
+#define TEST_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define TEST_ASAN 1
+#else
+#define TEST_ASAN 0
+#endif
+#else
+#define TEST_ASAN 0
+#endif
+
+#if TEST_ASAN
+#include <sanitizer/asan_interface.h>
+#endif
+
 void test_heap(void) {
     Arena a;
     Heap heap;
@@ -26,17 +42,27 @@ void test_heap(void) {
     if (x) memset(x, 0x5A, 48);
     grown = heap_resize(&heap, x, 48, 3000);
     CHECK(grown && grown != x);
+#if TEST_ASAN
+    CHECK(x && __asan_address_is_poisoned(x));
+    CHECK(grown && !__asan_address_is_poisoned(grown));
+#endif
     for (i = 0; grown && i < 48; i++) kept = kept && grown[i] == 0x5A;
     CHECK(kept);
     arena_used = a.used;
     again = heap_resize(&heap, NULL, 0, 33);
     CHECK(again == x && a.used == arena_used);
+#if TEST_ASAN
+    CHECK(again && !__asan_address_is_poisoned(again));
+#endif
 
     // A class's size is at most a quarter over what was asked for.
     CHECK(heap.used >= 96 + 3000 && heap.used <= 96 + 3000 + 3000 / 4);
 
     // Giving blocks back.
     CHECK(heap_resize(&heap, grown, 3000, 0) == NULL);
+#if TEST_ASAN
+    CHECK(grown && __asan_address_is_poisoned(grown));
+#endif
     CHECK(heap_resize(&heap, again, 33, 0) == NULL);
     CHECK(heap_resize(&heap, y, 40, 0) == NULL);
     CHECK(heap_resize(&heap, NULL, 0, 0) == NULL);

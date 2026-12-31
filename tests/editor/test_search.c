@@ -608,9 +608,56 @@ static void test_substitute_completion(void) {
     fixture_end(&f);
 }
 
+static void test_search_center(void) {
+    static Fixture f;
+    Grid g;
+    ViewCursor cursor = {0, 0, false};
+    int i;
+    isize top_before;
+
+    if (!fixture_start(&f)) return;
+    // 10 rows of text (height 12: 10 text + 1 status + 1 message), scrolloff 0.
+    editor_resize(&f.ed, 40, 12);
+    command(&f, "set scrolloff 0");
+    press(&f, "i");
+    for (i = 0; i < 60; i++) type(&f, (i == 20 || i == 24) ? "hit\n" : "line\n");
+    press(&f, "esc g g");
+    CHECK(f.ed.search_center);
+
+    // Search for "hit" from the top; pressing n/N centers the match vertically.
+    press(&f, "/");
+    type(&f, "hit");
+    press(&f, "enter");
+    CHECK(draw(&f, &g, &cursor));
+    press(&f, "n"); // jumps to line 24 -> centered at top_line = 24 - 10/2 = 19
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(rope_byte_to_line(f.ed.doc->text, selection_primary(&f.ed.doc->selection).head) == 24);
+    CHECK(f.ed.view->top_line == 19);
+    press(&f, "N"); // jumps back to line 20 -> centered at top_line = 20 - 10/2 = 15
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(rope_byte_to_line(f.ed.doc->text, selection_primary(&f.ed.doc->selection).head) == 20);
+    CHECK(f.ed.view->top_line == 15);
+
+    // With search-center off, n/N leaves the viewport alone when the match is
+    // already in view.
+    command(&f, "set search-center false");
+    CHECK(!f.ed.search_center);
+    top_before = f.ed.view->top_line;
+    press(&f, "n"); // line 24 is already inside rows [15, 25)
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(rope_byte_to_line(f.ed.doc->text, selection_primary(&f.ed.doc->selection).head) == 24);
+    CHECK(f.ed.view->top_line == top_before);
+    press(&f, "N"); // line 20 is also inside rows [15, 25)
+    CHECK(draw(&f, &g, &cursor));
+    CHECK(rope_byte_to_line(f.ed.doc->text, selection_primary(&f.ed.doc->selection).head) == 20);
+    CHECK(f.ed.view->top_line == top_before);
+    fixture_end(&f);
+}
+
 void test_search(void) {
     test_search_background();
     test_search_settings();
+    test_search_center();
     test_search_next_and_prev();
     test_search_preview();
     test_search_typed_on();

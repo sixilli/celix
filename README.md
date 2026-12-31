@@ -1,5 +1,7 @@
 # celix
 
+![Editor Screenshot](screenshot.png)
+
 A modal, selection-first terminal text editor in C, inspired in part by NeoVim, Helix and Kakoune.
 
 ## Quick install

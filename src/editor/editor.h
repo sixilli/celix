@@ -790,6 +790,7 @@ struct Editor {
     bool search_hidden;        // :nohlsearch or esc: hidden until the next search
     bool search_smart_case;    // the `search-smart-case` setting
     bool search_wrap_around;   // the `search-wrap-around` setting
+    bool search_center;        // the `search-center` setting
     // Whether the "+" and "*" registers reach the system's clipboard or are
     // ordinary registers. Off until the application turns it on, so that an
     // editor made for a test never touches the real clipboard.

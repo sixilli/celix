@@ -41,6 +41,7 @@ Each is set under `[editor]` in the configuration file, or for the session with 
 | `auto-reload` | `true` or `false` | `true` | Reload a file that changed on disk, when the buffer has no unsaved changes. |
 | `search-smart-case` | `true` or `false` | `true` | Match case only when the search has a capital letter in it. |
 | `search-wrap-around` | `true` or `false` | `true` | Carry on a search from the other end of the file. |
+| `search-center` | `true` or `false` | `true` | Center the view on the match when jumping to the next or previous one. |
 | `diff-gutter` | `true` or `false` | `true` | Mark in the gutter the lines that differ from the last commit. |
 | `inlay-hints` | `true` or `false` | `false` | Show the language server's inline hints, such as types and parameter names. |
 | `code-lens` | `true` or `false` | `true` | Show the language server's code lenses, such as references and tests to run, after their lines. |

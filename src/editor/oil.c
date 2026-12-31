@@ -985,7 +985,7 @@ static Status reconcile_oil(Editor *ed, const Buffer *b, OilParsedLines *now, Oi
             if (!str_eq(oil->entries[i].name, dst->rel)) {
                 OilOp op = {0};
                 op.kind = OIL_OP_RENAME;
-                op.from_rel = oil->entries[i].name;
+                TRY(str_copy(ed->scratch, oil->entries[i].name, &op.from_rel));
                 op.from = from_full;
                 op.to_rel = dst->rel;
                 op.to = dst->full;
@@ -997,7 +997,7 @@ static Status reconcile_oil(Editor *ed, const Buffer *b, OilParsedLines *now, Oi
         } else {
             OilOp op = {0};
             op.kind = OIL_OP_DELETE;
-            op.from_rel = oil->entries[i].name;
+            TRY(str_copy(ed->scratch, oil->entries[i].name, &op.from_rel));
             op.from = from_full;
             op.is_dir = oil->entries[i].is_dir;
             op.is_link = oil->entries[i].is_link;

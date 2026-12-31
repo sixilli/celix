@@ -382,18 +382,16 @@ Status os_chdir(Arena *scratch, Str path, Err *err) {
 Status os_full_path(Arena *a, Str path, Str *out) {
     ArenaMark mark = arena_mark(a);
     Str cwd, joined;
+    u8 *p;
     *out = (Str){0};
     if (path_is_absolute(path)) return path_normalize(a, path, out);
     TRY(os_cwd(a, &cwd));
     TRY(path_join(a, cwd, path, &joined));
-    // The plain path is never longer than the joined one: written over it.
+    // The plain path is never longer than the joined one: compact it back to
+    // the mark so temporary cwd/joined bytes are reclaimed.
     TRY(path_normalize(a, joined, &joined));
-    arena_rewind(mark);
-    {
-        u8 *p = arena_push(a, (usize)joined.len, 1);
-        if (!p) return CX_ERR_OOM;
-        memmove(p, joined.ptr, (usize)joined.len);
-        *out = (Str){p, joined.len};
-    }
+    p = arena_rewind_keep(mark, joined.ptr, (usize)joined.len, 1);
+    if (!p) return CX_ERR_OOM;
+    *out = (Str){p, joined.len};
     return CX_OK;
 }

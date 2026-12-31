@@ -21,10 +21,7 @@ Status lsp_frame_feed(LspFrame *f, Str bytes) {
     if (f->start > 0 && ((usize)f->start == f->arena.used || f->start >= (isize)MB(1))) {
         usize left = f->arena.used - (usize)f->start;
         const u8 *from = f->arena.base + f->start;
-        arena_reset(&f->arena);
-        to = arena_push(&f->arena, left, 1);
-        if (!to) return CX_ERR_OOM;
-        memmove(to, from, left);
+        if (!arena_rewind_keep((ArenaMark){&f->arena, 0}, from, left, 1)) return CX_ERR_OOM;
         f->start = 0;
     }
     to = arena_push(&f->arena, (usize)bytes.len, 1);

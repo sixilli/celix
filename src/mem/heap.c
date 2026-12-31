@@ -1,5 +1,7 @@
 #include "mem/heap.h"
 
+#include "mem/asan_internal.h"
+
 #define HEAP_ALIGN 16
 #define HEAP_SMALL_MAX 256
 #define HEAP_SMALL_CLASSES (HEAP_SMALL_MAX / HEAP_ALIGN)
@@ -37,6 +39,7 @@ void *heap_resize(Heap *h, void *block, usize old_size, usize new_size) {
         if (!block) return NULL;
         // A free block stores the next free block in its first bytes.
         memcpy(block, &h->free_lists[old_class], sizeof(void *));
+        MEM_ASAN_POISON(block, old_bytes);
         h->free_lists[old_class] = block;
         h->used -= old_bytes;
         return NULL;
@@ -48,6 +51,7 @@ void *heap_resize(Heap *h, void *block, usize old_size, usize new_size) {
 
     fresh = h->free_lists[new_class];
     if (fresh) {
+        MEM_ASAN_UNPOISON(fresh, new_bytes);
         memcpy(&h->free_lists[new_class], fresh, sizeof(void *));
     } else {
         fresh = arena_push(h->arena, new_bytes, HEAP_ALIGN);
@@ -57,6 +61,7 @@ void *heap_resize(Heap *h, void *block, usize old_size, usize new_size) {
     if (block) {
         memcpy(fresh, block, old_size < new_size ? old_size : new_size);
         memcpy(block, &h->free_lists[old_class], sizeof(void *));
+        MEM_ASAN_POISON(block, old_bytes);
         h->free_lists[old_class] = block;
         h->used -= old_bytes;
     }

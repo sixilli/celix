@@ -39,7 +39,7 @@ inherits = "one-dark"
 "ui.popup.active" = { fg = "ronin", bg = "sumi0", modifiers = ["bold", "underlined"] }
 "ui.menu" = { fg = "fuji", bg = "sumi0" }
 "ui.menu.selected" = { fg = "fuji", bg = "wave1" }
-"ui.search.match" = { fg = "sumi1", bg = "ronin" }
+"ui.search.match" = { bg = "search" }
 
 "diff.plus" = "autumn_green"
 "diff.delta" = "autumn_yellow"
@@ -103,7 +103,8 @@ sumi0 = "#16161d"
 sumi1 = "#1f1f28"
 sumi3 = "#363646"
 sumi4 = "#54546d"
-wave1 = "#2d4f67"
+wave1 = "#39617d"
+search = "#493e2e"
 comment = "#727169"
 old_white = "#c8c093"
 fuji = "#dcd7ba"

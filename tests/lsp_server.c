@@ -460,7 +460,11 @@ static void on_did_change(const Message *m) {
         report_stale(m);
         return;
     }
-    string_after(m->body, "\"text\":\"", changed, sizeof changed);
+    if (!strstr(m->body, "\"text\":\"")) {
+        snprintf(changed, sizeof changed, "missing-text");
+    } else {
+        string_after(m->body, "\"text\":\"", changed, sizeof changed);
+    }
     snprintf(reply, sizeof reply,
              "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
              "\"params\":{\"uri\":\"%s\",\"diagnostics\":["

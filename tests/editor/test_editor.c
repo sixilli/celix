@@ -384,8 +384,10 @@ static void test_screen(void) {
     // and a count show in the status line.
     press(&f, "esc g g w");
     CHECK(draw(&f, &g, &cursor));
-    CHECK(style_eq(grid_cell(&g, 5, 0)->style, f.ed.theme.selection));  // "o"
-    CHECK(style_eq(grid_cell(&g, 7, 0)->style, f.ed.theme.selection));  // "e"
+    CHECK(style_eq(grid_cell(&g, 5, 0)->style,
+                   style_over(f.ed.theme.text, f.ed.theme.selection))); // "o"
+    CHECK(style_eq(grid_cell(&g, 7, 0)->style,
+                   style_over(f.ed.theme.text, f.ed.theme.selection))); // "e"
     CHECK(style_eq(grid_cell(&g, 8, 0)->style, f.ed.theme.cursor));     // the tab, cursor on it
     CHECK(style_eq(grid_cell(&g, 9, 0)->style, f.ed.theme.text));       // "t"
     CHECK(!cursor.visible && find_cursor(&f, &g, &cx, &cy) && cx == 8 && cy == 0);

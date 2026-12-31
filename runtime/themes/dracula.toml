@@ -39,7 +39,7 @@ inherits = "one-dark"
 "ui.popup.active" = { fg = "orange", bg = "bg_dark", modifiers = ["bold", "underlined"] }
 "ui.menu" = { fg = "fg", bg = "bg_dark" }
 "ui.menu.selected" = { fg = "fg", bg = "selection" }
-"ui.search.match" = { fg = "bg", bg = "yellow" }
+"ui.search.match" = { bg = "search" }
 
 "diff.plus" = "green"
 "diff.delta" = "orange"
@@ -102,7 +102,8 @@ tag = "pink"
 bg = "#282a36"
 bg_dark = "#21222c"
 current = "#343746"
-selection = "#44475a"
+selection = "#545870"
+search = "#4a4838"
 comment = "#6272a4"
 fg = "#f8f8f2"
 cyan = "#8be9fd"

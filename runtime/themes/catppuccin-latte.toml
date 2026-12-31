@@ -39,7 +39,7 @@ inherits = "paper"
 "ui.popup.active" = { fg = "peach", bg = "mantle", modifiers = ["bold", "underlined"] }
 "ui.menu" = { fg = "text", bg = "mantle" }
 "ui.menu.selected" = { fg = "text", bg = "surface0" }
-"ui.search.match" = { fg = "text", bg = "highlight" }
+"ui.search.match" = { bg = "highlight" }
 
 "diff.plus" = "green"
 "diff.delta" = "yellow"
@@ -108,7 +108,7 @@ overlay0 = "#9ca0b0"
 overlay1 = "#8c8fa1"
 overlay2 = "#7c7f93"
 text = "#4c4f69"
-highlight = "#f2d87c"
+highlight = "#f5e3a3"
 lavender = "#7287fd"
 blue = "#1e66f5"
 sapphire = "#209fb5"

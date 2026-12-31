@@ -2,6 +2,22 @@
 
 #include "test.h"
 
+#ifdef __SANITIZE_ADDRESS__
+#define TEST_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define TEST_ASAN 1
+#else
+#define TEST_ASAN 0
+#endif
+#else
+#define TEST_ASAN 0
+#endif
+
+#if TEST_ASAN
+#include <sanitizer/asan_interface.h>
+#endif
+
 typedef struct PoolTestNode {
     u64 value;
     struct PoolTestNode *next;
@@ -39,9 +55,17 @@ void test_pool(void) {
     // the arena.
     pool_free(&pool, y);
     pool_free(&pool, x);
+#if TEST_ASAN
+    CHECK(__asan_address_is_poisoned(x));
+    CHECK(__asan_address_is_poisoned(y));
+    CHECK(!__asan_address_is_poisoned(z));
+#endif
     CHECK(pool.live == 1);
     again = pool_alloc(&pool);
     CHECK(again == x);
+#if TEST_ASAN
+    CHECK(again && !__asan_address_is_poisoned(again));
+#endif
     again = pool_alloc(&pool);
     CHECK(again == y);
     CHECK(a.used == used_after_three);
