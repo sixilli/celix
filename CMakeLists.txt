@@ -104,11 +104,11 @@ if(CELIX_ANALYZE)
     set_source_files_properties(tests/pty_host.c PROPERTIES COMPILE_OPTIONS /wd6387)
   elseif(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     target_compile_options(celix_options INTERFACE -fanalyzer)
-    # tty_reopen_input makes the console descriptor 0 for the rest of the
-    # process on purpose; the analyzer reports `_dup2(fd, 0)` as a
+    # tty_reopen_input makes the console/terminal descriptor 0 for the rest of
+    # the process on purpose; the analyzer reports `dup2(fd, 0)` as a
     # descriptor that is never closed. pty_host.c does the same onto fds
     # 0/1/2 in the child right before execv.
-    set_source_files_properties(src/platform/tty_win32.c tests/pty_host.c PROPERTIES
+    set_source_files_properties(src/platform/tty_win32.c src/platform/tty_posix.c tests/pty_host.c PROPERTIES
       COMPILE_OPTIONS -Wno-analyzer-fd-leak)
   else()
     message(WARNING "CELIX_ANALYZE: use CELIX_CLANG_TIDY with Clang")

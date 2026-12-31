@@ -206,14 +206,17 @@ jobs:
   vet-analyze-gcc:
     name: Stage 2 · Vet GCC -fanalyzer
     needs: [rules]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Tools
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
+        # Ubuntu 24.04's default gcc-13 hits an internal compiler error in
+        # -fanalyzer (get_or_create_widening_svalue) on src/core/path.c;
+        # gcc-14 fixes it.
+        run: sudo apt-get update && sudo apt-get install -y ninja-build gcc-14
       - name: Configure
-        run: cmake --preset analyze
+        run: cmake --preset analyze -DCMAKE_C_COMPILER=gcc-14
       - name: Build
         run: cmake --build --preset analyze -- -k 0
 
