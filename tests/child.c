@@ -227,11 +227,60 @@ static const Mode MODES[] = {
     {"fail", run_fail},   {"crlf", run_crlf}, {"shell", run_shell},
 };
 
+static int fake_clip_write(int clear) {
+    FILE *f;
+    int c;
+    binary_streams();
+    f = fopen("fake_clipboard.bin", "wb");
+    if (!f) return 3;
+    if (!clear) {
+        while ((c = fgetc(stdin)) != EOF) {
+            if (fputc(c, f) == EOF) {
+                (void)fclose(f);
+                return 3;
+            }
+        }
+    }
+    return fclose(f) == 0 ? 0 : 3;
+}
+
+static int fake_clip_read(void) {
+    FILE *f;
+    int c;
+    binary_streams();
+    f = fopen("fake_clipboard.bin", "rb");
+    if (!f) return 1;
+    while ((c = fgetc(f)) != EOF) putchar(c);
+    return fclose(f) == 0 ? 0 : 3;
+}
+
+static const char *argv_basename(const char *path) {
+    const char *p = path;
+    const char *base = path;
+    while (*p) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+        p++;
+    }
+    return base;
+}
+
 static int dispatch(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     size_t i;
     for (i = 0; i < sizeof MODES / sizeof MODES[0]; i++) {
         if (strcmp(mode, MODES[i].name) == 0) return MODES[i].run(argc, argv);
+    }
+    if (argc == 1 && argc > 0 && argv[0]) {
+        const char *base = argv_basename(argv[0]);
+        if (strcmp(base, "pbcopy") == 0) return fake_clip_write(0);
+        if (strcmp(base, "pbpaste") == 0) return fake_clip_read();
+    }
+    if (strcmp(mode, "--type") == 0) return fake_clip_write(0);
+    if (strcmp(mode, "--clear") == 0) return fake_clip_write(1);
+    if (strcmp(mode, "--no-newline") == 0) return fake_clip_read();
+    if (strcmp(mode, "-selection") == 0 && argc >= 4) {
+        if (strcmp(argv[3], "-in") == 0) return fake_clip_write(0);
+        if (strcmp(argv[3], "-out") == 0) return fake_clip_read();
     }
     fprintf(stderr, "child: unknown mode '%s'\n", mode);
     return 2;

@@ -22,20 +22,35 @@ static const HealthToolInfo TOOLS[HEALTH_TOOL_COUNT] = {
 
 Status health_probe(Health *h, Arena *perm, Arena *scratch) {
     u64 start_ns = clock_now_ns();
+    Str exes[HEALTH_TOOL_COUNT];
+    Status st;
     u32 t;
 
     PROF_ZONE("health_probe");
     memset(h, 0, sizeof *h);
-    for (t = 0; t < HEALTH_TOOL_COUNT; t++) {
-        Status st = os_find_program(perm, TOOLS[t].exe, &h->path[t]);
-        if (st != CX_OK && st != CX_ERR_NOT_FOUND) {
-            PROF_ZONE_END();
-            return st;
-        }
+    for (t = 0; t < HEALTH_TOOL_COUNT; t++) exes[t] = TOOLS[t].exe;
+    st = os_find_commands(perm, scratch, exes, HEALTH_TOOL_COUNT, h->path);
+    if (st == CX_OK) st = clipboard_probe(&h->clipboard_tools, perm, scratch);
+    if (st != CX_OK) {
+        PROF_ZONE_END();
+        return st;
     }
-    clipboard_describe(scratch, h->clipboard, (isize)sizeof h->clipboard);
+    clipboard_describe(&h->clipboard_tools, perm, scratch, h->clipboard, (isize)sizeof h->clipboard);
     h->probe_ns = clock_now_ns() - start_ns;
     PROF_ZONE_END();
+    return CX_OK;
+}
+
+Status health_copy(Health *dst, const Health *src, Arena *perm) {
+    Health copy = *src;
+    u32 t;
+    for (t = 0; t < HEALTH_TOOL_COUNT; t++) copy.path[t] = (Str){0};
+    copy.clipboard_tools = (Clipboard){0};
+    for (t = 0; t < HEALTH_TOOL_COUNT; t++) {
+        if (src->path[t].len > 0) TRY(str_copy(perm, src->path[t], &copy.path[t]));
+    }
+    TRY(clipboard_copy(&copy.clipboard_tools, &src->clipboard_tools, perm));
+    *dst = copy;
     return CX_OK;
 }
 

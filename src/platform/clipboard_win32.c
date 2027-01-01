@@ -16,13 +16,29 @@ static bool clipboard_open(void) {
     return false;
 }
 
-Status clipboard_set(Arena *scratch, ClipboardKind kind, Str text, Err *err) {
+Status clipboard_probe(Clipboard *cb, Arena *perm, Arena *scratch) {
+    (void)perm;
+    (void)scratch;
+    cb->probed = true;
+    return CX_OK;
+}
+
+Status clipboard_copy(Clipboard *dst, const Clipboard *src, Arena *perm) {
+    (void)perm;
+    *dst = *src;
+    return CX_OK;
+}
+
+Status clipboard_set(Clipboard *cb, Arena *perm, Arena *scratch, ClipboardKind kind, Str text,
+                     Err *err) {
     HGLOBAL block;
     wchar_t *wide;
     int wide_len = 0;
     Status st = CX_OK;
 
+    (void)perm;
     (void)scratch;
+    cb->probed = true;
     if (kind != CLIPBOARD_SYSTEM) {
         return ERR(err, CX_ERR_UNSUPPORTED, "Windows has no primary selection");
     }
@@ -58,11 +74,13 @@ Status clipboard_set(Arena *scratch, ClipboardKind kind, Str text, Err *err) {
     return st;
 }
 
-Status clipboard_get(Arena *a, ClipboardKind kind, Str *out, Err *err) {
+Status clipboard_get(Clipboard *cb, Arena *perm, Arena *a, ClipboardKind kind, Str *out, Err *err) {
     HANDLE block;
     const wchar_t *wide;
     Status st = CX_OK;
 
+    (void)perm;
+    cb->probed = true;
     *out = (Str){0};
     if (kind != CLIPBOARD_SYSTEM) {
         return ERR(err, CX_ERR_UNSUPPORTED, "Windows has no primary selection");
@@ -82,7 +100,9 @@ Status clipboard_get(Arena *a, ClipboardKind kind, Str *out, Err *err) {
     return st;
 }
 
-void clipboard_describe(Arena *scratch, char *buf, isize cap) {
+void clipboard_describe(Clipboard *cb, Arena *perm, Arena *scratch, char *buf, isize cap) {
+    (void)perm;
     (void)scratch;
+    cb->probed = true;
     snprintf(buf, (usize)cap, "the Windows clipboard");
 }

@@ -24,6 +24,7 @@
 #include "editor/search.h"
 #include "editor/workspace.h"
 #include "platform/file.h"
+#include "platform/job.h"
 #include "platform/os.h"
 #include "port/clock.h"
 #include "port/std_dir.h"
@@ -41,6 +42,15 @@ const char *mode_name(Mode mode) {
 }
 
 #define ELLIPSIS "\xE2\x80\xA6"
+
+struct EditorHealthJob {
+    Arena perm;
+    Arena scratch;
+    Editor *ed;
+    Job *job;
+    Health health;
+    Status status;
+};
 
 static const EditorMessage *keep(Editor *ed, MessageLevel level, const char *fmt, va_list ap)
     PRINTF_LIKE(3, 0);
@@ -667,6 +677,7 @@ void editor_destroy(Editor *ed) {
     picker_stop(&ed->picker);
     vcs_diffs_stop(&ed->vcs_diffs);
     search_background_stop(ed);
+    if (ed->health_job) job_cancel(ed->health_job->job);
     disk_watch_destroy(ed);
     while (ed->buffer_count > 0) buffer_destroy(ed, ed->buffers[ed->buffer_count - 1]);
     undo_log_end(ed, true);
@@ -682,7 +693,7 @@ void editor_destroy(Editor *ed) {
                         file_picker_running(ed) > 0 ||
                         preview_running(ed) > 0 || ed->vcs_diffs.jobs_running > 0 ||
                         ed->file_loads.running > 0 || picker_running(&ed->picker) ||
-                        ed->search_background.running > 0)) {
+                        ed->search_background.running > 0 || ed->health_job != NULL)) {
         loop_turn(ed->loop);
     }
     file_picker_destroy(ed);
@@ -2777,10 +2788,78 @@ void editor_attach_loop(Editor *ed, Loop *loop, EditorWakeFn wake, void *user) {
     if (prompt_missing_grammar(ed, ed->doc)) editor_wake(ed);
 }
 
+static void health_job_work(Job *job, void *user) {
+    EditorHealthJob *j = user;
+    if (job_is_cancelled(job)) return;
+    j->status = health_probe(&j->health, &j->perm, &j->scratch);
+}
+
+static void release_health_job(EditorHealthJob *j) {
+    Arena perm = j->perm;
+    arena_destroy(&j->scratch);
+    arena_destroy(&perm);
+}
+
+static void health_job_done(void *user, bool cancelled) {
+    EditorHealthJob *j = user;
+    Editor *ed = j->ed;
+    if (ed) {
+        ed->health_job = NULL;
+        if (!cancelled) {
+            Status st = j->status;
+            if (st == CX_OK && !ed->health_probed) {
+                st = health_copy(&ed->health, &j->health, ed->perm);
+                if (st == CX_OK) ed->health_probed = true;
+            }
+            if (st == CX_OK && !ed->clipboard.probed) {
+                if (ed->health_probed) {
+                    ed->clipboard = ed->health.clipboard_tools;
+                } else {
+                    st = clipboard_copy(&ed->clipboard, &j->health.clipboard_tools, ed->perm);
+                }
+            }
+            if (st != CX_OK) {
+                log_write(&ed->log, LOG_WARN, "tools not probed: %s", status_name(st));
+            }
+        }
+    }
+    release_health_job(j);
+}
+
 Status editor_probe_health(Editor *ed) {
     if (ed->health_probed) return CX_OK;
+    if (ed->health_job) job_cancel(ed->health_job->job);
     TRY(health_probe(&ed->health, ed->perm, ed->scratch));
+    if (!ed->clipboard.probed) ed->clipboard = ed->health.clipboard_tools;
     ed->health_probed = true;
+    return CX_OK;
+}
+
+Status editor_probe_health_soon(Editor *ed) {
+    Arena perm;
+    EditorHealthJob *j;
+    Status st;
+    if (ed->health_probed || ed->health_job) return CX_OK;
+    if (!ed->loop) return editor_probe_health(ed);
+    TRY(arena_init(&perm, MB(1)));
+    j = ARENA_NEW(&perm, EditorHealthJob);
+    if (!j) {
+        arena_destroy(&perm);
+        return CX_ERR_OOM;
+    }
+    j->perm = perm;
+    st = arena_init(&j->scratch, MB(4));
+    if (st != CX_OK) {
+        arena_destroy(&perm);
+        return st;
+    }
+    j->ed = ed;
+    st = job_start(ed->loop, health_job_work, health_job_done, j, &j->job, NULL);
+    if (st != CX_OK) {
+        release_health_job(j);
+        return st;
+    }
+    ed->health_job = j;
     return CX_OK;
 }
 

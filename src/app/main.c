@@ -899,7 +899,7 @@ static void on_deferred_work(void *user) {
     Status st;
     loop_timer_cancel(app->deferred_timer);
     app->deferred_timer = NULL;
-    st = editor_probe_health(&app->editor);
+    st = editor_probe_health_soon(&app->editor);
     if (st != CX_OK) log_write(&app->editor.log, LOG_WARN, "tools not probed: %s", status_name(st));
 }
 

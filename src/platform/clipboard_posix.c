@@ -90,29 +90,100 @@ static const Tool GET_PRIMARY[] = {
 #define INSTALL_HINT "install wl-clipboard (Wayland), or xclip or xsel (X11), or win32yank.exe (WSL)"
 #endif
 
-// The first tool of `tools` that can be used here, and where it is.
-// CX_ERR_UNSUPPORTED if none can.
-static Status choose(Arena *a, const Tool *tools, isize count, const Tool **out_tool,
-                     Str *out_path) {
-    isize i;
-    *out_tool = NULL;
-    *out_path = (Str){0};
-    for (i = 0; i < count; i++) {
-        Str ignored;
-        Status st;
-        if (!tools[i].exe) continue;
-        if (tools[i].needs_env &&
-            os_env_get(a, str_from_cstr(tools[i].needs_env), &ignored) != CX_OK) {
-            continue;
+static const Tool *tools_for(ClipboardKind kind, bool is_set, isize *out_count) {
+    if (kind == CLIPBOARD_SYSTEM) {
+        if (is_set) {
+            *out_count = (isize)ARRAY_COUNT(SET_SYSTEM);
+            return SET_SYSTEM;
         }
-        st = os_find_program(a, str_from_cstr(tools[i].exe), out_path);
-        if (st == CX_OK) {
-            *out_tool = &tools[i];
-            return CX_OK;
-        }
-        if (st != CX_ERR_NOT_FOUND) return st;
+        *out_count = (isize)ARRAY_COUNT(GET_SYSTEM);
+        return GET_SYSTEM;
     }
-    return CX_ERR_UNSUPPORTED;
+    if (is_set) {
+        *out_count = (isize)ARRAY_COUNT(SET_PRIMARY);
+        return SET_PRIMARY;
+    }
+    *out_count = (isize)ARRAY_COUNT(GET_PRIMARY);
+    return GET_PRIMARY;
+}
+
+enum {
+    CLIPBOARD_MAX_CANDIDATES = ARRAY_COUNT(SET_SYSTEM) + ARRAY_COUNT(GET_SYSTEM) +
+                               ARRAY_COUNT(SET_PRIMARY) + ARRAY_COUNT(GET_PRIMARY)
+};
+
+Status clipboard_probe(Clipboard *cb, Arena *perm, Arena *scratch) {
+    Str names[CLIPBOARD_MAX_CANDIDATES];
+    Str paths[CLIPBOARD_MAX_CANDIDATES];
+    i32 slot_kind[CLIPBOARD_MAX_CANDIDATES];
+    bool slot_set[CLIPBOARD_MAX_CANDIDATES];
+    i32 slot_idx[CLIPBOARD_MAX_CANDIDATES];
+    isize total = 0, n;
+    int k, s;
+    ArenaMark mark;
+
+    ASSERT(perm != scratch);
+    if (cb->probed) return CX_OK;
+    *cb = (Clipboard){
+        .set_tool = {-1, -1},
+        .get_tool = {-1, -1},
+    };
+    mark = arena_mark(scratch);
+    for (k = 0; k < CLIPBOARD_KIND_COUNT; k++) {
+        for (s = 0; s < 2; s++) {
+            bool is_set = s == 0;
+            isize count, i;
+            const Tool *table = tools_for((ClipboardKind)k, is_set, &count);
+            for (i = 0; i < count; i++) {
+                Str ignored;
+                if (!table[i].exe) continue;
+                if (table[i].needs_env &&
+                    os_env_get(scratch, str_from_cstr(table[i].needs_env), &ignored) != CX_OK) {
+                    continue;
+                }
+                names[total] = str_from_cstr(table[i].exe);
+                slot_kind[total] = k;
+                slot_set[total] = is_set;
+                slot_idx[total] = (i32)i;
+                total++;
+            }
+        }
+    }
+    if (total > 0) {
+        Status st = os_find_commands(perm, scratch, names, total, paths);
+        arena_rewind(mark);
+        if (st != CX_OK) return st;
+        for (n = 0; n < total; n++) {
+            i32 *chosen;
+            Str *chosen_path;
+            if (paths[n].len == 0) continue;
+            chosen = slot_set[n] ? &cb->set_tool[slot_kind[n]] : &cb->get_tool[slot_kind[n]];
+            chosen_path = slot_set[n] ? &cb->set_path[slot_kind[n]] : &cb->get_path[slot_kind[n]];
+            if (*chosen < 0) {
+                *chosen = slot_idx[n];
+                *chosen_path = paths[n];
+            }
+        }
+    } else {
+        arena_rewind(mark);
+    }
+    cb->probed = true;
+    return CX_OK;
+}
+
+Status clipboard_copy(Clipboard *dst, const Clipboard *src, Arena *perm) {
+    Clipboard copy = *src;
+    int k;
+    for (k = 0; k < CLIPBOARD_KIND_COUNT; k++) {
+        copy.set_path[k] = (Str){0};
+        copy.get_path[k] = (Str){0};
+    }
+    for (k = 0; k < CLIPBOARD_KIND_COUNT; k++) {
+        if (src->set_path[k].len > 0) TRY(str_copy(perm, src->set_path[k], &copy.set_path[k]));
+        if (src->get_path[k].len > 0) TRY(str_copy(perm, src->get_path[k], &copy.get_path[k]));
+    }
+    *dst = copy;
+    return CX_OK;
 }
 
 // Waits until `fd` is ready for `events` or `deadline_ns` passes.
@@ -267,41 +338,86 @@ static Status run(Arena *a, const Tool *tool, Str path, Str input, Str *out, int
     return st;
 }
 
-Status clipboard_set(Arena *scratch, ClipboardKind kind, Str text, Err *err) {
-    ArenaMark mark = arena_mark(scratch);
-    const Tool *tool;
-    Str path;
+Status clipboard_set(Clipboard *cb, Arena *perm, Arena *scratch, ClipboardKind kind, Str text,
+                     Err *err) {
+    bool was_cached = cb->probed;
+    isize count;
+    const Tool *table = tools_for(kind, true, &count);
+    const Tool *tool = NULL;
     int code = 0;
-    Status st = kind == CLIPBOARD_SYSTEM
-                    ? choose(scratch, SET_SYSTEM, (isize)ARRAY_COUNT(SET_SYSTEM), &tool, &path)
-                    : choose(scratch, SET_PRIMARY, (isize)ARRAY_COUNT(SET_PRIMARY), &tool, &path);
-    if (st == CX_ERR_UNSUPPORTED) {
-        arena_rewind(mark);
-        return ERR(err, st, "no clipboard here: " INSTALL_HINT);
+    Status st = clipboard_probe(cb, perm, scratch);
+    (void)count;
+    if (st != CX_OK) return ERR(err, st, "out of memory looking for a clipboard helper");
+    if (cb->set_tool[kind] < 0) {
+        return ERR(err, CX_ERR_UNSUPPORTED, "no clipboard here: " INSTALL_HINT);
     }
-    if (st == CX_OK) st = run(scratch, tool, path, text, NULL, &code);
+
+    for (;;) {
+        ArenaMark mark = arena_mark(scratch);
+        Str path = cb->set_path[kind];
+        tool = &table[cb->set_tool[kind]];
+        st = run(scratch, tool, path, text, NULL, &code);
+        arena_rewind(mark);
+        if (was_cached && (st == CX_ERR_IO || (st == CX_OK && code == 127)) &&
+            !os_is_executable_file(scratch, path)) {
+            was_cached = false;
+            cb->probed = false;
+            st = clipboard_probe(cb, perm, scratch);
+            if (st != CX_OK) return ERR(err, st, "out of memory looking for a clipboard helper");
+            if (cb->set_tool[kind] < 0) {
+                return ERR(err, CX_ERR_UNSUPPORTED, "no clipboard here: " INSTALL_HINT);
+            }
+            continue;
+        }
+        break;
+    }
     if (st == CX_OK && code != 0) st = CX_ERR_IO;
-    arena_rewind(mark);
     if (st != CX_OK) {
-        return ERR(err, st, "%s could not copy to the clipboard: %s", tool ? tool->exe : "a helper",
+        return ERR(err, st, "%s could not copy to the clipboard: %s", tool->exe,
                    st == CX_ERR_BUSY ? "it did not answer" : status_name(st));
     }
     return CX_OK;
 }
 
-Status clipboard_get(Arena *a, ClipboardKind kind, Str *out, Err *err) {
-    const Tool *tool;
-    Str path;
+Status clipboard_get(Clipboard *cb, Arena *perm, Arena *a, ClipboardKind kind, Str *out, Err *err) {
+    bool was_cached = cb->probed;
+    isize count;
+    const Tool *table = tools_for(kind, false, &count);
+    const Tool *tool = NULL;
     int code = 0;
-    Status st = kind == CLIPBOARD_SYSTEM
-                    ? choose(a, GET_SYSTEM, (isize)ARRAY_COUNT(GET_SYSTEM), &tool, &path)
-                    : choose(a, GET_PRIMARY, (isize)ARRAY_COUNT(GET_PRIMARY), &tool, &path);
+    Status st;
+
+    (void)count;
     *out = (Str){0};
-    if (st == CX_ERR_UNSUPPORTED) return ERR(err, st, "no clipboard here: " INSTALL_HINT);
-    if (st == CX_OK) st = run(a, tool, path, (Str){0}, out, &code);
+    st = clipboard_probe(cb, perm, a);
+    if (st != CX_OK) return ERR(err, st, "out of memory looking for a clipboard helper");
+    if (cb->get_tool[kind] < 0) {
+        return ERR(err, CX_ERR_UNSUPPORTED, "no clipboard here: " INSTALL_HINT);
+    }
+
+    for (;;) {
+        ArenaMark mark = arena_mark(a);
+        Str path = cb->get_path[kind];
+        tool = &table[cb->get_tool[kind]];
+        st = run(a, tool, path, (Str){0}, out, &code);
+        if (was_cached && (st == CX_ERR_IO || (st == CX_OK && code == 127)) &&
+            !os_is_executable_file(a, path)) {
+            arena_rewind(mark);
+            *out = (Str){0};
+            was_cached = false;
+            cb->probed = false;
+            st = clipboard_probe(cb, perm, a);
+            if (st != CX_OK) return ERR(err, st, "out of memory looking for a clipboard helper");
+            if (cb->get_tool[kind] < 0) {
+                return ERR(err, CX_ERR_UNSUPPORTED, "no clipboard here: " INSTALL_HINT);
+            }
+            continue;
+        }
+        break;
+    }
     if (st != CX_OK) {
         *out = (Str){0};
-        return ERR(err, st, "%s could not read the clipboard: %s", tool ? tool->exe : "a helper",
+        return ERR(err, st, "%s could not read the clipboard: %s", tool->exe,
                    st == CX_ERR_BUSY ? "it did not answer" : status_name(st));
     }
     // These tools report an empty clipboard as a failure; it is not one.
@@ -309,68 +425,18 @@ Status clipboard_get(Arena *a, ClipboardKind kind, Str *out, Err *err) {
     return CX_OK;
 }
 
-void clipboard_describe(Arena *scratch, char *buf, isize cap) {
-    Arena perm;
-    const Tool *set_tool = NULL, *get_tool = NULL;
-    Str names[ARRAY_COUNT(SET_SYSTEM) + ARRAY_COUNT(GET_SYSTEM)];
-    Str paths[ARRAY_COUNT(SET_SYSTEM) + ARRAY_COUNT(GET_SYSTEM)];
-    const Tool *candidates[ARRAY_COUNT(SET_SYSTEM) + ARRAY_COUNT(GET_SYSTEM)];
-    isize set_n = 0, total = 0, i;
-    bool batched = false;
-
-    // Look up every eligible helper in one PATH walk instead of walking PATH
-    // once per missing helper (which is noticeable on WSL over /mnt/c).
-    if (arena_init(&perm, KB(256)) == CX_OK) {
-        ArenaMark mark = arena_mark(scratch);
-        for (i = 0; i < (isize)ARRAY_COUNT(SET_SYSTEM); i++) {
-            Str ignored;
-            if (!SET_SYSTEM[i].exe) continue;
-            if (SET_SYSTEM[i].needs_env &&
-                os_env_get(scratch, str_from_cstr(SET_SYSTEM[i].needs_env), &ignored) != CX_OK) {
-                continue;
-            }
-            names[total] = str_from_cstr(SET_SYSTEM[i].exe);
-            candidates[total++] = &SET_SYSTEM[i];
-        }
-        set_n = total;
-        for (i = 0; i < (isize)ARRAY_COUNT(GET_SYSTEM); i++) {
-            Str ignored;
-            if (!GET_SYSTEM[i].exe) continue;
-            if (GET_SYSTEM[i].needs_env &&
-                os_env_get(scratch, str_from_cstr(GET_SYSTEM[i].needs_env), &ignored) != CX_OK) {
-                continue;
-            }
-            names[total] = str_from_cstr(GET_SYSTEM[i].exe);
-            candidates[total++] = &GET_SYSTEM[i];
-        }
-        if (os_find_commands(&perm, scratch, names, total, paths) == CX_OK) {
-            for (i = 0; i < set_n && !set_tool; i++) {
-                if (paths[i].len > 0) set_tool = candidates[i];
-            }
-            for (i = set_n; i < total && !get_tool; i++) {
-                if (paths[i].len > 0) get_tool = candidates[i];
-            }
-            batched = true;
-        }
-        arena_rewind(mark);
-        arena_destroy(&perm);
+void clipboard_describe(Clipboard *cb, Arena *perm, Arena *scratch, char *buf, isize cap) {
+    if (!cb->probed && clipboard_probe(cb, perm, scratch) != CX_OK) {
+        snprintf(buf, (usize)cap, "MISSING  %s", INSTALL_HINT);
+        return;
     }
-    if (!batched) {
-        ArenaMark mark = arena_mark(scratch);
-        Str set_path, get_path;
-        if (choose(scratch, SET_SYSTEM, (isize)ARRAY_COUNT(SET_SYSTEM), &set_tool, &set_path) !=
-                CX_OK ||
-            choose(scratch, GET_SYSTEM, (isize)ARRAY_COUNT(GET_SYSTEM), &get_tool, &get_path) !=
-                CX_OK) {
-            set_tool = get_tool = NULL;
-        }
-        arena_rewind(mark);
-    }
-    if (set_tool && get_tool) {
-        if (strcmp(set_tool->exe, get_tool->exe) == 0) {
-            snprintf(buf, (usize)cap, "%s", set_tool->exe);
+    if (cb->set_tool[CLIPBOARD_SYSTEM] >= 0 && cb->get_tool[CLIPBOARD_SYSTEM] >= 0) {
+        const char *set_exe = SET_SYSTEM[cb->set_tool[CLIPBOARD_SYSTEM]].exe;
+        const char *get_exe = GET_SYSTEM[cb->get_tool[CLIPBOARD_SYSTEM]].exe;
+        if (strcmp(set_exe, get_exe) == 0) {
+            snprintf(buf, (usize)cap, "%s", set_exe);
         } else {
-            snprintf(buf, (usize)cap, "%s and %s", set_tool->exe, get_tool->exe);
+            snprintf(buf, (usize)cap, "%s and %s", set_exe, get_exe);
         }
     } else {
         snprintf(buf, (usize)cap, "MISSING  %s", INSTALL_HINT);

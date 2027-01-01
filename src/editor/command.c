@@ -1946,7 +1946,8 @@ static Status register_write(Editor *ed, u32 name, const Str *values, isize coun
         TRY(str_join(ed->scratch, values, count, text_line_ending_str(ed->doc->line_ending),
                      &joined));
         if (ed->use_system_clipboard) {
-            st = clipboard_set(ed->scratch, clipboard_kind(name), joined, &err);
+            st = clipboard_set(&ed->clipboard, ed->perm, ed->scratch, clipboard_kind(name), joined,
+                               &err);
             if (st != CX_OK && st != CX_ERR_UNSUPPORTED) {
                 editor_message(ed, true, "%s", err.msg);
                 return st;
@@ -2022,7 +2023,8 @@ static Status register_read(Editor *ed, u32 name, const Str **out_values, isize 
     if (is_clipboard_register(name) && ed->use_system_clipboard) {
         Err err = {0};
         Str now, joined;
-        Status st = clipboard_get(ed->scratch, clipboard_kind(name), &now, &err);
+        Status st = clipboard_get(&ed->clipboard, ed->perm, ed->scratch, clipboard_kind(name), &now,
+                                  &err);
         if (st == CX_ERR_UNSUPPORTED) return CX_OK; // a plain register here
         if (st != CX_OK) {
             editor_message(ed, true, "%s", err.msg);

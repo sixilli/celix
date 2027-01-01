@@ -1314,7 +1314,8 @@ static Status typed_primary_clipboard_paste_replace(const CommandContext *cc, St
 static Status typed_show_clipboard_provider(const CommandContext *cc, Str argument) {
     char how[128];
     (void)argument;
-    clipboard_describe(cc->scratch, how, (isize)sizeof how);
+    cc->ed->clipboard = (Clipboard){0};
+    clipboard_describe(&cc->ed->clipboard, cc->ed->perm, cc->scratch, how, (isize)sizeof how);
     editor_message(cc->ed, false, "Clipboard: %s", how);
     return CX_OK;
 }

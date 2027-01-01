@@ -50,10 +50,13 @@
 #include "editor/which_key.h"
 #include "mem/arena.h"
 #include "mem/pool.h"
+#include "platform/clipboard.h"
 #include "platform/file.h"
 #include "platform/loop.h"
 #include "syntax/language.h"
 #include "term/encode.h"
+
+typedef struct EditorHealthJob EditorHealthJob;
 
 typedef enum Mode {
     MODE_NORMAL,
@@ -749,9 +752,11 @@ struct Editor {
     void *wake_user;
     GlobalSearch global_search;
     // Which external tools there are, probed the first time one is needed
-    // or once start-up is over (editor_probe_health), and not again.
+    // or once start-up is over (editor_probe_health_soon), and not again.
+    Clipboard clipboard;
     Health health;
     bool health_probed;
+    EditorHealthJob *health_job;
     FileLoads file_loads; // large files being read in the background
     Vcs vcs;
     FilePicker file_picker;
@@ -1170,6 +1175,10 @@ void editor_attach_loop(Editor *ed, Loop *loop, EditorWakeFn wake, void *user);
 // the application once its first frames are out, so that the feature does
 // not have to wait for it.
 MUST_CHECK Status editor_probe_health(Editor *ed);
+// Same probe on a background worker thread once `loop` is attached, so the
+// main thread does not wait for PATH lookups (falls back to synchronous
+// `editor_probe_health` if no loop is attached).
+MUST_CHECK Status editor_probe_health_soon(Editor *ed);
 
 // The terminal has been given back to this program: what is looked at when
 // that happens (the files on disk, the branch, and whether git's HEAD has

@@ -740,7 +740,7 @@ static int api_clipboard_get(lua_State *lua) {
     ArenaMark mark = arena_mark(temp);
     Str out = {0};
     Err err = {0};
-    Status st = clipboard_get(temp, kind, &out, &err);
+    Status st = clipboard_get(&p->ed->clipboard, p->ed->perm, temp, kind, &out, &err);
     if (st != CX_OK) {
         arena_rewind(mark);
         return push_fs_err(lua, st, &err);
@@ -765,7 +765,7 @@ static int api_clipboard_set(lua_State *lua) {
     kind = check_clipboard_kind(lua, 2, "cx.clipboard.set");
     temp = api_temp_arena(lua, p);
     mark = arena_mark(temp);
-    st = clipboard_set(temp, kind, text, &err);
+    st = clipboard_set(&p->ed->clipboard, p->ed->perm, temp, kind, text, &err);
     arena_rewind(mark);
     if (st != CX_OK) return push_fs_err(lua, st, &err);
     lua_pushboolean(lua, 1);
