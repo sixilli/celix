@@ -20,12 +20,12 @@ irm https://raw.githubusercontent.com/sixilli/celix/main/tools/install.ps1 | iex
 
 Or download a release archive (or standalone `cx` / `cx.exe` binary) manually from [GitHub Releases](https://github.com/sixilli/celix/releases) and unpack it (keep `runtime/` beside `cx` when using an archive).
 
-**Optional tools on `PATH`:** `cx` runs standalone with zero dependencies and picks these up from `PATH` automatically when installed:
-- `rg` (ripgrep) — live project search (`space /`)
-- Language servers (`clangd`, `rust-analyzer`, `gopls`, `pyright-langserver`, `typescript-language-server`, …) — LSP diagnostics, completions, `g d`, `K`
+**Optional tools on `PATH`:** `cx` runs standalone with zero dependencies but having these on your `PATH` will expand celix's functionalities:
+- `rg` (ripgrep) —  live project search (`space /`)
+- Language servers (`clangd`, `gopls`, …) —  LSP integrations and completions, `g d`, `K`
 - `git` — diff gutter, blame, `:plugin-install`, and fetching extra grammars
-- C/C++ compiler (`zig`, `gcc`, `clang`, or `cl`) — compiling extra grammars (`cx --grammar install <lang>`); release archives already bundle 41 languages
-- Linux clipboard helper — `wl-clipboard` (Wayland) or `xclip` / `xsel` (X11)
+- C/C++ compiler (`zig`, `gcc`, `clang`, or `cl`) —  compiling extra grammars (`cx --grammar install <lang>`)
+- Linux clipboard —  (`wl-clipboard`, `xclip`, `xsel`) 
 
 Verify your setup and open files:
 
@@ -38,6 +38,19 @@ cmd | cx                      # read stdin into a buffer
 ```
 
 See [docs/INSTALL.md](docs/INSTALL.md) for per-OS package manager commands.
+
+## Installing grammars
+Grammars enable syntax highlighting and additional language features.
+
+```
+# All languages
+cx --grammar install
+
+# Single language
+cx --grammar install go
+```
+
+Source builds include the C grammar out of the box. To fetch and compile the remaining built-in grammars (requires `git` and a C/C++ compiler on `PATH`), run `cx --grammar install`.
 
 ## Building from source
 
@@ -57,16 +70,6 @@ tools\msvc.cmd cmake --build --preset msvc-release
 cmake --install build\msvc-release --prefix "%LOCALAPPDATA%\Programs\celix"
 ```
 
-Installing grammars for syntax highlighting and additional language features.
-```
-# All languages
-cx --grammar install
-
-# Single language
-cx --grammar install go
-```
-
-Source builds include the C grammar out of the box. To fetch and compile the remaining built-in grammars (requires `git` and a C/C++ compiler on `PATH`), run `cx --grammar install`.
 
 ## Essential keys
 
