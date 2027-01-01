@@ -61,7 +61,7 @@ static void on_exit(void *user, i64 exit_code, bool killed) {
     GrammarInstall *g = user;
     g->process = NULL;
     if (killed || exit_code != 0) {
-        const char *why = last_line_text(&g->last_line);
+        const char *why = last_line_diagnostic(&g->last_line);
         finish(g, CX_ERR_IO, "%s: %s failed: %s", g->language->name, g->doing,
                why[0] ? why : "it did not say why");
         return;
@@ -264,15 +264,19 @@ static bool sync(GrammarInstall *g) {
 
 static void fetch(GrammarInstall *g, bool checkout) {
     GrammarRepo *repo = &g->repos[g->repo_at];
-    Str args[6];
+    Str args[7];
     args[0] = g->git;
     if (checkout) {
-        args[1] = S("checkout");
-        args[2] = S("--quiet");
-        args[3] = S("--force");
-        args[4] = S("FETCH_HEAD");
+        // Some grammars (such as Kotlin) have test paths past Windows's
+        // 260-character limit; core.longpaths is ignored elsewhere.
+        args[1] = S("-c");
+        args[2] = S("core.longpaths=true");
+        args[3] = S("checkout");
+        args[4] = S("--quiet");
+        args[5] = S("--force");
+        args[6] = S("FETCH_HEAD");
         repo->done = true;
-        run(g, "git checkout", args, 5, repo->dir, PHASE_SYNC);
+        run(g, "git checkout", args, 7, repo->dir, PHASE_SYNC);
         return;
     }
     // That one commit and nothing of its history.

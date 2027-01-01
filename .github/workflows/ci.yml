@@ -237,25 +237,23 @@ jobs:
         shell: cmd
         run: tools\msvc.cmd cmake --build --preset msvc-analyze
 
-  # clang-tidy of the version the tree is kept clean under, from the LLVM
-  # project's own packages: Ubuntu's is older and knows fewer checks.
+  # Fedora 45 ships clang-tidy 23 in its stable repos, matching the version
+  # the tree is kept clean under without relying on nightly LLVM snapshots.
   vet-tidy:
     name: Stage 2 · Vet clang-tidy
     needs: [rules]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
+    container:
+      image: quay.io/fedora/fedora:45
     timeout-minutes: 90
-    env:
-      LLVM_VERSION: 23
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Tools
-        run: |
-          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
-          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-$LLVM_VERSION main" | sudo tee /etc/apt/sources.list.d/llvm.list
-          sudo apt-get update
-          sudo apt-get install -y ninja-build clang-tidy-$LLVM_VERSION
+        run: dnf install -y gcc cmake ninja-build git-core clang-tools-extra
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Tool
+        run: clang-tidy --version
       - name: Configure
-        run: cmake --preset tidy -DCELIX_CLANG_TIDY_EXE=/usr/bin/clang-tidy-$LLVM_VERSION
+        run: cmake --preset tidy
       - name: Build
         run: cmake --build --preset tidy -- -k 0
 
@@ -264,7 +262,7 @@ jobs:
   #
   # Builds and tests the optimised release binary on each OS, uploads the
   # standalone executable artifact on every green run, and on `v*` tags (or
-  # workflow_dispatch) also builds and verifies the 20-grammar release archive.
+  # workflow_dispatch) also builds and verifies the 41-grammar release archive.
   # Linux is compiled with Zig targeting glibc 2.28 so binaries run on older
   # distributions (RHEL 8, Debian 10, Ubuntu 20.04 and newer).
   # -------------------------------------------------------------------------
@@ -290,16 +288,29 @@ jobs:
             runner: windows-latest
             preset: msvc-release
             binary: build/msvc-release/cx.exe
+            standalone_name: cx-windows-x86_64.exe
           - system: linux
             target: linux-x86_64
             runner: ubuntu-24.04
             preset: release
             binary: build/release/cx
+            standalone_name: cx-linux-x86_64
+            zig_arch: x86_64
+            zig_sha256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+          - system: linux
+            target: linux-arm64
+            runner: ubuntu-24.04-arm
+            preset: release
+            binary: build/release/cx
+            standalone_name: cx-linux-arm64
+            zig_arch: aarch64
+            zig_sha256: a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
           - system: macos
             target: macos-arm64
             runner: macos-latest
             preset: release
             binary: build/release/cx
+            standalone_name: cx-macos-arm64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -307,10 +318,10 @@ jobs:
         if: matrix.system == 'linux'
         run: |
           sudo apt-get update && sudo apt-get install -y ninja-build git ripgrep xz-utils
-          curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
-          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  /tmp/zig.tar.xz" | sha256sum -c -
+          curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/0.17.1/zig-${{ matrix.zig_arch }}-linux-0.17.1.tar.xz"
+          echo "${{ matrix.zig_sha256 }}  /tmp/zig.tar.xz" | sha256sum -c -
           tar -xf /tmp/zig.tar.xz -C /tmp
-          echo "/tmp/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+          echo "/tmp/zig-${{ matrix.zig_arch }}-linux-0.17.1" >> "$GITHUB_PATH"
           chmod +x tools/linux_glibc_cc.sh tools/linux_glibc_cxx.sh
 
       - name: Tools (macOS)
@@ -329,6 +340,8 @@ jobs:
 
       - name: Configure, build and test (Linux)
         if: matrix.system == 'linux'
+        env:
+          CELIX_ZIG_TARGET: ${{ matrix.zig_arch }}-linux-gnu.2.28
         run: |
           cmake --preset ${{ matrix.preset }} -DCMAKE_C_COMPILER="$PWD/tools/linux_glibc_cc.sh"
           cmake --build --preset ${{ matrix.preset }}
@@ -362,11 +375,20 @@ jobs:
       - name: Stage standalone executable
         run: |
           mkdir -p build/standalone
+          name="${{ matrix.standalone_name }}"
           if [ "${{ matrix.system }}" = "linux" ]; then
-            cp build/installed/lib/celix/cx build/standalone/cx
+            cp build/installed/lib/celix/cx "build/standalone/$name"
           else
-            cp "${{ matrix.binary }}" build/standalone/
+            cp "${{ matrix.binary }}" "build/standalone/$name"
           fi
+          (
+            cd build/standalone
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$name" > "$name.sha256"
+            else
+              shasum -a 256 "$name" > "$name.sha256"
+            fi
+          )
 
       - name: Upload standalone executable
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -384,6 +406,8 @@ jobs:
 
       - name: Build release archive with grammars (Linux)
         if: matrix.system == 'linux' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+        env:
+          CELIX_ZIG_TARGET: ${{ matrix.zig_arch }}-linux-gnu.2.28
         run: |
           CC="$PWD/tools/linux_glibc_cc.sh" CXX="$PWD/tools/linux_glibc_cxx.sh" \
             cmake --build --preset ${{ matrix.preset }} --target package-grammars
@@ -397,14 +421,14 @@ jobs:
 
       - name: The archive is the tagged version
         if: startsWith(github.ref, 'refs/tags/v')
-        run: ls -l build/${{ matrix.preset }}/package/celix-"${GITHUB_REF_NAME#v}"-${{ matrix.system }}-*
+        run: ls -l build/${{ matrix.preset }}/package/celix-"${GITHUB_REF_NAME#v}"-${{ matrix.target }}.*
 
       - name: Unpack release archive and verify all grammars
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         run: |
           mkdir build/unpacked
           cd build/unpacked
-          cmake -E tar xf ../${{ matrix.preset }}/package/celix-*-${{ matrix.system }}-*[pz]
+          cmake -E tar xf ../${{ matrix.preset }}/package/celix-*-${{ matrix.target }}.*[pz]
           cd ../..
           bash tools/install_check.sh --all-grammars build/unpacked/celix-*
 
@@ -421,7 +445,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: celix-${{ matrix.system }}
+          name: celix-${{ matrix.target }}
           path: |
             build/${{ matrix.preset }}/package/celix-*.zip
             build/${{ matrix.preset }}/package/celix-*.tar.gz
@@ -453,6 +477,11 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: celix-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cx-*
           path: dist
           merge-multiple: true
       - name: Create the draft

@@ -218,10 +218,10 @@ kept apart from the grammar.
 
 **Known limits:**
 
-- **Verified on Windows and Linux** (all 20 languages): fetched, built,
+- **Verified on Windows, Linux and macOS** (all 41 languages): fetched, built,
   loaded with nothing left out of their queries, and tested for highlights,
   text objects, indents, locals and Markdown layers (`CELIX_TEST_GRAMMARS=1`,
-  see `tests/syntax/test_grammars.c`). macOS builds and packages in CI.
+  see `tests/syntax/test_grammars.c`).
 - **Nested languages are layers**: the code in a Markdown fence, the
   script in an HTML page and the like are parsed with their own grammar,
   where the language's `injections.scm` (vendored from nvim-treesitter)
@@ -1914,21 +1914,21 @@ The `package` target (CPack) makes the release archive of that tree in
 `build/<preset>/package/`: `celix-<version>-<system>-<processor>`, a zip
 on Windows and a tar.gz elsewhere, with its SHA-256 beside it. Running
 `--target package-grammars` beforehand fetches, builds, verifies and
-stages all 20 built-in grammars (and their upstream licences under
+stages all 41 built-in grammars (and their upstream licences under
 `licenses/grammars/`) so the archive includes them automatically; without
 it, a local `package` build stays offline and carries C only. The
 Windows archive is the MSVC release build (`tools\msvc.cmd cmake --build
 --preset msvc-release --target package-grammars` then `--target package`),
-which imports only KERNEL32. The Linux release archive is built via
-`tools/linux_glibc_cc.sh` (`zig cc -target x86_64-linux-gnu.2.28`),
-linking only the C library dynamically with a `glibc 2.28` floor (RHEL 8,
-Debian 10, Ubuntu 20.04 and newer). A fully static build is not offered,
-because grammars are loaded with `dlopen`.
+which imports only KERNEL32. The Linux release archives (`x86_64` and
+`arm64`) are built via `tools/linux_glibc_cc.sh` (`zig cc -target
+<arch>-linux-gnu.2.28`), linking only the C library dynamically with a
+`glibc 2.28` floor (RHEL 8, Debian 10, Ubuntu 20.04 and newer). A fully
+static build is not offered, because grammars are loaded with `dlopen`.
 
 `tools/install_check.sh` copies an installed tree, or an unpacked
 archive, somewhere else and runs it there with an empty home directory:
 `--version`, `--health` (which must load the installed grammars and
-report nothing broken; pass `--all-grammars` to require all 20 languages
+report nothing broken; pass `--all-grammars` to require all 41 languages
 and `licenses/grammars/`) and `--exit-when-ready` on a C file.
 
 ### Continuous integration
@@ -1937,16 +1937,17 @@ and `licenses/grammars/`) and `--exit-when-ready` on a C file.
 machines: the MSVC debug and release presets and a MinGW debug build on
 Windows; GCC debug and release, Clang debug, and the `asan` and `tsan`
 variants of `tools/linux_check.sh` on Linux; Clang debug and release on
-macOS; the `analyze`, `msvc-analyze` and `tidy` presets; and the
-structural rules by themselves. Each job keeps its test logs as an
-artifact. `tools/linux_check.sh` ends with 1 if the build, a test or a
-sanitizer's report says so. The workflow has not run yet: it was written
-and its commands tried on Windows and Linux, and its first run is also
-the first run of the tests on macOS.
+macOS; the `analyze` (GCC 16 in Fedora 45), `msvc-analyze` and `tidy`
+(clang-tidy 23 in Fedora 45) presets; and the structural rules by
+themselves. Each job keeps its test logs as an artifact.
+`tools/linux_check.sh` ends with 1 if the build, a test or a sanitizer's
+report says so.
 
 A tag `v<version>`, where `<version>` is the one in `CMakeLists.txt`,
-also builds the three archives, unpacks each elsewhere and runs it, and
-attaches them to a draft release for the maintainer to publish.
+also builds the four release archives (`windows-x86_64`, `linux-x86_64`,
+`linux-arm64`, `macos-arm64`) and standalone executables, unpacks each
+archive elsewhere and verifies all 41 grammars, and attaches them (with
+`.sha256` checksums) to a draft release for the maintainer to publish.
 
 ## Repository layout
 

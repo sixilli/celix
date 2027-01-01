@@ -156,7 +156,7 @@ static void test_grammar_build(Loop *loop, Arena *a, Languages *languages) {
     CHECK(test_read_file(a, S(RUNTIME "/queries/tiny/highlights.scm"), &text));
     CHECK(str_eq(text, S("; mine\n")));
 
-    // Source that will not compile: the compiler's last word is passed on.
+    // Source that will not compile: the compiler's error diagnostic is passed on.
     CHECK(write_file(a, SOURCES "/tiny/src/parser.c", "this is not C at all;\n"));
     o = (Outcome){0};
     CHECK(grammar_install_start(&g, loop, languages, tiny, S(RUNTIME), S(SOURCES), GRAMMAR_BUILD,
@@ -164,6 +164,7 @@ static void test_grammar_build(Loop *loop, Arena *a, Languages *languages) {
     CHECK(loop_run(loop) == CX_OK && o.calls == 1 && o.st != CX_OK);
     CHECK(strstr(o.message, "tiny: the compiler failed: ") != NULL);
     CHECK(strlen(o.message) > strlen("tiny: the compiler failed: "));
+    CHECK(strstr(o.message, "Generating Code") == NULL);
     CHECK(write_file(a, SOURCES "/tiny/src/parser.c", PARSER));
 
     // A grammar with a part in C++, and no C++ compiler to be found: said

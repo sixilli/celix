@@ -2,14 +2,26 @@
 
 ## Quick install
 
-1. **Download `cx`:** Download the release archive for your OS (or standalone `cx` / `cx.exe` binary) and unpack it. If using a release archive, keep `runtime/` alongside `cx` so bundled grammars and themes load automatically. (On macOS, clear Gatekeeper quarantine first: `xattr -d com.apple.quarantine <file>`.)
-2. **Add `cx` to `PATH`:** Add the directory holding `cx.exe` (Windows) or `bin/cx` (Linux/macOS) to your `PATH`, then verify with `cx --health`.
-3. **Optional tools (install and add to `PATH`):** `cx` needs nothing else to run; it discovers each of these from `PATH` automatically:
-   - `rg` (ripgrep) — live project search (`space /`)
-   - Language servers (`clangd`, `rust-analyzer`, `gopls`, `pyright-langserver`, `typescript-language-server`, …) — LSP diagnostics, completions, `g d`, `K`
-   - `git` — diff gutter, blame, `:plugin-install`, and fetching extra grammars
-   - A C/C++ compiler (`zig`, `gcc`, `clang`, or `cl`) — compiling extra grammars (`cx --grammar install <lang>`); release archives already bundle 20 languages
-   - A clipboard tool (Linux only) — `wl-clipboard` (Wayland) or `xclip` / `xsel` (X11)
+**Linux / macOS** (installs into `~/.local`; pass `--prefix` or `--version` via `sh -s -- ...`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sixilli/celix/main/tools/install.sh | sh
+```
+
+**Windows (PowerShell)** (installs into `%LOCALAPPDATA%\Programs\celix` and adds it to your user `PATH`):
+
+```powershell
+irm https://raw.githubusercontent.com/sixilli/celix/main/tools/install.ps1 | iex
+```
+
+Both scripts download the release archive for your OS/architecture and verify its SHA-256 checksum before unpacking. If you prefer to install manually, grab the archive (or standalone `cx` / `cx.exe` binary) from [GitHub Releases](https://github.com/sixilli/celix/releases) and follow the steps below.
+
+**Optional tools (install and add to `PATH`):** `cx` needs nothing else to run; it discovers each of these from `PATH` automatically:
+- `rg` (ripgrep) — live project search (`space /`)
+- Language servers (`clangd`, `rust-analyzer`, `gopls`, `pyright-langserver`, `typescript-language-server`, …) — LSP diagnostics, completions, `g d`, `K`
+- `git` — diff gutter, blame, `:plugin-install`, and fetching extra grammars
+- A C/C++ compiler (`zig`, `gcc`, `clang`, or `cl`) — compiling extra grammars (`cx --grammar install <lang>`); release archives already bundle 41 languages
+- A clipboard tool (Linux only) — `wl-clipboard` (Wayland) or `xclip` / `xsel` (X11)
 
 ---
 
@@ -19,7 +31,7 @@ so when one is missing rather than failing.
 
 | Tool | What it is for | Without it |
 |---|---|---|
-| A C compiler | Building extra/custom grammars (or building from source); release archives already bundle all 20 built-in grammars | All 20 bundled languages still work from a release archive; source builds only have C |
+| A C compiler | Building extra/custom grammars (or building from source); release archives already bundle all 41 built-in grammars | All 41 bundled languages still work from a release archive; source builds only have C |
 | git | Fetching extra/custom grammars and `:plugin-install` | The same |
 | ripgrep (`rg`) | Global search, `space /` | That key says ripgrep is needed |
 | A clipboard tool (Linux only) | The system clipboard | Yanking and pasting stay inside celix |
@@ -42,13 +54,16 @@ and moved later, as long as the two stay together.
 
 ### From a release archive
 
-Each release has one archive per system, and a `.sha256` file for each:
+Each release has one archive (with all 41 prebuilt grammars, queries, themes,
+docs and licences) and one standalone executable per system, with a `.sha256`
+file for each:
 
-| System | Archive | Needs |
-|---|---|---|
-| Windows, x86-64 | `celix-<version>-windows-x86_64.zip` | Nothing else: it uses only what Windows has |
-| Linux, x86-64 | `celix-<version>-linux-x86_64.tar.gz` | glibc 2.28 or later (Ubuntu 20.04, Debian 10, Fedora 28, RHEL 8 and newer) |
-| macOS, Apple silicon | `celix-<version>-macos-arm64.tar.gz` | Nothing else |
+| System | Archive | Standalone binary | Needs |
+|---|---|---|---|
+| Windows, x86-64 | `celix-<version>-windows-x86_64.zip` | `cx-windows-x86_64.exe` | Nothing else: it uses only what Windows has |
+| Linux, x86-64 | `celix-<version>-linux-x86_64.tar.gz` | `cx-linux-x86_64` | glibc 2.28 or later (Ubuntu 20.04, Debian 10, Fedora 28, RHEL 8 and newer) |
+| Linux, ARM64 | `celix-<version>-linux-arm64.tar.gz` | `cx-linux-arm64` | glibc 2.28 or later |
+| macOS, Apple silicon | `celix-<version>-macos-arm64.tar.gz` | `cx-macos-arm64` | Nothing else |
 
 To check a download against its `.sha256` file, in the directory that has
 both:
@@ -100,13 +115,13 @@ xattr -d com.apple.quarantine celix-<version>-macos-arm64.tar.gz
 
 **Then, on any system,** `cx --health` shows what was installed and
 what it found: under `syntax`, the second `runtime` line is the installed
-directory, and `grammars` lists all 20 bundled languages.
+directory, and `grammars` lists all 41 bundled languages.
 
 To remove celix, delete what was unpacked. Your own settings are not
 there: they are in `%APPDATA%\celix` on Windows and `~/.config/celix`
 elsewhere.
 
-The release archives bundle prebuilt grammars for all 20 built-in
+The release archives bundle prebuilt grammars for all 41 built-in
 languages (alongside their licences in `licenses/grammars/`), so no C
 compiler is needed for them. Installing additional or custom languages is
 described in "Installing grammars" below and uses a C compiler and git.

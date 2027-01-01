@@ -895,17 +895,17 @@ Cross-cutting. Needs: grows with everything else.
 - [ ] clang-format verified
 - [x] Run the test suite on Linux (through WSL: `tools/linux_check.sh`),
       plain and with AddressSanitizer, UBSan and ThreadSanitizer
-- [ ] Run the test suite on macOS (today it is compile-checked)
-- [ ] Continuous integration: Windows, Linux, macOS; all presets (the
-      workflow is written, `.github/workflows/ci.yml`; it has not run)
+- [x] Run the test suite on macOS (in CI on `macos-latest`)
+- [x] Continuous integration: Windows, Linux (`x86_64` and `arm64`), macOS;
+      all presets (`.github/workflows/ci.yml`)
 - [x] Third-party licence inventory
 
 **Release**
 - [x] Choose the licence (Apache-2.0)
 - [x] Install and a release archive per platform (`cmake --install`, the
-      `package` target; Windows and Linux tried, macOS left to CI)
+      `package` target, plus `tools/install.sh` and `tools/install.ps1`)
 - [x] Prebuilt grammars in the archives; a lower glibc floor than 2.34
-      (`package-grammars` stages all 20 grammars + licences; Linux
+      (`package-grammars` stages all 41 grammars + licences; Linux
       release archives target `glibc 2.28` via `tools/linux_glibc_cc.sh`)
 - [x] User documentation: keymap reference, configuration, plugin API
       (getting started, configuration, troubleshooting, languages, plugins;

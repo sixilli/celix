@@ -92,7 +92,7 @@ static void on_exit(void *user, i64 exit_code, bool killed) {
     }
 
     {
-        const char *why = last_line_text(&pi->last_line);
+        const char *why = last_line_diagnostic(&pi->last_line);
         finish_one(pi, CX_ERR_IO, "%s failed: %s", pi->doing,
                    why[0] ? why : "it did not say why");
     }
@@ -243,13 +243,15 @@ static void advance(PluginInstall *pi) {
             break;
         }
         case PHASE_CHECKOUT: {
-            Str args[5];
+            Str args[7];
             args[0] = pi->git;
-            args[1] = S("checkout");
-            args[2] = S("--quiet");
-            args[3] = S("--force");
-            args[4] = pi->used_fallback ? plugin->rev : S("FETCH_HEAD");
-            if (run(pi, "git checkout", args, 5)) return;
+            args[1] = S("-c");
+            args[2] = S("core.longpaths=true");
+            args[3] = S("checkout");
+            args[4] = S("--quiet");
+            args[5] = S("--force");
+            args[6] = pi->used_fallback ? plugin->rev : S("FETCH_HEAD");
+            if (run(pi, "git checkout", args, 7)) return;
             break;
         }
         default:

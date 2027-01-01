@@ -6,14 +6,26 @@ A modal, selection-first terminal text editor in C, inspired in part by NeoVim, 
 
 ## Quick install
 
-1. **Download `cx`:** Grab the release archive for your OS (or standalone `cx` / `cx.exe` binary) and unpack it (keep `runtime/` beside `cx` if using a release archive).
-2. **Add to `PATH`:** Put the directory containing `cx` (`cx.exe` on Windows, `bin/` on Linux/macOS) on your `PATH`.
-3. **Optional tools on `PATH`:** `cx` runs standalone with zero dependencies and picks these up from `PATH` automatically when installed:
-   - `rg` (ripgrep) — live project search (`space /`)
-   - Language servers (`clangd`, `rust-analyzer`, `gopls`, `pyright-langserver`, `typescript-language-server`, …) — LSP diagnostics, completions, `g d`, `K`
-   - `git` — diff gutter, blame, `:plugin-install`, and fetching extra grammars
-   - C/C++ compiler (`zig`, `gcc`, `clang`, or `cl`) — compiling extra grammars (`cx --grammar install <lang>`); release archives already bundle 41 languages
-   - Linux clipboard helper — `wl-clipboard` (Wayland) or `xclip` / `xsel` (X11)
+**Linux / macOS** (downloads the latest release archive with all 41 prebuilt grammars, verifies SHA-256, and installs into `~/.local`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sixilli/celix/main/tools/install.sh | sh
+```
+
+**Windows (PowerShell)** (downloads, verifies SHA-256, installs into `%LOCALAPPDATA%\Programs\celix`, and adds it to your user `PATH`):
+
+```powershell
+irm https://raw.githubusercontent.com/sixilli/celix/main/tools/install.ps1 | iex
+```
+
+Or download a release archive (or standalone `cx` / `cx.exe` binary) manually from [GitHub Releases](https://github.com/sixilli/celix/releases) and unpack it (keep `runtime/` beside `cx` when using an archive).
+
+**Optional tools on `PATH`:** `cx` runs standalone with zero dependencies and picks these up from `PATH` automatically when installed:
+- `rg` (ripgrep) — live project search (`space /`)
+- Language servers (`clangd`, `rust-analyzer`, `gopls`, `pyright-langserver`, `typescript-language-server`, …) — LSP diagnostics, completions, `g d`, `K`
+- `git` — diff gutter, blame, `:plugin-install`, and fetching extra grammars
+- C/C++ compiler (`zig`, `gcc`, `clang`, or `cl`) — compiling extra grammars (`cx --grammar install <lang>`); release archives already bundle 41 languages
+- Linux clipboard helper — `wl-clipboard` (Wayland) or `xclip` / `xsel` (X11)
 
 Verify your setup and open files:
 
