@@ -52,11 +52,11 @@ static void load_free(FileLoad *load) {
     pool_free(&load->ed->file_loads.pool, load);
 }
 
-// On a worker thread: reads FILE_LOAD_STEP_BYTES more of the file, or the
-// rest of it, into `piece`, judging and converting the encoding as it goes.
-static void load_work(Job *job, void *user) {
-    FileLoad *load = user;
-    i64 step_end = load->read_bytes + FILE_LOAD_STEP_BYTES;
+// Reads up to `step_bytes` more of the file (or the rest of it) into
+// `load->piece`, judging and converting the encoding as it goes. `job` is
+// NULL when called synchronously from file_load_prime.
+static void read_step(FileLoad *load, i64 step_bytes, Job *job) {
+    i64 step_end = load->read_bytes + step_bytes;
     RopeBuilder builder;
     Status st = CX_OK, finish;
 
@@ -64,7 +64,8 @@ static void load_work(Job *job, void *user) {
     if (!load->file.open) {
         st = file_open(&load->arena, load->path, FILE_READ, &load->file, &load->err);
     }
-    while (st == CX_OK && !load->at_end && load->read_bytes < step_end && !job_is_cancelled(job)) {
+    while (st == CX_OK && !load->at_end && load->read_bytes < step_end &&
+           !(job && job_is_cancelled(job))) {
         ArenaMark mark = arena_mark(&load->arena);
         isize len = load->carry_len, got = 1, skip = 0, used, bad;
         Str bytes, text;
@@ -98,7 +99,7 @@ static void load_work(Job *job, void *user) {
             load->carry_len = 0;
             load->read_bytes = 0;
             load->again = true;
-            step_end = FILE_LOAD_STEP_BYTES;
+            step_end = step_bytes;
             file_close(&load->file);
             st = rope_builder_finish(&builder, &dropped);
             rope_release(&dropped);
@@ -118,11 +119,58 @@ static void load_work(Job *job, void *user) {
     load->status = st == CX_OK ? finish : st;
 }
 
+// On a worker thread: reads more of the file into `piece`, using a larger
+// step once the first pieces are in so very large files finish quickly.
+static void load_work(Job *job, void *user) {
+    FileLoad *load = user;
+    i64 step_bytes = load->read_bytes >= 2 * FILE_LOAD_STEP_BYTES ? 4 * FILE_LOAD_STEP_BYTES
+                                                                 : FILE_LOAD_STEP_BYTES;
+    read_step(load, step_bytes, job);
+}
+
 static void load_done(void *user, bool cancelled);
 
 static Status start_step(FileLoad *load, Err *err) {
     Status st = job_start(load->ed->loop, load_work, load_done, load, &load->job, err);
     if (st == CX_OK) load->ed->file_loads.running++;
+    return st;
+}
+
+static Status apply_piece(FileLoad *load, Editor *ed, Document *d, Status st, bool at_end) {
+    if (d->selection_changes != load->goto_changes) load->goto_line = 0;
+    if (st == CX_OK) st = document_load_piece(d, &load->piece, load->again);
+    if (st == CX_OK && load->goto_line != 0 &&
+        (at_end || (load->goto_line > 0 && d->text.newlines >= load->goto_line))) {
+        isize line = load->goto_line > 0
+                         ? load->goto_line
+                         : rope_byte_to_line(d->text, text_last_line_start(d->text)) + 1;
+        Status placed = editor_place_cursor(ed, d, line, load->goto_column);
+        if (placed != CX_OK) {
+            editor_message(ed, true, "cannot move to line %d of the file: %s", (int)line,
+                           status_name(placed));
+        }
+        load->goto_line = 0;
+    }
+    load->goto_changes = d->selection_changes;
+    load->again = false;
+    load->shown_bytes = load->read_bytes;
+    return st;
+}
+
+static Status finish_load(FileLoad *load, Editor *ed, Document *d, Status st) {
+    if (st == CX_OK) {
+        st = document_load_end(d, true, load->encoding, load->bom_len > 0, &load->disk,
+                               ed->now_ms);
+        if (st == CX_OK && text_is_binary(d->text)) {
+            editor_message_at(ed, MESSAGE_WARNING, "Binary file: '%.*s'", (int)d->path.len,
+                              (const char *)d->path.ptr);
+        }
+        if (st == CX_OK) undo_log_attach(ed, d);
+    } else {
+        Status ended = document_load_end(d, false, load->encoding, load->bom_len > 0,
+                                         &load->disk, ed->now_ms);
+        (void)ended; // the text stays partial either way, which is what is said
+    }
     return st;
 }
 
@@ -145,48 +193,20 @@ static void load_done(void *user, bool cancelled) {
         return;
     }
     ed->now_ms = (i64)loop_now_ms(ed->loop);
-    if (d->selection_changes != load->goto_changes) load->goto_line = 0;
-    if (st == CX_OK) st = document_load_piece(d, &load->piece, load->again);
-    if (st == CX_OK && load->goto_line != 0 &&
-        (at_end || (load->goto_line > 0 && d->text.newlines >= load->goto_line))) {
-        isize line = load->goto_line > 0
-                         ? load->goto_line
-                         : rope_byte_to_line(d->text, text_last_line_start(d->text)) + 1;
-        Status placed = editor_place_cursor(ed, d, line, load->goto_column);
-        if (placed != CX_OK) {
-            editor_message(ed, true, "cannot move to line %d of the file: %s", (int)line,
-                           status_name(placed));
-        }
-        load->goto_line = 0;
-    }
-    load->goto_changes = d->selection_changes;
-    load->again = false;
-    load->shown_bytes = load->read_bytes;
+    st = apply_piece(load, ed, d, st, at_end);
     if (st == CX_OK && !at_end) st = start_step(load, &err);
     if (st == CX_OK && !at_end) {
         editor_wake(ed);
         return;
     }
-    if (st == CX_OK) {
-        st = document_load_end(d, true, load->encoding, load->bom_len > 0, &load->disk,
-                               ed->now_ms);
-        if (st == CX_OK && text_is_binary(d->text)) {
-            editor_message_at(ed, MESSAGE_WARNING, "Binary file: '%.*s'", (int)d->path.len,
-                              (const char *)d->path.ptr);
-        }
-        if (st == CX_OK) undo_log_attach(ed, d);
-    } else {
-        Status ended = document_load_end(d, false, load->encoding, load->bom_len > 0,
-                                         &load->disk, ed->now_ms);
-        (void)ended; // the text stays partial either way, which is what is said
-    }
+    st = finish_load(load, ed, d, st);
     if (st != CX_OK && st != CX_ERR_CANCELLED) {
         editor_message(ed, true, "'%.*s' could not be read whole (%s): it cannot be changed",
                        (int)d->path.len, (const char *)d->path.ptr,
                        err.msg[0] ? err.msg : status_name(st));
     }
     load_free(load);
-    editor_wake(ed);
+    if (st != CX_ERR_CANCELLED) editor_wake(ed);
 }
 
 Status file_load_start(Editor *ed, Document *d, Str path, const FileStat *disk, Err *err) {
@@ -242,6 +262,30 @@ void file_load_resume(Editor *ed) {
                        (const char *)d->path.ptr, err.msg[0] ? err.msg : status_name(st));
         load_free(load);
     }
+}
+
+Status file_load_prime(Editor *ed, Document *d, Err *err) {
+    FileLoad *load = d ? d->load : NULL;
+    Status st;
+    if (!load || load->job || d->text.len > 0) return CX_OK;
+    read_step(load, FILE_LOAD_PRIME_BYTES, NULL);
+    st = apply_piece(load, ed, d, load->status, load->at_end);
+    if (st == CX_OK && !load->at_end) return CX_OK;
+    st = finish_load(load, ed, d, st);
+    if (st != CX_OK) {
+        Err detail = load->err;
+        Status reported = ERR(err, st, "cannot read '%.*s': %s", (int)d->path.len,
+                              (const char *)d->path.ptr,
+                              detail.msg[0] ? detail.msg : status_name(st));
+        load_free(load);
+        return reported;
+    }
+    load_free(load);
+    return CX_OK;
+}
+
+bool file_load_seeking(const FileLoad *load) {
+    return load && load->goto_line != 0;
 }
 
 void file_load_goto(FileLoad *load, const Document *d, isize line, isize column) {

@@ -265,10 +265,109 @@ static void test_file_load_gutter(void) {
     arena_destroy(&data);
 }
 
+// Synchronous priming reads FILE_LOAD_PRIME_BYTES before a loop exists,
+// fulfills a startup goto if its line already arrived, keeps seeking when it
+// has not, and hands off seamlessly to file_load_resume (including fallback to
+// Windows-1252 when a bad UTF-8 byte appears near the end).
+static void test_file_load_prime(void) {
+    static Fixture f; // too big for the stack
+    Arena data;
+    Str text;
+    Err err = {0};
+
+    // Startup goto within the primed head: satisfied immediately by prime.
+    if (!fixture_start(&f)) return;
+    CHECK(arena_init(&data, MB(64)) == CX_OK);
+    text = big_text(&data, FILE_LOAD_BACKGROUND_BYTES + MB(1), 0);
+    CHECK(text.len > 300000 * 26 && test_write_file(&f.check, S(BIG), text));
+
+    CHECK(editor_open_at(&f.ed, S(BIG), 100, 1, &err) == CX_OK && f.ed.doc->load);
+    CHECK(f.ed.doc->text.len == 0 && file_load_seeking(f.ed.doc->load));
+    CHECK(file_load_prime(&f.ed, f.ed.doc, &err) == CX_OK);
+    CHECK(f.ed.doc->load && f.ed.doc->partial);
+    CHECK(f.ed.doc->text.len >= FILE_LOAD_PRIME_BYTES - UTF8_MAX_BYTES &&
+          f.ed.doc->text.len <= FILE_LOAD_PRIME_BYTES + (isize)KB(64));
+    CHECK(file_load_percent(f.ed.doc->load) > 0);
+    CHECK(!file_load_seeking(f.ed.doc->load));
+    CHECK(selection_primary(&f.ed.doc->selection).anchor == 99 * 26);
+    CHECK(file_load_prime(&f.ed, f.ed.doc, &err) == CX_OK); // no-op once primed
+    if (!fixture_attach_loop(&f, NULL, NULL)) {
+        fixture_end(&f);
+        test_remove_file(&data, S(BIG));
+        arena_destroy(&data);
+        return;
+    }
+    CHECK(loop_run(f.loop) == CX_OK);
+    CHECK(!f.ed.doc->load && !f.ed.doc->partial && f.ed.file_loads.running == 0);
+    CHECK(test_rope_is(&f.scratch, f.ed.doc->text, text));
+    CHECK(selection_primary(&f.ed.doc->selection).anchor == 99 * 26);
+    command(&f, "bc");
+    fixture_end(&f);
+
+    // Startup goto past the primed head (line 300,000): keeps seeking until
+    // the background resume delivers that line.
+    if (!fixture_start(&f)) {
+        test_remove_file(&data, S(BIG));
+        arena_destroy(&data);
+        return;
+    }
+    CHECK(editor_open_at(&f.ed, S(BIG), 300000, 1, &err) == CX_OK && f.ed.doc->load);
+    CHECK(file_load_prime(&f.ed, f.ed.doc, &err) == CX_OK);
+    CHECK(f.ed.doc->load && f.ed.doc->text.len > 0 && f.ed.doc->text.newlines < 300000);
+    CHECK(file_load_seeking(f.ed.doc->load));
+    if (!fixture_attach_loop(&f, NULL, NULL)) {
+        fixture_end(&f);
+        test_remove_file(&data, S(BIG));
+        arena_destroy(&data);
+        return;
+    }
+    CHECK(loop_run(f.loop) == CX_OK && !f.ed.doc->load && !f.ed.doc->partial);
+    CHECK(selection_primary(&f.ed.doc->selection).anchor == 299999 * 26);
+    CHECK(test_rope_is(&f.scratch, f.ed.doc->text, text));
+    command(&f, "bc");
+    fixture_end(&f);
+
+    // Primed as UTF-8, then a bad byte near the end forces Windows-1252.
+    if (!fixture_start(&f)) {
+        test_remove_file(&data, S(BIG));
+        arena_destroy(&data);
+        return;
+    }
+    arena_reset(&data);
+    text = big_text(&data, FILE_LOAD_BACKGROUND_BYTES + MB(1), 0xE9);
+    CHECK(text.len > 0 && test_write_file(&f.check, S(BIG), text));
+    CHECK(editor_open(&f.ed, S(BIG), &err) == CX_OK && f.ed.doc->load);
+    CHECK(file_load_prime(&f.ed, f.ed.doc, &err) == CX_OK);
+    CHECK(f.ed.doc->load && f.ed.doc->text.len > 0);
+    if (!fixture_attach_loop(&f, NULL, NULL)) {
+        fixture_end(&f);
+        test_remove_file(&data, S(BIG));
+        arena_destroy(&data);
+        return;
+    }
+    CHECK(loop_run(f.loop) == CX_OK && !f.ed.doc->load && !f.ed.doc->partial);
+    CHECK(f.ed.doc->encoding == ENCODING_WINDOWS_1252 && !f.ed.doc->bom);
+    {
+        Document fore;
+        Str flat;
+        CHECK(document_init(&fore, &f.ed.ropes, MB(1), 0) == CX_OK);
+        CHECK(document_load(&fore, &f.scratch, S(BIG), 0, &err) == CX_OK);
+        arena_reset(&f.check);
+        CHECK(rope_to_str(&f.check, fore.text, &flat) == CX_OK &&
+              test_rope_is(&f.scratch, f.ed.doc->text, flat));
+        document_destroy(&fore);
+    }
+    command(&f, "bc");
+    fixture_end(&f);
+    test_remove_file(&data, S(BIG));
+    arena_destroy(&data);
+}
+
 void test_file_load(void) {
     test_file_load_goto();
     test_file_load_progress();
     test_file_load_gutter();
     test_file_load_close();
     test_file_load_encodings();
+    test_file_load_prime();
 }

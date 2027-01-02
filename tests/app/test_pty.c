@@ -344,9 +344,9 @@ void test_pty(void) {
         }
     }
 
-    // A file large enough to load in the background: celix waits until the
-    // file is loaded before replacing the screen, so no empty "loading N%"
-    // placeholder frame is drawn first.
+    // A file large enough to load in the background: celix primes its head
+    // synchronously before drawing the first screen, so the top of the file is
+    // visible at once and no empty "loading 0%" placeholder frame is drawn first.
     {
         ArenaMark mark = arena_mark(&a);
         isize big_len = FILE_LOAD_BACKGROUND_BYTES + KB(64);
@@ -386,7 +386,7 @@ void test_pty(void) {
             CHECK(process_spawn(loop, &a, &o, &p.process, &err) == CX_OK);
             ok = pty_wait(&p, S("oaded_large_head"));
             CHECK(ok);
-            CHECK(str_find(strbuf_str(&p.out), S("loading ")) < 0);
+            CHECK(str_find(strbuf_str(&p.out), S("loading 0%")) < 0);
 #ifndef _WIN32
             CHECK(str_starts_with(strbuf_str(&p.out),
                                   S(CSI "?1049h" CSI "?25l" CSI "?7l" CSI "0m" CSI "2J" CSI

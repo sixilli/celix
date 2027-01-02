@@ -914,6 +914,315 @@ static void test_syntax_budget(Ctx *ctx) {
     arena_reset(&ctx->scratch);
 }
 
+// Helper: verify that the first line starting at `line_start` in `text`
+// highlights its "static", "int", and "\"text\"" tokens accurately.
+static bool check_window_line(Ctx *ctx, Syntax *s, Rope text, isize line_start) {
+    isize line_end = text_next_line_start(text, line_start);
+    Str line = {0};
+    u8 *scopes = NULL;
+    if (rope_copy_str(&ctx->scratch, text, line_start, line_end, &line) != CX_OK) return false;
+    if (syntax_highlight(s, &ctx->scratch, text, line_start, line_end, &scopes) != CX_OK) {
+        return false;
+    }
+    if (!scopes) return false;
+    {
+        u8 *buf = arena_push(&ctx->scratch, (usize)line.len + 1, 1);
+        if (!buf) return false;
+        memcpy(buf, line.ptr, (usize)line.len);
+        buf[line.len] = '\0';
+        return word_is(scopes, (const char *)buf, "static", SCOPE_KEYWORD) &&
+               word_is(scopes, (const char *)buf, "int", SCOPE_TYPE_BUILTIN) &&
+               word_is(scopes, (const char *)buf, "\"text\"", SCOPE_STRING);
+    }
+}
+
+// Windowed parsing: focuses on regions around viewports/cursor with
+// hysteresis, supports multiple disjoint focus spans, shifts across edits,
+// falls back outside the window, runs in the background with lazy language
+// loading, and transitions cleanly back to full-document parsing.
+static void test_syntax_windowed(Ctx *ctx) {
+    RopeBuilder builder;
+    Rope text = {0};
+    Syntax s;
+    Err err = {0};
+    Status st = CX_OK;
+    char line[128];
+    isize bytes = 0;
+    u8 *scopes = NULL;
+    u64 gen;
+    int i;
+
+    rope_builder_init(&builder, &ctx->pool);
+    for (i = 0; bytes < (isize)(MB(3) + KB(128)) && st == CX_OK; i++) {
+        snprintf(line, sizeof line,
+                 "static int f%05d(int a%05d) { return a%05d * 2 + g(a%05d, \"text\"); }\n", i, i,
+                 i, i);
+        st = rope_builder_append(&builder, str_from_cstr(line));
+        bytes += (isize)strlen(line);
+    }
+    CHECK(st == CX_OK && rope_builder_finish(&builder, &text) == CX_OK);
+    CHECK(text.len > (isize)MB(3));
+
+    // 1. Focus near the start: windowed == true, window highlights, far outside is NULL.
+    syntax_init(&s, ctx->c);
+    {
+        SyntaxSpan span = {0, 100};
+        syntax_focus(&s, &span, 1);
+    }
+    CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, BUDGET_MS, NULL, &err) == CX_OK);
+    CHECK(s.windowed && s.win_count == 1 && syntax_is_current(&s));
+    CHECK(s.win_spans[0].from == 0 && s.win_spans[0].to >= SYNTAX_WINDOW_MARGIN);
+    CHECK(check_window_line(ctx, &s, text, 0));
+    CHECK(syntax_highlight(&s, &ctx->scratch, text, text.len - 200, text.len, &scopes) == CX_OK);
+    CHECK(scopes == NULL);
+    {
+        SyntaxNodeInfo info = {0};
+        SyntaxIndent ind = {0};
+        isize a = 0, b = 0;
+        CHECK(!syntax_node_at(&s, text.len - 100, text.len - 95, true, &info));
+        CHECK(!syntax_step(&s, SYNTAX_PARENT, text.len - 100, text.len - 95, &a, &b));
+        CHECK(syntax_indent(&s, &ctx->scratch, text, text_line_start(text, text.len - 100),
+                            text_line_start(text, text.len - 100), 4, (TextColumns){8, false},
+                            &ind) == CX_OK &&
+              ind.column == SYNTAX_INDENT_NONE);
+    }
+
+    // 2. Hysteresis: small scroll within SYNTAX_WINDOW_KEEP_MARGIN does not re-parse;
+    // large jump to middle and end shifts the window and highlights accurately.
+    gen = s.generation;
+    {
+        isize inside_pos = s.win_spans[0].to - SYNTAX_WINDOW_KEEP_MARGIN - 200;
+        SyntaxSpan small_scroll = {inside_pos, inside_pos + 40};
+        syntax_focus(&s, &small_scroll, 1);
+    }
+    CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, BUDGET_MS, NULL, &err) == CX_OK);
+    CHECK(s.generation == gen && s.windowed && syntax_is_current(&s));
+
+    {
+        isize mid = text_line_start(text, text.len / 2);
+        SyntaxSpan mid_span = {mid, mid + 50};
+        syntax_focus(&s, &mid_span, 1);
+        CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, BUDGET_MS, NULL, &err) ==
+              CX_OK);
+        CHECK(s.generation != gen && s.windowed && s.win_count == 1 && syntax_is_current(&s));
+        CHECK(s.win_spans[0].from > 0 && s.win_spans[0].to < text.len);
+        CHECK(check_window_line(ctx, &s, text, mid));
+        CHECK(syntax_highlight(&s, &ctx->scratch, text, 0, 100, &scopes) == CX_OK &&
+              scopes == NULL);
+    }
+
+    {
+        isize end_line = text_line_start(text, text.len - 100);
+        SyntaxSpan end_span = {end_line, text.len};
+        gen = s.generation;
+        syntax_focus(&s, &end_span, 1);
+        CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, BUDGET_MS, NULL, &err) ==
+              CX_OK);
+        CHECK(s.generation != gen && s.windowed && syntax_is_current(&s));
+        CHECK(s.win_spans[s.win_count - 1].to == text.len);
+        CHECK(check_window_line(ctx, &s, text, end_line));
+    }
+
+    // 3. Dual focus spans: both ends highlight simultaneously; middle gap does not.
+    {
+        SyntaxSpan dual[2] = {{0, 100}, {text.len - 1000, text.len - 900}};
+        isize tail_line = text_line_start(text, text.len - 1000);
+        isize mid = text.len / 2;
+        SyntaxCapture *caps = NULL;
+        isize cap_count = -1;
+        syntax_focus(&s, dual, 2);
+        CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, BUDGET_MS, NULL, &err) ==
+              CX_OK);
+        CHECK(s.windowed && s.win_count == 2 && syntax_is_current(&s));
+        CHECK(check_window_line(ctx, &s, text, 0));
+        CHECK(check_window_line(ctx, &s, text, tail_line));
+        CHECK(syntax_highlight(&s, &ctx->scratch, text, mid, mid + 100, &scopes) == CX_OK &&
+              scopes == NULL);
+        CHECK(syntax_query_range(&s, &ctx->scratch, &ctx->scratch, text, S("(identifier) @id"),
+                                 mid, mid + 100, &caps, &cap_count, &err) == CX_OK &&
+              cap_count == 0);
+    }
+
+    // 4. Incremental syntax_edit before the window and inside the window;
+    // 5. syntax_pair / syntax_matching_bracket outside the window fall back to char counting.
+    {
+        isize win_pos = text_line_start(text, (isize)MB(2));
+        SyntaxSpan focus_2m = {win_pos, win_pos + 40};
+        TextEdit lead_edit = {0, 0, S_INIT("void z(void) { h(\")\"); }\n")};
+        ChangeSet cs = {0};
+        Rope next = {0};
+        isize open_brace = -1, close_brace = -1, open_h = -1, quoted_close = -1, match = -1;
+        Str head = {0};
+
+        syntax_focus(&s, &focus_2m, 1);
+        CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, BUDGET_MS, NULL, &err) ==
+              CX_OK);
+        CHECK(s.windowed && s.win_count == 1 && s.win_spans[0].from > 0);
+
+        // Edit at byte 0 (before the 2 MiB window): shifts win_spans and keeps highlights accurate.
+        CHECK(changeset_from_edits(&ctx->scratch, text.len, &lead_edit, 1, &cs) == CX_OK);
+        CHECK(changeset_apply(&cs, text, &next) == CX_OK);
+        syntax_edit(&s, text, &cs);
+        rope_release(&text);
+        text = next;
+        win_pos += lead_edit.text.len;
+        focus_2m = (SyntaxSpan){win_pos, win_pos + 40};
+        syntax_focus(&s, &focus_2m, 1);
+        CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, BUDGET_MS, NULL, &err) ==
+              CX_OK);
+        CHECK(syntax_is_current(&s));
+
+        // Verify highlights at the shifted window match a fresh parse.
+        {
+            Syntax fresh;
+            isize line_end = text_next_line_start(text, win_pos);
+            u8 *a_scopes = NULL, *b_scopes = NULL;
+            syntax_init(&fresh, ctx->c);
+            syntax_focus(&fresh, &focus_2m, 1);
+            CHECK(syntax_update(&fresh, &ctx->languages, &ctx->scratch, text, BUDGET_MS, NULL,
+                                &err) == CX_OK);
+            CHECK(syntax_highlight(&s, &ctx->scratch, text, win_pos, line_end, &a_scopes) == CX_OK);
+            CHECK(syntax_highlight(&fresh, &ctx->scratch, text, win_pos, line_end, &b_scopes) ==
+                  CX_OK);
+            CHECK(a_scopes && b_scopes &&
+                  memcmp(a_scopes, b_scopes, (usize)(line_end - win_pos)) == 0);
+            syntax_destroy(&fresh);
+        }
+
+        // Edit inside the window: insert a local declaration at `win_pos`.
+        {
+            TextEdit inner_edit = {win_pos, win_pos, S_INIT("int added_var = 789;\n")};
+            Syntax fresh;
+            isize check_end = win_pos + inner_edit.text.len + 60;
+            u8 *a_scopes = NULL, *b_scopes = NULL;
+            CHECK(changeset_from_edits(&ctx->scratch, text.len, &inner_edit, 1, &cs) == CX_OK);
+            CHECK(changeset_apply(&cs, text, &next) == CX_OK);
+            syntax_edit(&s, text, &cs);
+            rope_release(&text);
+            text = next;
+            CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, BUDGET_MS, NULL,
+                                &err) == CX_OK);
+            CHECK(syntax_is_current(&s));
+
+            syntax_init(&fresh, ctx->c);
+            syntax_focus(&fresh, &focus_2m, 1);
+            CHECK(syntax_update(&fresh, &ctx->languages, &ctx->scratch, text, BUDGET_MS, NULL,
+                                &err) == CX_OK);
+            CHECK(syntax_highlight(&s, &ctx->scratch, text, win_pos, check_end, &a_scopes) ==
+                  CX_OK);
+            CHECK(syntax_highlight(&fresh, &ctx->scratch, text, win_pos, check_end, &b_scopes) ==
+                  CX_OK);
+            CHECK(a_scopes && b_scopes &&
+                  memcmp(a_scopes, b_scopes, (usize)(check_end - win_pos)) == 0);
+            syntax_destroy(&fresh);
+        }
+
+        // Outside the window (at byte 0): character-counting fallback pairs `h(` with
+        // the `)` inside `")"` (which a syntax tree would skip as a string literal).
+        CHECK(rope_copy_str(&ctx->scratch, text, 0, 200, &head) == CX_OK);
+        for (i = 0; i < head.len; i++) {
+            if (head.ptr[i] == '{' && open_brace < 0) open_brace = i;
+            if (head.ptr[i] == '}' && close_brace < 0) close_brace = i;
+            if (i + 1 < head.len && head.ptr[i] == 'h' && head.ptr[i + 1] == '(' && open_h < 0) {
+                open_h = i + 1;
+            }
+            if (i + 1 < head.len && head.ptr[i] == ')' && head.ptr[i + 1] == '"' &&
+                quoted_close < 0) {
+                quoted_close = i;
+            }
+        }
+        CHECK(open_brace > 0 && close_brace > open_brace && open_h > 0 && quoted_close > open_h);
+        CHECK(syntax_matching_bracket(&s, text, open_brace, 0, 200, &match) &&
+              match == close_brace);
+        CHECK(syntax_matching_bracket(&s, text, open_h, 0, 200, &match) && match == quoted_close);
+        {
+            isize pa = 0, pb = 0;
+            CHECK(syntax_pair(&s, text, open_h + 1, open_h + 2, '(', ')', &pa, &pb) &&
+                  pa == open_h && pb == quoted_close);
+        }
+    }
+
+    // 6. Background windowed parse (budget_ms = 0 with Loop) and language_load_soon path,
+    // plus foreground windowed parse on >= 4 MiB rope when budget_ms > 0.
+    {
+        Arena loop_arena;
+        Loop *loop = NULL;
+        Languages bg_langs;
+        Language *c_bg;
+        SyntaxBackground background;
+        Syntax s_bg;
+        int wakes = 0;
+
+        CHECK(arena_init(&loop_arena, MB(4)) == CX_OK);
+        CHECK(loop_create(&loop_arena, &loop, &err) == CX_OK);
+        if (loop) {
+            background = (SyntaxBackground){loop, count_wake, &wakes};
+            languages_init(&bg_langs);
+            CHECK(test_languages_add(&bg_langs));
+            CHECK(languages_add_runtime_dir(&bg_langs, S(LAYER_RUNTIME)) == CX_OK);
+            CHECK(languages_add_runtime_dir(&bg_langs, S(TEST_RUNTIME_DIR)) == CX_OK);
+            c_bg = languages_by_name(&bg_langs, S("c"));
+            CHECK(c_bg != NULL && c_bg->state == LANGUAGE_UNLOADED);
+
+            syntax_init(&s_bg, c_bg);
+            {
+                SyntaxSpan span = {0, 100};
+                syntax_focus(&s_bg, &span, 1);
+            }
+            CHECK(syntax_update(&s_bg, &bg_langs, &ctx->scratch, text, 0, &background, &err) ==
+                  CX_OK);
+            CHECK(c_bg->state == LANGUAGE_LOADING && bg_langs.loads_running == 1);
+            CHECK(loop_run(loop) == CX_OK);
+            CHECK(wakes == 1 && c_bg->state == LANGUAGE_READY && bg_langs.loads_running == 0);
+
+            CHECK(syntax_update(&s_bg, &bg_langs, &ctx->scratch, text, 0, &background, &err) ==
+                  CX_OK);
+            CHECK(syntax_is_parsing(&s_bg) && s_bg.windowed && !syntax_is_current(&s_bg));
+            CHECK(loop_run(loop) == CX_OK);
+            CHECK(wakes == 2 && !syntax_is_parsing(&s_bg) && syntax_is_current(&s_bg));
+            CHECK(check_window_line(ctx, &s_bg, text, text_line_start(text, 40)));
+            CHECK(syntax_highlight(&s_bg, &ctx->scratch, text, text.len - 200, text.len, &scopes) ==
+                      CX_OK &&
+                  scopes == NULL);
+
+            // Foreground windowed parse on a >= 4 MiB rope completes synchronously when budget > 0.
+            {
+                Rope big4 = {0};
+                Rope extra = {0};
+                Syntax s_fg;
+                SyntaxSpan span = {0, 100};
+                CHECK(rope_slice(text, 0, (isize)MB(1) + (isize)KB(128), &extra) == CX_OK);
+                CHECK(rope_concat(text, extra, &big4) == CX_OK);
+                rope_release(&extra);
+                CHECK(big4.len >= (isize)MB(4));
+                syntax_init(&s_fg, c_bg);
+                syntax_focus(&s_fg, &span, 1);
+                CHECK(syntax_update(&s_fg, &bg_langs, &ctx->scratch, big4, BUDGET_MS, &background,
+                                    &err) == CX_OK);
+                CHECK(!syntax_is_parsing(&s_fg) && syntax_is_current(&s_fg) && s_fg.windowed);
+                syntax_destroy(&s_fg);
+                rope_release(&big4);
+            }
+
+            syntax_destroy(&s_bg);
+            languages_destroy(&bg_langs);
+        }
+        loop_destroy(loop);
+        arena_destroy(&loop_arena);
+    }
+
+    // 7. Clearing focus transitions cleanly back to full-document tree.
+    syntax_focus(&s, NULL, 0);
+    CHECK(syntax_update(&s, &ctx->languages, &ctx->scratch, text, BUDGET_MS, NULL, &err) == CX_OK);
+    CHECK(!s.windowed && s.win_count == 0 && syntax_is_current(&s));
+    CHECK(check_window_line(ctx, &s, text, text_line_start(text, 40)));
+    CHECK(check_window_line(ctx, &s, text, text_line_start(text, text.len - 100)));
+
+    syntax_destroy(&s);
+    rope_release(&text);
+    arena_reset(&ctx->scratch);
+}
+
 void test_syntax(void) {
     static Ctx ctx;
     Err err = {0};
@@ -942,6 +1251,7 @@ void test_syntax(void) {
         test_syntax_budget(&ctx);
         test_syntax_background(&ctx);
         test_syntax_layers_background(&ctx);
+        test_syntax_windowed(&ctx);
     } else {
         fprintf(stderr, "  the C grammar did not load: %s\n", err.msg);
     }

@@ -94,7 +94,137 @@ void syntax_destroy(Syntax *s) {
 void syntax_reset(Syntax *s) {
     abandon_parse(s);
     drop_tree(s);
+    s->win_count = 0;
+    s->windowed = false;
     s->gave_up = false;
+    if (s->parser) (void)ts_parser_set_included_ranges(s->parser, NULL, 0);
+}
+
+void syntax_focus(Syntax *s, const SyntaxSpan *spans, isize count) {
+    isize i;
+    if (!spans || count <= 0) {
+        s->focus_count = 0;
+        return;
+    }
+    count = num_clamp(count, 0, SYNTAX_FOCUS_MAX);
+    for (i = 0; i < count; i++) {
+        isize from = num_max(0, spans[i].from);
+        isize to = num_max(from, spans[i].to);
+        s->focus[i] = (SyntaxSpan){from, to};
+    }
+    s->focus_count = count;
+}
+
+bool syntax_covers(const Syntax *s, isize from, isize to) {
+    isize i;
+    if (!s->windowed) return true;
+    for (i = 0; i < s->win_count; i++) {
+        if (s->win_spans[i].from <= from && to <= s->win_spans[i].to) return true;
+    }
+    return false;
+}
+
+bool syntax_overlaps(const Syntax *s, isize from, isize to) {
+    isize i;
+    if (!s->windowed) return true;
+    for (i = 0; i < s->win_count; i++) {
+        if (from < to ? (s->win_spans[i].from < to && from < s->win_spans[i].to)
+                      : (s->win_spans[i].from <= from && from <= s->win_spans[i].to)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int compare_spans(const void *a, const void *b, void *ctx) {
+    const SyntaxSpan *x = a, *y = b;
+    (void)ctx;
+    if (x->from != y->from) return x->from < y->from ? -1 : 1;
+    return x->to < y->to ? -1 : x->to > y->to;
+}
+
+static bool window_covers_focus(const Syntax *s, isize text_len) {
+    isize i, k;
+    if (!s->windowed || s->win_count <= 0 || s->focus_count <= 0) return false;
+    for (i = 0; i < s->focus_count; i++) {
+        isize f_from = num_clamp(s->focus[i].from, 0, text_len);
+        isize f_to = num_clamp(s->focus[i].to, f_from, text_len);
+        bool covered = false;
+        for (k = 0; k < s->win_count; k++) {
+            SyntaxSpan w = s->win_spans[k];
+            if (w.from < 0 || w.from > w.to || w.to > text_len) continue;
+            if ((w.from == 0 || w.from <= f_from - SYNTAX_WINDOW_KEEP_MARGIN) &&
+                (w.to == text_len || w.to >= f_to + SYNTAX_WINDOW_KEEP_MARGIN)) {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) return false;
+    }
+    return true;
+}
+
+static void compute_windows(Syntax *s, Rope text) {
+    SyntaxSpan raw[SYNTAX_FOCUS_MAX];
+    isize raw_count = num_clamp(s->focus_count, 0, SYNTAX_FOCUS_MAX);
+    isize i, out_count = 0;
+
+    if (raw_count == 0 || text.len <= 0) {
+        s->win_count = 0;
+        return;
+    }
+    for (i = 0; i < raw_count; i++) {
+        isize f_from = num_clamp(s->focus[i].from, 0, text.len);
+        isize f_to = num_clamp(s->focus[i].to, f_from, text.len);
+        isize lo = text_line_start(text, num_max(0, f_from - SYNTAX_WINDOW_MARGIN));
+        isize hi = num_min(text.len, f_to + SYNTAX_WINDOW_MARGIN);
+
+        if (lo > 0) {
+            isize limit = num_max(0, lo - (isize)KB(16));
+            isize line = rope_byte_to_line(text, lo);
+            for (; line >= 0; line--) {
+                isize start = rope_line_to_byte(text, line);
+                if (start < limit) break;
+                if (start < text.len) {
+                    u8 b = rope_byte_at(text, start);
+                    if (b > ' ' && b < 0x7f && b != '}' && b != ')') {
+                        lo = start;
+                        break;
+                    }
+                }
+                if (line == 0) break;
+            }
+        }
+
+        if (hi < text.len) {
+            hi = text_line_end(text, hi);
+            if (hi < text.len && rope_byte_at(text, hi) == '\r') hi++;
+            if (hi < text.len && rope_byte_at(text, hi) == '\n') hi++;
+            hi = num_min(hi, text.len);
+        }
+        if (lo == hi) {
+            if (hi < text.len) {
+                hi = text_next_line_start(text, hi);
+            } else {
+                lo = text_line_start(text, text.len - 1);
+            }
+            if (lo == hi) {
+                lo = 0;
+                hi = text.len;
+            }
+        }
+        raw[i] = (SyntaxSpan){lo, hi};
+    }
+
+    sort_array(raw, raw_count, sizeof raw[0], compare_spans, NULL);
+    for (i = 0; i < raw_count; i++) {
+        if (out_count > 0 && raw[i].from <= s->win_spans[out_count - 1].to + (isize)KB(16)) {
+            s->win_spans[out_count - 1].to = num_max(s->win_spans[out_count - 1].to, raw[i].to);
+        } else {
+            s->win_spans[out_count++] = raw[i];
+        }
+    }
+    s->win_count = out_count;
 }
 
 bool syntax_is_current(const Syntax *s) {
@@ -105,6 +235,11 @@ bool syntax_is_parsing(const Syntax *s) {
     return s->parse != NULL;
 }
 
+bool syntax_needs_fresh_window(const Syntax *s, isize text_len) {
+    return s->focus_count > 0 && text_len > 0 &&
+           (!s->windowed || !s->tree || !window_covers_focus(s, text_len));
+}
+
 // --- Telling the tree about changes ----------------------------------------------
 
 // Row and column, both counted from zero and the column in bytes, which is
@@ -112,6 +247,16 @@ bool syntax_is_parsing(const Syntax *s) {
 static TSPoint point_at(Rope text, isize pos) {
     isize line = rope_byte_to_line(text, pos);
     return (TSPoint){(u32)line, (u32)(pos - rope_line_to_byte(text, line))};
+}
+
+static void fill_window_ranges(const Syntax *s, Rope text, TSRange *out) {
+    isize i;
+    for (i = 0; i < s->win_count; i++) {
+        out[i].start_byte = (u32)s->win_spans[i].from;
+        out[i].end_byte = (u32)s->win_spans[i].to;
+        out[i].start_point = point_at(text, s->win_spans[i].from);
+        out[i].end_point = point_at(text, s->win_spans[i].to);
+    }
 }
 
 // One edit, to the trees there are and to those on their way.
@@ -129,6 +274,27 @@ static void note_edit(Syntax *s, const TSInputEdit *edit) {
             layer->touched = true;
             if (layer->start > from) layer->start = from;
         }
+    }
+    if (s->windowed) {
+        isize out = 0;
+        for (i = 0; i < s->win_count; i++) {
+            SyntaxSpan *w = &s->win_spans[i];
+            if (w->from > old_end || (w->from == old_end && w->from > 0)) {
+                w->from += moved;
+                w->to += moved;
+            } else if (w->to >= from) {
+                if (w->from > from) w->from = from;
+                w->to = num_max(w->from, num_max(w->to, old_end) + moved);
+            }
+        }
+        for (i = 0; i < s->win_count; i++) {
+            if (out > 0 && s->win_spans[i].from <= s->win_spans[out - 1].to) {
+                s->win_spans[out - 1].to = num_max(s->win_spans[out - 1].to, s->win_spans[i].to);
+            } else {
+                s->win_spans[out++] = s->win_spans[i];
+            }
+        }
+        s->win_count = out;
     }
     if (!s->parse) return;
     // Kept for the tree being made, which is of the text before this.
@@ -332,6 +498,9 @@ static Status start_parse(Syntax *s, Languages *languages, Rope text, const Foun
     isize i, n = 0;
 
     ASSERT(found || count == 0);
+    if (!found && s->windowed && s->win_count > 0) {
+        bytes += (usize)s->win_count * sizeof(TSRange) + 16;
+    }
     for (i = 0; i < count; i++) bytes += (usize)found[i].range_count * sizeof(TSRange) + 16;
     if (!languages->parses_ready) {
         pool_init(&languages->parses, &languages->arena, sizeof(SyntaxParse),
@@ -345,7 +514,18 @@ static Status start_parse(Syntax *s, Languages *languages, Rope text, const Foun
     if (st == CX_OK) parse->items = ARENA_ARRAY(&parse->arena, ParseItem, count + 1);
     if (st == CX_OK && !parse->items) st = CX_ERR_OOM;
     if (st == CX_OK && !found) {
-        parse->items[0] = (ParseItem){s->language->grammar, NULL, 0, -1, NULL};
+        TSRange *ranges = NULL;
+        u32 range_count = 0;
+        if (s->windowed && s->win_count > 0) {
+            ranges = ARENA_ARRAY(&parse->arena, TSRange, s->win_count);
+            if (!ranges) {
+                st = CX_ERR_OOM;
+            } else {
+                fill_window_ranges(s, text, ranges);
+                range_count = (u32)s->win_count;
+            }
+        }
+        parse->items[0] = (ParseItem){s->language->grammar, ranges, range_count, -1, NULL};
         n = 1;
     }
     for (i = 0; st == CX_OK && i < count; i++) {
@@ -391,10 +571,38 @@ Status syntax_update(Syntax *s, Languages *languages, Arena *scratch, Rope text,
     TSParseOptions options = {0};
     u64 deadline_ns;
     TSTree *tree;
+    bool want_window;
 
-    if (!s->language || s->gave_up || s->parse) return CX_OK;
+    if (!s->language || s->gave_up) return CX_OK;
+    want_window = s->focus_count > 0 && text.len > 0;
+    if (want_window && s->windowed && !window_covers_focus(s, text.len)) {
+        if (s->parse) abandon_parse(s);
+        if (s->tree) drop_tree(s);
+        compute_windows(s, text);
+        s->windowed = s->win_count > 0;
+        s->stale = true;
+        s->layers_stale = true;
+    } else if (want_window && !s->windowed) {
+        if (s->parse) abandon_parse(s);
+        if (s->tree) drop_tree(s);
+        compute_windows(s, text);
+        s->windowed = s->win_count > 0;
+        s->stale = true;
+        s->layers_stale = true;
+    } else if (!want_window && s->windowed) {
+        abandon_parse(s);
+        drop_tree(s);
+        s->windowed = false;
+        s->win_count = 0;
+        if (s->parser) (void)ts_parser_set_included_ranges(s->parser, NULL, 0);
+    }
+    if (s->parse) return CX_OK;
     if (syntax_is_current(s) && !s->layers_stale) return CX_OK;
-    TRY(language_load(languages, s->language, scratch, err));
+    if (s->focus_count > 0 && background != NULL) {
+        TRY(language_load_soon(languages, s->language, background, scratch, err));
+    } else {
+        TRY(language_load(languages, s->language, scratch, err));
+    }
     if (s->language->state != LANGUAGE_READY) return CX_OK;
     deadline_ns = clock_now_ns() + (u64)(budget_ms > 0 ? budget_ms : 0) * 1000000U;
     if (syntax_is_current(s)) {
@@ -402,13 +610,17 @@ Status syntax_update(Syntax *s, Languages *languages, Arena *scratch, Rope text,
     }
     if (text.len >= SYNTAX_MAX_BYTES) {
         drop_tree(s);
+        s->windowed = false;
+        s->win_count = 0;
         s->gave_up = true;
         return CX_OK;
     }
-    // Files under 4 MiB try foreground parsing within `budget_ms` first so
-    // the first frame has colour; hand straight to the background when no
-    // foreground budget is allowed or the text is 4 MiB or larger.
-    if (background && !s->tree && (budget_ms <= 0 || text.len >= (isize)MB(4))) {
+    // Files under 4 MiB (or any windowed parse) try foreground parsing within
+    // `budget_ms` first so the first frame has colour; hand straight to the
+    // background when no foreground budget is allowed or an unwindowed text is
+    // 4 MiB or larger.
+    if (background && !s->tree &&
+        (budget_ms <= 0 || (!s->windowed && text.len >= (isize)MB(4)))) {
         return start_parse(s, languages, text, NULL, 0, background, err);
     }
     if (!s->parser) {
@@ -418,6 +630,16 @@ Status syntax_update(Syntax *s, Languages *languages, Arena *scratch, Rope text,
             s->gave_up = true;
             return ERR(err, CX_ERR_UNSUPPORTED, "the %s grammar cannot be used", s->language->name);
         }
+    }
+    if (s->windowed && s->win_count > 0) {
+        TSRange ts_ranges[SYNTAX_FOCUS_MAX];
+        fill_window_ranges(s, text, ts_ranges);
+        if (!ts_parser_set_included_ranges(s->parser, ts_ranges, (u32)s->win_count)) {
+            s->gave_up = true;
+            return ERR(err, CX_ERR_UNSUPPORTED, "invalid syntax window ranges");
+        }
+    } else {
+        (void)ts_parser_set_included_ranges(s->parser, NULL, 0);
     }
 
     PROF_ZONE("parse");
@@ -829,7 +1051,10 @@ Status syntax_highlight(Syntax *s, Arena *a, Rope text, isize from, isize to, u8
 
     *out_scopes = NULL;
     ASSERT(from >= 0 && from <= to && to <= text.len);
-    if (!s->tree || !language->highlights || count == 0) return CX_OK;
+    if (!s->tree || !language->highlights || count == 0 ||
+        (s->windowed && !syntax_overlaps(s, from, to))) {
+        return CX_OK;
+    }
     if (s->cache && s->cache_generation == s->generation && s->cache_from == from &&
         s->cache_to == to && s->cache_query == (const void *)language->highlights &&
         s->cache_scopes_version == language->scopes_version && s->cache_rainbow == s->rainbow) {
@@ -936,6 +1161,17 @@ Status syntax_highlight(Syntax *s, Arena *a, Rope text, isize from, isize to, u8
         }
     }
     arena_rewind(mark);
+    if (s->windowed) {
+        isize idx = 0;
+        for (k = 0; k < s->win_count && idx < count; k++) {
+            isize w_from = s->win_spans[k].from - from;
+            isize w_to = s->win_spans[k].to - from;
+            if (w_to <= idx) continue;
+            if (w_from > idx) memset(scopes + idx, 0, (usize)(num_min(w_from, count) - idx));
+            idx = num_max(idx, num_min(w_to, count));
+        }
+        if (idx < count) memset(scopes + idx, 0, (usize)(count - idx));
+    }
     s->highlight_runs++;
     s->cache = NULL;
     if (count <= (isize)SYNTAX_CACHE_BYTES) {
@@ -998,9 +1234,12 @@ static TSNode sibling_of(TSNode node, bool next) {
 bool syntax_step(const Syntax *s, SyntaxStep step, isize from, isize to, isize *out_from,
                  isize *out_to) {
     TSNode node;
+    isize res_from, res_to;
     *out_from = from;
     *out_to = to;
-    if (!syntax_is_current(s) || from < 0 || from > to) return false;
+    if (!syntax_is_current(s) || from < 0 || from > to || !syntax_covers(s, from, to)) {
+        return false;
+    }
     node = node_around(s, from, to);
     switch (step) {
     case SYNTAX_PARENT:
@@ -1017,8 +1256,11 @@ bool syntax_step(const Syntax *s, SyntaxStep step, isize from, isize to, isize *
     case SYNTAX_PREV_SIBLING: node = sibling_of(node, false); break;
     }
     if (ts_node_is_null(node)) return false;
-    *out_from = (isize)ts_node_start_byte(node);
-    *out_to = (isize)ts_node_end_byte(node);
+    res_from = (isize)ts_node_start_byte(node);
+    res_to = (isize)ts_node_end_byte(node);
+    if (!syntax_covers(s, res_from, res_to)) return false;
+    *out_from = res_from;
+    *out_to = res_to;
     return true;
 }
 
@@ -1036,7 +1278,10 @@ Status syntax_scopes_at(Syntax *s, Arena *a, Rope text, isize pos, bool winner_o
 
     *out = (Str){0};
     ASSERT(pos >= 0 && pos <= text.len);
-    if (!s->tree || !language->highlights || pos >= text.len) return CX_OK;
+    if (!s->tree || !language->highlights || pos >= text.len ||
+        !syntax_covers(s, pos, pos + 1)) {
+        return CX_OK;
+    }
     if (!s->cursor) {
         s->cursor = ts_query_cursor_new();
         if (!s->cursor) return CX_ERR_OOM;
@@ -1109,7 +1354,9 @@ Status syntax_subtree(const Syntax *s, Arena *a, isize from, isize to, Str *out)
     bool descend = true;
 
     *out = (Str){0};
-    if (!syntax_is_current(s) || from < 0 || from > to) return CX_OK;
+    if (!syntax_is_current(s) || from < 0 || from > to || !syntax_covers(s, from, to)) {
+        return CX_OK;
+    }
     node = node_around(s, from, to);
     if (ts_node_is_null(node)) return CX_OK;
     strbuf_init(&text, a);
@@ -1169,7 +1416,7 @@ static int literal_kind(const char *type) {
 
 bool syntax_in_literal(const Syntax *s, isize pos) {
     TSNode node;
-    if (!syntax_is_current(s) || pos < 0) return false;
+    if (!syntax_is_current(s) || pos < 0 || !syntax_covers(s, pos, pos + 1)) return false;
     for (node = node_around(s, pos, pos + 1); !ts_node_is_null(node);
          node = ts_node_parent(node)) {
         int kind = literal_kind(ts_node_type(node));
@@ -1201,9 +1448,11 @@ static bool count_skips_literal(const void *syntax, isize pos) {
 // within it, which the grammar does not make tokens of.
 static TreePair tree_pair(const Syntax *s, Rope text, isize from, isize to, u32 open, u32 close,
                           isize *out_open, isize *out_close) {
-    TSTreeCursor cursor = ts_tree_cursor_new(ts_tree_root_node(s->tree));
+    TSTreeCursor cursor;
     TreePair answer = TREE_PAIR_NONE;
     bool decided = false;
+    if (!syntax_covers(s, from, to)) return TREE_PAIR_UNKNOWN;
+    cursor = ts_tree_cursor_new(ts_tree_root_node(s->tree));
     while (ts_tree_cursor_goto_first_child_for_byte(&cursor, (u32)from) >= 0) {
         TSNode child = ts_tree_cursor_current_node(&cursor);
         if ((isize)ts_node_start_byte(child) > from || (isize)ts_node_end_byte(child) < to) {
@@ -1281,8 +1530,10 @@ bool syntax_pair(const Syntax *s, Rope text, isize from, isize to, u32 open, u32
         answer = tree_pair(s, text, from, to, open, close, out_open, out_close);
     }
     if (answer != TREE_PAIR_UNKNOWN) return answer == TREE_PAIR_FOUND;
-    return textobject_pair_within(text, 0, text.len, from, to, open, close,
-                                  current ? count_skips_literal : NULL, s, out_open, out_close);
+    return textobject_pair_within(
+        text, 0, text.len, from, to, open, close,
+        current && syntax_covers(s, from, to) ? count_skips_literal : NULL, s, out_open,
+        out_close);
 }
 
 bool syntax_matching_bracket(const Syntax *s, Rope text, isize pos, isize from, isize to,
@@ -1294,7 +1545,9 @@ bool syntax_matching_bracket(const Syntax *s, Rope text, isize pos, isize from, 
         open == close) {
         return false;
     }
-    if (!syntax_is_current(s)) return textobject_matching_bracket(text, pos, from, to, out);
+    if (!syntax_is_current(s) || !syntax_covers(s, pos, pos + 1)) {
+        return textobject_matching_bracket(text, pos, from, to, out);
+    }
     switch (tree_pair(s, text, pos, pos + 1, open, close, &opened, &closed)) {
     case TREE_PAIR_FOUND:
         if (opened != pos && closed != pos) return false;
@@ -1303,7 +1556,8 @@ bool syntax_matching_bracket(const Syntax *s, Rope text, isize pos, isize from, 
     case TREE_PAIR_NONE: return false;
     case TREE_PAIR_UNKNOWN: break;
     }
-    return textobject_matching_bracket_skipping(text, pos, from, to, count_skips_literal, s, out);
+    return textobject_matching_bracket_skipping(
+        text, pos, from, to, syntax_covers(s, from, to) ? count_skips_literal : NULL, s, out);
 }
 
 Status syntax_nodes(const Syntax *s, Arena *a, SyntaxSet set, isize from, isize to,
@@ -1314,7 +1568,9 @@ Status syntax_nodes(const Syntax *s, Arena *a, SyntaxSet set, isize from, isize 
 
     *out_spans = NULL;
     *out_count = 0;
-    if (!syntax_is_current(s) || from < 0 || from > to) return CX_OK;
+    if (!syntax_is_current(s) || from < 0 || from > to || !syntax_covers(s, from, to)) {
+        return CX_OK;
+    }
     node = node_around(s, from, to);
     // The children of the node the range is, or its sisters and itself:
     // the children of the node above it. (Above the first that covers
@@ -1392,9 +1648,12 @@ bool syntax_node_at(const Syntax *s, isize from, isize to, bool named_only, Synt
     TSNode node;
 
     *out = (SyntaxNodeInfo){0};
-    if (!s->tree) return false;
+    if (!s->tree || !syntax_covers(s, from, to)) return false;
     node = find_node_at_depth(s, from, to, UINT32_MAX, named_only);
     if (ts_node_is_null(node)) return false;
+    if (!syntax_covers(s, (isize)ts_node_start_byte(node), (isize)ts_node_end_byte(node))) {
+        return false;
+    }
     fill_node_info(node, node_depth(node), out);
     return true;
 }
@@ -1404,7 +1663,7 @@ bool syntax_node_step_info(const Syntax *s, SyntaxStep step, isize from, isize t
     TSNode node;
 
     *out = (SyntaxNodeInfo){0};
-    if (!s->tree) return false;
+    if (!s->tree || !syntax_covers(s, from, to)) return false;
     node = find_node_at_depth(s, from, to, depth, named_only);
     if (ts_node_is_null(node)) return false;
     switch (step) {
@@ -1427,6 +1686,9 @@ bool syntax_node_step_info(const Syntax *s, SyntaxStep step, isize from, isize t
         break;
     }
     if (ts_node_is_null(node)) return false;
+    if (!syntax_covers(s, (isize)ts_node_start_byte(node), (isize)ts_node_end_byte(node))) {
+        return false;
+    }
     fill_node_info(node, node_depth(node), out);
     return true;
 }
@@ -1439,7 +1701,7 @@ Status syntax_node_children_info(const Syntax *s, Arena *a, isize from, isize to
 
     *out_items = NULL;
     *out_count = 0;
-    if (!s->tree) return CX_OK;
+    if (!s->tree || !syntax_covers(s, from, to)) return CX_OK;
     node = find_node_at_depth(s, from, to, depth, named_only);
     if (ts_node_is_null(node)) return CX_OK;
     count = named_only ? ts_node_named_child_count(node) : ts_node_child_count(node);
@@ -1627,7 +1889,7 @@ Status syntax_query_range(Syntax *s, Arena *a, Arena *scratch, Rope text, Str qu
     limit = num_min(text.len, (isize)ts_node_end_byte(root));
     from = num_clamp(from, 0, limit);
     to = num_clamp(to, from, limit);
-    if (from >= to) goto done;
+    if (from >= to || (s->windowed && !syntax_overlaps(s, from, to))) goto done;
 
     cursor = ts_query_cursor_new();
     if (!cursor) {
@@ -1724,7 +1986,7 @@ bool syntax_object_around(Syntax *s, LanguageObject object, bool inside, isize f
 
     *out_from = from;
     *out_to = to;
-    if (from < 0 || from > to) return false;
+    if (from < 0 || from > to || !syntax_covers(s, from, to)) return false;
     // A query's range may not be empty; one byte on from a cursor is as good.
     if (!start_objects(s, from, to > from ? to : from + 1)) return false;
     while (ts_query_cursor_next_match(s->cursor, &match)) {
@@ -1776,16 +2038,30 @@ bool syntax_object_next(Syntax *s, LanguageObject object, bool forward, isize po
                         isize *out_from, isize *out_to) {
     u8 around = (u8)(1 + 2 * (int)object);
     isize reach = (isize)OBJECT_SEARCH_BYTES;
+    isize min_from = 0, max_to = text_len;
 
     *out_from = *out_to = pos;
     if (pos < 0 || pos > text_len) return false;
+    if (s->windowed) {
+        isize k;
+        bool found_win = false;
+        for (k = 0; k < s->win_count; k++) {
+            if (s->win_spans[k].from <= pos && pos <= s->win_spans[k].to) {
+                min_from = s->win_spans[k].from;
+                max_to = num_min(s->win_spans[k].to, text_len);
+                found_win = true;
+                break;
+            }
+        }
+        if (!found_win) return false;
+    }
     // In a window that grows until it holds one, or there is no more text
     // that way: looking through all of a large file for what is usually a
     // few lines off would be felt.
     for (;;) {
-        isize from = forward ? pos : num_max(pos - reach, 0);
-        isize to = forward ? num_min(pos + reach, text_len) : pos;
-        bool whole = forward ? to == text_len : from == 0;
+        isize from = forward ? pos : num_max(pos - reach, min_from);
+        isize to = forward ? num_min(pos + reach, max_to) : pos;
+        bool whole = forward ? to == max_to : from == min_from;
         isize best_from = pos, best_to = pos;
         if (to <= from || !start_objects(s, from, to)) return false;
         if (nearest_object(s, around, forward, pos, &best_from, &best_to)) {
@@ -1879,10 +2155,12 @@ Status syntax_indent(Syntax *s, Arena *scratch, Rope text, isize split, isize co
         while (last > 0 && indent_blank(rope_byte_at(text, last - 1))) last--;
         if (last == 0) return CX_OK;
         first = text_indent_end(text, last - 1);
+        if (!syntax_covers(s, first, last)) goto done;
         leaf = ts_node_descendant_for_byte_range(root, (u32)last - 1, (u32)last);
     } else {
         first = content;
         last = content + 1;
+        if (!syntax_covers(s, first, last)) goto done;
         leaf = ts_node_descendant_for_byte_range(root, (u32)content, (u32)last);
     }
     st = indent_marks(s, scratch, text, first, last, &marks);

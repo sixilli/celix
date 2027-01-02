@@ -9,6 +9,7 @@
 #include "core/str.h"
 #include "editor/disk_watch.h"
 #include "editor/editor.h"
+#include "editor/file_load.h"
 #include "editor/config.h"
 #include "editor/health.h"
 #include "editor/key_reference.h"
@@ -595,16 +596,18 @@ done:
 
 static Status fit_to_terminal(App *app);
 
-// True if any visible window is still reading its initial file in the
-// background: start-up waits for it before replacing the terminal screen.
+// True if any visible window still has no text to show, or is still seeking
+// its start-up cursor line, in an initial background file load: start-up
+// waits for that before replacing the terminal screen.
 static bool windows_loading(const Editor *ed) {
     LayoutRect rects[LAYOUT_NODES_MAX];
     isize i;
     editor_place_windows(ed, rects);
     for (i = 0; i < LAYOUT_NODES_MAX; i++) {
         const Window *w = ed->windows[i];
-        if (!w || rects[i].width == 0) continue;
-        if (w->buffer && w->buffer->doc.load) return true;
+        const Document *d = w && w->buffer ? &w->buffer->doc : NULL;
+        if (!d || rects[i].width == 0 || !d->load) continue;
+        if (d->text.len == 0 || file_load_seeking(d->load)) return true;
     }
     return false;
 }
@@ -824,7 +827,7 @@ static void on_wake_timer(void *user) {
 static void on_editor_wake(void *user) {
     App *app = user;
     Err err = {0};
-    if (app->wake_timer) return;
+    if (app->wake_timer || app->editor.quit) return;
     fail(app, loop_timer_start(app->loop, 0, 0, on_wake_timer, app, &app->wake_timer, &err));
 }
 
@@ -1048,6 +1051,19 @@ static Status open_files(App *app, bool have_piped_text, bool first_frame) {
     return CX_OK;
 }
 
+static MUST_CHECK Status prime_visible_loads(App *app, Err *err) {
+    LayoutRect rects[LAYOUT_NODES_MAX];
+    isize i;
+    editor_place_windows(&app->editor, rects);
+    for (i = 0; i < LAYOUT_NODES_MAX; i++) {
+        Window *w = app->editor.windows[i];
+        if (rects[i].width > 0 && w && w->buffer && w->buffer->doc.load) {
+            TRY(file_load_prime(&app->editor, &w->buffer->doc, err));
+        }
+    }
+    return CX_OK;
+}
+
 // Everything up to the first frame. Nothing here may use the event loop:
 // it is still being set up on another thread (see README, Performance).
 static Status start_editor(App *app, Err *err) {
@@ -1145,6 +1161,7 @@ static Status start_editor(App *app, Err *err) {
     st = fit_to_terminal(app);
     if (st != CX_OK) return ERR(err, st, "cannot set up the screen");
     TRY(open_files(app, have_piped_text, true));
+    TRY(prime_visible_loads(app, err));
     prof_mark("file loaded");
 
     if (!windows_loading(&app->editor) || app->opt.exit_when_ready) {
@@ -1263,6 +1280,16 @@ static void stop_editor(App *app) {
     if (app->plugins.interp.lua) {
         if (!app->ended_from_outside) plugins_before_quit(&app->plugins);
         plugins_destroy(&app->plugins);
+    }
+    if (app->editor_ready) {
+        isize i;
+        app->editor.wake = NULL;
+        for (i = 0; i < app->editor.buffer_count; i++) {
+            if (app->editor.buffers[i]->doc.load) {
+                file_load_cancel(app->editor.buffers[i]->doc.load);
+                app->editor.buffers[i]->doc.load = NULL;
+            }
+        }
     }
     if (app->loop) {
         language_servers_quit(&app->editor);

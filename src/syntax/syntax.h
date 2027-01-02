@@ -64,6 +64,15 @@ typedef struct TSQueryCursor TSQueryCursor;
 // files under 4 MiB before falling back to the background.
 #define SYNTAX_BACKGROUND_BYTES KB(256)
 
+// Windowed parsing bounds: for documents larger than a small screenful when
+// focus ranges are provided, syntax_update parses only windows of
+// +-SYNTAX_WINDOW_MARGIN around each focus span, with SYNTAX_WINDOW_KEEP_MARGIN
+// of hysteresis before re-windowing on scroll.
+#define SYNTAX_WINDOW_BYTES ((isize)MB(2))
+#define SYNTAX_WINDOW_MARGIN ((isize)KB(32))
+#define SYNTAX_WINDOW_KEEP_MARGIN ((isize)KB(8))
+#define SYNTAX_FOCUS_MAX 16
+
 // A highlight of this many bytes or fewer is kept for the next call.
 #define SYNTAX_CACHE_BYTES KB(256)
 
@@ -79,6 +88,11 @@ typedef struct TSQueryCursor TSQueryCursor;
 typedef LanguageBackground SyntaxBackground;
 
 typedef struct SyntaxParse SyntaxParse; // a parse in the background
+
+typedef struct SyntaxSpan {
+    isize from;
+    isize to;
+} SyntaxSpan;
 
 // How many layers deep text in other languages is looked for: a layer in the
 // document's text is 1 deep, one in that 2.
@@ -135,6 +149,12 @@ typedef struct Syntax {
     u32 cache_scopes_version; // the language's `scopes_version` then
     bool cache_rainbow;       // and `rainbow`
     u64 highlight_runs; // how many times the highlight query has run
+    // Focus spans and active parse windows (when `windowed` is true).
+    SyntaxSpan focus[SYNTAX_FOCUS_MAX];
+    isize focus_count;
+    SyntaxSpan win_spans[SYNTAX_FOCUS_MAX];
+    isize win_count;
+    bool windowed;
     // Whether syntax_highlight draws brackets by depth (see there). Set by
     // whoever draws, before asking.
     bool rainbow;
@@ -153,6 +173,16 @@ void syntax_edit(Syntax *s, Rope before, const ChangeSet *changes);
 // Says that the text has been replaced by something unrelated (a file was
 // loaded over it): the tree is dropped and the next update starts afresh.
 void syntax_reset(Syntax *s);
+
+// Sets the byte ranges of interest (visible viewports and primary cursor)
+// for windowed parsing. When `count > 0`, syntax_update parses only windows
+// of +-SYNTAX_WINDOW_MARGIN around `spans` instead of the whole document;
+// pass `count == 0` (`spans == NULL`) for full-document parsing.
+void syntax_focus(Syntax *s, const SyntaxSpan *spans, isize count);
+
+// True when `s` has focus spans and updating to `text_len` will build a
+// fresh window tree rather than incrementally updating the current one.
+bool syntax_needs_fresh_window(const Syntax *s, isize text_len);
 
 // Brings the tree and its layers up to date with `text`, loading the
 // language synchronously first if this is its first use, and the language
@@ -294,11 +324,6 @@ bool syntax_pair(const Syntax *s, Rope text, isize from, isize to, u32 open, u32
 // a caller that asks every frame. A partner the tree gives may be outside them.
 bool syntax_matching_bracket(const Syntax *s, Rope text, isize pos, isize from, isize to,
                              isize *out);
-
-typedef struct SyntaxSpan {
-    isize from;
-    isize to;
-} SyntaxSpan;
 
 typedef enum SyntaxSet {
     SYNTAX_CHILDREN, // the nodes directly inside the range's node

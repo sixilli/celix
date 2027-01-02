@@ -1030,17 +1030,20 @@ tree-sitter, and is coloured from it.
 
 **Known limits:**
 
-- **A large file is plain until it has been parsed.** A first parse of
-  256 KB or more runs in the background (see Background work), at about
-  10 MB a second; the file can be read and edited meanwhile, and colour
-  arrives when the parse does. The status line says "parsing..."
-  meanwhile.
+- **A large file is plain until its window has been parsed.** Files of
+  2 MB or more (or still streaming in the background) parse a
+  64 KB window around the visible viewport and cursor (re-centering
+  when scrolling nears the margin) rather than holding a full-file AST;
+  smaller files of 256 KB or more run their first parse in the
+  background at about 10 MB a second. The file can be read and edited
+  meanwhile, and colour arrives when the parse does. The status line
+  says "parsing..." meanwhile.
 - **Small files and edits are parsed on the main thread**, within 50 ms
   a frame. A re-parse that overruns that is carried on in the background
   from the tree there is; until it returns the document is plain.
-- **A background parse holds a snapshot of the text**, so a very large
-  file is in memory once more while it is edited during its parse; and
-  the tree itself is several times the size of the text.
+- **A background parse holds a snapshot of the text**, so a file edited
+  during a full-file background parse shares or retains its rope nodes;
+  windowed files bound the syntax tree to the viewport windows.
 - **Text objects for nine languages**, and of the kinds above only. C
   has no tests, so `T` finds nothing in it. A language with no
   `textobjects.scm` says so.
@@ -1762,13 +1765,15 @@ Startup sequence. The first frame is drawn before the event loop exists:
 
 1. `main` starts the event-loop library's one-time setup on a helper thread
    and carries on without waiting.
-2. The main thread reads the configuration, opens the file, reads the list
-   of languages if there is a file, prepares its syntax highlighting, and
-   enters the alternate screen together with the first rendered frame in
-   one direct terminal write — leaving the shell's screen untouched until
-   the text is ready to show. (A file large enough to load in the
-   background skips that write and waits on the event loop until the file
-   is loaded before replacing the screen.)
+2. The main thread reads the configuration, opens the file, primes the
+   first 256 KB if the file is large enough to stream in the background
+   (waiting only if an initial jump target such as `+N` lies past the
+   primed head), reads the list of languages if there is a file, prepares
+   small-file syntax highlighting (deferring grammar loads and parsing for
+   large or streaming files until the event loop starts), and enters the
+   alternate screen together with the first rendered frame in one direct
+   terminal write — leaving the shell's screen untouched until the text is
+   ready to show.
 3. Only then does it collect the helper thread, create the loop and start
    waiting for input.
 

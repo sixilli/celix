@@ -1134,6 +1134,61 @@ static double bench_tree_pair(BenchCtx *ctx) {
     return (double)(end - start) / (double)N;
 }
 
+// Jumping across a 10 MB C file and bringing its windowed syntax tree up to
+// date and highlighting the visible screen. Per jump.
+static double bench_syntax_windowed_jump(BenchCtx *ctx) {
+    enum { N = 20 };
+    static const char UNIT[] =
+        "static uint32_t fn_0(uint32_t x) {\n"
+        "    uint32_t y = x * 2u + 1u; // twice\n"
+        "    return y + 7u;\n"
+        "}\n";
+    Language *c;
+    Languages *languages = bench_languages(ctx, &c);
+    RopeBuilder builder;
+    Rope text;
+    Syntax s;
+    Status st = CX_OK;
+    u64 total = 0;
+    usize acc = 0;
+    isize total_lines;
+    int i;
+
+    Str unit = str_from_cstr(UNIT);
+    if (!languages) return -1.0;
+    rope_builder_init(&builder, &ctx->ropes);
+    for (i = 0; i < 120000 && st == CX_OK; i++) {
+        st = rope_builder_append(&builder, unit);
+    }
+    if (st != CX_OK || rope_builder_finish(&builder, &text) != CX_OK) return -1.0;
+    total_lines = rope_line_count(text);
+    syntax_init(&s, c);
+    for (i = 0; i < N; i++) {
+        ArenaMark mark = arena_mark(&ctx->scratch);
+        isize line = (i % 2 == 0) ? (total_lines - 60) : 10;
+        isize from = rope_line_to_byte(text, line);
+        isize to = rope_line_to_byte(text, line + 40);
+        SyntaxSpan span = {from, to};
+        u8 *scopes = NULL;
+        u64 start = clock_now_ns();
+        syntax_focus(&s, &span, 1);
+        if (syntax_update(&s, languages, &ctx->scratch, text, 60000, NULL, NULL) != CX_OK ||
+            syntax_highlight(&s, &ctx->scratch, text, from, to, &scopes) != CX_OK || !scopes) {
+            syntax_destroy(&s);
+            rope_release(&text);
+            arena_rewind(mark);
+            return -1.0;
+        }
+        total += clock_now_ns() - start;
+        acc += scopes[0];
+        arena_rewind(mark);
+    }
+    g_sink = acc;
+    syntax_destroy(&s);
+    rope_release(&text);
+    return (double)total / (double)N;
+}
+
 // Listing this repository's files past its ignore rules. Per walk.
 static double bench_file_walk(BenchCtx *ctx) {
     enum { N = 5 };
@@ -4120,6 +4175,7 @@ static const struct {
     {"key + highlight, 2000 layers", bench_layers_frame},
     {"definition from the tree, command.c", bench_locals_definition},
     {"pair from the tree, 4 MB file", bench_tree_pair},
+    {"syntax windowed update + highlight, 10 MB C file, jump", bench_syntax_windowed_jump},
     {"file walk, this repository", bench_file_walk},
     {"rope insert char, random pos", bench_rope_insert_char},
     {"rope insert char, typing", bench_rope_insert_typing},

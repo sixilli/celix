@@ -32,6 +32,8 @@ typedef struct FileLoad FileLoad;
 
 // The size from which a file is read in the background.
 #define FILE_LOAD_BACKGROUND_BYTES ((i64)MB(8))
+// How much of the file is read synchronously before the first frame.
+#define FILE_LOAD_PRIME_BYTES ((i64)KB(256))
 // How much of the file one step reads before handing it over.
 #define FILE_LOAD_STEP_BYTES ((i64)MB(4))
 
@@ -53,6 +55,15 @@ MUST_CHECK Status file_load_start(Editor *ed, Document *d, Str path, const FileS
 // loop. What cannot be started is said in the message line, and the document
 // keeps the empty text it has.
 void file_load_resume(Editor *ed);
+
+// Reads the first FILE_LOAD_PRIME_BYTES of `d->load` synchronously (before
+// an event loop is attached) so the initial frame can show the top of a
+// large file at once while the rest is read in the background later.
+MUST_CHECK Status file_load_prime(Editor *ed, Document *d, Err *err);
+
+// True while `load` still has an unfulfilled startup cursor target
+// (file_load_goto) whose line has not yet arrived.
+bool file_load_seeking(const FileLoad *load);
 
 // The line file_load_goto takes for the file's last, as "go to last line"
 // has it (text_last_line_start): known only when the file has ended.

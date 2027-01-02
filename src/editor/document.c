@@ -994,6 +994,7 @@ Status document_load_begin(Document *d, Str path, FileLoad *load, Err *err) {
     d->disk_known = false;
     d->disk_id_known = false;
     d->disk_hash_known = false;
+    d->language_detected_known = false;
     d->partial = true;
     d->load = load;
     return CX_OK;
@@ -1031,6 +1032,11 @@ Status document_load_piece(Document *d, Rope *piece, bool again) {
         adopt_selection(d, at_start);
     }
     count_change(d, again ? 0 : d->text.len);
+    if (again) {
+        syntax_reset(&d->syntax);
+        d->language_detected_known = false;
+    }
+    if (d->text.len == 0 && next.len > 0) d->language_detected_known = false;
     rope_release(&d->text);
     d->text = next;
     d->line_ending = text_detect_line_ending(next, TEXT_LINE_ENDING_NATIVE);

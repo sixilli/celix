@@ -40,6 +40,7 @@ typedef struct Scan {
     isize hi;
     isize root_from; // the whole file's node
     isize root_to;
+    bool whole_root; // true if the whole file was parsed (not a windowed subset)
     SyntaxSpan *scopes;
     isize *parents;
     isize scope_count, scope_cap;
@@ -111,6 +112,7 @@ static isize innermost(const Scan *scan, isize from, isize to) {
 static bool complete(const Scan *scan, isize k) {
     isize from = k < 0 ? scan->root_from : scan->scopes[k].from;
     isize to = k < 0 ? scan->root_to : scan->scopes[k].to;
+    if (k < 0 && !scan->whole_root) return false;
     return scan->lo <= from && to <= scan->hi;
 }
 
@@ -207,8 +209,10 @@ static Status scan(Syntax *s, Arena *a, Rope text, isize lo, isize hi, isize ref
     *out = (Scan){0};
     out->lo = lo;
     out->hi = hi;
-    out->root_from = (isize)ts_node_start_byte(root);
-    out->root_to = (isize)ts_node_end_byte(root);
+    out->root_from = s->windowed ? 0 : (isize)ts_node_start_byte(root);
+    out->root_to = s->windowed ? text.len : (isize)ts_node_end_byte(root);
+    out->whole_root = !s->windowed || (s->win_count == 1 && s->win_spans[0].from == 0 &&
+                                       s->win_spans[0].to >= text.len);
     if (!s->cursor) {
         s->cursor = ts_query_cursor_new();
         if (!s->cursor) return CX_ERR_OOM;
@@ -233,7 +237,10 @@ static Status scan(Syntax *s, Arena *a, Rope text, isize lo, isize hi, isize ref
 
             if (kind == LANGUAGE_LOCAL_SCOPE) {
                 SyntaxSpan scope = {from, to};
-                if (from == out->root_from && to == out->root_to) continue;
+                if (ts_node_eq(capture.node, root) ||
+                    (from == out->root_from && to == out->root_to)) {
+                    continue;
+                }
                 st = array_push_raw(a, &out->scopes, &out->scope_count, &out->scope_cap, &scope,
                                     sizeof scope);
                 continue;
@@ -336,10 +343,24 @@ static void window_around(const Syntax *s, Rope text, isize from, isize to, isiz
     *out_lo = from;
     *out_hi = to;
     for (e = 0; e < 2; e++) {
-        TSNode node = ts_node_descendant_for_byte_range(root, (u32)ends[e], (u32)ends[e] + 1);
+        SyntaxSpan win = {0, text.len};
+        TSNode node;
+        if (s->windowed) {
+            isize k;
+            bool in_win = false;
+            for (k = 0; k < s->win_count; k++) {
+                if (s->win_spans[k].from <= ends[e] && ends[e] < s->win_spans[k].to) {
+                    win = s->win_spans[k];
+                    in_win = true;
+                    break;
+                }
+            }
+            if (!in_win) continue;
+        }
+        node = ts_node_descendant_for_byte_range(root, (u32)ends[e], (u32)ends[e] + 1);
         for (; !ts_node_is_null(node); node = ts_node_parent(node)) {
             isize start = (isize)ts_node_start_byte(node), end = (isize)ts_node_end_byte(node);
-            if (end - start > reach) break;
+            if (end - start > reach || (s->windowed && (start < win.from || end > win.to))) break;
             *out_lo = num_min(*out_lo, start);
             *out_hi = num_min(num_max(*out_hi, end), text.len);
         }
@@ -354,7 +375,8 @@ static Status name_at(Syntax *s, Arena *a, Rope text, isize pos, bool *out_def, 
     isize i;
     *out_def = false;
     *out = (Ref){0};
-    if (!syntax_is_current(s) || !s->language->locals || pos < 0 || pos >= text.len) {
+    if (!syntax_is_current(s) || !s->language->locals || pos < 0 || pos >= text.len ||
+        !syntax_covers(s, pos, pos + 1)) {
         return CX_OK;
     }
     TRY(scan(s, a, text, pos, pos + 1, pos, pos + 1, (Str){0}, &probe));
@@ -458,7 +480,9 @@ Status locals_uses(Syntax *s, Arena *a, Rope text, isize from, isize to, LocalsU
     *out_uses = NULL;
     *out_count = 0;
     ASSERT(0 <= from && from <= to && to <= text.len);
-    if (!s->tree || !s->language || !s->language->locals) return CX_OK;
+    if (!s->tree || !s->language || !s->language->locals || !syntax_overlaps(s, from, to)) {
+        return CX_OK;
+    }
     window_around(s, text, from, to, LOCALS_HIGHLIGHT_REACH, &lo, &hi);
     TRY(scan(s, a, text, lo, hi, from, to, (Str){0}, &found));
     uses = ARENA_ARRAY(a, LocalsUse, found.ref_count + 1);

@@ -2784,6 +2784,17 @@ void editor_attach_loop(Editor *ed, Loop *loop, EditorWakeFn wake, void *user) {
     }
     if (ed->notification_count > 0) arm_notifications(ed);
     file_load_resume(ed);
+    {
+        LayoutRect rects[LAYOUT_NODES_MAX];
+        editor_place_windows(ed, rects);
+        for (i = 0; i < LAYOUT_NODES_MAX; i++) {
+            Window *w = ed->windows[i];
+            if (!w || rects[i].width == 0 || !w->buffer) continue;
+            if (w->buffer->doc.load != NULL || w->buffer->doc.text.len >= SYNTAX_WINDOW_BYTES) {
+                editor_refresh_syntax(ed, &w->buffer->doc);
+            }
+        }
+    }
     undo_log_attach_waiting(ed);
     if (prompt_missing_grammar(ed, ed->doc)) editor_wake(ed);
 }
@@ -3003,11 +3014,16 @@ static void refresh_picker(Editor *ed) {
     if (st != CX_OK) editor_message(ed, true, "picker: %s", status_name(st));
 }
 
-Status editor_update_syntax(Editor *ed, Document *d, Err *err) {
-    SyntaxBackground background = {ed->loop, on_background_done, ed};
-    const Language *before = d->syntax.language;
+static bool document_uses_windowed_syntax(const Document *d) {
+    return d->load != NULL || d->text.len >= SYNTAX_WINDOW_BYTES;
+}
+
+static void detect_document_language(Editor *ed, Document *d) {
+    const Language *before;
     isize i;
-    if (ed->languages.runtime_dir_count == 0 || d->load) return CX_OK;
+    if (ed->languages.runtime_dir_count == 0) return;
+    if (d->load && d->text.len == 0) return;
+    before = d->syntax.language;
     document_set_language(d, d->language_chosen ? d->language_chosen
                                                 : document_detect_language(d, &ed->languages));
     for (i = 0; d->syntax.language && d->syntax.language != before && i < ed->buffer_count; i++) {
@@ -3015,10 +3031,53 @@ Status editor_update_syntax(Editor *ed, Document *d, Err *err) {
         editor_raise(ed, (EditorEvent){.kind = EDITOR_EVENT_FILE_TYPE,
                                        .buffer = ed->buffers[i]->id});
     }
+}
+
+static void focus_document_syntax(const Editor *ed, Document *d) {
+    SyntaxSpan spans[SYNTAX_FOCUS_MAX];
+    isize count = 0, i;
+    Range primary;
+    isize pos;
+
+    if (!document_uses_windowed_syntax(d)) {
+        syntax_focus(&d->syntax, NULL, 0);
+        return;
+    }
+    primary = selection_primary(&d->selection);
+    pos = num_clamp(primary.head, 0, d->text.len);
+    spans[count++] = (SyntaxSpan){pos, pos};
+    for (i = 0; i < LAYOUT_NODES_MAX && count < SYNTAX_FOCUS_MAX; i++) {
+        const Window *w = ed->windows[i];
+        isize top_line, end_line, from, to;
+        if (!w || !w->buffer || &w->buffer->doc != d) continue;
+        top_line = num_clamp(w->view.top_line, 0, d->text.newlines);
+        end_line = num_clamp(top_line + ed->height + 2, 0, d->text.newlines);
+        from = rope_line_to_byte(d->text, top_line);
+        to = end_line < d->text.newlines ? rope_line_to_byte(d->text, end_line) : d->text.len;
+        spans[count++] = (SyntaxSpan){from, num_max(from, to)};
+    }
+    syntax_focus(&d->syntax, spans, count);
+}
+
+static Status update_syntax(Editor *ed, Document *d, bool wait_window, Err *err) {
+    SyntaxBackground background = {ed->loop, on_background_done, ed};
+    i64 budget;
+    if (ed->languages.runtime_dir_count == 0 || (d->load && d->text.len == 0)) return CX_OK;
+    detect_document_language(ed, d);
     if (ed->syntax_held) return CX_OK;
-    return syntax_update(&d->syntax, &ed->languages, ed->scratch, d->text,
-                         ed->loop ? ed->parse_budget_ms : PARSE_BUDGET_ALONE_MS,
+    if (!ed->loop && document_uses_windowed_syntax(d)) return CX_OK;
+    focus_document_syntax(ed, d);
+    budget = ed->loop ? (document_uses_windowed_syntax(d) && !wait_window &&
+                                 syntax_needs_fresh_window(&d->syntax, d->text.len)
+                             ? 0
+                             : ed->parse_budget_ms)
+                      : PARSE_BUDGET_ALONE_MS;
+    return syntax_update(&d->syntax, &ed->languages, ed->scratch, d->text, budget,
                          ed->loop ? &background : NULL, err);
+}
+
+Status editor_update_syntax(Editor *ed, Document *d, Err *err) {
+    return update_syntax(ed, d, false, err);
 }
 
 #define GRAMMAR_PROMPT_MARKER "no-grammar-prompt"
@@ -3124,9 +3183,9 @@ static bool prompt_missing_grammar(Editor *ed, Document *d) {
     return true;
 }
 
-void editor_refresh_syntax(Editor *ed, Document *d) {
+static void refresh_syntax(Editor *ed, Document *d, bool wait_window) {
     Err err = {0};
-    Status st = editor_update_syntax(ed, d, &err);
+    Status st = update_syntax(ed, d, wait_window, &err);
     const char *problems =
         st == CX_OK && d->syntax.language ? language_note_problems(d->syntax.language) : NULL;
     if (st != CX_OK) {
@@ -3146,6 +3205,10 @@ void editor_refresh_syntax(Editor *ed, Document *d) {
         editor_message_at(ed, MESSAGE_WARNING, "No grammar for %s is installed: :grammar-install %s",
                           name, name);
     }
+}
+
+void editor_refresh_syntax(Editor *ed, Document *d) {
+    refresh_syntax(ed, d, false);
 }
 
 Str editor_install_dir(const Editor *ed) {
@@ -3202,7 +3265,7 @@ Status editor_install_grammar(Editor *ed, Language *language) {
 
 bool editor_syntax_ready(Editor *ed) {
     const Syntax *s = &ed->doc->syntax;
-    editor_refresh_syntax(ed, ed->doc);
+    refresh_syntax(ed, ed->doc, true);
     if (syntax_is_current(s)) return true;
     // Whatever went wrong in getting one has just been said, and says more.
     if (ed->message[0]) return false;
@@ -3255,12 +3318,13 @@ static Status render_windows(Editor *ed, Grid *g, LayerFrame *f) {
         Range primary;
         if (!w || rects[i].width == 0) continue;
         primary = selection_primary(window_selection(w));
-        editor_refresh_syntax(ed, &w->buffer->doc);
+        detect_document_language(ed, &w->buffer->doc);
         view_scroll_to(&w->view, &w->buffer->doc,
                        w == ed->window && !block ? primary.head
                                                  : cursor_pos(w->buffer->doc.text, primary),
                        rects[i].width, rects[i].height - status_rows,
                        document_columns(ed, &w->buffer->doc), ed->scrolloff, ed->soft_wrap);
+        editor_refresh_syntax(ed, &w->buffer->doc);
     }
     // Before drawing: the server hears of the latest change as soon as
     // it is on screen, and a document just shown is opened in it.
